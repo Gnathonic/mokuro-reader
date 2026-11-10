@@ -927,6 +927,41 @@ describe('reading', () => {
     expect(nav.toReader).toHaveBeenCalledWith('s9', 'real-9');
   });
 
+  // The app makes that row by itself (the cover service's batch) about when a spec that
+  // has just connected opens the volume. A read of the table by id made just before
+  // the row landed misses it, and the rows read after it shadow the placeholder: the
+  // lookup must not lose the volume between the two. One read answers both.
+  it('open finds a volume whose row landed after a read by id had missed it', async () => {
+    listed('Series B/Vol 9.cbz');
+    await db.volumes.put({
+      volume_uuid: 'real-9',
+      series_uuid: 's9',
+      series_title: 'Series B',
+      volume_title: 'Vol 9',
+      mokuro_version: '0.2.1',
+      page_count: 2,
+      character_count: 4,
+      page_char_counts: [2, 4],
+      metadata_only: true
+    });
+    // Every read by id is one made before the row landed.
+    const get = vi.spyOn(db.volumes, 'get').mockResolvedValue(undefined as never);
+    const opening = install().open('real-9');
+    opening.catch(() => {}); // a refusal is reported by the expectation below
+    try {
+      await vi.waitFor(() => expect(dq.queued).toHaveLength(1));
+    } finally {
+      get.mockRestore();
+    }
+    expect(dq.queued[0]).toMatchObject({
+      volume_uuid: 'real-9',
+      cloudFileId: 'Series B/Vol 9.cbz'
+    });
+    await finishDownload('real-9', true);
+    expect(await opening).toEqual({ id: 'real-9' });
+    expect(nav.toReader).toHaveBeenCalledWith('s9', 'real-9');
+  });
+
   it('open fails, and goes nowhere, when the download did not install the volume', async () => {
     listed('Series A/Vol 2.cbz');
     const opening = install().open('v2');
