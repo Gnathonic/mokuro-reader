@@ -86,7 +86,8 @@
   "overrides": {
     "@vercel/analytics": {
       "@sveltejs/kit": "$@sveltejs/kit"
-    }
+    },
+    "tar": "^8.1.2"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
