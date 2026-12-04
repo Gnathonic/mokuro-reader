@@ -80,6 +80,9 @@
     "svelte-easy-crop": "^5.0.0",
     "webdav": "^5.10.0"
   },
+  "overrides": {
+    "tar": "^8.1.2"
+  },
   "pnpm": {
     "onlyBuiltDependencies": [
       "esbuild",
