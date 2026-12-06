@@ -1211,12 +1211,86 @@ describe('WebDAVProvider.readControlFile()', () => {
       })
     );
     const byDate = (await provider.readControlFile(MARKER)) as any;
-    expect(byDate.nodes[0].etag).toBe('Mon, 12 Oct 2026 09:00:00 GMT');
+    expect(byDate.nodes[0].etag).toMatch(/^Mon, 12 Oct 2026 09:00:00 GMT len2-[0-9a-f]+$/);
+    expect(byDate.nodes[0].modified).toBe('2026-10-12T09:00:00.000Z');
 
     fetchMock.mockResolvedValueOnce(new Response('{"a":1}', { status: 200 }));
     const byBody = (await provider.readControlFile(MARKER)) as any;
     expect(byBody.nodes[0].etag).toMatch(/^len7-[0-9a-f]+$/);
     expect(byBody.nodes[0].modified).toBeUndefined();
+  });
+
+  describe('a server that hides ETag from the page', () => {
+    const SAME_SECOND = 'Mon, 12 Oct 2026 09:00:00 GMT';
+    const hidden = (body: string) =>
+      new Response(body, { status: 200, headers: { 'Last-Modified': SAME_SECOND } });
+
+    it('reads a second body written in the same second of Last-Modified', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"released"}'));
+      const second = (await provider.readControlFile(MARKER, { ifNoneMatch: first.etag })) as any;
+
+      expect(second).not.toBe('not-modified');
+      expect(await second.nodes[0].blob.text()).toBe('{"state":"released"}');
+      expect(second.etag).not.toBe(first.etag);
+    });
+
+    it('still says not-modified for the same body and Last-Modified', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      expect(await provider.readControlFile(MARKER, { ifNoneMatch: first.etag })).toBe(
+        'not-modified'
+      );
+    });
+
+    it('never sends a derived version back as If-None-Match', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      await provider.readControlFile(MARKER, { ifNoneMatch: first.etag });
+      expect((lastGet().init.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+    });
+
+    it('a marker released within the second of its heartbeat reads as released', async () => {
+      const provider = await plainConnected();
+      const active = JSON.parse(freshMarkerBody());
+      fetchMock.mockResolvedValueOnce(hidden(JSON.stringify(active)));
+      const first = await provider.readControlFile(MARKER);
+      await ingestMarkerRead('webdav', first);
+      expect(provider.getStatus().cloudBunko?.fresh).toBe(true);
+
+      fetchMock.mockResolvedValueOnce(hidden(JSON.stringify({ ...active, state: 'released' })));
+      const second = await provider.readControlFile(MARKER, {
+        ifNoneMatch: (first as any).etag
+      });
+      await ingestMarkerRead('webdav', second);
+      expect(provider.getStatus().cloudBunko?.fresh).toBe(false);
+    });
+
+    it('an exposed ETag still wins over Last-Modified and the body', async () => {
+      const provider = await plainConnected();
+      const withEtag = (body: string) =>
+        new Response(body, {
+          status: 200,
+          headers: { ETag: '"v1"', 'Last-Modified': SAME_SECOND }
+        });
+      fetchMock.mockResolvedValueOnce(withEtag('a'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+      expect(first.nodes[0].etag).toBe('"v1"');
+      fetchMock.mockResolvedValueOnce(withEtag('b'));
+      expect(await provider.readControlFile(MARKER, { ifNoneMatch: first.etag })).toBe(
+        'not-modified'
+      );
+      expect((lastGet().init.headers as Record<string, string>)['If-None-Match']).toBe('"v1"');
+    });
   });
 
   it('returns null for 404', async () => {
