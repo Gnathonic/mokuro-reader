@@ -112,7 +112,12 @@ function isUnauthorized(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 401;
 }
 
-/** Last-resort version of a body when the server sent neither ETag nor Last-Modified. */
+/**
+ * The version of a body the page cannot read an ETag for (a cross-origin server
+ * that does not expose it). `Last-Modified` has one-second resolution, so two
+ * writes inside a second share it: the body's fingerprint rides along to tell
+ * them apart. With no `Last-Modified` either, the fingerprint stands alone.
+ */
 async function bodyFingerprint(blob: Blob): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let hash = 0x811c9dc5; // FNV-1a
@@ -298,8 +303,12 @@ export class WebDAVProvider implements SyncProvider {
   private sessionEpoch = 0;
   /** Set when stored credentials were rejected and the user must re-login */
   private _needsAttention = false;
-  /** Per control-file name: the last read's set etag and the server's raw ETag for its one node. */
-  private controlReads = new Map<string, { setEtag: string; serverEtag: string }>();
+  /**
+   * Per control-file name: the last read's set etag and the server's raw ETag
+   * for its one node (null when the page could not read one: a derived version
+   * is never sent back to the server).
+   */
+  private controlReads = new Map<string, { setEtag: string; serverEtag: string | null }>();
   /** Whether the current session was established with a password */
   private _hasPassword = false;
   private cloudCore = getCloudProviderCore('webdav');
@@ -1807,7 +1816,7 @@ export class WebDAVProvider implements SyncProvider {
     const request = async (): Promise<{ response: Response; sent: string | null }> => {
       const sent = this.authorizationHeader();
       const headers: Record<string, string> = webdavAuthHeaders(this.sessionAuth());
-      if (conditional) headers['If-None-Match'] = previous.serverEtag;
+      if (conditional && previous.serverEtag) headers['If-None-Match'] = previous.serverEtag;
       try {
         // bunko's lease fence answers the marker itself 503 + Retry-After.
         const response = await fetchWithRetryAfter(fetch, url, {
@@ -1863,10 +1872,16 @@ export class WebDAVProvider implements SyncProvider {
 
     const blob = await response.blob();
     const lastModified = response.headers.get('Last-Modified');
+    const realEtag = response.headers.get('ETag') || null;
+    // No readable ETag: the version is derived from the body (and Last-Modified,
+    // whose one-second resolution alone cannot tell two quick writes apart).
     const serverEtag =
-      response.headers.get('ETag') || lastModified || (await bodyFingerprint(blob));
+      realEtag ||
+      (lastModified
+        ? `${lastModified} ${await bodyFingerprint(blob)}`
+        : await bodyFingerprint(blob));
     const etag = controlSetEtag([{ id: url, etag: serverEtag }]);
-    this.controlReads.set(key, { setEtag: etag, serverEtag });
+    this.controlReads.set(key, { setEtag: etag, serverEtag: realEtag });
     // A server that ignored the conditional still answers 'unchanged' honestly.
     if (opts?.ifNoneMatch !== undefined && opts.ifNoneMatch === etag) return 'not-modified';
     const modifiedMs = lastModified ? Date.parse(lastModified) : NaN;

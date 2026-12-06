@@ -16,6 +16,8 @@
 
 ### Fixed
 
+- A WebDAV server that hides its ETag from the page no longer makes two writes of one
+  control file inside a second read as one: a Bunko's released marker is seen at once
 - Server OCR of an image-only volume installs the same way however it arrives: a
   later rename keeps its provenance, and the series renames as one
 
