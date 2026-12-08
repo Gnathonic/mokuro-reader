@@ -9,8 +9,17 @@
  * "Ppocr Manga", and the engine is PP-OCR (PaddlePaddle OCR).
  */
 const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  'ppocr-manga': 'PP-OCR Manga'
+  'ppocr-manga': 'PP-OCR Manga',
+  'ppocr-web': 'PP-OCR Manga (this browser)'
 };
+
+/**
+ * The one layer the reader's own in-browser OCR writes (#153): PP-OCR Manga
+ * run by bunko's page reader compiled to WebAssembly. One shared id, reserved
+ * on both sides, so no bunko generation and no layer made by name can take it,
+ * and bunko never reads it as a generation it already ran.
+ */
+export const BROWSER_OCR_LAYER_ID = 'ppocr-web';
 
 /**
  * The layer the OCR editor saves a volume's corrections into (bunko design
@@ -60,6 +69,7 @@ const RESERVED_NAMES: ReadonlySet<string> = new Set([
   'original',
   'gcv',
   'updated-ocr',
+  BROWSER_OCR_LAYER_ID,
   EDIT_LAYER_ID,
   CURATED_LAYER_ID
 ]);

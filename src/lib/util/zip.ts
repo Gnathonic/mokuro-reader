@@ -1,3 +1,4 @@
+import { exportMokuroVersion } from './export-ocr-version.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { db } from '#lib/catalog/db.js';
 import { BlobReader, BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
@@ -96,13 +97,17 @@ export async function prepareVolumeData(volumeOrUuid: VolumeMetadata | string): 
     throw new Error(`Volume OCR data not found for ${volume.volume_uuid}`);
   }
 
-  // Check if this is an image-only volume (no mokuro data)
-  const isImageOnly = volume.mokuro_version === '';
-
-  // Create mokuro metadata only for volumes that had mokuro data
-  const metadata: MokuroMetadata | null = isImageOnly
-    ? null
-    : await buildPrimaryMokuroMetadata(volume, volumeOcr.pages, { markEdited: true });
+  // No `.mokuro` only for a volume with no OCR at all: an image-only volume's
+  // primary may hold text (the editor, a promoted layer — `exportMokuroVersion`).
+  const exportVersion = exportMokuroVersion(volume, volumeOcr.pages);
+  const metadata: MokuroMetadata | null =
+    exportVersion === null
+      ? null
+      : await buildPrimaryMokuroMetadata(
+          { ...volume, mokuro_version: exportVersion },
+          volumeOcr.pages,
+          { markEdited: true }
+        );
 
   // Get set of placeholder page paths to exclude from export
   const placeholderPaths = new Set(volume.missing_page_paths || []);
@@ -159,8 +164,7 @@ async function addVolumeToArchive(zipWriter: ZipWriter<Blob>, volume: VolumeMeta
     return [];
   }
 
-  // Check if this is an image-only volume
-  const isImageOnly = volume.mokuro_version === '';
+  const exportVersion = exportMokuroVersion(volume, volumeOcr.pages);
 
   // Get set of placeholder page paths to exclude from export
   const placeholderPaths = new Set(volume.missing_page_paths || []);
@@ -184,15 +188,17 @@ async function addVolumeToArchive(zipWriter: ZipWriter<Blob>, volume: VolumeMeta
         })
     : [];
 
-  // Only add mokuro file for volumes that had mokuro data
-  if (isImageOnly) {
+  // Only add a mokuro file for volumes that have OCR
+  if (exportVersion === null) {
     return [folderPromise, ...imagePromises];
   }
 
   // Mokuro sidecar at the archive root (ZIP and CBZ), built by the shared writer
-  const mokuroData = await buildPrimaryMokuroMetadata(volume, volumeOcr.pages, {
-    markEdited: true
-  });
+  const mokuroData = await buildPrimaryMokuroMetadata(
+    { ...volume, mokuro_version: exportVersion },
+    volumeOcr.pages,
+    { markEdited: true }
+  );
 
   // Add mokuro data file in the root directory (for both ZIP and CBZ)
   return [
@@ -221,7 +227,7 @@ async function addVolumeToArchiveWithProgress(
     return;
   }
 
-  const isImageOnly = volume.mokuro_version === '';
+  const exportVersion = exportMokuroVersion(volume, volumeOcr.pages);
   const placeholderPaths = new Set(volume.missing_page_paths || []);
   const folderName = volume.volume_title;
 
@@ -242,11 +248,13 @@ async function addVolumeToArchiveWithProgress(
     }
   }
 
-  // Add mokuro file if not image-only
-  if (!isImageOnly) {
-    const mokuroData = await buildPrimaryMokuroMetadata(volume, volumeOcr.pages, {
-      markEdited: true
-    });
+  // Add a mokuro file when the volume has OCR
+  if (exportVersion !== null) {
+    const mokuroData = await buildPrimaryMokuroMetadata(
+      { ...volume, mokuro_version: exportVersion },
+      volumeOcr.pages,
+      { markEdited: true }
+    );
     await zipWriter.add(
       `${volume.volume_title}.mokuro`,
       new TextReader(JSON.stringify(mokuroData))

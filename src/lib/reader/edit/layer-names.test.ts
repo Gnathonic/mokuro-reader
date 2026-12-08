@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BROWSER_OCR_LAYER_ID,
   CURATED_LAYER_ID,
   isCuratedLayerId,
   isPersonalLayerId,
@@ -69,6 +70,7 @@ describe('isReservedLayerId (bunko’s reserved set)', () => {
     'original',
     'gcv',
     'updated-ocr',
+    'ppocr-web',
     'edit',
     'edit-2',
     'edit-40',
@@ -101,8 +103,17 @@ describe('isReservedLayerId (bunko’s reserved set)', () => {
     'gcv-2',
     'original-2',
     'hayai-nova',
+    'ppocr-manga',
+    'ppocr-web-2',
     'replaced-20261029-1200'
   ])('%s is not reserved', (id) => {
     expect(isReservedLayerId(id)).toBe(false);
+  });
+});
+
+describe('the in-browser OCR layer', () => {
+  it('is named after its engine and where it ran', () => {
+    expect(BROWSER_OCR_LAYER_ID).toBe('ppocr-web');
+    expect(layerNameForId('ppocr-web')).toBe('PP-OCR Manga (this browser)');
   });
 });

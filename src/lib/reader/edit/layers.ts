@@ -36,6 +36,7 @@ import type {
   VolumeOcrLayerWithPages
 } from '#lib/types/index.js';
 import {
+  BROWSER_OCR_LAYER_ID,
   EDIT_LAYER_ID,
   isCuratedLayerId,
   isPersonalLayerId,
@@ -78,6 +79,7 @@ export const KNOWN_ENGINE_IDS: ReadonlySet<string> = new Set([
   'hayai-nova',
   'paddle-manga',
   'ppocr-manga',
+  BROWSER_OCR_LAYER_ID,
   'mokuro-fp16',
   'mokuro'
 ]);
@@ -347,7 +349,8 @@ function samePages(a: Page[], b: Page[]): boolean {
  * becomes `original` if no original exists yet, or a `replaced-…` layer if
  * it had drifted from the original (byte-equal → nothing to keep). The
  * primary write goes through the same recount + `ocr_edited_at` stamp as an
- * in-place edit. It stays LOCAL: the cloud main `.mokuro` is
+ * in-place edit — except machine OCR (kind `ocr`) promoted onto an untouched
+ * image-only primary, which a server's OCR may still replace. It stays LOCAL: the cloud main `.mokuro` is
  * model output and is never re-uploaded from a promoted primary (D4).
  *
  * A TRANSLATION layer is refused (see `TRANSLATION_PROMOTE_BLOCKED`): that
@@ -370,6 +373,17 @@ export async function promoteLayer(
       if (isTranslationLayer(layer)) throw new Error(TRANSLATION_PROMOTE_BLOCKED);
       const ocr = await db.volume_ocr.get(volumeUuid);
       if (!ocr) throw new Error(`Volume ${volumeUuid} has no OCR row to promote into`);
+      // Machine OCR onto an untouched image-only primary (the in-browser OCR's
+      // layer, typically) is no person's text: no `ocr_edited_at`, so the
+      // server's own primary or the cloud's OCR upgrade still replaces it
+      // (`wantsPrimary`, `upgradeSkipReason`). `mokuro_version` stays '' for
+      // the same reason; an export still carries it (`exportMokuroVersion`).
+      const volume = await db.volumes.get(volumeUuid);
+      const machineOntoImageOnly =
+        layer.kind === 'ocr' &&
+        !!volume &&
+        (volume.mokuro_version ?? '').trim() === '' &&
+        !volume.ocr_edited_at;
 
       // Pages only: whether an original exists is all its metadata could add.
       const originalPages = await getLayerPages(db, volumeUuid, ORIGINAL_LAYER_ID);
@@ -404,7 +418,7 @@ export async function promoteLayer(
       await db.volumes.update(volumeUuid, {
         page_char_counts: cumulative,
         character_count: totalChars,
-        ocr_edited_at: editedAt,
+        ...(machineOntoImageOnly ? {} : { ocr_edited_at: editedAt }),
         // The main is this layer's OCR now: named by what made it. A layer
         // that knows no maker (`original`, corrections, a hand-made layer) is
         // the current main or edits on it, and the main keeps its maker.

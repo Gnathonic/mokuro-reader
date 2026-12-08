@@ -28,6 +28,7 @@ type FetchHandler = (event: {
 
 let fetchHandler: FetchHandler;
 let installHandler: (event: { waitUntil: (p: Promise<unknown>) => void }) => void;
+let activateHandler: (event: { waitUntil: (p: Promise<unknown>) => void }) => void;
 let cache: {
   addAll: ReturnType<typeof vi.fn>;
   match: ReturnType<typeof vi.fn>;
@@ -69,6 +70,7 @@ beforeAll(async () => {
   fetchHandler = listeners.get('fetch') as unknown as FetchHandler;
   expect(fetchHandler).toBeTypeOf('function');
   installHandler = listeners.get('install') as unknown as typeof installHandler;
+  activateHandler = listeners.get('activate') as unknown as typeof activateHandler;
 });
 
 function dispatch(url: string, method = 'GET') {
@@ -176,4 +178,22 @@ describe('the network-first cache', () => {
       expect(cache.put).not.toHaveBeenCalled();
     }
   );
+});
+
+describe('activation', () => {
+  // A deploy drops the previous deployments' caches and nothing else: a cache
+  // under any other key on this origin (a downloaded OCR model, say) survives.
+  it('deletes only the cache-<version> keys of older deployments', async () => {
+    const keys = ['cache-old-1', 'cache-test-version', 'ocr-models', 'cache-old-2', 'other'];
+    vi.mocked(caches.keys).mockResolvedValueOnce(keys);
+    vi.mocked(caches.delete).mockClear();
+    vi.stubGlobal('clients', { claim: vi.fn() });
+    let activated: Promise<unknown> = Promise.resolve();
+    activateHandler({ waitUntil: (p) => (activated = p) });
+    await activated;
+    expect(vi.mocked(caches.delete).mock.calls.map(([key]) => key)).toEqual([
+      'cache-old-1',
+      'cache-old-2'
+    ]);
+  });
 });

@@ -302,7 +302,7 @@
       // Set page direction BEFORE the page changes (for animations)
       pageDirection = pageClamped > page ? 'forward' : 'backward';
 
-      recordPagedPageView(volume.volume_uuid, pageClamped, pages);
+      recordPagedPageView(volume.volume_uuid, pageClamped, statPages);
     }
   }
 
@@ -582,7 +582,7 @@
   // Fire reader closed event when component is destroyed (navigating away)
   onDestroy(() => {
     if (volume) {
-      const { charCount, lineCount } = getCharCount(pages, page);
+      const { charCount, lineCount } = getCharCount(statPages, page);
 
       fireExstaticEvent('mokuro-reader:reader.closed', {
         title: volume.series_title,
@@ -666,6 +666,15 @@
     void pagesRevision;
     return layerPages ?? volumeData?.pages ?? [];
   });
+  /**
+   * The primary's pages. Progress, reading stats and the character counter
+   * count from these whatever layer is on screen: a translation or a local
+   * engine layer would otherwise make `charsRead` jump when it is shown.
+   */
+  let statPages = $derived.by(() => {
+    void pagesRevision;
+    return volumeData?.pages ?? [];
+  });
   let page = $derived($progress?.[volume?.volume_uuid || 0] || 1);
   let index = $derived(page - 1);
 
@@ -713,7 +722,7 @@
   }
   let pageHidden = $state(typeof document !== 'undefined' && document.visibilityState === 'hidden');
   let continuousRange = $state<ContinuousRange | null>(null);
-  let pageCharCumulative = $derived(buildPageCharCounts(pages).cumulative);
+  let pageCharCumulative = $derived(buildPageCharCounts(statPages).cumulative);
 
   // Set of missing page paths for checking if current page is a placeholder
   let missingPagePaths = $derived(new Set(volume?.missing_page_paths || []));
@@ -1318,8 +1327,8 @@
       ? `${page},${page + 1} / ${pages?.length}`
       : `${page} / ${pages?.length}`;
   });
-  let charCount = $derived($settings.charCount ? getCharCount(pages, page).charCount : 0);
-  let maxCharCount = $derived(getCharCount(pages).charCount);
+  let charCount = $derived($settings.charCount ? getCharCount(statPages, page).charCount : 0);
+  let maxCharCount = $derived(getCharCount(statPages).charCount);
   let charDisplay = $derived(`${charCount} / ${maxCharCount}`);
 
   let currentView = $derived(
@@ -1360,10 +1369,10 @@
     const mode = effectiveScrollMode === 'horizontal' ? 'horizontal' : 'vertical';
     continuousRange = { scope: rangeScopeKey(volume?.volume_uuid, mode), first, last };
   }
-  let totalLineCount = $derived(getCharCount(pages).lineCount);
+  let totalLineCount = $derived(getCharCount(statPages).lineCount);
   run(() => {
     if (volume) {
-      const { charCount, lineCount } = getCharCount(pages, page);
+      const { charCount, lineCount } = getCharCount(statPages, page);
 
       fireExstaticEvent('mokuro-reader:page.change', {
         title: volume.series_title,
@@ -1674,8 +1683,10 @@
   }
 
   // Callback for ContinuousReader page changes
-  function handleContinuousPageChange(newPage: number, charCount: number, isComplete: boolean) {
+  // The scroll readers count from the pages they show; progress counts from the primary.
+  function handleContinuousPageChange(newPage: number, _shownChars: number, isComplete: boolean) {
     if (!volume) return;
+    const { charCount } = getCharCount(statPages, newPage);
     updateProgress(volume.volume_uuid, newPage, charCount, isComplete, pages.length || undefined);
     activityTracker.recordActivity();
   }

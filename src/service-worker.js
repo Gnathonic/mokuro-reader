@@ -45,10 +45,12 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  // Remove previous cached data from disk
+  // Remove previous deployments' caches from disk. Only this worker's own
+  // `cache-<version>` keys: any other Cache Storage key belongs to someone
+  // else on this origin and survives a deploy.
   async function deleteOldCaches() {
     for (const key of await caches.keys()) {
-      if (key !== CACHE) await caches.delete(key);
+      if (key.startsWith('cache-') && key !== CACHE) await caches.delete(key);
     }
   }
 

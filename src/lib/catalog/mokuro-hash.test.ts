@@ -87,6 +87,10 @@ describe('layerStaysLocal', () => {
     ['previous-ocr', false, false, false],
     ['previous-ocr-2', false, false, false],
     ['original', false, true, true],
+    // The reader's in-browser OCR: the user's own file on plain storage, never
+    // a shared library's layer on bunko.
+    ['ppocr-web', false, true, true],
+    ['ppocr-web-2', false, false, false],
     ['my-fixes', false, false, false],
     ['hayai-nova', false, false, false],
     ['curated-x', false, false, false],
