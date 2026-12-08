@@ -81,6 +81,7 @@ export { saveVolume, volumeExists, removeVolumeFiles, deleteVolumeCompletely } f
 // Import Service (main entry point)
 export {
   importFiles,
+  importsSettled,
   importArchiveWithOptionalMokuro,
   importQueue,
   currentImport,

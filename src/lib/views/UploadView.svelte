@@ -2,9 +2,11 @@
   import {
     describeImportOutcome,
     importFiles,
+    importsSettled,
     htmlDownloadProvider,
     getUploadParamsFromLocation,
-    parseHtmlDownloadRequest
+    parseHtmlDownloadRequest,
+    type HtmlDownloadResult
   } from '#lib/import/index.js';
   import { db } from '#lib/catalog/db.js';
   import { installedUuids, pickCoverTarget } from '#lib/import/cover-sidecar.js';
@@ -121,8 +123,9 @@
       progress: 0
     });
 
+    let downloaded: HtmlDownloadResult | undefined;
     try {
-      const downloaded = await htmlDownloadProvider.download(request, (state) => {
+      downloaded = await htmlDownloadProvider.download(request, (state) => {
         progressTrackerStore.updateProcess(processId, {
           status: state.status,
           progress: state.progress
@@ -199,6 +202,11 @@
       setTimeout(() => {
         progressTrackerStore.removeProcess(processId);
       }, 5000);
+    } finally {
+      // The downloaded archive may sit in scratch space, and archives found
+      // inside it are imported from the queue after this import returns.
+      const dispose = downloaded?.dispose;
+      if (dispose) void importsSettled().then(dispose);
     }
   }
 

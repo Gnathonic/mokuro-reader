@@ -15,7 +15,12 @@ import {
   generateVolumeSidecarsFromDb,
   type MokuroMetadata
 } from '#lib/util/compress-volume.js';
-import { matchFileToVolume } from '#lib/import/archive-extraction.js';
+import { InflateGate, inflateEntries, type InflateRequest } from '#lib/import/archive-inflate.js';
+import {
+  createScratchWriter,
+  type ScratchFileWriter,
+  type ScratchWriter
+} from '#lib/import/archive-scratch.js';
 import { hasCoverSidecarExtension } from '#lib/metadata/cloud-sidecar-stamps.js';
 import { getWorkerCloudProvider } from './cloud-providers';
 import type {
@@ -65,6 +70,15 @@ interface DownloadAndDecompressMessage {
   fileName: string;
   credentials: ProviderCredentials;
   metadata?: VolumeMetadata;
+  /**
+   * Scratch space (`archive-scratch.ts`) to leave the ARCHIVE in, undecompressed,
+   * instead of returning its entries: the main thread holds the directory,
+   * opens `file` from it and imports it as it would a picked archive. Left out
+   * where the browser cannot be given a file-backed archive.
+   */
+  scratch?: { directory: string; file: string };
+  /** The archive's listed size, for the scratch space's room check. */
+  expectedSize?: number;
 }
 
 interface DecompressOnlyMessage {
@@ -86,20 +100,6 @@ interface DecompressOnlyMessage {
   listAllExtractFiltered?: boolean;
 }
 
-/** Message for streaming extraction - extracts one volume at a time */
-interface StreamExtractMessage {
-  mode: 'stream-extract';
-  fileId: string;
-  fileName: string;
-  blob: Blob;
-  /** Volume definitions - which path prefixes belong to which volume */
-  volumes: Array<{
-    id: string;
-    pathPrefix: string;
-    mokuroPath?: string; // If known, extract this mokuro file for this volume
-  }>;
-}
-
 interface DownloadHttpBundleMessage {
   mode: 'download-http-bundle';
   fileId: string;
@@ -107,6 +107,12 @@ interface DownloadHttpBundleMessage {
   archiveUrl: string;
   mokuroUrls: string[];
   coverUrls: string[];
+  /**
+   * Scratch space (`archive-scratch.ts`) to write the ARCHIVE to instead of
+   * returning its bytes: the main thread holds the directory and opens `file`
+   * from it. Left out where the browser cannot be given a file-backed archive.
+   */
+  scratch?: { directory: string; file: string };
 }
 
 // Upload messages
@@ -186,11 +192,24 @@ interface UploadSidecarsMessage {
   credentials: ProviderCredentials;
 }
 
+/** Inflate archive entries to a scratch file, or to memory (`archive-inflate.ts`). */
+interface InflateEntriesMessage extends InflateRequest {
+  mode: 'inflate-entries';
+}
+
+/** The main thread took `bytes` of entries inflated to memory. */
+interface InflateAckMessage {
+  mode: 'inflate-ack';
+  fileId: string;
+  bytes: number;
+}
+
 type WorkerMessage =
+  | InflateEntriesMessage
+  | InflateAckMessage
   | DownloadAndDecompressMessage
   | DecompressOnlyMessage
   | DownloadHttpBundleMessage
-  | StreamExtractMessage
   | CompressAndUploadMessage
   | CompressAndReturnMessage
   | CompressFromDbMessage
@@ -221,9 +240,12 @@ interface DownloadCompleteMessage {
   entries: DecompressedEntry[];
   /** Bytes of the archive that was actually fetched/read, before decompression. */
   archiveSize?: number;
+  /** The archive is in the scratch file the request named; `entries` is empty. */
+  archiveOnDisk?: true;
   metadata?: VolumeMetadata;
   bundle?: {
-    archive: { url: string; data: ArrayBuffer; contentType?: string };
+    /** `onDisk`: the bytes are in the scratch file the request named, and `data` is empty. */
+    archive: { url: string; data: ArrayBuffer; contentType?: string; onDisk?: true };
     mokuro?: { url: string; data: ArrayBuffer; contentType?: string };
     cover?: { url: string; data: ArrayBuffer; contentType?: string };
   };
@@ -472,8 +494,9 @@ async function decompressCbz(
 
 async function downloadFromUrl(
   url: string,
-  onProgress?: (loaded: number, total: number) => void
-): Promise<{ data: ArrayBuffer; contentType?: string }> {
+  onProgress?: (loaded: number, total: number) => void,
+  scratch?: { directory: string; file: string }
+): Promise<{ data: ArrayBuffer; contentType?: string; onDisk?: true }> {
   const response = await fetch(url, { cache: 'no-store' });
   // Every URL here came from a deep link (or its manifest), which the user
   // confirmed by host: a redirect may not take it somewhere that was not shown.
@@ -491,17 +514,42 @@ async function downloadFromUrl(
     return { data, contentType };
   }
 
+  // To disk as it arrives, when there is scratch space for it: a download held
+  // in memory is the whole archive in memory, twice while it is put together.
+  let writer: ScratchWriter | null = null;
+  let out: ScratchFileWriter | null = null;
+  if (scratch) {
+    try {
+      writer = await createScratchWriter(scratch.directory, total);
+      out = await writer.create(scratch.file);
+    } catch (error) {
+      console.warn('Worker: no scratch space for the download, keeping it in memory:', error);
+      await writer?.discard();
+      writer = null;
+      out = null;
+    }
+  }
+
   const chunks: Uint8Array[] = [];
   let loaded = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress?.(loaded, total || loaded);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        if (out) out.write(value, loaded);
+        else chunks.push(value);
+        loaded += value.byteLength;
+        onProgress?.(loaded, total || loaded);
+      }
     }
+  } catch (error) {
+    await writer?.discard();
+    throw error;
+  }
+  if (out) {
+    out.close();
+    return { data: new ArrayBuffer(0), contentType, onDisk: true };
   }
 
   const full = new Uint8Array(loaded);
@@ -566,8 +614,17 @@ function cloudProviderFor(provider: WorkerProviderType): WorkerCloudProviderAdap
 // MAIN MESSAGE HANDLER
 // ===========================
 
+/** Memory-mode inflations in flight, by `fileId`: where their acknowledgements go. */
+const inflateGates = new Map<string, InflateGate>();
+
 ctx.addEventListener('message', async (event) => {
   const message = event.data as WorkerMessage;
+
+  // Flow control for an inflation in flight, not a task of its own.
+  if (message && message.mode === 'inflate-ack') {
+    inflateGates.get(message.fileId)?.acknowledged(message.bytes);
+    return;
+  }
 
   // A credential-refresh answer from the main thread: its own listener has it.
   if (isAuthRefreshResult(message)) return;
@@ -581,25 +638,93 @@ ctx.addEventListener('message', async (event) => {
   console.log('Worker: Received message', message.mode);
 
   try {
-    if (message.mode === 'download-and-decompress') {
+    if (message.mode === 'inflate-entries') {
+      const gate = new InflateGate();
+      inflateGates.set(message.fileId, gate);
+      try {
+        await inflateEntries(
+          message,
+          (out, transfer) => (transfer ? ctx.postMessage(out, transfer) : ctx.postMessage(out)),
+          gate
+        );
+      } finally {
+        inflateGates.delete(message.fileId);
+      }
+    } else if (message.mode === 'download-and-decompress') {
       // ========== DOWNLOAD AND DECOMPRESS MODE ==========
       const { provider, fileId, fileName, credentials, metadata } = message;
       console.log(`Worker: Starting download for ${fileName} (${fileId})`);
 
       const cloudProvider = cloudProviderFor(provider);
-      const arrayBuffer = await cloudProvider.downloadFile({
-        fileId,
-        credentials,
-        onProgress: (loaded, total) => {
-          const progressMessage: DownloadProgressMessage = {
-            type: 'progress',
-            fileId,
-            loaded,
-            total
-          };
-          ctx.postMessage(progressMessage);
+      const onProgress = (loaded: number, total: number) => {
+        const progressMessage: DownloadProgressMessage = {
+          type: 'progress',
+          fileId,
+          loaded,
+          total
+        };
+        ctx.postMessage(progressMessage);
+      };
+
+      // To disk when the main thread offered scratch space: the archive then
+      // never has to be decompressed into memory here, entry upon entry.
+      let scratchWriter: ScratchWriter | null = null;
+      let scratchFile: ScratchFileWriter | null = null;
+      if (message.scratch) {
+        try {
+          scratchWriter = await createScratchWriter(
+            message.scratch.directory,
+            message.expectedSize ?? 0
+          );
+          scratchFile = await scratchWriter.create(message.scratch.file);
+        } catch (error) {
+          console.warn('Worker: no scratch space for the download, keeping it in memory:', error);
+          await scratchWriter?.discard();
+          scratchWriter = null;
+          scratchFile = null;
         }
-      });
+      }
+      if (scratchFile) {
+        const out = scratchFile;
+        let size = 0;
+        try {
+          const whole = await cloudProvider.downloadFile({
+            fileId,
+            credentials,
+            onProgress,
+            sink: {
+              write(chunk, at) {
+                out.write(chunk, at);
+                size = Math.max(size, at + chunk.byteLength);
+              }
+            }
+          });
+          // A core that received the file in one piece returns it: one write.
+          if (whole.byteLength > 0) {
+            out.write(new Uint8Array(whole), 0);
+            size = whole.byteLength;
+          }
+          out.close();
+        } catch (error) {
+          await scratchWriter?.discard();
+          throw error;
+        }
+        const onDisk: DownloadCompleteMessage = {
+          type: 'complete',
+          fileId,
+          fileName,
+          data: new ArrayBuffer(0),
+          entries: [],
+          archiveSize: size,
+          archiveOnDisk: true,
+          metadata
+        };
+        ctx.postMessage(onDisk);
+        console.log(`Worker: Download of ${fileName} is in scratch space`);
+        return;
+      }
+
+      const arrayBuffer = await cloudProvider.downloadFile({ fileId, credentials, onProgress });
 
       console.log(`Worker: Download complete for ${fileName}`);
 
@@ -657,15 +782,19 @@ ctx.addEventListener('message', async (event) => {
     } else if (message.mode === 'download-http-bundle') {
       const { fileId, fileName, archiveUrl, mokuroUrls, coverUrls } = message;
 
-      const archive = await downloadFromUrl(archiveUrl, (loaded, total) => {
-        const progressMessage: DownloadProgressMessage = {
-          type: 'progress',
-          fileId,
-          loaded,
-          total
-        };
-        ctx.postMessage(progressMessage);
-      });
+      const archive = await downloadFromUrl(
+        archiveUrl,
+        (loaded, total) => {
+          const progressMessage: DownloadProgressMessage = {
+            type: 'progress',
+            fileId,
+            loaded,
+            total
+          };
+          ctx.postMessage(progressMessage);
+        },
+        message.scratch
+      );
 
       const mokuro = await tryDownloadOptionalUrl(mokuroUrls);
       const cover = await tryDownloadOptionalUrl(coverUrls, mayBeImageType);
@@ -677,7 +806,12 @@ ctx.addEventListener('message', async (event) => {
         data: new ArrayBuffer(0),
         entries: [],
         bundle: {
-          archive: { url: archiveUrl, data: archive.data, contentType: archive.contentType },
+          archive: {
+            url: archiveUrl,
+            data: archive.data,
+            contentType: archive.contentType,
+            ...(archive.onDisk ? { onDisk: true as const } : {})
+          },
           ...(mokuro ? { mokuro } : {}),
           ...(cover ? { cover } : {})
         }
@@ -689,113 +823,6 @@ ctx.addEventListener('message', async (event) => {
       ctx.postMessage(completeMessage, transferables);
 
       console.log(`Worker: Sent HTTP bundle complete message for ${fileName}`);
-    } else if (message.mode === 'stream-extract') {
-      // ========== STREAM EXTRACT MODE ==========
-      // Extracts in parallel batches, sending each immediately to prevent memory exhaustion
-      const { fileId, fileName, blob, volumes } = message;
-
-      const zipReader = new ZipReader(new BlobReader(blob));
-      const entries = await zipReader.getEntries();
-
-      // Build a set of path prefixes for quick matching
-      const volumePrefixes = new Map<string, string>(); // prefix -> volumeId
-      for (const vol of volumes) {
-        volumePrefixes.set(vol.pathPrefix, vol.id);
-      }
-
-      // Categorize entries
-      const toExtract: { entry: (typeof entries)[0]; volumeId: string }[] = [];
-      const IMAGE_EXTS = new Set([
-        'jpg',
-        'jpeg',
-        'png',
-        'webp',
-        'gif',
-        'bmp',
-        'avif',
-        'tif',
-        'tiff',
-        'jxl'
-      ]);
-
-      for (const entry of entries) {
-        if (entry.directory) continue;
-        // Skip system files (macOS, Windows, Linux metadata)
-        if (isSystemFile(entry.filename)) continue;
-
-        // Match file to volume using shared logic
-        const matchedVolumeId = matchFileToVolume(entry.filename, volumePrefixes);
-        if (!matchedVolumeId) continue;
-
-        const ext = entry.filename.split('.').pop()?.toLowerCase() || '';
-        if (!IMAGE_EXTS.has(ext)) continue;
-
-        toExtract.push({ entry, volumeId: matchedVolumeId });
-      }
-
-      // Extract in parallel batches
-      let extracted = 0;
-      const totalFiles = toExtract.length;
-      const skipped = entries.filter((e) => !e.directory).length - toExtract.length;
-
-      for (let i = 0; i < toExtract.length; i += EXTRACT_CONCURRENCY) {
-        const batch = toExtract.slice(i, i + EXTRACT_CONCURRENCY);
-
-        const results = await Promise.all(
-          batch.map(async ({ entry, volumeId }) => {
-            try {
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
-              return { filename: entry.filename, data: uint8Array.buffer as ArrayBuffer, volumeId };
-            } catch (err) {
-              console.error(`Worker: Error extracting ${entry.filename}:`, err);
-              return null;
-            }
-          })
-        );
-
-        // Send each result immediately with transferable
-        for (const result of results) {
-          if (result) {
-            ctx.postMessage(
-              {
-                type: 'stream-entry',
-                fileId,
-                volumeId: result.volumeId,
-                entry: {
-                  filename: result.filename,
-                  data: result.data
-                }
-              },
-              [result.data]
-            );
-            extracted++;
-          }
-        }
-
-        // Progress update after each batch
-        ctx.postMessage({
-          type: 'progress',
-          fileId,
-          loaded: extracted,
-          total: totalFiles
-        });
-      }
-
-      await zipReader.close();
-
-      // Send completion message
-      ctx.postMessage({
-        type: 'stream-complete',
-        fileId,
-        fileName,
-        extracted,
-        skipped
-      });
-
-      console.log(
-        `Worker: Stream extraction complete - ${extracted} files extracted, ${skipped} skipped`
-      );
     } else if (message.mode === 'compress-and-upload') {
       // ========== COMPRESS AND UPLOAD MODE ==========
       const { provider, volumeTitle, seriesTitle, metadata, filesData, credentials } = message;
@@ -1209,7 +1236,9 @@ ctx.addEventListener('message', async (event) => {
       type: 'error',
       fileId:
         'mode' in message &&
-        (message.mode === 'download-and-decompress' || message.mode === 'decompress-only')
+        (message.mode === 'download-and-decompress' ||
+          message.mode === 'decompress-only' ||
+          message.mode === 'inflate-entries')
           ? message.fileId
           : undefined,
       error: error instanceof Error ? error.message : String(error),
