@@ -8,12 +8,18 @@ const CACHE = `cache-${version}`;
 
 /**
  * Same-origin paths the service worker never touches: the Drive auth API
- * (`/api/`, every answer `no-store`) and the OAuth callback (`/oauth/`, whose
- * URL carries an authorization code). Not precached, not answered from the
- * cache, never written to it: the browser fetches them as if no worker ran.
+ * (`/api/`, every answer `no-store`), the OAuth callback (`/oauth/`, whose
+ * URL carries an authorization code) and WebAssembly (the in-browser OCR's
+ * runtime is ~29 MB: streamed through `respondWith` it would meet Firefox's
+ * idle-worker abort, #177/#261, and it is over the cache's 10 MB cap anyway;
+ * its hashed name keeps it in the browser's HTTP cache). Not precached, not
+ * answered from the cache, never written to it: the browser fetches them as
+ * if no worker ran.
  */
 function bypassesWorker(pathname) {
-  return pathname.startsWith('/api/') || pathname.startsWith('/oauth/');
+  return (
+    pathname.startsWith('/api/') || pathname.startsWith('/oauth/') || pathname.endsWith('.wasm')
+  );
 }
 
 // `$app/manifest` paths are relative to the base path: resolve them to the

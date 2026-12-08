@@ -1,0 +1,207 @@
+/**
+ * The in-browser OCR's model files: bunko's pinned PP-OCR Manga files
+ * (`bunko-ocr/src/models.rs` and `models_release.rs` — repo, revision, paths,
+ * release names, sizes and sha256 are copied from there, and
+ * `models.contract.test.ts` checks the copy against a bunko checkout), kept in
+ * the origin's private file system (OPFS) once downloaded.
+ *
+ * Where from: every base URL in `VITE_BROWSER_OCR_MODEL_BASE` (comma
+ * separated, each serving the files under bunko's release names with CORS),
+ * then the upstream Hugging Face URL at the pinned revision. Every copy is
+ * checked against the pinned sha256, so any mirror will do. The upstream
+ * repo has since rewritten its history, so the pinned revision no longer
+ * resolves there, and bunko's own mirror (its GitHub release) answers
+ * without CORS: a browser needs a mirror of its own.
+ *
+ * Not Cache Storage: the service worker's `activate` owns the `cache-*` keys
+ * and a model is no app asset. Not through the service worker either: a
+ * cross-origin fetch never passes through it (#177/#261).
+ *
+ * Worker-safe: no DOM, no app stores.
+ */
+
+export const PPOCR_REPO = 'Kellenok/PP-OCRv6_manga';
+export const PPOCR_REVISION = 'ba1d479e8a61a20e8318c9758c73fbbbd290b98d';
+
+export interface ModelFile {
+  /** What the engine calls it. */
+  role: 'detector' | 'recognizer' | 'dictionary';
+  /** Path inside the repo at `PPOCR_REVISION`. */
+  path: string;
+  /** bunko's release name (`models_release.rs`), what a mirror serves it as. */
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export const PPOCR_FILES: readonly ModelFile[] = [
+  {
+    role: 'detector',
+    path: 'det/manga_det_v0.2.onnx',
+    name: 'ppocr-manga_det_v0.2.onnx',
+    sha256: 'd132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978',
+    size: 1_816_954
+  },
+  {
+    role: 'recognizer',
+    path: 'rec/manga_rec_v0.2.onnx',
+    name: 'ppocr-manga_rec_v0.2.onnx',
+    sha256: 'de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888',
+    size: 21_167_540
+  },
+  {
+    role: 'dictionary',
+    path: 'ppocrv6_dict.txt',
+    name: 'ppocr-manga_dict.txt',
+    sha256: 'b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d',
+    size: 74_947
+  }
+];
+
+/** Total download, for the confirmation the user sees before the first run. */
+export const PPOCR_DOWNLOAD_BYTES = PPOCR_FILES.reduce((sum, f) => sum + f.size, 0);
+
+export function modelUrl(file: ModelFile): string {
+  return `https://huggingface.co/${PPOCR_REPO}/resolve/${PPOCR_REVISION}/${file.path}`;
+}
+
+/** The mirrors this build names (`VITE_BROWSER_OCR_MODEL_BASE`). */
+export function configuredModelBases(
+  raw: string | undefined = import.meta.env.VITE_BROWSER_OCR_MODEL_BASE
+): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((base) => base.trim().replace(/\/+$/, ''))
+    .filter((base) => /^https?:\/\//.test(base));
+}
+
+/** Every URL to try for a file, in order: the mirrors, then upstream. */
+export function modelUrls(file: ModelFile, bases: string[] = configuredModelBases()): string[] {
+  return [...bases.map((base) => `${base}/${file.name}`), modelUrl(file)];
+}
+
+export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Where verified files live, by content hash. Absent: nothing is kept. */
+export interface ModelStore {
+  get(sha256: string): Promise<Uint8Array<ArrayBuffer> | null>;
+  put(sha256: string, bytes: Uint8Array<ArrayBuffer>): Promise<void>;
+}
+
+const OPFS_DIR = 'ocr-models';
+
+/** The OPFS store, or null where the browser has none (it then downloads every run). */
+export async function opfsModelStore(): Promise<ModelStore | null> {
+  let dir: FileSystemDirectoryHandle;
+  try {
+    const root = await navigator.storage.getDirectory();
+    dir = await root.getDirectoryHandle(OPFS_DIR, { create: true });
+  } catch {
+    return null;
+  }
+  return {
+    async get(sha256) {
+      try {
+        const file = await (await dir.getFileHandle(sha256)).getFile();
+        return new Uint8Array(await file.arrayBuffer());
+      } catch {
+        return null;
+      }
+    },
+    async put(sha256, bytes) {
+      // Written under a temporary name and moved into place, so a tab closed
+      // mid-write never leaves a truncated file under the hash.
+      const tmp = `${sha256}.part`;
+      const handle = await dir.getFileHandle(tmp, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(bytes);
+      await writable.close();
+      const movable = handle as FileSystemFileHandle & {
+        move?: (name: string) => Promise<void>;
+      };
+      if (movable.move) {
+        await movable.move(sha256);
+      } else {
+        const target = await dir.getFileHandle(sha256, { create: true });
+        const out = await target.createWritable();
+        await out.write(bytes);
+        await out.close();
+        await dir.removeEntry(tmp);
+      }
+    }
+  };
+}
+
+export type DownloadProgress = (loaded: number, total: number) => void;
+
+/**
+ * One model file: from the store when it holds the file's hash, else
+ * downloaded, checked against the pinned sha256 (a mismatch throws and stores
+ * nothing) and stored. A stored copy is checked by size only.
+ */
+export async function loadModelFile(
+  file: ModelFile,
+  store: ModelStore | null,
+  fetchImpl: typeof fetch = fetch,
+  onProgress?: DownloadProgress,
+  urls: string[] = modelUrls(file)
+): Promise<Uint8Array<ArrayBuffer>> {
+  const kept = await store?.get(file.sha256);
+  if (kept && kept.byteLength === file.size) {
+    onProgress?.(file.size, file.size);
+    return kept;
+  }
+  const failures: string[] = [];
+  for (const url of urls) {
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      const res = await fetchImpl(url);
+      if (!res.ok) {
+        failures.push(`HTTP ${res.status}`);
+        continue;
+      }
+      bytes = await readWithProgress(res, file.size, onProgress);
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+      continue;
+    }
+    const got = await sha256Hex(bytes);
+    if (got !== file.sha256) {
+      failures.push(`not the pinned file (sha256 ${got.slice(0, 12)}…)`);
+      continue;
+    }
+    await store?.put(file.sha256, bytes).catch(() => {
+      // A full or refused store only costs a download next time.
+    });
+    return bytes;
+  }
+  throw new Error(`Couldn't download ${file.name} (${failures.join('; ')})`);
+}
+
+async function readWithProgress(
+  res: Response,
+  expected: number,
+  onProgress?: DownloadProgress
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!res.body || !onProgress) return new Uint8Array(await res.arrayBuffer());
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    onProgress(loaded, Math.max(expected, loaded));
+  }
+  const out = new Uint8Array(loaded);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}

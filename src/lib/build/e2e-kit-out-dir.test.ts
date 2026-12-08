@@ -6,11 +6,8 @@
  * scratch project, so a SvelteKit release that changes either fails here.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-// @ts-expect-error no type declarations for node:fs in this project
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-// @ts-expect-error no type declarations for node:os in this project
 import { tmpdir } from 'node:os';
-// @ts-expect-error no type declarations for node:path in this project
 import { join } from 'node:path';
 import { e2eKitOutDir, rootDirsOnDefaultOutDir } from './e2e-kit-out-dir';
 

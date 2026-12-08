@@ -132,7 +132,8 @@ describe('the Drive auth API and the OAuth callback', () => {
     '/api/gdrive/refresh',
     '/api/anything',
     '/oauth/google-callback.html?code=4%2Fsecret&state=abc',
-    '/oauth/google-callback.js'
+    '/oauth/google-callback.js',
+    '/_app/immutable/workers/assets/ort-wasm-simd-threaded.asyncify-AbC123.wasm'
   ])('does not intercept same-origin %s', (path) => {
     const respondWith = dispatch(`${self.location.origin}${path}`);
     expect(respondWith).not.toHaveBeenCalled();

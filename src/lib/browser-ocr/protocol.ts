@@ -1,0 +1,14 @@
+/** Messages between the app and `workers/browser-ocr-worker.ts`. */
+
+/** onnxruntime-web execution providers the engine uses, best first. */
+export type BrowserOcrBackend = 'webgpu' | 'wasm';
+
+export type WorkerRequest =
+  { type: 'init'; backend: BrowserOcrBackend } | { type: 'page'; id: number; file: Blob };
+
+export type WorkerReply =
+  | { type: 'ready'; backend: BrowserOcrBackend }
+  | { type: 'download'; loaded: number; total: number }
+  /** A mokuro page dict without `img_path` (bunko's `layout_page_dict`). */
+  | { type: 'page'; id: number; page: Record<string, unknown> }
+  | { type: 'error'; id?: number; message: string };

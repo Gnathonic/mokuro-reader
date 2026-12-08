@@ -41,8 +41,10 @@
     ImageOutline,
     ExclamationCircleOutline,
     EditOutline,
-    DownloadSolid
+    DownloadSolid,
+    LanguageOutline
   } from 'flowbite-svelte-icons';
+  import { browserOcrRuns, toggleBrowserOcr } from '#lib/browser-ocr/run-action.js';
   import { promptVolumeEditor } from '#lib/util/modals.js';
   import { db } from '#lib/catalog/db.js';
   import { removeVolumeFiles, deleteVolumeCompletely } from '#lib/import/index.js';
@@ -607,6 +609,13 @@
     if (seriesId) nav.toVolumeText(seriesId, volume_uuid);
   }
 
+  let browserOcrRunning = $derived($browserOcrRuns.has(volume_uuid));
+
+  function onBrowserOcrClicked(e?: Event) {
+    e?.stopPropagation();
+    toggleBrowserOcr(volume);
+  }
+
   function onEditClicked(e?: Event) {
     e?.stopPropagation();
     promptVolumeEditor(volume_uuid);
@@ -892,6 +901,17 @@
                 <FileLinesOutline class="z-10 text-blue-400 hover:text-blue-500" />
               </button>
               <button
+                onclick={onBrowserOcrClicked}
+                class="flex items-center justify-center"
+                title={browserOcrRunning ? 'Stop OCR' : 'OCR in this browser'}
+              >
+                <LanguageOutline
+                  class="z-10 {browserOcrRunning
+                    ? 'animate-pulse text-blue-400'
+                    : 'text-gray-400 hover:text-gray-300'}"
+                />
+              </button>
+              <button
                 onclick={onExtractClicked}
                 class="flex items-center justify-center"
                 title="Extract volume"
@@ -984,6 +1004,15 @@
           >
             <FileLinesOutline class="me-2 h-5 w-5 flex-shrink-0" />
             <span class="flex-1 text-left">View text</span>
+          </DropdownItem>
+          <DropdownItem
+            onclick={onBrowserOcrClicked}
+            class="flex w-full items-center text-gray-700 dark:text-gray-200"
+          >
+            <LanguageOutline class="me-2 h-5 w-5 flex-shrink-0" />
+            <span class="flex-1 text-left"
+              >{browserOcrRunning ? 'Stop OCR' : 'OCR in this browser'}</span
+            >
           </DropdownItem>
           <DropdownItem
             onclick={onExtractClicked}

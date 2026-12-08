@@ -14,3 +14,6 @@ pnpm-lock.yaml
 package-lock.json
 yarn.lock
 .superpowers/
+
+# Prebuilt by mokuro-bunko (src/lib/browser-ocr/bunko-web/SOURCE.json): byte-for-byte
+/src/lib/browser-ocr/bunko-web/
