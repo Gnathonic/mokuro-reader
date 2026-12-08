@@ -200,6 +200,8 @@ export async function launchAndroidImportApp(serial: string, baseURL: string): P
     return target;
   };
 
+  /** Ports of this machine mapped onto the device for one test's servers. */
+  const exposed: number[] = [];
   const platform: ImportPlatform = {
     kind: 'android',
     async chooseFiles(page, trigger, paths, directory) {
@@ -238,6 +240,7 @@ export async function launchAndroidImportApp(serial: string, baseURL: string): P
     memory: () => new DeviceMemory(serial, browserInfo.process),
     async exposePort(port) {
       await adb('reverse', `tcp:${port}`, `tcp:${port}`);
+      exposed.push(port);
     },
     async close() {
       try {
@@ -259,6 +262,10 @@ export async function launchAndroidImportApp(serial: string, baseURL: string): P
         stayOn || '0'
       ]);
       await adb('forward', '--remove', `tcp:${cdpPort}`).catch(() => {});
+      // The servers behind these are gone; the app's own port stays for the next test.
+      for (const port of exposed) {
+        await adb('reverse', '--remove', `tcp:${port}`).catch(() => {});
+      }
     }
   };
   const app = new ImportApp('chromium', context, page, platform, baseURL);
