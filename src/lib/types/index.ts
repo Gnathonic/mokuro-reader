@@ -299,6 +299,14 @@ export interface VolumeOcrLayer {
    * mark dies, and the row is the user's own layer from then on.
    */
   source_at?: string;
+  /**
+   * Equal to `updated_at` while every page of the row is as an OCR run wrote
+   * it (`upsertLayerPages`) — compared, never cleared, like `passive_at`. A
+   * hand edit moves `updated_at` and the mark dies for good: promoting the row
+   * then stamps the volume as edited (`promoteLayer`), so a server's OCR does
+   * not replace the corrections. Absent on rows no run of this kind wrote.
+   */
+  machine_at?: string;
 }
 
 /** The `volume_ocr_layer_pages` row: a layer's pages and nothing else. */

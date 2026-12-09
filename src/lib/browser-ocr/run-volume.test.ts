@@ -11,6 +11,7 @@ vi.mock('#lib/metadata/layer-sync.js', () => ({ scheduleLayerPush: vi.fn() }));
 
 import { db } from '#lib/catalog/db.js';
 import { clearAllLayers, getLayerWithPages, putLayerWithPages } from '#lib/catalog/layer-store.js';
+import { persistLayerPageEdit } from '#lib/reader/edit/layers.js';
 import { runBrowserOcr, type BrowserOcrRunOptions } from './run-volume';
 
 const blank = (img_path: string): Page => ({
@@ -158,6 +159,27 @@ describe('runBrowserOcr', () => {
     expect(result).toEqual({ status: 'stopped', pages: 1 });
     expect((await getLayerWithPages(db, 'v1', 'ppocr-web'))?.pages[0].blocks).toHaveLength(1);
     expect((await db.volumes.get('v1'))!.character_count).toBe(0); // not promoted
+  });
+
+  it('a page corrected by hand before the volume finished makes the text the user’s', async () => {
+    // Read the first pages, correct one, then finish.
+    const abort = new AbortController();
+    await runBrowserOcr('v1', {
+      engine: fakeEngine((n) => n),
+      locks: freeLock,
+      signal: abort.signal,
+      onPage: (n) => n === 2 && abort.abort()
+    });
+    const layer = (await getLayerWithPages(db, 'v1', 'ppocr-web'))!;
+    const corrected = structuredClone(layer.pages[0]);
+    corrected.blocks[0].lines = ['corrected'];
+    await persistLayerPageEdit('v1', 'ppocr-web', 0, corrected);
+
+    const result = await runBrowserOcr('v1', { engine: fakeEngine((n) => n), locks: freeLock });
+    expect(result).toMatchObject({ status: 'done', promoted: true });
+    expect((await db.volume_ocr.get('v1'))?.pages[0].blocks[0].lines).toEqual(['corrected']);
+    // Stamped as edited: a server's OCR must not replace it.
+    expect((await db.volumes.get('v1'))!.ocr_edited_at).toBeTypeOf('string');
   });
 
   it('runs one engine per browser: a held lock is "busy", and nothing loads', async () => {

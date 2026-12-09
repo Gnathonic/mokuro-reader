@@ -379,8 +379,11 @@ export async function promoteLayer(
       // (`wantsPrimary`, `upgradeSkipReason`). `mokuro_version` stays '' for
       // the same reason; an export still carries it (`exportMokuroVersion`).
       const volume = await db.volumes.get(volumeUuid);
+      // Corrected by hand since a run wrote it: a person's text after all.
+      const handEdited = layer.machine_at !== undefined && layer.machine_at !== layer.updated_at;
       const machineOntoImageOnly =
         layer.kind === 'ocr' &&
+        !handEdited &&
         !!volume &&
         (volume.mokuro_version ?? '').trim() === '' &&
         !volume.ocr_edited_at;
@@ -525,6 +528,10 @@ export async function upsertLayerPages(
       updated_at: now,
       pages: base
     };
+    // Still all the run's own text? Then the mark moves with this write. Once
+    // a hand edit has moved `updated_at` away from it, it stays behind.
+    if (!existing || existing.machine_at === existing.updated_at) layer.machine_at = now;
+    else if (existing.machine_at) layer.machine_at = existing.machine_at;
     await putLayerWithPages(db, layer);
     return layer;
   });
