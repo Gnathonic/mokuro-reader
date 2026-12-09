@@ -664,8 +664,9 @@ downloaded and given only the new `title`/`volume` (`retitledCloudMain`; pages
 and provenance as the cloud has them, unreadable = no rename) — rebuilt from
 `original` it would put the older OCR back for every account. Exports keep the primary.
 A layer made by name never takes a RESERVED id (`isReservedLayerId`,
-`layer-names.ts` — bunko's set: `original`, `gcv`, `updated-ocr`, `ppocr-web`, `edit`,
-`curated`, the `tr-` prefix, and `edit-<n>`/`curated-<n>`): `slugifyLayerId` turns such a slug (or one with no
+`layer-names.ts` — bunko's set: `original`, `gcv`, `updated-ocr`, `edit`,
+`curated`, the `tr-` prefix, and `edit-<n>`/`curated-<n>`; plus the reader's own `ppocr-web`,
+which bunko does not reserve): `slugifyLayerId` turns such a slug (or one with no
 letter) into `layer-<slug>` before de-duplicating with `-<n>` ("Edit" →
 `layer-edit`, "2024" → `layer-2024`). Edits made before this change live
 only in the primary: `migrateEditedPrimariesToEditLayers` (once per device,
@@ -2100,9 +2101,9 @@ VITE_ANILIST_CLIENT_ID=your_anilist_client_id
 - `VITE_BROWSER_OCR_MODEL_BASE`: mirrors for the in-browser OCR's model files
   (comma-separated base URLs, CORS, bunko's release names;
   `src/lib/browser-ocr/models.ts`). Every file is checked against bunko's
-  pinned sha256. The upstream Hugging Face revision no longer resolves and
-  bunko's GitHub release sends no CORS headers, so without a mirror the action
-  fails to download.
+  pinned sha256. Optional: without one the files come from Hugging Face at
+  bunko's pinned revision, which answers with CORS. (A GitHub release asset
+  is no mirror for a browser: it sends no CORS headers.)
 - MEGA, WebDAV, and Local Folder require no env vars.
 - `CSP_MODE` (build time, NOT a `VITE_` var — read by `vite.config.ts`):
   `off` (default) | `report-only` | `enforce`. See "Security headers and CSP".

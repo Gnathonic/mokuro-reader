@@ -1,11 +1,11 @@
 {
   "about": "Prebuilt from mokuro-bunko's crates/bunko-web (see its README: cargo build --profile web, wasm-bindgen --target web; assets/ctc-steps.onnx). Never edit by hand: rebuild in bunko and copy, then update this file.",
-  "bunko_commit": "159570a037178709f7b7b9a0432f5b615d1f7767",
+  "bunko_commit": "7a53edd124bc3e830c11f33ad4a57ad5d82ae65e",
   "wasm_bindgen": "0.2.130",
   "sha256": {
     "bunko_web.d.ts": "a3af692468afa39a34259f2e5f8d3ae9cc376d080cad5eff6d76c668e5355d0d",
     "bunko_web.js": "5f5240033d49c39c6a230ea3c972d611455c79df0fe27455d0e9129b50079e8e",
-    "bunko_web_bg.wasm": "289c91d17153d9dd0228126e13dea46b7e3ebec56657468462589b95f8c36675",
+    "bunko_web_bg.wasm": "3bd572254cc0e86cf53098a02a129c68829e21494f8f4822fdbf5ce5712caace",
     "bunko_web_bg.wasm.d.ts": "12c93f3fc48b9c172c18783de1d1a4cff885a1b11ceb953fdd8af03399ccc395",
     "ctc-steps.onnx": "8b46908d002a1a12064f4b31f94432fd5c04b486962c18a10404fae6d05a39a3"
   }

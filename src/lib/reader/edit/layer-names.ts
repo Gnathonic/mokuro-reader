@@ -16,8 +16,8 @@ const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 /**
  * The one layer the reader's own in-browser OCR writes (#153): PP-OCR Manga
  * run by bunko's page reader compiled to WebAssembly. One shared id, reserved
- * on both sides, so no bunko generation and no layer made by name can take it,
- * and bunko never reads it as a generation it already ran.
+ * here (bunko does not reserve it: it names no generation of its own), so no
+ * layer made by name can take it.
  */
 export const BROWSER_OCR_LAYER_ID = 'ppocr-web';
 
@@ -62,7 +62,8 @@ export function isServerKeepsakeLayerId(layerId: string): boolean {
 
 /**
  * Ids bunko reserves (its `RESERVED_NAMES` / `RESERVED_PREFIXES`, plus the
- * `edit-<n>` and `curated-<n>` families): no generation, and no layer this
+ * `edit-<n>` and `curated-<n>` families) and the reader's own
+ * `BROWSER_OCR_LAYER_ID`: no generation, and no layer this
  * reader mints by name (`slugifyLayerId`), may take one.
  */
 const RESERVED_NAMES: ReadonlySet<string> = new Set([

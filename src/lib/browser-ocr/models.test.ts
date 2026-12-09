@@ -36,7 +36,7 @@ function memoryStore(): ModelStore & { map: Map<string, Uint8Array<ArrayBuffer>>
 describe('model files', () => {
   it('are fetched from the pinned revision', () => {
     expect(modelUrl(PPOCR_FILES[0])).toBe(
-      `https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/${PPOCR_REVISION}/det/manga_det_v0.2.onnx`
+      `https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/${PPOCR_REVISION}/det/manga_det.onnx`
     );
   });
 

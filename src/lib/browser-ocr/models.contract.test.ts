@@ -24,10 +24,10 @@ describe.skipIf(!source)('the in-browser OCR models are bunko’s', () => {
   });
 
   it.each(PPOCR_FILES)('$path has bunko’s hash and size', (file) => {
-    // `ppocr(ID, "<path>", "<role>", "<sha256>", <size>)` in bunko's manifest.
+    // `ppocr(ID, "<path>", "<stored>", "<role>", "<sha256>", <size>)` in bunko's manifest.
     const at = source!.indexOf(`"${file.path}"`);
     expect(at, file.path).toBeGreaterThan(-1);
-    const entry = source!.slice(at, at + 200);
+    const entry = source!.slice(at, source!.indexOf(')', at));
     expect(entry).toContain(`"${file.sha256}"`);
     expect(entry.replace(/_/g, '')).toContain(String(file.size));
   });

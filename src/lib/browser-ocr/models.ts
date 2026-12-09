@@ -7,11 +7,12 @@
  *
  * Where from: every base URL in `VITE_BROWSER_OCR_MODEL_BASE` (comma
  * separated, each serving the files under bunko's release names with CORS),
- * then the upstream Hugging Face URL at the pinned revision. Every copy is
- * checked against the pinned sha256, so any mirror will do. The upstream
- * repo has since rewritten its history, so the pinned revision no longer
- * resolves there, and bunko's own mirror (its GitHub release) answers
- * without CORS: a browser needs a mirror of its own.
+ * then the upstream Hugging Face URL at the pinned revision, which answers
+ * with CORS. Every copy is checked against the pinned sha256, so any mirror
+ * will do, and none is needed. A mirror is for a build that must not depend
+ * on Hugging Face: the upstream repo has rewritten its history before (the
+ * v0.2 revision bunko once pinned no longer resolves), and a GitHub release
+ * asset is no mirror for a browser (no CORS).
  *
  * Not Cache Storage: the service worker's `activate` owns the `cache-*` keys
  * and a model is no app asset. Not through the service worker either: a
@@ -21,7 +22,7 @@
  */
 
 export const PPOCR_REPO = 'Kellenok/PP-OCRv6_manga';
-export const PPOCR_REVISION = 'ba1d479e8a61a20e8318c9758c73fbbbd290b98d';
+export const PPOCR_REVISION = 'd65838996a00ef6b1c73ca3a700d7a8c5fbbef8a';
 
 export interface ModelFile {
   /** What the engine calls it. */
@@ -37,24 +38,24 @@ export interface ModelFile {
 export const PPOCR_FILES: readonly ModelFile[] = [
   {
     role: 'detector',
-    path: 'det/manga_det_v0.2.onnx',
-    name: 'ppocr-manga_det_v0.2.onnx',
-    sha256: 'd132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978',
-    size: 1_816_954
+    path: 'det/manga_det.onnx',
+    name: 'ppocr-manga_det_v0.3.onnx',
+    sha256: '97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172',
+    size: 1_816_958
   },
   {
     role: 'recognizer',
-    path: 'rec/manga_rec_v0.2.onnx',
-    name: 'ppocr-manga_rec_v0.2.onnx',
-    sha256: 'de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888',
-    size: 21_167_540
+    path: 'rec/manga_rec.onnx',
+    name: 'ppocr-manga_rec_v0.3.onnx',
+    sha256: '5288bd221a9a047c6b7d1ff56bb98de8c875fb613df98ebe8754946448bda540',
+    size: 21_334_702
   },
   {
     role: 'dictionary',
     path: 'ppocrv6_dict.txt',
-    name: 'ppocr-manga_dict.txt',
-    sha256: 'b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d',
-    size: 74_947
+    name: 'ppocr-manga_dict_v0.3.txt',
+    sha256: '4f0f8971ecb95e3a4d278985d6eaac154413e81fda0b4c941db17389580e9e9b',
+    size: 76_327
   }
 ];
 
