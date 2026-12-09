@@ -159,8 +159,10 @@ files. The runner then
   first failure. A tab the system killed is recorded on the next load.
 
 Every result is posted to the host and appended to
-`.fixtures/device/reports-<port>.jsonl`; **Finish** on the device ends the
-session and the test fails if any import or read-back did. Memory cannot be
+`.fixtures/device/reports-<port>.jsonl`. The session ends at its time limit
+(`IMPORT_DEVICE_MINUTES`), at a `stop-<port>` file beside the reports, or — for
+one device, with `IMPORT_DEVICE_END_ON_FINISH=1` — at **Finish** on the device;
+the test fails if any import or read-back did. Memory cannot be
 read on such a device: what is known is whether each size survives, and how
 long it took. The port must be reachable from the device (a firewall usually
 has a few open ones: use one of those). To compare builds, host a second

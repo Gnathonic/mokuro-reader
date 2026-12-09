@@ -31,14 +31,18 @@
   const RUN = /[?&]run=([\w.-]+)/.exec(location.search);
 
   // A reset asked for before the last load, or a run this browser has not seen:
-  // delete everything BEFORE the reader opens its database.
-  if (
-    sessionStorage.getItem(KEY + ':reset') ||
-    (RUN && localStorage.getItem(KEY + ':run') !== RUN[1])
-  ) {
+  // delete everything BEFORE the reader opens its database. The run is kept in
+  // the state itself, which is saved over and over: a key of its own, written
+  // once while Safari sat behind a locked screen, was gone by the next load.
+  let seenRun = null;
+  try {
+    seenRun = (JSON.parse(localStorage.getItem(KEY) || 'null') || {}).run || null;
+  } catch {
+    seenRun = null;
+  }
+  if (sessionStorage.getItem(KEY + ':reset') || (RUN && seenRun !== RUN[1])) {
     sessionStorage.removeItem(KEY + ':reset');
     localStorage.removeItem(KEY);
-    if (RUN) localStorage.setItem(KEY + ':run', RUN[1]);
     indexedDB.deleteDatabase('mokuro_v3');
     indexedDB.deleteDatabase(PROBE_DB);
     if (navigator.storage && navigator.storage.getDirectory) {
@@ -199,7 +203,10 @@
         nativeClick.call(input);
       }),
       button('Verify what is stored', () => void verifyKept('on request')),
-      button('Finish', () => void report('finished', 'session', null, { done: state.done })),
+      button('Finish', () => {
+        status('Finished: reported. ' + summary());
+        void report('finished', 'session', null, { done: state.done });
+      }),
       button('Reset', () => {
         sessionStorage.setItem(KEY + ':reset', '1');
         location.reload();
@@ -1116,6 +1123,7 @@
     }
     if (!state.skipped) state.skipped = {};
     if (AUTO) state.auto = AUTO[1];
+    if (RUN) state.run = RUN[1];
     state.loads++;
     const crashed = state.running;
     const phase = state.phase || 'importing';

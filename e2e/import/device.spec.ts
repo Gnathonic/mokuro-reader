@@ -40,8 +40,10 @@ import { ZipFileWriter } from './support/zip-writer';
  * once; the runner imports every case through the reader's own dialog, checks
  * what was stored byte for byte — again after a page load — probes the browser
  * behaviours the import lanes stand on, and posts every result here. Results
- * are appended to a .jsonl file as they arrive; "Finish" on the device (or the
- * time limit) ends the session, and the test fails if any case did.
+ * are appended to a .jsonl file as they arrive. The session ends at the time
+ * limit, when a `stop-<port>` file appears beside the reports, or — with
+ * `IMPORT_DEVICE_END_ON_FINISH=1`, for one device — at "Finish" on the device;
+ * the test fails if any case did.
  *
  * Unattended: open the address with `?auto=all` (or `shapes`, `sizes`) and the
  * page fetches the files itself — opening it is the whole job. For a browser on
@@ -57,6 +59,8 @@ const HOST = process.env.IMPORT_DEVICE_HOST;
 const PORT = Number(process.env.IMPORT_DEVICE_PORT ?? 8743);
 const LOCAL_PORT = Number(process.env.IMPORT_DEVICE_LOCAL_PORT ?? 0);
 const MINUTES = Number(process.env.IMPORT_DEVICE_MINUTES ?? 240);
+/** One device, hands-on: its Finish button ends the session. Off by default: other devices may still be running. */
+const END_ON_FINISH = process.env.IMPORT_DEVICE_END_ON_FINISH === '1';
 const MiB = 2 ** 20;
 
 /** Every shape and container layout the desktop engines are held to (`integrity.spec.ts`). */
@@ -282,7 +286,7 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
           console.log(
             `[device] ${mark} ${report.kind} ${report.id} ${JSON.stringify(report.detail ?? '').slice(0, 300)}`
           );
-          if (report.kind === 'finished') finished = true;
+          if (report.kind === 'finished' && END_ON_FINISH) finished = true;
         } catch {
           // Not a report: ignore it.
         }
