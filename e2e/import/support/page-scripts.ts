@@ -143,8 +143,11 @@ export interface StoredVolume {
   pages: StoredPage[];
 }
 
-/** Everything the import stored, read back from IndexedDB, every page hashed. */
-export async function readStoredVolumes(): Promise<StoredVolume[]> {
+/**
+ * What the import stored, read back from IndexedDB, every page hashed: every
+ * volume, or only those titled as one of `titles`.
+ */
+export async function readStoredVolumes(titles?: string[]): Promise<StoredVolume[]> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const open = indexedDB.open('mokuro_v3');
     open.onupgradeneeded = () => open.transaction?.abort();
@@ -166,6 +169,7 @@ export async function readStoredVolumes(): Promise<StoredVolume[]> {
   const files = new Map((await all<Row>('volume_files')).map((r) => [r.volume_uuid, r]));
   const out: StoredVolume[] = [];
   for (const volume of volumes) {
+    if (titles && !titles.includes(String(volume.volume_title))) continue;
     const pages: StoredPage[] = [];
     const stored = (files.get(volume.volume_uuid)?.files ?? {}) as Record<string, File>;
     for (const [path, file] of Object.entries(stored)) {

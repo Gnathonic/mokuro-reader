@@ -12,6 +12,7 @@ through the real upload dialog in a real on-disk browser profile:
 | Are header-read page sizes what the browser decodes? | `image-size.spec.ts`                             | every engine; needs ImageMagick        |
 | Does memory stay flat as archives grow?              | `memory.spec.ts`                                 | every engine (Linux); Android          |
 | How long does it take, against other builds?         | `speed.spec.ts`                                  | any engine; opt-in                     |
+| All of it, on a device nothing can drive (iPad)?     | `device.spec.ts` + `device/runner.js`            | any browser on the LAN; hands-on       |
 
 ```bash
 npm run test:import            # correctness, all three engines, against the dev server
@@ -127,6 +128,45 @@ the device" when it cannot. Fixtures land in
 `/sdcard/Download/mokuro-import-test`; nothing else on the device is touched.
 One device has one browser: `--workers=1`.
 
+## On a device nothing can drive (Safari on an iPad or iPhone)
+
+Without a Mac there is no WebDriver for iOS, so `device.spec.ts` turns the
+test around: it HOSTS a session, and the page tests itself.
+
+```bash
+scripts/import-bench/rebuild-preview.sh 5184
+IMPORT_DEVICE_HOST=<this machine's LAN address> IMPORT_DEVICE_PORT=8765 \
+  IMPORT_E2E_SERVER=preview E2E_PORT=5184 IMPORT_E2E_OUTPUT=test-results/import-device \
+  npx playwright test -c playwright.import.config.ts device --project=chromium
+```
+
+It serves the build over HTTPS (origin-private files and SubtleCrypto need a
+secure context; the certificate is self-signed, so the device asks once) with
+`device/runner.js` loaded ahead of the reader, and prints the address. On the
+device: open it, download `import-test-shapes.zip` from the panel at the
+bottom, unpack it in Files, tap **Pick ALL files** and select the folder's
+files. The runner then
+
+- imports every case through the reader's own upload dialog, answering the
+  dialog's file input with the very `File` objects the device's picker returned;
+- checks what was stored byte for byte, reloads, and checks again — and again
+  on every later load, so "swipe the browser away and reopen" is a test too;
+- probes what the lanes stand on: do Blobs that REFER to bytes (a range of a
+  picked file, a scratch file, removed at once or a load later) read back
+  intact now and after a load; does a `DecompressionStream`'s `close()` settle;
+- with `import-test-sizes.zip`, climbs a size ladder per layout
+  (`IMPORT_DEVICE_SIZES`, MiB, default `256,1024`), stopping a ladder at its
+  first failure. A tab the system killed is recorded on the next load.
+
+Every result is posted to the host and appended to
+`.fixtures/device/reports-<port>.jsonl`; **Finish** on the device ends the
+session and the test fails if any import or read-back did. Memory cannot be
+read on such a device: what is known is whether each size survives, and how
+long it took. The port must be reachable from the device (a firewall usually
+has a few open ones: use one of those). To compare builds, host a second
+session on another port in front of another build (`serve-ref.sh`); one host
+at a time may BUILD the fixtures.
+
 ## Rules the harness follows
 
 - **A persistent profile on a real disk, always.** Playwright's default
@@ -150,6 +190,7 @@ One device has one browser: `--workers=1`.
 - `support/volumes.ts`: the fixture catalogue and its manifests.
 - `support/app.ts`: the `app` fixture, the import drivers (`import`, `importLink`), `expectStored`.
 - `support/android.ts`: the same harness on a device over adb.
+- `device.spec.ts`, `device/runner.js`: a hands-on session for a device nothing can drive.
 - `support/file-server.ts`: HTTP + read-only WebDAV server for fetched sources.
 - `support/memory.ts`: process-tree memory sampler.
 - `support/page-scripts.ts`: in-page readers (stored volumes, worker traffic, timing).
