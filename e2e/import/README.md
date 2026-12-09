@@ -167,6 +167,41 @@ has a few open ones: use one of those). To compare builds, host a second
 session on another port in front of another build (`serve-ref.sh`); one host
 at a time may BUILD the fixtures.
 
+### Unattended: opening the address is the whole job
+
+`https://<host>:<port>/?auto=all` (or `auto=shapes`, `auto=sizes`) needs no
+picking: the page fetches each case's files from the host into origin-private
+files, hands the reader the `File`s those give, and deletes them once the case
+is checked — as a person who deletes the download after importing. `&run=<new
+word>` starts over from nothing, and the newest tab takes the test over from an
+older one, so opening an address is also how to restart. A hidden page waits
+(`page waiting-while-hidden`): it is throttled, and behind a locked screen
+frozen. What this does NOT cover is the system file picker itself; the hands-on
+steps above do.
+
+**Safari on a Mac, from here.** A Mac reachable over SSH needs no certificate
+if the host adds a loopback listener (`IMPORT_DEVICE_LOCAL_PORT=8766`) and the
+port is forwarded: `localhost` is a secure context.
+
+```bash
+ssh -f -N -R 8766:127.0.0.1:8766 <mac>
+# From a terminal of the Mac's desktop session (one made by its Paseo daemon;
+# send keys with the Mac's OWN CLI, /Applications/Paseo.app/Contents/Resources/bin/paseo):
+open -a Safari 'http://localhost:8766/?auto=all&run=1'
+```
+
+The Mac must be unlocked with Safari showing, or the page waits. That is the
+user's everyday Safari profile: real persistent storage.
+
+**WebDriver** (`device/webdriver.mjs <driver> <page> safari|ipad|simulator|chrome`)
+opens the same address in a browser only a driver reaches and holds the session
+until the run is over. Safari wants "Allow remote automation" ticked on the Mac
+(Settings > Developer); an iPad also wants the Mac's cable, Trust, and Settings >
+Apps > Safari > Advanced > Remote Automation; the simulator wants Xcode's
+first-launch install finished. A WebDriver session is a private-window profile:
+its storage ends with it and may live in memory, so sizes measured there are
+not the device's everyday limits. For those, open the address on the device.
+
 ## Rules the harness follows
 
 - **A persistent profile on a real disk, always.** Playwright's default
@@ -190,7 +225,8 @@ at a time may BUILD the fixtures.
 - `support/volumes.ts`: the fixture catalogue and its manifests.
 - `support/app.ts`: the `app` fixture, the import drivers (`import`, `importLink`), `expectStored`.
 - `support/android.ts`: the same harness on a device over adb.
-- `device.spec.ts`, `device/runner.js`: a hands-on session for a device nothing can drive.
+- `device.spec.ts`, `device/runner.js`: a session for a device nothing can drive —
+  hands-on, or unattended (`?auto=all`); `device/webdriver.mjs` opens it over WebDriver.
 - `support/file-server.ts`: HTTP + read-only WebDAV server for fetched sources.
 - `support/memory.ts`: process-tree memory sampler.
 - `support/page-scripts.ts`: in-page readers (stored volumes, worker traffic, timing).

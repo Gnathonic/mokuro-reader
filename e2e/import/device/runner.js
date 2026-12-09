@@ -6,6 +6,13 @@
  * every import through the reader's own upload dialog, byte-for-byte checks of
  * what was stored, again after a page load — and posts each result back.
  *
+ * Opened with `?auto=all` (or `shapes`, `sizes`) nobody picks anything: the page
+ * fetches each case's files from the host into origin-private files and hands
+ * the reader those — so opening the address is the whole job, by hand or by
+ * whatever can open a URL on the device (`open -a Safari`, WebDriver). A
+ * `&run=<anything new>` starts over from nothing, and the newest tab takes the
+ * test over from an older one — so opening an address is also how to restart.
+ *
  * Plain browser JavaScript, old-Safari friendly, no modules. The host prefixes
  * it with `const HOST = { tapWorkers, readStoredVolumes }` (`page-scripts.ts`).
  */
@@ -17,13 +24,38 @@
 
   const KEY = 'import-device-test';
   const PROBE_DB = 'import-device-probe';
+  /** Origin-private folder of the files an unattended run fetched (never the reader's own scratch folder). */
+  const SOURCE_DIR = 'device-test-source';
+  const AUTO = /[?&]auto=(all|shapes|sizes)\b/.exec(location.search);
 
-  // A reset asked for before the last load: delete everything BEFORE the reader opens its database.
-  if (sessionStorage.getItem(KEY + ':reset')) {
+  const RUN = /[?&]run=([\w.-]+)/.exec(location.search);
+
+  // A reset asked for before the last load, or a run this browser has not seen:
+  // delete everything BEFORE the reader opens its database.
+  if (
+    sessionStorage.getItem(KEY + ':reset') ||
+    (RUN && localStorage.getItem(KEY + ':run') !== RUN[1])
+  ) {
     sessionStorage.removeItem(KEY + ':reset');
     localStorage.removeItem(KEY);
+    if (RUN) localStorage.setItem(KEY + ':run', RUN[1]);
     indexedDB.deleteDatabase('mokuro_v3');
     indexedDB.deleteDatabase(PROBE_DB);
+    if (navigator.storage && navigator.storage.getDirectory) {
+      navigator.storage
+        .getDirectory()
+        .then((root) => root.removeEntry(SOURCE_DIR, { recursive: true }))
+        .catch(() => {});
+    }
+  }
+
+  // One tab runs the test. A newer one takes it over; the older one leaves, database connections and all.
+  if (navigator.locks) {
+    navigator.locks
+      .request(KEY, { steal: true }, () => new Promise(() => {}))
+      .catch((error) => {
+        if (error && error.name === 'AbortError') location.replace('about:blank');
+      });
   }
 
   HOST.tapWorkers();
@@ -66,6 +98,10 @@
   let manifest = null;
   let state = null;
   let busy = false;
+  // A hidden page is throttled, behind a locked screen all but stopped: the record says when.
+  document.addEventListener('visibilitychange', () => {
+    if (manifest) void report('page', document.visibilityState, null, {});
+  });
   const save = () => localStorage.setItem(KEY, JSON.stringify(state));
 
   // ---------------------------------------------------------------- panel
@@ -174,6 +210,7 @@
   async function report(kind, id, ok, detail) {
     const line = {
       session: manifest ? manifest.session : null,
+      device: state ? state.device : null,
       load: state ? state.loads : null,
       kind,
       id,
@@ -363,6 +400,9 @@
       screen: screen.width + 'x' + screen.height + '@' + devicePixelRatio,
       storage: estimate && { usage: estimate.usage, quota: estimate.quota, error: estimate.error },
       persist,
+      auto: state.auto || null,
+      origin: location.origin,
+      visibility: document.visibilityState,
       directoryPicker: 'webkitdirectory' in input,
       originPrivateFiles: !!(navigator.storage && navigator.storage.getDirectory),
       decompressionStream: typeof DecompressionStream === 'function',
@@ -671,8 +711,9 @@
 
   // ---------------------------------------------------------------- imports
 
-  async function importCase(testCase, files) {
+  async function importCase(testCase, files, source) {
     state.running = testCase.id;
+    state.phase = 'importing';
     save();
     errors.length = 0;
     const tap = window.__importTap;
@@ -723,6 +764,7 @@
       .slice(postedBefore)
       .filter((m, i, all) => all.indexOf(m) === i);
     outcome.largestWorkerMessage = tap.largestMessageBytes;
+    outcome.source = source || 'picked';
     if (errors.length) outcome.pageErrors = errors.slice(-6);
     state.running = null;
     state.done[testCase.id] = outcome.ok;
@@ -783,6 +825,27 @@
     );
   }
 
+  /** After a size failed, the larger ones of the same ladder only repeat it — and may take the tab down. */
+  const ladderStopped = (testCase) =>
+    !!testCase.ladder &&
+    manifest.cases.some((c) => c.ladder === testCase.ladder && state.done[c.id] === false);
+
+  async function probeInflateOnce() {
+    if (state.inflateProbed) return;
+    status('Probing the inflate stream…');
+    await probeInflate();
+    state.inflateProbed = true;
+    save();
+  }
+
+  /** Straight away: a browser that copies stored Blobs lazily is caught mid-copy. */
+  async function reloadAfterRun() {
+    await report('phase', 'reloading', null, {});
+    state.afterRun = true;
+    save();
+    location.reload();
+  }
+
   async function run(files) {
     if (busy) return;
     busy = true;
@@ -797,17 +860,10 @@
         bytes: files.reduce((n, f) => n + f.size, 0),
         cases: cases.length
       });
-      if (!state.inflateProbed) {
-        status('Probing the inflate stream…');
-        await probeInflate();
-        state.inflateProbed = true;
-        save();
-      }
+      await probeInflateOnce();
       let kept = false;
-      const stopped = {};
       for (const testCase of cases) {
-        // After a size failed, the larger ones of the same ladder only repeat it — and may take the tab down.
-        if (testCase.ladder && stopped[testCase.ladder]) {
+        if (ladderStopped(testCase)) {
           await report('import', testCase.id, null, { skipped: 'a smaller one failed' });
           continue;
         }
@@ -816,7 +872,6 @@
           testCase.files.map((name) => byName[name])
         );
         if (ok && testCase.keep) kept = true;
-        if (!ok && testCase.ladder) stopped[testCase.ladder] = true;
       }
       const picked = byName[manifest.probe.name];
       let probed = false;
@@ -826,16 +881,222 @@
         probed = true;
       }
       status('Run finished. ' + summary());
-      if (kept || probed) {
-        // Straight away: a browser that copies stored Blobs lazily is caught mid-copy.
-        await report('phase', 'reloading', null, {});
-        state.afterRun = true;
+      if (kept || probed) await reloadAfterRun();
+    } finally {
+      busy = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- unattended
+
+  async function sourceFolder(create) {
+    const root = await navigator.storage.getDirectory();
+    return root.getDirectoryHandle(SOURCE_DIR, { create });
+  }
+  async function removeSources(names) {
+    try {
+      const folder = await sourceFolder(false);
+      for (const name of names) await folder.removeEntry(name).catch(() => {});
+    } catch {
+      // nothing was fetched
+    }
+  }
+
+  /**
+   * The files a person would have picked, without the person: fetched from the
+   * host straight into origin-private files (a worker streams them to disk, so a
+   * gigabyte never sits in memory) and handed back as the Files those give. Where
+   * a browser has no origin-private files, the fetched Blob itself.
+   */
+  async function fetchSources(names, label) {
+    const total = names.reduce((n, name) => n + (manifest.files[name] || 0), 0);
+    const show = (bytes) =>
+      status(
+        'Fetching ' +
+          label +
+          ': ' +
+          Math.round(bytes / MiB) +
+          ' of ' +
+          Math.round(total / MiB) +
+          ' MiB…'
+      );
+    show(0);
+    const source = `
+      self.onmessage = async (event) => {
+        const { origin, dir, names } = event.data;
+        try {
+          const root = await navigator.storage.getDirectory();
+          const folder = await root.getDirectoryHandle(dir, { create: true });
+          let all = 0, told = 0;
+          for (const name of names) {
+            const response = await fetch(origin + '/__device/file/' + encodeURIComponent(name), { cache: 'no-store' });
+            if (!response.ok) throw new Error(name + ': HTTP ' + response.status);
+            const handle = await folder.getFileHandle(name, { create: true });
+            const access = await handle.createSyncAccessHandle();
+            await access.truncate(0);
+            const reader = response.body.getReader();
+            let at = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              let written = 0;
+              while (written < value.byteLength) {
+                written += await access.write(value.subarray(written), { at: at + written });
+              }
+              at += value.byteLength;
+              all += value.byteLength;
+              if (all - told > 8 * 1048576) { told = all; self.postMessage({ bytes: all }); }
+            }
+            await access.flush();
+            await access.close();
+          }
+          self.postMessage({ ok: true });
+        } catch (error) {
+          self.postMessage({ ok: false, error: String((error && error.message) || error) });
+        }
+      };`;
+    let wrote = { ok: false, error: 'no origin-private files' };
+    if (navigator.storage && navigator.storage.getDirectory) {
+      const worker = new Worker(
+        URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+      );
+      wrote = await new Promise((resolve) => {
+        worker.onmessage = (event) => {
+          if ('ok' in event.data) resolve(event.data);
+          else show(event.data.bytes);
+        };
+        worker.onerror = (event) => resolve({ ok: false, error: 'worker error: ' + event.message });
+        worker.postMessage({ origin: location.origin, dir: SOURCE_DIR, names });
+      });
+      worker.terminate();
+    }
+    const files = [];
+    let kind = 'fetched to an origin-private file';
+    if (wrote.ok) {
+      const folder = await sourceFolder(false);
+      for (const name of names) files.push(await (await folder.getFileHandle(name)).getFile());
+    } else {
+      kind = 'fetched as a Blob (' + wrote.error + ')';
+      let bytes = 0;
+      for (const name of names) {
+        const response = await fetch('/__device/file/' + encodeURIComponent(name), {
+          cache: 'no-store'
+        });
+        if (!response.ok) throw new Error(name + ': HTTP ' + response.status);
+        const blob = await response.blob();
+        files.push(new File([blob], name));
+        show((bytes += blob.size));
+      }
+    }
+    for (const file of files) {
+      if (file.size !== manifest.files[file.name]) {
+        throw new Error(file.name + ': ' + file.size + ' bytes of ' + manifest.files[file.name]);
+      }
+    }
+    return { files, kind };
+  }
+
+  /** Nothing is timed on a page that is not shown: a hidden one is throttled, behind a locked screen frozen. */
+  async function whileHidden() {
+    if (document.visibilityState !== 'hidden') return;
+    status(
+      'Waiting: this page is hidden (locked screen? another tab in front?). It goes on once shown.'
+    );
+    await report('page', 'waiting-while-hidden', null, {});
+    await new Promise((resolve) => {
+      const check = () => {
+        if (document.visibilityState === 'hidden') return;
+        document.removeEventListener('visibilitychange', check);
+        resolve();
+      };
+      document.addEventListener('visibilitychange', check);
+    });
+  }
+
+  async function autoRun() {
+    if (busy || !state.auto) return;
+    const wanted = (c) => state.auto === 'all' || (state.auto === 'sizes') === !!c.ladder;
+    const pending = manifest.cases.filter(
+      (c) => wanted(c) && !(c.id in state.done) && !state.skipped[c.id]
+    );
+    const probeDue = !state.probes && state.auto !== 'sizes';
+    if (!pending.length && !probeDue) {
+      if (!state.autoComplete) {
+        state.autoComplete = true;
         save();
-        location.reload();
+        const failed = Object.keys(state.done).filter((id) => !state.done[id]);
+        await report('auto', 'complete', failed.length === 0, {
+          run: Object.keys(state.done).length,
+          failed,
+          skipped: Object.keys(state.skipped)
+        });
+      }
+      return;
+    }
+    busy = true;
+    let reloading = false;
+    try {
+      await whileHidden();
+      await report('auto', 'start', null, { mode: state.auto, cases: pending.length });
+      await sourceFolder(false)
+        .then(async () =>
+          (await navigator.storage.getDirectory()).removeEntry(SOURCE_DIR, { recursive: true })
+        )
+        .catch(() => {});
+      await probeInflateOnce();
+      let kept = false;
+      for (const testCase of pending) {
+        if (ladderStopped(testCase)) {
+          state.skipped[testCase.id] = true;
+          save();
+          await report('import', testCase.id, null, { skipped: 'a smaller one failed' });
+          continue;
+        }
+        await whileHidden();
+        // A tab that dies while fetching must not fetch the same case for ever.
+        state.running = testCase.id;
+        state.phase = 'fetching';
+        save();
+        let fetched;
+        try {
+          fetched = await fetchSources(testCase.files, testCase.id);
+        } catch (error) {
+          state.running = null;
+          state.done[testCase.id] = false;
+          save();
+          await report('import', testCase.id, false, {
+            problems: ['the files could not be fetched: ' + ((error && error.message) || error)]
+          });
+          await removeSources(testCase.files);
+          continue;
+        }
+        const ok = await importCase(testCase, fetched.files, fetched.kind);
+        // As a person who deletes the download once it is imported.
+        await removeSources(testCase.files);
+        if (ok && testCase.keep) kept = true;
+      }
+      let probed = false;
+      if (probeDue) {
+        status('Storing the reference probes…');
+        const picked = await fetchSources([manifest.probe.name], 'the probe file').catch(
+          (error) => {
+            log('no probe file: ' + error);
+            return null;
+          }
+        );
+        await storeReferenceProbes(picked ? picked.files[0] : null);
+        probed = true;
+      }
+      status('Run finished. ' + summary());
+      if (kept || probed) {
+        reloading = true;
+        await reloadAfterRun();
       }
     } finally {
       busy = false;
     }
+    // Nothing kept and nothing probed: no load follows, so say so now.
+    if (!reloading) await autoRun();
   }
 
   // ---------------------------------------------------------------- start
@@ -850,8 +1111,14 @@
     if (!state || state.session !== manifest.session) {
       state = { session: manifest.session, loads: 0, done: {}, kept: [], running: null };
     }
+    if (!state.device) {
+      state.device = hex(crypto.getRandomValues(new Uint8Array(4)).buffer);
+    }
+    if (!state.skipped) state.skipped = {};
+    if (AUTO) state.auto = AUTO[1];
     state.loads++;
     const crashed = state.running;
+    const phase = state.phase || 'importing';
     state.running = null;
     const afterRun = state.afterRun;
     state.afterRun = false;
@@ -862,7 +1129,7 @@
       state.done[crashed] = false;
       save();
       await report('import', crashed, false, {
-        problems: ['the page was reloaded during this import (tab killed?)']
+        problems: ['the page was reloaded while ' + phase + ' this case (tab killed?)']
       });
     }
     await until(uploadNavButton, 90000, 'the reader').catch((error) =>
@@ -872,6 +1139,8 @@
     await verifyProbes(when);
     await verifyKept(when);
     status('Idle. ' + summary());
+    await autoRun();
+    if (state.auto) status('Idle (unattended run over). ' + summary());
   }
 
   start().catch((error) => {

@@ -11,7 +11,12 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs';
-import { request } from 'node:http';
+import {
+  createServer as createLocalServer,
+  request,
+  type IncomingMessage,
+  type ServerResponse
+} from 'node:http';
 import { createServer } from 'node:https';
 import { basename, join } from 'node:path';
 import { FIXTURE_ROOT, fixture } from './support/app';
@@ -38,11 +43,19 @@ import { ZipFileWriter } from './support/zip-writer';
  * are appended to a .jsonl file as they arrive; "Finish" on the device (or the
  * time limit) ends the session, and the test fails if any case did.
  *
+ * Unattended: open the address with `?auto=all` (or `shapes`, `sizes`) and the
+ * page fetches the files itself — opening it is the whole job. For a browser on
+ * another machine that would have to be talked into the certificate first (Safari
+ * on a Mac), `IMPORT_DEVICE_LOCAL_PORT` adds a plain-HTTP listener on this
+ * machine's loopback only: forward it (`ssh -R <port>:127.0.0.1:<port> <mac>`) and
+ * open `http://localhost:<port>/?auto=all` there — localhost is a secure context.
+ *
  * Nothing leaves the local network.
  */
 
 const HOST = process.env.IMPORT_DEVICE_HOST;
 const PORT = Number(process.env.IMPORT_DEVICE_PORT ?? 8743);
+const LOCAL_PORT = Number(process.env.IMPORT_DEVICE_LOCAL_PORT ?? 0);
 const MINUTES = Number(process.env.IMPORT_DEVICE_MINUTES ?? 240);
 const MiB = 2 ** 20;
 
@@ -124,6 +137,8 @@ interface Report {
   ok: boolean | null;
   detail?: unknown;
   load?: number;
+  /** One per browser profile that opened the page: several may share a session. */
+  device?: string;
 }
 
 const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
@@ -185,8 +200,12 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
     set.path = join(dir, `${set.name}-${session}.zip`);
     await bundle(set.path, set.name, set.files);
   }
+  /** Every file by name, for a page that fetches them itself. */
+  const served = new Map<string, string>();
+  for (const set of sets) for (const file of set.files) served.set(basename(file), file);
   const manifest = JSON.stringify({
     session,
+    files: Object.fromEntries([...served].map(([name, path]) => [name, statSync(path).size])),
     sets: sets.map((set) => ({
       name: set.name,
       bytes: statSync(set.path).size,
@@ -221,7 +240,7 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
   const log = join(dir, `reports-${PORT}.jsonl`);
   const reports: Report[] = [];
   let finished = false;
-  const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
+  const handle = (req: IncomingMessage, res: ServerResponse) => {
     const path = new URL(req.url ?? '/', 'https://device').pathname;
     if (path === '/__device/runner.js') {
       res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' });
@@ -240,6 +259,16 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
       });
       if (req.method === 'HEAD') return void res.end();
       return void createReadStream(set.path).pipe(res);
+    }
+    if (path.startsWith('/__device/file/')) {
+      const file = served.get(decodeURIComponent(path.slice('/__device/file/'.length)));
+      if (!file) return void res.writeHead(404).end();
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': statSync(file).size,
+        'cache-control': 'no-store'
+      });
+      return void createReadStream(file).pipe(res);
     }
     if (path === '/__device/report' && req.method === 'POST') {
       const chunks: Buffer[] = [];
@@ -296,11 +325,19 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
     );
     proxied.on('error', (error) => res.writeHead(502).end(String(error)));
     req.pipe(proxied);
-  });
+  };
+  const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, handle);
   await new Promise<void>((resolve) => server.listen(PORT, '0.0.0.0', resolve));
+  // Loopback only: reachable from elsewhere through a forwarded port, never from the network.
+  const local = LOCAL_PORT ? createLocalServer(handle) : null;
+  if (local) await new Promise<void>((resolve) => local.listen(LOCAL_PORT, '127.0.0.1', resolve));
 
   console.log(
     `\n[device] open  https://${HOST}:${PORT}/  on the device (accept the certificate once)` +
+      `\n[device]   or  https://${HOST}:${PORT}/?auto=all  to have it fetch the files itself` +
+      (local
+        ? `\n[device]   or  http://localhost:${LOCAL_PORT}/?auto=all  through a forwarded port`
+        : '') +
       `\n[device] session ${session}: ${cases.length} cases, results in ${log}\n`
   );
 
@@ -311,8 +348,10 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   } finally {
-    await new Promise((resolve) => server.close(resolve));
-    server.closeAllConnections();
+    for (const each of local ? [server, local] : [server]) {
+      each.closeAllConnections();
+      await new Promise((resolve) => each.close(resolve));
+    }
   }
 
   expect(
@@ -323,17 +362,18 @@ test('a device nothing can automate imports every case intact', async ({ baseURL
   const last = new Map<string, Report>();
   for (const report of reports) {
     if (report.kind === 'import' || report.kind === 'stored' || report.kind === 'reader') {
-      last.set(`${report.kind} ${report.id}`, report);
+      last.set(`${report.device ?? ''} ${report.kind} ${report.id}`, report);
     }
   }
   expect(
     [...last.values()]
       .filter((r) => r.ok === false)
-      .map((r) => `${r.kind} ${r.id}: ${JSON.stringify(r.detail).slice(0, 400)}`),
-    'every import on the device stored exactly what went in'
+      .map((r) => `${r.device ?? ''} ${r.kind} ${r.id}: ${JSON.stringify(r.detail).slice(0, 400)}`),
+    'every import on every device stored exactly what went in'
   ).toEqual([]);
+  const ran = new Set([...last.values()].filter((r) => r.kind === 'import').map((r) => r.id));
   expect(
-    cases.filter((c) => !last.has(`import ${c.id}`)).map((c) => c.id),
+    cases.filter((c) => !ran.has(c.id)).map((c) => c.id),
     'every case was run'
   ).toEqual([]);
 });
