@@ -6,6 +6,7 @@
   import { onMount } from 'svelte';
   import { formatBytes } from '#lib/util/upload.js';
   import { toClipboard } from '#lib/util/index.js';
+  import { warmThumbnailer } from '#lib/catalog/thumbnails.js';
 
   interface Props {
     open?: boolean;
@@ -47,6 +48,11 @@
     files = undefined;
     draggedFiles = undefined;
   }
+
+  // An import is coming: have the cover resizer started by the time it needs it.
+  $effect(() => {
+    if (open) warmThumbnailer();
+  });
 
   let storageSpace = $state('');
 

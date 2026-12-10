@@ -13,9 +13,11 @@
   less data, and no more freezes on a long queue (mokuro-bunko needs 0.8)
 - Server OCR says "starting", "soon" and "finishing"
 - Finished server OCR arrives by listing only its series, not the whole library
+- Importing a zip or cbz is several times faster
 
 ### Fixed
 
+- Importing a large archive no longer runs out of memory on tablets and phones
 - A WebDAV server that hides its ETag from the page no longer makes two writes of one
   control file inside a second read as one: a Bunko's released marker is seen at once
 - Server OCR of an image-only volume installs the same way however it arrives: a

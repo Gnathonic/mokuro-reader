@@ -54,7 +54,8 @@ export const webdavCore: CloudProviderCore = {
     credentials,
     onProgress,
     refreshAuth,
-    expectedSize
+    expectedSize,
+    sink
   }): Promise<ArrayBuffer> {
     const url = requireCredentialString(credentials, 'webdavUrl', 'WebDAV URL');
 
@@ -215,7 +216,10 @@ export const webdavCore: CloudProviderCore = {
           if (done) break;
           if (!value) continue;
 
-          chunks.push(value);
+          // To the caller's sink at its offset, when there is one: a resumed or
+          // restarted transfer lands on the right bytes, and nothing is held here.
+          if (sink) sink.write(value, receivedLength);
+          else chunks.push(value);
           receivedLength += value.length;
 
           // Connection is making forward progress; clear retry pressure periodically.
@@ -276,6 +280,7 @@ export const webdavCore: CloudProviderCore = {
     }
 
     onProgress(receivedLength, expectedTotal || receivedLength);
+    if (sink) return new ArrayBuffer(0);
 
     const blob = new Blob(chunks as BlobPart[]);
     const buffer = await blob.arrayBuffer();

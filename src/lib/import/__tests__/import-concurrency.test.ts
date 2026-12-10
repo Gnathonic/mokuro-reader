@@ -46,19 +46,6 @@ vi.mock('#lib/util/modals.js', () => ({
   }
 }));
 
-/** The shared pool's user tally, as `file-processing-pool.ts` keeps it. */
-const pool = vi.hoisted(() => ({ users: 0, terminations: 0 }));
-vi.mock('#lib/util/file-processing-pool.js', () => ({
-  getFileProcessingPool: async () => ({ addTask: () => {} }),
-  incrementPoolUsers: () => {
-    pool.users++;
-  },
-  decrementPoolUsers: () => {
-    pool.users = Math.max(0, pool.users - 1);
-    if (pool.users === 0) pool.terminations++;
-  }
-}));
-
 import { db } from '#lib/catalog/db.js';
 import {
   importArchiveWithOptionalMokuro,
@@ -140,8 +127,6 @@ beforeEach(async () => {
   reviewSession.set({ pending: [], decided: 0 });
   held.release = [];
   held.cancel = [];
-  pool.users = 0;
-  pool.terminations = 0;
   resetImportedSeriesFiles();
   await Promise.all([
     db.volumes.clear(),
@@ -158,23 +143,6 @@ afterEach(() => {
 });
 
 describe('a direct import in flight', () => {
-  it("holds the worker pool, so a second drop's pre-scan cannot terminate it", async () => {
-    const first = importFiles([await volumeArchive('First', ['001.jpg', '002.jpg'])]);
-    await until(() => held.release.length === 1);
-    expect(pool.users).toBeGreaterThan(0);
-    const terminationsBefore = pool.terminations;
-
-    // Dropped meanwhile: its pre-scan counts in and out of the pool.
-    await importFiles([await volumeArchive('Second')]);
-    expect(pool.terminations).toBe(terminationsBefore);
-
-    held.release.shift()!();
-    await first;
-    await waitForQueue();
-    expect(await titles()).toEqual(['First', 'Second']);
-    expect(pool.users).toBe(0);
-  });
-
   it('makes a second lone .mokuro volume wait its turn in the queue', async () => {
     const first = importFiles([await volumeArchive('First', ['001.jpg', '002.jpg'])]);
     await until(() => held.release.length === 1);
@@ -314,7 +282,6 @@ describe('a deep link (final review #8)', () => {
     await deep;
     await waitForQueue();
     expect(await titles()).toEqual(['Deep', 'Queued A', 'Queued B']);
-    expect(pool.users).toBe(0);
   });
 });
 

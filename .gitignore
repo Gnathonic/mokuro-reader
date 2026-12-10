@@ -27,3 +27,6 @@ playwright-report/
 
 # The Bunko contract checkout CI makes (BUNKO_REPO=bunko)
 /bunko
+
+# Import test framework: generated archives (e2e/import/README.md)
+e2e/import/.fixtures/

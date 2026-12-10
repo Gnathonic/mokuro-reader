@@ -35,6 +35,7 @@
   import { navigateBack, currentView } from '#lib/util/hash-router.js';
   import { checkMigrationNeeded } from '#lib/catalog/migration/index.js';
   import { startThumbnailProcessing } from '#lib/catalog/db.js';
+  import { sweepScratchFiles } from '#lib/import/archive-scratch.js';
   import { retirePreviousOcrLayers } from '#lib/catalog/retired-previous-ocr.js';
   import { fillSetAsideLayerVersions } from '#lib/catalog/set-aside-versions.js';
   import { historyDb } from '#lib/reading-history/history-db.js';
@@ -145,6 +146,8 @@
 
     // Start background thumbnail generation once startup checks are complete
     startThumbnailProcessing();
+    // Scratch space a closed or crashed tab left behind mid-import.
+    void sweepScratchFiles();
 
     // Reading history: create/refresh this device's facts. Never blocks start-up.
     touchDeviceRecord(

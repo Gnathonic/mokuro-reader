@@ -19,7 +19,7 @@ import type {
   PairedSource,
   ArchiveSource
 } from './types';
-import { generateThumbnail } from '#lib/catalog/thumbnails.js';
+import { generateThumbnail, type ThumbnailResult } from '#lib/catalog/thumbnails.js';
 import { sha256Hex } from '#lib/catalog/mokuro-hash.js';
 import { provenanceOfFile, type OcrProvenance } from '#lib/catalog/ocr-provenance.js';
 import {
@@ -29,6 +29,7 @@ import {
 } from '#lib/util/series-extraction.js';
 import { generateUUID } from '#lib/util/uuid.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
+import { readImageSize } from './image-size';
 import {
   RASTER_FORMAT_NAMES,
   rasterTypeForName,
@@ -120,9 +121,46 @@ async function readFileAsText(file: File | Blob): Promise<string> {
   });
 }
 
+/** Page headers read at once: a few kilobytes each, one round trip to the browser process. */
+const HEADER_READ_CONCURRENCY = 16;
+/** Pages DECODED at once: each is its full bitmap in memory (a 2000×3000 page is 24 MB). */
+const DECODE_CONCURRENCY = 2;
+/** The size a page is given when neither its header nor a decode tells. */
+const UNKNOWN_PAGE_SIZE = { width: 1000, height: 1400 };
+
 /**
- * Get image dimensions from a File
- * Used for image-only volumes where mokuro data isn't available
+ * The pixel size of every page of an image-only volume, in order.
+ *
+ * From the file's first bytes wherever they say for certain (`image-size.ts`):
+ * decoding every page of a volume to learn two numbers allocated the whole
+ * volume as bitmaps at once — gigabytes, and most of an import's time on a
+ * tablet. Only a page whose header leaves a doubt is decoded, two at a time.
+ */
+async function pageDimensions(
+  files: (File | undefined)[]
+): Promise<{ width: number; height: number }[]> {
+  const sizes: ({ width: number; height: number } | null)[] = files.map(() => null);
+  const each = async (indices: number[], limit: number, run: (index: number) => Promise<void>) => {
+    let next = 0;
+    const lane = async () => {
+      while (next < indices.length) await run(indices[next++]);
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, indices.length) }, lane));
+  };
+  const readable = files.flatMap((file, index) => (file && file.size > 0 ? [index] : []));
+  await each(readable, HEADER_READ_CONCURRENCY, async (index) => {
+    sizes[index] = await readImageSize(files[index]!);
+  });
+  const undecided = readable.filter((index) => sizes[index] === null);
+  await each(undecided, DECODE_CONCURRENCY, async (index) => {
+    sizes[index] = await getImageDimensions(files[index]!).catch(() => null);
+  });
+  return sizes.map((size) => size ?? UNKNOWN_PAGE_SIZE);
+}
+
+/**
+ * Get image dimensions from a File by decoding it: for the pages whose header
+ * does not settle it (`pageDimensions`).
  */
 async function getImageDimensions(file: File): Promise<{ width: number; height: number }> {
   // Try createImageBitmap first (most efficient, works in workers too)
@@ -491,6 +529,46 @@ function calculateCumulativeChars(pages: MokuroPage[]): number[] {
  * @returns Processed volume ready for database
  */
 /**
+ * The page the cover will be made from, as far as can be told before the pages
+ * have been checked and matched: the same choice the real one makes below.
+ */
+function likelyCoverPath(
+  files: Map<string, File>,
+  mokuro: ParsedMokuro | null
+): string | undefined {
+  const paths = Array.from(files.keys());
+  const named = paths.find((path) => path.toLowerCase().includes('cover'));
+  if (named) return named;
+  if (!mokuro) return paths.sort(naturalSort)[0];
+  const first = mokuro.pages[0]?.img_path;
+  if (first === undefined) return undefined;
+  // Under the name the matching will give it (another folder, another extension).
+  const path = matchImagesToPages(mokuro.pages, files).remapped.get(first) ?? first;
+  return files.has(path) ? path : undefined;
+}
+
+/**
+ * Start on the cover thumbnail while the pages are still being checked: decoding
+ * a page is the longest single step of a small import, and it needs nothing the
+ * check produces but this one file. `null` when it cannot be made this way —
+ * the caller then makes it the ordinary way, as it does when the guess was wrong.
+ */
+function startCoverThumbnail(
+  files: Map<string, File>,
+  mokuro: ParsedMokuro | null
+): { path: string; thumbnail: Promise<ThumbnailResult | null> } | null {
+  const path = likelyCoverPath(files, mokuro);
+  const file = path === undefined ? undefined : files.get(path);
+  if (path === undefined || !file || file.size === 0) return null;
+  return {
+    path,
+    thumbnail: toRasterImageFile(file, file.name)
+      .then((cover) => (cover ? generateThumbnail(cover) : null))
+      .catch(() => null)
+  };
+}
+
+/**
  * The volume's images, each typed by its magic bytes — raster formats only.
  *
  * Every install path (local files, archives, cloud downloads, deep links)
@@ -542,8 +620,18 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
   const { mokuroFile, basePath, sourceType, nestedArchives } = input;
   const titlePath = input.titlePath ?? basePath;
 
-  // Raster images only, typed by their bytes (see `keepRasterImages`).
-  const { images: imageFiles } = await keepRasterImages(input.imageFiles);
+  // The cover before anything else that reads pages, when its page is already
+  // known (no OCR, or OCR the caller parsed): a browser serves file reads in the
+  // order they were asked for, and the check below asks for every page at once.
+  const coverKnown = !input.thumbnailSidecar && (!mokuroFile || !!input.parsedMokuro);
+  let earlyCover = coverKnown
+    ? startCoverThumbnail(input.imageFiles, input.parsedMokuro ?? null)
+    : null;
+
+  // Raster images only, typed by their bytes (see `keepRasterImages`). Started
+  // now and awaited below: a read per page, which the OCR's own reading and
+  // hashing need not wait behind. (It never rejects: a bad page is left out.)
+  const rasterImages = keepRasterImages(input.imageFiles);
   let thumbnailSidecar: File | null = null;
   if (input.thumbnailSidecar) {
     thumbnailSidecar = await toRasterImageFile(
@@ -572,8 +660,12 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
   // `img_path`.
   let ocrProvenance: OcrProvenance | undefined;
   if (mokuroFile) {
-    mokuroData = await parseMokuroFile(mokuroFile);
-    mokuroSha256 = await sha256Hex(mokuroFile);
+    const [parsed, sha256] = await Promise.all([
+      input.parsedMokuro ?? parseMokuroFile(mokuroFile),
+      sha256Hex(mokuroFile)
+    ]);
+    mokuroData = parsed;
+    mokuroSha256 = sha256;
     ocrProvenance = await provenanceOfFile(mokuroData, mokuroData.pages);
     volumeInfo = {
       series: mokuroData.series,
@@ -588,6 +680,11 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
       volumeInfo = extractVolumeInfo(basePath);
     }
   }
+
+  if (!coverKnown && !thumbnailSidecar) {
+    earlyCover = startCoverThumbnail(input.imageFiles, mokuroData);
+  }
+  const { images: imageFiles } = await rasterImages;
 
   // Match images to pages
   let matchResult: ImageMatchResult;
@@ -617,32 +714,14 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
     // Image-only: sort images and create minimal pages with dimensions
     const sortedImages = Array.from(imageFiles.keys()).sort(naturalSort);
 
-    // Get dimensions for each image
-    pages = await Promise.all(
-      sortedImages.map(async (imgPath) => {
-        const file = imageFiles.get(imgPath);
-        let width = 1000;
-        let height = 1400;
-
-        if (file && file.size > 0) {
-          try {
-            const dims = await getImageDimensions(file);
-            width = dims.width;
-            height = dims.height;
-          } catch {
-            // Use defaults if dimension reading fails
-          }
-        }
-
-        return {
-          img_path: imgPath,
-          img_width: width,
-          img_height: height,
-          blocks: [],
-          cumulativeChars: 0
-        };
-      })
-    );
+    const sizes = await pageDimensions(sortedImages.map((imgPath) => imageFiles.get(imgPath)));
+    pages = sortedImages.map((imgPath, index) => ({
+      img_path: imgPath,
+      img_width: sizes[index].width,
+      img_height: sizes[index].height,
+      blocks: [],
+      cumulativeChars: 0
+    }));
 
     matchResult = {
       matched: sortedImages,
@@ -691,7 +770,9 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
     }
   } else if (firstImage) {
     try {
-      const result = await generateThumbnail(firstImage);
+      const result =
+        (earlyCover && earlyCover.path === coverImagePath ? await earlyCover.thumbnail : null) ??
+        (await generateThumbnail(firstImage));
       thumbnail = result.file;
       thumbnailWidth = result.width;
       thumbnailHeight = result.height;

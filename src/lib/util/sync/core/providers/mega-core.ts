@@ -225,7 +225,7 @@ async function attachMegaThumbnail(fileNode: any, blob: Blob): Promise<void> {
 }
 
 export const megaCore: CloudProviderCore = {
-  async downloadFile({ credentials, onProgress }): Promise<ArrayBuffer> {
+  async downloadFile({ credentials, onProgress, sink }): Promise<ArrayBuffer> {
     const sid = requireCredentialString(credentials, 'sid', 'MEGA session id');
     const nodeId = requireCredentialString(credentials, 'nodeId', 'MEGA node id');
     const fileKey = requireCredentialString(credentials, 'fileKey', 'MEGA file key');
@@ -244,14 +244,32 @@ export const megaCore: CloudProviderCore = {
 
         const stream = file.download({});
         const chunks: Uint8Array[] = [];
+        // The stream delivers the file in order: with a sink, each piece goes
+        // to its offset and nothing is kept here.
+        let received = 0;
 
         stream.on('data', (chunk: Uint8Array) => {
-          chunks.push(chunk);
+          if (sink) {
+            try {
+              sink.write(chunk, received);
+            } catch (error) {
+              stream.destroy?.();
+              reject(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+          } else {
+            chunks.push(chunk);
+          }
+          received += chunk.byteLength;
         });
         stream.on('progress', (p: { bytesLoaded: number; bytesTotal: number }) => {
           onProgress(p.bytesLoaded, p.bytesTotal);
         });
         stream.on('end', async () => {
+          if (sink) {
+            resolve(new ArrayBuffer(0));
+            return;
+          }
           try {
             const blob = new Blob(chunks as BlobPart[]);
             const buffer = await blob.arrayBuffer();
