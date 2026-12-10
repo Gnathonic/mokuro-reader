@@ -152,7 +152,7 @@ async function runCbzBundleTask(
   // Straight to disk where the browser can then import a file-backed archive by
   // reference (`archive-reader.ts`); elsewhere the worker returns the bytes.
   const lease =
-    storesBlobsFaithfully() && (await scratchFilesSupported())
+    (await storesBlobsFaithfully()) && (await scratchFilesSupported())
       ? await leaseScratchDirectory(taskId).catch(() => null)
       : null;
 

@@ -48,7 +48,12 @@ import {
   type InflateMessage,
   type InflateRequest
 } from './archive-inflate';
-import { leaseScratchDirectory, scratchFilesSupported, type ScratchLease } from './archive-scratch';
+import {
+  leaseScratchDirectory,
+  scratchFilesSupported,
+  storedBlobsOutliveSources,
+  type ScratchLease
+} from './archive-scratch';
 
 export interface ArchiveEntry {
   /** The entry's path inside the archive, forward slashes. */
@@ -111,8 +116,16 @@ export interface ArchiveReader {
  * Known per engine, from `e2e/import/platform.spec.ts`, which fails the day
  * this list is wrong. An engine not on it is given only Blobs that own their
  * bytes.
+ *
+ * And per profile, asked at run time (`storedBlobsOutliveSources`): Blink in an
+ * incognito window stores only a reference, and a page stored that way dies
+ * with its source.
  */
-export function storesBlobsFaithfully(): boolean {
+export async function storesBlobsFaithfully(): Promise<boolean> {
+  return engineStoresBlobsFaithfully() && (await storedBlobsOutliveSources());
+}
+
+function engineStoresBlobsFaithfully(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent ?? '';
   // Every browser on iOS is WebKit, whatever it calls itself — but none of them
@@ -135,7 +148,7 @@ const OWN_CONCURRENCY = 4;
  * every release; `durability.spec.ts`, "gone-folder").
  */
 export async function storableFiles(files: Map<string, File>): Promise<Map<string, File>> {
-  if (storesBlobsFaithfully() || typeof navigator === 'undefined') return files;
+  if (typeof navigator === 'undefined' || (await storesBlobsFaithfully())) return files;
   const owned = new Map<string, File>();
   const entries = Array.from(files);
   let next = 0;
@@ -392,7 +405,8 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
         .map((filename) => byName.get(filename))
         .filter((entry): entry is FileEntry => entry !== undefined);
       const files = new Map<string, File>();
-      const reference = (storesBlobsFaithfully() || options.readOnly === true) && !options.careful;
+      const reference =
+        !options.careful && (options.readOnly === true || (await storesBlobsFaithfully()));
       let done = 0;
       const report = () => options.onProgress?.(done, wanted.length);
 

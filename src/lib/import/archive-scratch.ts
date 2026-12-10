@@ -45,6 +45,94 @@ export function scratchFilesSupported(): Promise<boolean> {
   return supported;
 }
 
+let outlive: Promise<boolean> | undefined;
+
+/**
+ * Does a Blob stored in IndexedDB keep its bytes once the file it was cut from
+ * is gone? Asked of this browser profile once per page load, by doing it: a
+ * slice of a small scratch file is stored, the file removed, the slice read back.
+ *
+ * The engine alone does not say. Chromium in a normal profile copies a stored
+ * file-backed Blob into its own storage; in an INCOGNITO window it keeps only a
+ * reference, so a page stored that way dies with its source — a downloaded
+ * volume at once (its scratch file is released after the save), a picked
+ * archive or folder when the user moves or deletes it. Where this cannot be
+ * asked (no scratch files), the answer is no: every page is then a copy.
+ */
+export function storedBlobsOutliveSources(): Promise<boolean> {
+  outlive ??= probeStoredBlobs().catch(() => false);
+  return outlive;
+}
+
+async function probeStoredBlobs(): Promise<boolean> {
+  if (typeof indexedDB === 'undefined' || !(await scratchFilesSupported())) return false;
+  const id = `blob-probe-${Math.random().toString(36).slice(2, 10)}`;
+  const lease = await leaseScratchDirectory(id);
+  const dbName = `mokuro-${id}`;
+  let db: IDBDatabase | undefined;
+  const settle = <T>(request: IDBRequest<T>) =>
+    new Promise<T>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  const done = (tx: IDBTransaction) =>
+    new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('aborted'));
+    });
+  const work = async () => {
+    const bytes = new Uint8Array(4096);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + 7) & 0xff;
+    const dir = await (await scratchRoot(true)).getDirectoryHandle(id, { create: true });
+    const handle = await dir.getFileHandle('probe.bin', { create: true });
+    const writable = await (
+      handle as unknown as {
+        createWritable(): Promise<{
+          write(data: BufferSource): Promise<void>;
+          close(): Promise<void>;
+        }>;
+      }
+    ).createWritable();
+    await writable.write(bytes);
+    await writable.close();
+    const file = await handle.getFile();
+
+    const open = indexedDB.open(dbName, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('b');
+    db = await settle(open);
+    const put = db.transaction('b', 'readwrite');
+    put.objectStore('b').put(file.slice(100, 3000), 'slice');
+    await done(put);
+
+    await dir.removeEntry('probe.bin');
+    const stored = await settle<Blob | undefined>(
+      db.transaction('b').objectStore('b').get('slice')
+    );
+    if (!stored) return false;
+    const back = new Uint8Array(await stored.arrayBuffer());
+    if (back.length !== 2900) return false;
+    for (let i = 0; i < back.length; i++) if (back[i] !== bytes[100 + i]) return false;
+    return true;
+  };
+  try {
+    // A probe that hangs (a blocked database, a stuck file system) answers no.
+    return await Promise.race([
+      work(),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000))
+    ]);
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+    try {
+      indexedDB.deleteDatabase(dbName);
+    } catch {
+      // nothing to delete
+    }
+    await lease.release();
+  }
+}
+
 /** A scratch directory held by this tab. */
 export interface ScratchLease {
   readonly directory: string;

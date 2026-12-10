@@ -849,7 +849,7 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
     // Where the archive is left on disk (see `scratch` below) the worker holds a
     // download's pieces only while writing them (WebDAV, MEGA), or the archive
     // once (providers that receive it whole) — never its decompressed pages.
-    const onDisk = storesBlobsFaithfully() && (await scratchFilesSupported());
+    const onDisk = (await storesBlobsFaithfully()) && (await scratchFilesSupported());
     const streamsToDisk = providerType === 'webdav' || providerType === 'mega';
     const memoryRequirement = !onDisk
       ? Math.max(fileSize * 2.8, 50 * 1024 * 1024)

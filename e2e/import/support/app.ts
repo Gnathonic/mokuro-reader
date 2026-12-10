@@ -401,20 +401,28 @@ const browserTypes = { chromium, firefox, webkit };
 export async function launchImportApp(
   engine: Engine,
   profileDir: string,
-  baseURL: string
+  baseURL: string,
+  options: { incognito?: boolean } = {}
 ): Promise<ImportApp> {
   if (process.env.IMPORT_ANDROID_SERIAL) {
     const { launchAndroidImportApp } = await import('./android');
     return launchAndroidImportApp(process.env.IMPORT_ANDROID_SERIAL, baseURL);
   }
   rmSync(profileDir, { recursive: true, force: true });
-  const context = await browserTypes[engine].launchPersistentContext(profileDir, {
-    baseURL,
-    viewport: { width: 1280, height: 900 },
-    ...(engine === 'chromium' && process.env.E2E_CHROMIUM
+  const executable =
+    engine === 'chromium' && process.env.E2E_CHROMIUM
       ? { executablePath: process.env.E2E_CHROMIUM }
-      : {})
-  });
+      : {};
+  const contextOptions = { baseURL, viewport: { width: 1280, height: 900 } };
+  // An incognito window, on purpose: storage in memory, and (in Chromium) a stored
+  // file-backed Blob kept as a reference to its source. Never for memory numbers.
+  const browser = options.incognito ? await browserTypes[engine].launch(executable) : null;
+  const context = browser
+    ? await browser.newContext(contextOptions)
+    : await browserTypes[engine].launchPersistentContext(profileDir, {
+        ...contextOptions,
+        ...executable
+      });
   const page = context.pages()[0] ?? (await context.newPage());
   const platform: ImportPlatform = {
     kind: 'desktop',
@@ -430,6 +438,7 @@ export async function launchImportApp(
     async exposePort() {},
     async close() {
       await context.close().catch(() => {});
+      await browser?.close().catch(() => {});
       // A profile holds a copy of everything imported: do not leave gigabytes behind.
       rmSync(profileDir, { recursive: true, force: true });
     }

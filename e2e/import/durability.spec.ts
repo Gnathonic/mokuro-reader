@@ -1,4 +1,4 @@
-import { expectStored, fixture, test } from './support/app';
+import { expectStored, fixture, launchImportApp, test } from './support/app';
 import { copyFixture, type FixtureSpec } from './support/volumes';
 
 /**
@@ -34,5 +34,34 @@ for (const spec of CASES) {
     await app.deleteSources(built);
     await app.reload();
     expectStored(await app.stored(), built.volumes);
+  });
+}
+
+/**
+ * The same in an incognito window. Chromium keeps a stored file-backed Blob as a
+ * reference there, not a copy: an import that trusted the engine alone lost a
+ * downloaded volume's pages the moment its scratch file was released, and a
+ * picked archive's once the archive was gone. WebKit's private windows refuse to
+ * store a Blob in IndexedDB at all.
+ */
+for (const spec of CASES.filter((c) => c.shape !== 'nested')) {
+  test(`the library keeps its pages when the source is deleted, in an incognito window: ${spec.name}`, async ({
+    browserName,
+    baseURL
+  }, testInfo) => {
+    test.skip(browserName === 'webkit', 'a WebKit private window stores no Blob in IndexedDB');
+    test.skip(!!process.env.IMPORT_ANDROID_SERIAL, 'desktop only');
+    const app = await launchImportApp(browserName, testInfo.outputPath('profile'), baseURL!, {
+      incognito: true
+    });
+    try {
+      const built = copyFixture(await fixture(spec), testInfo.outputPath('picked'));
+      await app.import(built);
+      await app.deleteSources(built);
+      await app.reload();
+      expectStored(await app.stored(), built.volumes);
+    } finally {
+      await app.close();
+    }
   });
 }
