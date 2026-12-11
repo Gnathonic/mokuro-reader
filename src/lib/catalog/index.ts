@@ -254,6 +254,7 @@ export const volumes = readable<Record<string, VolumeMetadata> | undefined>(unde
    * thumbnail blob.
    */
   let subscription: { unsubscribe: () => void } | null = null;
+  let initialReadStarted = false;
   const subscribeChangeSignal = () => {
     subscription = liveQuery(() => db.volumes.count()).subscribe({
       next: () => {
@@ -262,6 +263,14 @@ export const volumes = readable<Record<string, VolumeMetadata> | undefined>(unde
         // alive again: reset its backoff here, not on an unrelated read's
         // success (see the doc comment above VOLUMES_RETRY_BASE_MS).
         signalRetryDelay = VOLUMES_RETRY_BASE_MS;
+        // Leading-edge first read: run immediately on the initial `next`
+        // instead of waiting 150 ms on startup. Subsequent mutations coalesce
+        // on the trailing edge via `schedule()`.
+        if (!initialReadStarted) {
+          initialReadStarted = true;
+          void runQuery();
+          return;
+        }
         schedule();
       },
       error: (err) => {

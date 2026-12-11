@@ -231,7 +231,7 @@ export const webdavCore: CloudProviderCore = {
 
           const now = Date.now();
           if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS) {
-            onProgress(receivedLength, expectedTotal || receivedLength);
+            onProgress?.(receivedLength, expectedTotal || receivedLength);
             lastProgressUpdate = now;
           }
         }
@@ -279,7 +279,7 @@ export const webdavCore: CloudProviderCore = {
       throw lastError || new Error('WebDAV download incomplete after retries');
     }
 
-    onProgress(receivedLength, expectedTotal || receivedLength);
+    onProgress?.(receivedLength, expectedTotal || receivedLength);
     if (sink) return new ArrayBuffer(0);
 
     const blob = new Blob(chunks as BlobPart[]);

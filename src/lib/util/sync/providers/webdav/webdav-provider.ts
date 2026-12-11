@@ -1384,6 +1384,19 @@ export class WebDAVProvider implements SyncProvider {
 
       const client = this.client;
 
+      // Check persisted Depth: infinity probe result for this server URL so
+      // servers that reject Depth: infinity (Nextcloud, Apache, nginx) don't
+      // pay a wasted failing PROPFIND on every app startup.
+      const serverUrl = this.sessionAccount()?.serverUrl;
+      const depthCacheKey = serverUrl
+        ? `webdav_depth_infinity:${stripUrlUserinfo(serverUrl)}`
+        : null;
+      if (this._supportsDepthInfinity === null && depthCacheKey && browser) {
+        const cached = localStorage.getItem(depthCacheKey);
+        if (cached === '0') this._supportsDepthInfinity = false;
+        else if (cached === '1') this._supportsDepthInfinity = true;
+      }
+
       // Try Depth: infinity first if we haven't determined it's unsupported
       // Only use depth infinity on mokuro-reader folder (not root) for performance + safety
       if (this._supportsDepthInfinity !== false) {
@@ -1393,6 +1406,7 @@ export class WebDAVProvider implements SyncProvider {
           if (this._supportsDepthInfinity === null) {
             console.log('[WebDAV] Server supports Depth: infinity - using fast listing');
             this._supportsDepthInfinity = true;
+            if (depthCacheKey && browser) localStorage.setItem(depthCacheKey, '1');
           }
           console.log(`✅ Listed ${files.length} files from WebDAV (depth infinity)`);
           return files;
@@ -1412,6 +1426,7 @@ export class WebDAVProvider implements SyncProvider {
               '[WebDAV] Server does not support Depth: infinity - falling back to recursive listing'
             );
             this._supportsDepthInfinity = false;
+            if (depthCacheKey && browser) localStorage.setItem(depthCacheKey, '0');
           } else if (this._supportsDepthInfinity === null) {
             // Unknown error on first try - still fall back but don't cache the result
             console.warn(
@@ -1419,49 +1434,85 @@ export class WebDAVProvider implements SyncProvider {
               errorMessage
             );
           } else {
-            // Re-throw if we thought it was supported but it failed
+            // Cached '1' stopped working — invalidate cache and re-throw
+            if (depthCacheKey && browser) localStorage.removeItem(depthCacheKey);
+            this._supportsDepthInfinity = null;
             throw error;
           }
         }
       }
 
-      // Fall back to manual recursive folder traversal
+      // Fall back to bounded-concurrency recursive folder traversal so large
+      // libraries don't pay N sequential PROPFIND round-trips.
       const allFiles: import('../../provider-interface').CloudFileMetadata[] = [];
+      const LIST_CONCURRENCY = 6;
+      const folderQueue: string[] = [MOKURO_FOLDER];
+      let active = 0;
+      let firstError: unknown = null;
 
-      const processFolder = async (folderPath: string): Promise<void> => {
-        const contents = (await client.getDirectoryContents(folderPath)) as Array<{
-          type: string;
-          filename: string;
-          basename: string;
-          lastmod: string;
-          size: number;
-          etag?: string | null;
-        }>;
-
-        for (const item of contents) {
-          if (item.type === 'directory') {
-            // Recurse into subdirectories
-            await processFolder(item.filename);
-          } else {
-            // Include CBZ files, sidecars, JSON config files and reading
-            // history — judged by the path RELATIVE to the mokuro folder,
-            // since history is recognised by its folders, not its basename.
-            const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
-            if (isSyncableFile(relativePath)) {
-              allFiles.push({
-                provider: 'webdav',
-                fileId: item.filename, // Full WebDAV path as fileId
-                path: relativePath,
-                modifiedTime: item.lastmod || new Date().toISOString(),
-                size: item.size || 0,
-                ...etagFields(item.etag)
-              });
-            }
+      await new Promise<void>((resolve, reject) => {
+        const pump = () => {
+          if (firstError) {
+            if (active === 0) reject(firstError);
+            return;
           }
-        }
-      };
-
-      await processFolder(MOKURO_FOLDER);
+          while (active < LIST_CONCURRENCY && folderQueue.length > 0) {
+            const folderPath = folderQueue.shift()!;
+            active++;
+            (
+              client.getDirectoryContents(folderPath) as Promise<
+                Array<{
+                  type: string;
+                  filename: string;
+                  basename: string;
+                  lastmod: string;
+                  size: number;
+                  etag?: string | null;
+                }>
+              >
+            )
+              .then((contents) => {
+                if (firstError) return;
+                for (const item of contents) {
+                  if (item.type === 'directory') {
+                    folderQueue.push(item.filename);
+                  } else {
+                    // Include CBZ files, sidecars, JSON config files and reading
+                    // history — judged by the path RELATIVE to the mokuro folder,
+                    // since history is recognised by its folders, not its basename.
+                    const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
+                    if (isSyncableFile(relativePath)) {
+                      allFiles.push({
+                        provider: 'webdav',
+                        fileId: item.filename, // Full WebDAV path as fileId
+                        path: relativePath,
+                        modifiedTime: item.lastmod || new Date().toISOString(),
+                        size: item.size || 0,
+                        ...etagFields(item.etag)
+                      });
+                    }
+                  }
+                }
+              })
+              .catch((err) => {
+                if (!firstError) firstError = err;
+              })
+              .finally(() => {
+                active--;
+                if (firstError) {
+                  if (active === 0) reject(firstError);
+                  return;
+                }
+                if (folderQueue.length > 0) {
+                  pump();
+                } else if (active === 0) {
+                  resolve();
+                }
+              });
+          }
+        };
+        pump();
+      });
 
       console.log(`✅ Listed ${allFiles.length} files from WebDAV (recursive)`);
       return allFiles;

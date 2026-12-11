@@ -382,23 +382,61 @@ export class OneDriveProvider implements SyncProvider {
 
   /** Every syncable file below `path`, as listing entries (relative to the mokuro folder). */
   private async walkInto(token: string, path: string, results: CloudFileMetadata[]): Promise<void> {
-    const children = await listChildren(token, path);
-    for (const item of children) {
-      const childPath = path ? `${path}/${item.name}` : item.name;
-      if (item.folder) {
-        await this.walkInto(token, childPath, results);
-      } else if (item.file) {
-        const relative = childPath.replace(`${ONEDRIVE_CONFIG.MOKURO_FOLDER}/`, '');
-        if (!isSyncableFile(relative)) continue;
-        results.push({
-          provider: 'onedrive',
-          fileId: item.id,
-          path: relative,
-          modifiedTime: item.lastModifiedDateTime ?? new Date().toISOString(),
-          size: item.size ?? 0
-        });
-      }
-    }
+    // Walk the folder tree with bounded concurrency so a 100-series library
+    // doesn't pay 100+ sequential Graph API round-trips.
+    const LIST_CONCURRENCY = 6;
+    const queue: string[] = [path];
+    let active = 0;
+    let firstError: unknown = null;
+
+    await new Promise<void>((resolve, reject) => {
+      const pump = () => {
+        if (firstError) {
+          if (active === 0) reject(firstError);
+          return;
+        }
+        while (active < LIST_CONCURRENCY && queue.length > 0) {
+          const folderPath = queue.shift()!;
+          active++;
+          listChildren(token, folderPath)
+            .then((children) => {
+              if (firstError) return;
+              for (const item of children) {
+                const childPath = folderPath ? `${folderPath}/${item.name}` : item.name;
+                if (item.folder) {
+                  queue.push(childPath);
+                } else if (item.file) {
+                  const relative = childPath.replace(`${ONEDRIVE_CONFIG.MOKURO_FOLDER}/`, '');
+                  if (!isSyncableFile(relative)) continue;
+                  results.push({
+                    provider: 'onedrive',
+                    fileId: item.id,
+                    path: relative,
+                    modifiedTime: item.lastModifiedDateTime ?? new Date().toISOString(),
+                    size: item.size ?? 0
+                  });
+                }
+              }
+            })
+            .catch((err) => {
+              if (!firstError) firstError = err;
+            })
+            .finally(() => {
+              active--;
+              if (firstError) {
+                if (active === 0) reject(firstError);
+                return;
+              }
+              if (queue.length > 0) {
+                pump();
+              } else if (active === 0) {
+                resolve();
+              }
+            });
+        }
+      };
+      pump();
+    });
   }
 
   /** The quick tier's listing of one subtree — the listing's own walk, from there. */

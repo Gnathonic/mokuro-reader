@@ -13,7 +13,7 @@ import {
 } from './series-index';
 import { isSeriesFilePath, parseSeriesFileWithReport, type SeriesFile } from './series-file';
 import { normalizeSeriesKey } from './series-key';
-import { upsertFromSeriesFile } from './store';
+import { upsertManyFromSeriesFiles, type SeriesFileUpsert } from './store';
 
 /**
  * The read half of the `series.json` index: after every cloud listing, re-read
@@ -124,7 +124,7 @@ interface RefreshTask {
 async function refreshOne(
   provider: SyncProvider,
   task: RefreshTask
-): Promise<SeriesIndexRecord | undefined> {
+): Promise<{ record: SeriesIndexRecord; upsert: SeriesFileUpsert } | undefined> {
   let parsed: SeriesFile | undefined;
   let entryCollapse = false;
   try {
@@ -165,17 +165,10 @@ async function refreshOne(
     ...(entryCollapse ? { raw_entry_collapse: true } : {})
   };
 
-  try {
-    // Facts only, strictly-newer only, and never a write trigger. The shelf
-    // alignment is deliberately not applied: `record` above is what carries it
-    // to the catalog, joined at display time (`getSpineOffsets`), so it stays
-    // the publishing device's value rather than becoming ours.
-    await upsertFromSeriesFile(task.title, parsed);
-  } catch (error) {
-    console.warn(`[series-index-sync] could not apply the sidecar for '${task.title}':`, error);
-  }
-
-  return record;
+  return {
+    record,
+    upsert: { seriesTitle: task.title, file: parsed }
+  };
 }
 
 async function runPool<T>(
@@ -236,10 +229,30 @@ async function runRefresh(
   }
 
   const refreshed: SeriesIndexRecord[] = [];
+  const upserts: SeriesFileUpsert[] = [];
   await runPool(tasks, MAX_CONCURRENT_INDEX_DOWNLOADS, async (task) => {
-    const record = await refreshOne(provider, task);
-    if (record) refreshed.push(record);
+    const result = await refreshOne(provider, task);
+    if (result) {
+      refreshed.push(result.record);
+      upserts.push(result.upsert);
+    }
   });
+
+  // Batch all series_metadata updates into one IndexedDB transaction instead of
+  // N individual transactions (each of which broadcasts `storagemutated` and
+  // re-derives the catalog).
+  if (upserts.length > 0) {
+    try {
+      await upsertManyFromSeriesFiles(upserts, (seriesTitle, error) => {
+        console.warn(
+          `[series-index-sync] could not apply the sidecar for '${seriesTitle}':`,
+          error
+        );
+      });
+    } catch (error) {
+      console.warn('[series-index-sync] could not apply refreshed sidecars:', error);
+    }
+  }
 
   if (refreshed.length > 0) {
     try {

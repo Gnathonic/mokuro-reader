@@ -33,8 +33,9 @@
   import { initCatalogFileSync } from '#lib/metadata/catalog-file-sync.js';
   import { initSwUpdateDetection } from '#lib/util/sw-update.js';
   import { navigateBack, currentView } from '#lib/util/hash-router.js';
-  import { checkMigrationNeeded } from '#lib/catalog/migration/index.js';
+  import { checkMigrationNeeded, hasCachedNoLegacyDb } from '#lib/catalog/migration/index.js';
   import { startThumbnailProcessing } from '#lib/catalog/db.js';
+  import { volumes as catalogVolumes } from '#lib/catalog/index.js';
   import { sweepScratchFiles } from '#lib/import/archive-scratch.js';
   import { retirePreviousOcrLayers } from '#lib/catalog/retired-previous-ocr.js';
   import { fillSetAsideLayerVersions } from '#lib/catalog/set-aside-versions.js';
@@ -62,9 +63,10 @@
       .catch((error) => console.error('[interop] rig driver failed to load', error));
   }
 
-  // Migration state
+  // Migration state — skip the blocking loading gate synchronously on repeat
+  // boots once we've already confirmed no legacy 'mokuro' database exists.
   let migrationNeeded: 1 | 2 | null = $state(null);
-  let migrationChecked = $state(false);
+  let migrationChecked = $state(browser && hasCachedNoLegacyDb());
 
   interface Props {
     children?: import('svelte').Snippet;
@@ -126,8 +128,9 @@
 
   // Initialize sync providers on app startup (non-blocking)
   onMount(async () => {
-    // Check if migration is needed first
-    if (browser) {
+    // Check if migration is needed first (skipped on repeat boots where we
+    // already confirmed no legacy v1/v2 'mokuro' DB exists).
+    if (browser && !migrationChecked) {
       try {
         migrationNeeded = await checkMigrationNeeded();
       } catch (error) {
@@ -144,8 +147,10 @@
     // One-time sweep of the removed experimental engines' API keys
     cleanupLegacyEngineCredentials();
 
-    // Start background thumbnail generation once startup checks are complete
-    startThumbnailProcessing();
+    // Start background thumbnail generation once startup checks are complete.
+    // Reuse the in-memory catalog volumes snapshot when already loaded to avoid
+    // a redundant full-table IDB value-cursor scan 1 second into startup.
+    startThumbnailProcessing(() => get(catalogVolumes));
     // Scratch space a closed or crashed tab left behind mid-import.
     void sweepScratchFiles();
 

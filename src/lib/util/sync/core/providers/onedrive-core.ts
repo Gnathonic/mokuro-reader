@@ -115,7 +115,7 @@ export const onedriveCore: CloudProviderCore = {
       xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
       xhr.responseType = 'arraybuffer';
       xhr.onprogress = (event) => {
-        if (event.lengthComputable) onProgress(event.loaded, event.total);
+        if (event.lengthComputable) onProgress?.(event.loaded, event.total);
       };
       xhr.onerror = () => reject(new Error('Network error during OneDrive download'));
       xhr.ontimeout = () => reject(new Error('OneDrive download timed out'));

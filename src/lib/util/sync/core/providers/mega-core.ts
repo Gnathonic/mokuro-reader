@@ -263,7 +263,7 @@ export const megaCore: CloudProviderCore = {
           received += chunk.byteLength;
         });
         stream.on('progress', (p: { bytesLoaded: number; bytesTotal: number }) => {
-          onProgress(p.bytesLoaded, p.bytesTotal);
+          onProgress?.(p.bytesLoaded, p.bytesTotal);
         });
         stream.on('end', async () => {
           if (sink) {

@@ -19,6 +19,12 @@
     'manage-goals': () => import('#lib/views/ManageGoalsView.svelte')
   };
 
+  // Cache resolved view components so switching back to an already-visited view
+  // (e.g. Catalog ↔ Series) is synchronous with no unmount/spinner gap — which
+  // also keeps `volumes` / `seriesMetadataMap` / `seriesIndexMap` subscribed
+  // across route transitions instead of tearing down and re-scanning IndexedDB.
+  const loadedViews = new Map<View['type'], Component>();
+
   // Currently loaded component
   let CurrentComponent: Component | null = $state(null);
   let loading = $state(true);
@@ -32,17 +38,40 @@
   // even when only its params changed (series A -> series B).
   let viewType = $derived($currentView.type);
 
+  function resetScrollToTop() {
+    if (typeof window === 'undefined') return;
+    window.scrollTo(0, 0);
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
+  }
+
   // Load component when the view type changes
   $effect(() => {
     const requestedType = viewType;
     loadingViewType = requestedType;
-    loading = true;
+
+    const cached = loadedViews.get(requestedType);
+    if (cached) {
+      CurrentComponent = cached;
+      loading = false;
+      if (requestedType !== 'catalog') resetScrollToTop();
+      return;
+    }
+
+    // Only show the full-page spinner when no view is mounted yet; keeping the
+    // previous view mounted while the next chunk loads avoids dropping store
+    // subscriptions to 0 during navigation.
+    if (!CurrentComponent) {
+      loading = true;
+    }
 
     viewComponents[requestedType]()
       .then((module) => {
+        loadedViews.set(requestedType, module.default);
         if (loadingViewType !== requestedType) return;
         CurrentComponent = module.default;
         loading = false;
+        if (requestedType !== 'catalog') resetScrollToTop();
       })
       .catch((error) => {
         if (loadingViewType !== requestedType) return;
