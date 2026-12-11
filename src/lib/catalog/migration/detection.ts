@@ -1,6 +1,30 @@
 /* global indexedDB, IDBDatabase */
 import Dexie from 'dexie';
 
+const NO_LEGACY_DB_KEY = 'mokuro_v3_no_legacy_db';
+
+/**
+ * Synchronous fast-path check for repeat boots: once we have confirmed no old
+ * 'mokuro' database exists, skip blocking startup on `indexedDB.databases()`.
+ */
+export function hasCachedNoLegacyDb(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(NO_LEGACY_DB_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markNoLegacyDb(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(NO_LEGACY_DB_KEY, '1');
+    }
+  } catch {
+    // Ignore storage errors (private browsing / quota)
+  }
+}
+
 /**
  * Check if migration is needed by detecting if the old 'mokuro' database exists.
  * Returns the source version (1 or 2) if migration is needed, null otherwise.
@@ -10,7 +34,10 @@ export async function checkMigrationNeeded(): Promise<1 | 2 | null> {
   const databases = await indexedDB.databases();
   const oldDb = databases.find((db) => db.name === 'mokuro');
 
-  if (!oldDb) return null;
+  if (!oldDb) {
+    markNoLegacyDb();
+    return null;
+  }
 
   // Open without specifying version to detect schema
   const db = await new Promise<IDBDatabase>((resolve, reject) => {

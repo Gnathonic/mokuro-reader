@@ -1217,8 +1217,15 @@ export function archiveAndResetVolumes(volumeUuids: string[]) {
   for (const uuid of archived) notifyPosition(uuid);
 }
 
-// Save internal store (including tombstones) to localStorage
+// Save internal store (including tombstones) to localStorage.
+// Skip the synchronous initial emission on module import to avoid immediately
+// re-serializing and writing back the exact JSON we just parsed.
+let _volumesPersistedInit = false;
 _volumesInternal.subscribe((volumes) => {
+  if (!_volumesPersistedInit) {
+    _volumesPersistedInit = true;
+    return;
+  }
   if (browser) {
     const serializedVolumes = volumes
       ? Object.fromEntries(Object.entries(volumes).map(([key, value]) => [key, value.toJSON()]))

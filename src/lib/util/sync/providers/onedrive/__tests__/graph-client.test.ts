@@ -67,7 +67,9 @@ describe('graph-client', () => {
 
       expect(items).toHaveLength(2);
       const call = vi.mocked(fetch).mock.calls[0];
-      expect(call[0]).toBe(`${BASE}/me/drive/root:/mokuro-reader:/children`);
+      expect(call[0]).toBe(
+        `${BASE}/me/drive/root:/mokuro-reader:/children?$select=id,name,size,lastModifiedDateTime,folder,file&$top=999`
+      );
     });
 
     it('returns empty array for an empty folder', async () => {

@@ -488,6 +488,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
 
     // Create promise for this fetch operation
     this.fetchPromise = (async () => {
+      let shouldDeduplicate = false;
       try {
         console.log('Fetching all Drive file metadata...');
 
@@ -514,6 +515,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         const folders: FolderMap = new Map();
         const foundFolderNames: string[] = [];
         const readerFolders: DriveFile[] = [];
+        const seenFolderKeys = new Set<string>();
+        let hasDuplicateFolders = false;
 
         for (const item of allItems) {
           const ext =
@@ -525,6 +528,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
           if (item.mimeType === FOLDER_MIME) {
             folders.set(item.id, { name: item.name, parent: item.parents?.[0] });
             foundFolderNames.push(item.name);
+
+            // Detect duplicate folders in-memory from the listing we already
+            // fetched so `runDeduplication()` can skip its extra full-Drive
+            // `listFolders()` query whenever zero duplicates exist.
+            const parentKey = item.parents?.[0] ?? '';
+            const folderKey = `${parentKey}\u0000${item.name}`;
+            if (seenFolderKeys.has(folderKey)) {
+              hasDuplicateFolders = true;
+            } else {
+              seenFolderKeys.add(folderKey);
+            }
 
             if (item.name === READER_FOLDER) {
               readerFolders.push(item);
@@ -635,6 +649,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         }
         this.lastFetchTime = Date.now();
         this.cacheLoadedStore.set(true);
+        shouldDeduplicate = hasDuplicateFolders || readerFolders.length > 1;
       } catch (error) {
         console.error('Failed to fetch Drive files cache:', error);
         console.error('Error details:', error);
@@ -649,8 +664,19 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         this.isFetchingStore.set(false);
         this.fetchPromise = null;
 
-        // Run folder deduplication after cache load (incremental - one pair at a time)
-        this.runDeduplication();
+        // Only run folder deduplication if the listing we just fetched actually
+        // contains duplicate folders — avoids a redundant full-Drive paged
+        // `listFolders()` query on every clean startup.
+        if (shouldDeduplicate) {
+          this.runDeduplication();
+        } else if (this.readerFolderId) {
+          const readerFolderId = this.readerFolderId;
+          void import('./google-drive-provider').then(({ googleDriveProvider }) => {
+            if (googleDriveProvider.isAuthenticated()) {
+              googleDriveProvider.adoptListedReaderFolder(readerFolderId);
+            }
+          });
+        }
       }
     })();
 

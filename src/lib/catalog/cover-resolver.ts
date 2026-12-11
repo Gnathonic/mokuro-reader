@@ -499,6 +499,24 @@ export function refreshCoverKeys(keys: Iterable<string>): void {
   for (const key of keys) if (key) refreshOne(scope, key);
 }
 
+/**
+ * Directly deliver covers that were just written to `cloud_covers` into any
+ * live held handles — avoiding the round-trip through `cachedCoverPathSet`'s
+ * full-library `liveQuery` key scan + follow-up `db.cloud_covers.get()` read
+ * (which contends with concurrent `putCloudCovers` transactions in IndexedDB
+ * and stalls progressive paint during cover ingest).
+ */
+export function deliverCachedCovers(covers: CloudCover[]): void {
+  for (const cover of covers) {
+    const normalized = normalizeCachePath(cover.path);
+    if (!cover.account_scope || !normalized) continue;
+    const entry = entries.get(`${cover.account_scope}\u0000${normalized}`);
+    if (!entry || entry.value !== undefined) continue;
+    entry.pendingRefresh = false;
+    settle(entry, { ...cover, path: normalized });
+  }
+}
+
 /** One already-normalized path, for whoever is holding it. */
 function refreshOne(scope: string, path: string): void {
   const entry = entries.get(`${scope}\u0000${path}`);

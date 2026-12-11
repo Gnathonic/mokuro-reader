@@ -97,27 +97,49 @@ class CacheManager {
     return this.cacheRegistry.get(provider) || null;
   }
 
+  // Memoized derived stores so every subscriber shares ONE derived chain
+  // instead of constructing a brand-new `derived()` per component instance.
+  private readonly allFilesStore: Readable<Map<string, any[]>> = derived(
+    this.activeCacheStore,
+    ($activeCache, set) => {
+      if (!$activeCache) {
+        set(new Map());
+        return;
+      }
+      const unsubscribe = $activeCache.store.subscribe((files) => {
+        set(files);
+      });
+      return unsubscribe;
+    },
+    new Map()
+  );
+
+  private readonly isFetchingDerivedStore: Readable<boolean> = derived(
+    this.activeCacheStore,
+    ($activeCache, set) => {
+      if (!$activeCache) {
+        set(false);
+        return;
+      }
+      if ($activeCache.isFetchingState) {
+        const unsubscribe = $activeCache.isFetchingState.subscribe((fetching) => {
+          set(fetching);
+        });
+        return unsubscribe;
+      } else {
+        set($activeCache.isFetching());
+      }
+    },
+    false
+  );
+
   /**
    * Reactive store containing files from the active provider's cache
    * Returns a Map<seriesTitle, files[]> for efficient series-based operations
    * Returns an empty Map if no provider is active
    */
   get allFiles(): Readable<Map<string, any[]>> {
-    return derived(
-      this.activeCacheStore,
-      ($activeCache, set) => {
-        if (!$activeCache) {
-          set(new Map());
-          return;
-        }
-        // Subscribe to the active cache's store
-        const unsubscribe = $activeCache.store.subscribe((files) => {
-          set(files);
-        });
-        return unsubscribe;
-      },
-      new Map()
-    );
+    return this.allFilesStore;
   }
 
   /**
@@ -125,26 +147,7 @@ class CacheManager {
    * Returns false if no provider is active
    */
   get isFetchingState(): Readable<boolean> {
-    return derived(
-      this.activeCacheStore,
-      ($activeCache, set) => {
-        if (!$activeCache) {
-          set(false);
-          return;
-        }
-        // Subscribe to the active cache's isFetchingState if it exists
-        if ($activeCache.isFetchingState) {
-          const unsubscribe = $activeCache.isFetchingState.subscribe((fetching) => {
-            set(fetching);
-          });
-          return unsubscribe;
-        } else {
-          // Fallback to non-reactive method if store not available
-          set($activeCache.isFetching());
-        }
-      },
-      false
-    );
+    return this.isFetchingDerivedStore;
   }
 
   /**

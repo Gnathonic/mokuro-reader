@@ -614,7 +614,9 @@ describe('volumes emissions coalesce', () => {
   it('collapses a burst of writes into one subscriber emission', async () => {
     vi.useFakeTimers();
     let emissions = 0;
-    const unsub = volumes.subscribe(() => emissions++);
+    const unsub = trackSubscription(volumes.subscribe(() => emissions++));
+    // Let the leading-edge initial load settle before measuring the write burst.
+    await vi.advanceTimersByTimeAsync(0);
     emissions = 0;
 
     for (let i = 0; i < 20; i++) emitMutationSignal();
@@ -627,8 +629,10 @@ describe('volumes emissions coalesce', () => {
 
   it('runs ONE toArray for a burst of writes, not one per write', async () => {
     vi.useFakeTimers();
+    const unsubscribe = trackSubscription(volumes.subscribe(() => {}));
+    // Let the leading-edge initial load settle before measuring the write burst.
+    await vi.advanceTimersByTimeAsync(0);
     toArrayCalls.length = 0;
-    const unsubscribe = volumes.subscribe(() => {});
 
     // 20 mutations inside one quiet period
     for (let i = 0; i < 20; i++) emitMutationSignal();
@@ -641,8 +645,9 @@ describe('volumes emissions coalesce', () => {
 
   it('re-reads again after a later, separate burst', async () => {
     vi.useFakeTimers();
+    const unsubscribe = trackSubscription(volumes.subscribe(() => {}));
+    await vi.advanceTimersByTimeAsync(0);
     toArrayCalls.length = 0;
-    const unsubscribe = volumes.subscribe(() => {});
 
     emitMutationSignal();
     await vi.advanceTimersByTimeAsync(VOLUMES_EMISSION_COALESCE_MS * 2);

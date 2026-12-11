@@ -7,7 +7,7 @@ import { isoToEpochSeconds } from '#lib/metadata/cloud-sidecar-stamps.js';
 import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
 import { activeAccountScope } from '#lib/catalog/cloud-cache-key.js';
 import { putCloudCovers, type CloudCover } from '#lib/catalog/cloud-covers.js';
-import { replaceCoverKeys } from '#lib/catalog/cover-resolver.js';
+import { deliverCachedCovers, replaceCoverKeys } from '#lib/catalog/cover-resolver.js';
 import { volumes as readingHistoryStore } from '#lib/settings/volume-data.js';
 import { hasReadingActivity, type ReadingHistoryEntry } from '#lib/settings/reading-activity.js';
 import type { CloudThumbnailResult } from './cloud-thumbnails';
@@ -444,6 +444,9 @@ async function flushOneBatch(): Promise<void> {
         scope,
         rewritten.map(({ path }) => path)
       );
+    }
+    if (forCoverTable.length > 0) {
+      deliverCachedCovers(forCoverTable);
     }
   } catch (error) {
     console.debug('[cover-persist] could not persist a batch of catalog covers:', error);

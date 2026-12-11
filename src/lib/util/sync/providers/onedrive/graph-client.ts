@@ -55,13 +55,16 @@ export async function getDriveQuota(accessToken: string): Promise<DriveQuota> {
   return data.quota ?? { used: 0, total: 0, remaining: 0 };
 }
 
+const LIST_CHILDREN_PARAMS = '$select=id,name,size,lastModifiedDateTime,folder,file&$top=999';
+
 export async function listChildren(accessToken: string, path: string): Promise<DriveItem[]> {
-  // Graph pages children (default ~200 per response); follow @odata.nextLink so
+  // Graph pages children (default ~200 per response); request only the fields
+  // we use and a larger page size ($top=999), and follow @odata.nextLink so
   // large folders (a library with hundreds of series, or a series with many
   // files) are not silently truncated.
   let url: string = path
-    ? `${graphBase()}/me/drive/root:/${encodePath(path)}:/children`
-    : `${graphBase()}/me/drive/root/children`;
+    ? `${graphBase()}/me/drive/root:/${encodePath(path)}:/children?${LIST_CHILDREN_PARAMS}`
+    : `${graphBase()}/me/drive/root/children?${LIST_CHILDREN_PARAMS}`;
   const items: DriveItem[] = [];
   while (url) {
     const response = await fetch(url, { headers: authHeaders(accessToken) });

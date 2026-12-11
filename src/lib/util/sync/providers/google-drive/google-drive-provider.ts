@@ -983,7 +983,8 @@ class GoogleDriveProvider implements SyncProvider {
       const data = await this.cloudCore.downloadFile({
         fileId,
         credentials: { accessToken: token },
-        onProgress: onProgress || (() => {}),
+        expectedSize: file.size && file.size > 0 ? file.size : undefined,
+        onProgress,
         refreshAuth: (stale) => this.refreshedWorkerCredentials(stale)
       });
       const blob = new Blob([data], { type: 'application/zip' });

@@ -320,35 +320,91 @@ export class FilesystemProvider implements SyncProvider {
     return parent.getFileHandle(filename, { create: options.create });
   }
 
-  private async *walkDirectory(
-    dir: FileSystemDirectoryHandle,
-    prefix: string
-  ): AsyncGenerator<{ path: string; fileHandle: FileSystemFileHandle }> {
-    for await (const entry of dir.values()) {
-      const entryPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.kind === 'directory') {
-        yield* this.walkDirectory(entry as FileSystemDirectoryHandle, entryPath);
-      } else if (entry.kind === 'file') {
-        yield { path: entryPath, fileHandle: entry as FileSystemFileHandle };
-      }
-    }
-  }
+  private async listDirectoryTree(
+    startDir: FileSystemDirectoryHandle,
+    startPrefix: string
+  ): Promise<CloudFileMetadata[]> {
+    // Collect syncable (path, fileHandle) pairs with bounded-concurrency
+    // directory traversal, then resolve `fileHandle.getFile()` in parallel
+    // batches instead of N sequential IPC round-trips.
+    const pendingFiles: Array<{ path: string; fileHandle: FileSystemFileHandle }> = [];
+    const dirQueue: Array<{ dir: FileSystemDirectoryHandle; prefix: string }> = [
+      { dir: startDir, prefix: startPrefix }
+    ];
+    const DIR_CONCURRENCY = 8;
+    let activeDirs = 0;
+    let dirError: unknown = null;
 
-  async listCloudVolumes(): Promise<CloudFileMetadata[]> {
-    try {
-      const root = this.requireRoot();
-      const results: CloudFileMetadata[] = [];
-      for await (const { path, fileHandle } of this.walkDirectory(root, '')) {
-        if (!isSyncableFile(path)) continue;
+    await new Promise<void>((resolve, reject) => {
+      const pump = () => {
+        if (dirError) {
+          if (activeDirs === 0) reject(dirError);
+          return;
+        }
+        while (activeDirs < DIR_CONCURRENCY && dirQueue.length > 0) {
+          const { dir, prefix } = dirQueue.shift()!;
+          activeDirs++;
+          (async () => {
+            for await (const entry of dir.values()) {
+              const entryPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+              if (entry.kind === 'directory') {
+                dirQueue.push({ dir: entry as FileSystemDirectoryHandle, prefix: entryPath });
+              } else if (entry.kind === 'file' && isSyncableFile(entryPath)) {
+                pendingFiles.push({
+                  path: entryPath,
+                  fileHandle: entry as FileSystemFileHandle
+                });
+              }
+            }
+          })()
+            .catch((err) => {
+              if (!dirError) dirError = err;
+            })
+            .finally(() => {
+              activeDirs--;
+              if (dirError) {
+                if (activeDirs === 0) reject(dirError);
+                return;
+              }
+              if (dirQueue.length > 0) {
+                pump();
+              } else if (activeDirs === 0) {
+                resolve();
+              }
+            });
+        }
+      };
+      pump();
+    });
+
+    const FILE_CONCURRENCY = 16;
+    const results: CloudFileMetadata[] = new Array(pendingFiles.length);
+    let nextIdx = 0;
+
+    const worker = async () => {
+      while (nextIdx < pendingFiles.length) {
+        const i = nextIdx++;
+        const { path, fileHandle } = pendingFiles[i];
         const file = await fileHandle.getFile();
-        results.push({
+        results[i] = {
           provider: 'filesystem',
           fileId: path,
           path,
           modifiedTime: new Date(file.lastModified).toISOString(),
           size: file.size
-        });
+        };
       }
+    };
+
+    const workerCount = Math.min(FILE_CONCURRENCY, pendingFiles.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return results;
+  }
+
+  async listCloudVolumes(): Promise<CloudFileMetadata[]> {
+    try {
+      const root = this.requireRoot();
+      const results = await this.listDirectoryTree(root, '');
       console.log(`✅ Listed ${results.length} files from filesystem provider`);
       return results;
     } catch (error) {
@@ -439,19 +495,7 @@ export class FilesystemProvider implements SyncProvider {
       throw this.toProviderError(error, 'List', prefix);
     }
     try {
-      const results: CloudFileMetadata[] = [];
-      for await (const { path, fileHandle } of this.walkDirectory(dir, prefix)) {
-        if (!isSyncableFile(path)) continue;
-        const file = await fileHandle.getFile();
-        results.push({
-          provider: 'filesystem',
-          fileId: path,
-          path,
-          modifiedTime: new Date(file.lastModified).toISOString(),
-          size: file.size
-        });
-      }
-      return results;
+      return await this.listDirectoryTree(dir, prefix);
     } catch (error) {
       throw this.toProviderError(error, 'List', prefix);
     }

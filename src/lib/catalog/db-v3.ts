@@ -40,7 +40,10 @@ export class CatalogDexieV3 extends Dexie {
     declareMokuroSchema(this);
   }
 
-  async processThumbnails(batchSize: number = 5): Promise<void> {
+  async processThumbnails(
+    batchSize: number = 5,
+    knownVolumes?: Record<string, VolumeMetadata>
+  ): Promise<void> {
     const processId = 'thumbnail-generation';
 
     // Get volumes that need thumbnail generation/regeneration
@@ -53,14 +56,17 @@ export class CatalogDexieV3 extends Dexie {
     // Metadata-only rows are otherwise excluded: their images are not on this
     // device, so there is nothing to generate from and every pass would retry
     // them forever.
-    const volumesNeedingThumbnails = await this.volumes
-      .filter(
-        (vol) =>
-          (!!vol.thumbnail && !isRasterImageType(vol.thumbnail.type)) ||
-          (isVolumeInstalled(vol) &&
-            (!vol.thumbnail || !vol.thumbnail_width || !vol.thumbnail_height))
-      )
-      .primaryKeys();
+    // When the caller already has the in-memory `volumes` snapshot, filter it
+    // directly (0 IDB reads) instead of opening a full-table value cursor.
+    const needsThumbnailWork = (vol: VolumeMetadata): boolean =>
+      (!!vol.thumbnail && !isRasterImageType(vol.thumbnail.type)) ||
+      (isVolumeInstalled(vol) && (!vol.thumbnail || !vol.thumbnail_width || !vol.thumbnail_height));
+
+    const volumesNeedingThumbnails: string[] = knownVolumes
+      ? Object.values(knownVolumes)
+          .filter(needsThumbnailWork)
+          .map((vol) => vol.volume_uuid)
+      : ((await this.volumes.filter(needsThumbnailWork).primaryKeys()) as string[]);
 
     if (volumesNeedingThumbnails.length === 0) return;
 
@@ -163,12 +169,14 @@ export function getV3Database(): CatalogDexieV3 {
 }
 
 // Start thumbnail processing in the background
-export function startThumbnailProcessing(): void {
+export function startThumbnailProcessing(
+  getVolumesSnapshot?: () => Record<string, VolumeMetadata> | undefined
+): void {
   if (!browser) return;
 
   const db = getV3Database();
   setTimeout(() => {
-    db.processThumbnails().catch((error) => {
+    db.processThumbnails(5, getVolumesSnapshot?.()).catch((error) => {
       console.error('Error in thumbnail processing:', error);
     });
   }, 1000);

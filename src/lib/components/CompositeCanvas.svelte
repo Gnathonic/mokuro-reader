@@ -64,7 +64,6 @@
   // Track in-flight loads to prevent duplicates
   let loadingUuids = $state<Set<string>>(new Set());
   let isVisible = $state(false);
-  let visibilityElement = $state<HTMLElement | null>(null);
   // Counter to trigger redraws when loads complete
   let drawTrigger = $state(0);
 
@@ -104,11 +103,30 @@
   function canvasAction(node: HTMLCanvasElement, isFirst: boolean) {
     if (!isFirst) return;
 
-    visibilityElement = node;
+    // Synchronous initial check: if the canvas mounted directly inside the
+    // viewport, mark it visible immediately instead of waiting on the observer.
+    // (In jsdom rects are 0x0, so tests continue to be driven by the observer.)
+    const rect = node.getBoundingClientRect();
+    if (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.bottom >= -200 &&
+      rect.top <= window.innerHeight + 200 &&
+      rect.right >= -200 &&
+      rect.left <= window.innerWidth + 200
+    ) {
+      isVisible = true;
+    }
+
     const observer = new IntersectionObserver(
-      ([entry]) => {
-        // Keep this dynamic: offscreen canvases should stop drawing/loading.
-        isVisible = entry.isIntersecting;
+      (entries) => {
+        const wasVisible = isVisible;
+        for (const entry of entries) {
+          isVisible = entry.isIntersecting;
+        }
+        if (isVisible && !wasVisible) {
+          requestAnimationFrame(draw);
+        }
       },
       { rootMargin: '200px', threshold: 0 }
     );
@@ -117,7 +135,6 @@
 
     return {
       destroy() {
-        visibilityElement = null;
         observer.disconnect();
       }
     };
@@ -174,12 +191,15 @@
         loadingUuids = new Set(loadingUuids);
 
         thumbnailCache
-          .get(vol.volume_uuid, coverFile, i, visibilityElement)
+          .get(vol.volume_uuid, coverFile, i, () => isVisible)
           .then(() => {
-            // Trigger redraw when load completes
+            // Trigger redraw directly when load completes
             drawTrigger++;
+            requestAnimationFrame(draw);
           })
-          .catch(() => {})
+          .catch((err) => {
+            console.warn('[CompositeCanvas] thumbnail decode failed:', vol.volume_uuid, err);
+          })
           .finally(() => {
             loadingUuids.delete(vol.volume_uuid);
             loadingUuids = new Set(loadingUuids);
@@ -271,14 +291,21 @@
    * fires rather than being torn down and rebuilt on every data change.
    */
   $effect(() => {
+    if (typeof thumbnailCache.subscribeVolumes === 'function') {
+      const uuids = volumes.map((vol) => vol.volume_uuid);
+      return thumbnailCache.subscribeVolumes(uuids, () => {
+        drawTrigger++;
+      });
+    }
     return thumbnailCache.subscribeCommits((volumeUuid) => {
-      if (volumes.some((vol) => vol.volume_uuid === volumeUuid)) drawTrigger++;
+      if (volumes.some((vol) => vol.volume_uuid === volumeUuid)) {
+        drawTrigger++;
+      }
     });
   });
 
-  // Draw effect - reacts to data changes
+  // Draw when dependencies or visibility change
   $effect(() => {
-    // Dependencies - access to track
     void drawTrigger;
     void segments;
     void canvasWidth;
@@ -288,16 +315,12 @@
     void isVisible;
     void highlightIndex;
     void volumeOffsets;
-    // `draw()` reads this, but inside a `requestAnimationFrame` callback where nothing is
-    // tracked, so THIS is the only tracked read of the covers map — remove it and a cover
-    // landing can no longer repaint on its own. Pinned by "redraws on a covers change
-    // alone" in `CompositeCanvas.test.ts`, which drives `covers` through a host component
-    // so it is genuinely the only prop that moves.
     void covers;
     void dropShadow;
     void showBorder;
+    void canvasRefs.length;
 
-    // Use rAF to ensure DOM is ready
+    // Use rAF so `draw()` runs outside effect tracking (it updates `loadingUuids`).
     requestAnimationFrame(draw);
   });
 </script>
