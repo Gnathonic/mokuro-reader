@@ -14,7 +14,6 @@ import {
   planArchiveListing,
   prescanArchives,
   stripArchiveExtension,
-  type ArchiveScan,
   type ListedEntry
 } from './archive-listing';
 import { decideImportRouting } from './routing';
@@ -45,11 +44,6 @@ import type {
   ProcessedVolume
 } from './types';
 import { isImageExtension, parseFilePath, isSystemFile } from './types';
-import {
-  getFileProcessingPool,
-  incrementPoolUsers,
-  decrementPoolUsers
-} from '#lib/util/file-processing-pool.js';
 import { getImportUiBridge, type MissingFilesInfo } from './import-ui';
 import {
   applyStashedLayersFor,
@@ -75,12 +69,8 @@ import {
 } from './library-series';
 import { generateUUID } from '#lib/util/uuid.js';
 import { requestPersistentStorage } from '#lib/util/upload.js';
-import {
-  extractArchiveByVolumes,
-  decompressArchive,
-  type VolumeExtractDef,
-  type ExtractFilter as ArchiveExtractFilter
-} from './archive-extraction';
+import { planVolumeEntries, type VolumeExtractDef } from './archive-extraction';
+import { readArchive, storableFiles } from './archive-reader';
 
 // ============================================
 // QUEUE STORE
@@ -290,27 +280,17 @@ function hasUnfinishedImports(): boolean {
   );
 }
 
-/**
- * A direct import starts: it holds the shared worker pool (its archive is
- * listed and extracted there), so no other user's count dropping to zero can
- * terminate the pool under it.
- */
+/** A direct import starts: the queue waits for it (one archive at a time). */
 function beginDirectImport(): void {
   directImports++;
-  incrementPoolUsers();
 }
 
-/**
- * A direct import ends. Whatever was queued meanwhile waited for it; the
- * queue takes the pool over BEFORE this import lets go of it, so the pool is
- * not torn down and rebuilt in between.
- */
+/** A direct import ends. Whatever was queued meanwhile waited for it. */
 function endDirectImport(): void {
   directImports = Math.max(0, directImports - 1);
   if (directImports === 0 && get(importQueue).some((item) => item.status === 'queued')) {
     void processQueue();
   }
-  decrementPoolUsers();
   wakeTurnWaiters();
 }
 
@@ -332,6 +312,22 @@ function wakeTurnWaiters(): void {
 async function waitForImportTurn(): Promise<void> {
   while (processingQueue || directImports > 0) {
     await new Promise<void>((resolve) => turnWaiters.push(resolve));
+  }
+}
+
+/**
+ * Resolves once no import is running, queued or waiting for its review — so
+ * whatever a finished import left for later (the archives found inside it) has
+ * been dealt with too. For letting go of what an import's files point at.
+ */
+export async function importsSettled(): Promise<void> {
+  while (hasUnfinishedImports()) {
+    // Woken by the queue and by direct imports; a review that is answered with
+    // nothing to import wakes no one, hence the clock.
+    await Promise.race([
+      new Promise<void>((resolve) => turnWaiters.push(resolve)),
+      new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+    ]);
   }
 }
 
@@ -380,7 +376,7 @@ function savedTitle(processed: ProcessedVolume): string {
 }
 
 // ============================================
-// ARCHIVE DECOMPRESSION (via Worker)
+// ARCHIVE READING (`archive-reader.ts`)
 // ============================================
 
 interface DecompressedEntry {
@@ -389,216 +385,96 @@ interface DecompressedEntry {
 }
 
 /**
- * Filter options for selective extraction
+ * Which entries a small read takes: an extension match OR a path match.
  */
 interface ExtractFilter {
   extensions?: string[];
   pathPrefixes?: string[];
 }
 
-/**
- * Raw decompression result - entries from the archive
- */
-interface RawDecompressedArchive {
-  entries: DecompressedEntry[];
+function matchesExtractFilter(filename: string, filter: ExtractFilter): boolean {
+  if (filter.extensions?.length) {
+    const ext = filename.split('.').pop()?.toLowerCase() || '';
+    if (filter.extensions.includes(ext)) return true;
+  }
+  if (filter.pathPrefixes?.length) {
+    for (const prefix of filter.pathPrefixes) {
+      if (filename.startsWith(prefix + '/') || filename === prefix) return true;
+    }
+  }
+  return !filter.extensions?.length && !filter.pathPrefixes?.length;
 }
 
 /**
- * Decompress an archive and return raw entries
- * Uses streaming via BlobReader - handles large files (>2GB) without ArrayBuffer limits
- * Optional filter allows extracting only specific files (mokuro first, then images per volume)
- * If listOnly is true, returns file list without extracting content (for planning)
- * If listAllExtractFiltered is true, lists ALL files but only extracts content for filtered ones
+ * An archive's entry names (system files left out), with the bytes of the
+ * entries `read` selects and an empty buffer for every other one.
  *
- * In test environment (no Worker available), uses direct extraction.
- * In browser, uses Worker pool for off-main-thread processing.
+ * For the SMALL files of an archive only — OCR files, `series.json`, cover
+ * sidecars: their bytes are held in memory. Pages never come through here;
+ * they are Files from `withArchiveFiles`.
  */
-async function decompressArchiveRaw(
-  archiveFile: File,
-  onProgress?: (status: string, progress: number) => void,
-  filter?: ExtractFilter,
-  listOnly?: boolean,
-  listAllExtractFiltered?: boolean
-): Promise<RawDecompressedArchive> {
-  onProgress?.(listOnly ? 'Scanning...' : 'Decompressing...', 10);
-
-  // Check if we're in a test environment (vitest with jsdom)
-  // In tests, use direct extraction instead of workers
-  // Check multiple indicators since environment detection varies
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const globalProcess = (globalThis as any).process;
-  const isTestEnvironment =
-    globalProcess?.env?.NODE_ENV === 'test' ||
-    globalProcess?.env?.VITEST === 'true' ||
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (globalThis as any).__vitest__ !== undefined;
-
-  if (isTestEnvironment) {
-    // Direct extraction for test environment
-    const archiveFilter: ArchiveExtractFilter | undefined = filter
-      ? { extensions: filter.extensions, pathPrefixes: filter.pathPrefixes }
-      : undefined;
-
-    const entries = await decompressArchive(
-      archiveFile,
-      archiveFilter,
-      listOnly,
-      listAllExtractFiltered,
-      (extracted, total) => {
-        const pct = Math.round((extracted / total) * 40) + 10;
-        onProgress?.(listOnly ? 'Scanning...' : 'Decompressing...', pct);
-      }
-    );
-
-    return { entries };
+async function listArchive(archiveFile: File, read?: ExtractFilter): Promise<DecompressedEntry[]> {
+  const reader = await readArchive(archiveFile);
+  const names = reader.entries
+    .map((entry) => entry.filename)
+    .filter((filename) => !isSystemFile(filename));
+  const wanted = new Set(
+    read ? names.filter((filename) => matchesExtractFilter(filename, read)) : []
+  );
+  const bytes = wanted.size > 0 ? await reader.read(wanted) : new Map<string, ArrayBuffer>();
+  const entries: DecompressedEntry[] = [];
+  for (const filename of names) {
+    const data = bytes.get(filename);
+    // An entry that was wanted and could not be read is left out, as a failed extraction always was.
+    if (data) entries.push({ filename, data });
+    else if (!wanted.has(filename)) entries.push({ filename, data: new ArrayBuffer(0) });
   }
+  return entries;
+}
 
-  // Get the worker pool
-  const pool = await getFileProcessingPool();
-
-  // Pass File directly to worker - BlobReader will stream it without loading into ArrayBuffer
-  // This avoids the 2GB ArrayBuffer limit and reduces memory pressure
-  const entries = await new Promise<DecompressedEntry[]>((resolve, reject) => {
-    const taskId = generateUUID();
-
-    pool.addTask({
-      id: taskId,
-      data: {
-        mode: 'decompress-only',
-        fileId: taskId,
-        fileName: archiveFile.name,
-        blob: archiveFile, // Pass File directly - it's a Blob subclass
-        filter, // Optional filter for selective extraction
-        listOnly, // If true, return file list without content
-        listAllExtractFiltered // If true, list all but only extract filtered
-      },
-      memoryRequirement: listOnly
-        ? 1024 * 1024
-        : filter
-          ? archiveFile.size * 0.1
-          : archiveFile.size * 3,
-      onProgress: (progress) => {
-        if (progress.loaded && progress.total) {
-          const pct = Math.round((progress.loaded / progress.total) * 40) + 10;
-          onProgress?.(listOnly ? 'Scanning...' : 'Decompressing...', pct);
-        }
-      },
-      onComplete: (result, completeTask) => {
-        completeTask();
-        if (result.entries) {
-          resolve(result.entries);
-        } else {
-          reject(new Error('No entries returned from worker'));
-        }
-      },
-      onError: (error) => {
-        reject(new Error(error.error || 'Worker decompression failed'));
-      }
-    });
-  });
-
-  return { entries };
+/** A failure of the storage under a File, not of the volume: worth one more careful try. */
+function isStorageFailure(error: unknown): boolean {
+  return (
+    typeof DOMException !== 'undefined' &&
+    error instanceof DOMException &&
+    ['NotReadableError', 'NotFoundError', 'DataCloneError', 'UnknownError', 'AbortError'].includes(
+      error.name
+    )
+  );
 }
 
 /**
- * Stream extract images for ALL volumes in a single archive pass
- * Opens the archive ONCE, extracts images for all volumes, groups by volume ID
- * Much faster than opening archive N times for N volumes
+ * Run `use` with Files for the entries `paths` of `archiveFile`, and let go of
+ * whatever is behind those Files once it returns — so `use` must have SAVED
+ * them (IndexedDB copies) or be done with them.
  *
- * In test environment (no Worker available), uses direct extraction.
- * In browser, uses Worker for off-main-thread processing.
+ * The Files point at bytes on disk wherever the browser allows
+ * (`archive-reader.ts`); when storing them fails, `use` runs once more with
+ * every page copied into memory first, as imports always worked before.
  */
-async function streamExtractAllVolumes(
+async function withArchiveFiles<T>(
   archiveFile: File,
-  volumes: VolumeExtractDef[],
-  onProgress?: (status: string, progress: number) => void
-): Promise<Map<string, Map<string, File>>> {
-  // Check if we're in a test environment (vitest with jsdom)
-  // In tests, use direct extraction instead of workers
-  // Check multiple indicators since environment detection varies
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const globalProcess = (globalThis as any).process;
-  const isTestEnvironment =
-    globalProcess?.env?.NODE_ENV === 'test' ||
-    globalProcess?.env?.VITEST === 'true' ||
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (globalThis as any).__vitest__ !== undefined;
-
-  if (isTestEnvironment) {
-    // Direct extraction for test environment
-    return extractArchiveByVolumes(archiveFile, volumes, (extracted, total) => {
-      const pct = Math.round((extracted / total) * 100);
-      onProgress?.(`Extracting... ${pct}%`, pct);
-    });
+  paths: Iterable<string>,
+  onProgress: ((done: number, total: number) => void) | undefined,
+  use: (files: Map<string, File>) => Promise<T>
+): Promise<T> {
+  const reader = await readArchive(archiveFile);
+  const wanted = [...paths];
+  const extracted = await reader.files(wanted, { onProgress });
+  try {
+    return await use(extracted.files);
+  } catch (error) {
+    if (!extracted.retryable || !isStorageFailure(error)) throw error;
+    console.warn('[Archive Import] Storing pages from disk failed; copying them instead:', error);
+  } finally {
+    await extracted.release();
   }
-
-  // Worker-based extraction for browser
-  const allVolumeFiles = new Map<string, Map<string, File>>();
-
-  // Initialize maps for each volume
-  for (const vol of volumes) {
-    allVolumeFiles.set(vol.id, new Map());
+  const copied = await reader.files(wanted, { onProgress, careful: true });
+  try {
+    return await use(copied.files);
+  } finally {
+    await copied.release();
   }
-
-  return new Promise((resolve, reject) => {
-    const taskId = generateUUID();
-
-    // Create a dedicated worker for streaming
-    const worker = new Worker(new URL('../workers/unified-file-worker.ts', import.meta.url), {
-      type: 'module'
-    });
-
-    const cleanup = () => {
-      worker.terminate();
-    };
-
-    worker.onmessage = (event) => {
-      const msg = event.data;
-
-      if (msg.type === 'stream-entry') {
-        // Skip system files
-        if (isSystemFile(msg.entry.filename)) return;
-
-        // Find which volume this belongs to
-        const volumeFiles = allVolumeFiles.get(msg.volumeId);
-        if (volumeFiles) {
-          // Find the prefix for this volume to calculate relative path
-          const vol = volumes.find((v) => v.id === msg.volumeId);
-          const prefix = vol?.pathPrefix || '';
-
-          const filename = msg.entry.filename.split('/').pop() || msg.entry.filename;
-          const relativePath = msg.entry.filename.startsWith(prefix + '/')
-            ? msg.entry.filename.slice(prefix.length + 1)
-            : msg.entry.filename;
-          const file = new File([msg.entry.data], filename, { lastModified: Date.now() });
-          volumeFiles.set(relativePath, file);
-        }
-      } else if (msg.type === 'progress' && msg.fileId === taskId) {
-        const pct = Math.round((msg.loaded / msg.total) * 100);
-        onProgress?.(`Extracting... ${pct}%`, pct);
-      } else if (msg.type === 'stream-complete' && msg.fileId === taskId) {
-        cleanup();
-        resolve(allVolumeFiles);
-      } else if (msg.type === 'error') {
-        cleanup();
-        reject(new Error(msg.error || 'Stream extraction failed'));
-      }
-    };
-
-    worker.onerror = (err) => {
-      cleanup();
-      reject(new Error(`Worker error: ${err.message}`));
-    };
-
-    // Start streaming extraction for ALL volumes at once
-    worker.postMessage({
-      mode: 'stream-extract',
-      fileId: taskId,
-      fileName: archiveFile.name,
-      blob: archiveFile,
-      volumes: volumes.map((v) => ({ id: v.id, pathPrefix: v.pathPrefix }))
-    });
-  });
 }
 
 /**
@@ -638,13 +514,7 @@ async function processArchiveContents(
 
   // PASS 1: Single pass - list ALL files and extract mokuro files only
   // Uses listAllExtractFiltered to scan file list while extracting mokuro content
-  const scanResult = await decompressArchiveRaw(
-    archiveFile,
-    undefined,
-    { extensions: ['mokuro'] },
-    false, // not listOnly
-    true // listAllExtractFiltered - list all, extract only mokuro
-  );
+  const scanEntries = await listArchive(archiveFile, { extensions: ['mokuro'] });
 
   onProgress?.('Analyzing structure...', 15);
 
@@ -653,7 +523,7 @@ async function processArchiveContents(
   const archivePath =
     archiveTitlePath ?? stripArchiveExtension(archiveFile.webkitRelativePath || archiveFile.name);
   const plan = await planArchiveListing(
-    scanResult.entries,
+    scanEntries,
     { name: archiveFile.name, titlePath: archivePath },
     externalMokuroFile
   );
@@ -698,10 +568,9 @@ async function processArchiveContents(
   const thumbnailByPath = new Map<string, File>();
   const smallFilePaths = [...thumbnailCandidates, ...seriesFilePaths];
   if (smallFilePaths.length > 0) {
-    const smallResult = await decompressArchiveRaw(archiveFile, undefined, {
-      pathPrefixes: smallFilePaths
-    });
-    for (const entry of smallResult.entries) {
+    const smallEntries = await listArchive(archiveFile, { pathPrefixes: smallFilePaths });
+    for (const entry of smallEntries) {
+      if (entry.data.byteLength === 0) continue; // listed only
       if (isSeriesFilePath(entry.filename)) {
         collectSeriesFileFromBytes(
           entry.filename,
@@ -729,138 +598,139 @@ async function processArchiveContents(
     return { success: false, error: 'No importable volumes found in archive' };
   }
 
-  // PASS 2: Extract ALL volumes' images in a single archive pass
-  // This is much faster than opening the archive N times
+  // PASS 2: one volume at a time — its pages as Files, processed, saved, let go
+  // of — so what an import holds never grows with the number of volumes.
   const allNestedSources: PairedSource[] = [];
   let successCount = 0;
   let lastError: string | undefined;
   const totalVolumes = allPairings.length;
+  const reader = await readArchive(archiveFile);
 
-  // Only extract and process volumes if there are pairings
   if (totalVolumes > 0) {
-    // Build volume definitions for extraction
     // Use original basePath for extraction (images are at that path), not the renamed one
-    const volumeDefs: VolumeExtractDef[] = allPairings.map((pairing, i) => {
-      const pathPrefix = plan.innerPaths.get(pairing.id) ?? pairing.basePath;
-      return {
-        id: `vol-${i}`,
-        pathPrefix
-      };
-    });
-
-    onProgress?.(`Extracting ${totalVolumes} volumes...`, 20);
-
-    // Single-pass extraction for all volumes
-    const allVolumeFiles = await streamExtractAllVolumes(
-      archiveFile,
-      volumeDefs,
-      (status, progress) => {
-        // Extraction is 20-70% of total progress
-        const overallProgress = 20 + (progress / 100) * 50;
-        onProgress?.(status, overallProgress);
-      }
+    const volumeDefs: VolumeExtractDef[] = allPairings.map((pairing, i) => ({
+      id: `vol-${i}`,
+      pathPrefix: plan.innerPaths.get(pairing.id) ?? pairing.basePath
+    }));
+    const pagePlan = planVolumeEntries(
+      reader.entries.map((entry) => entry.filename),
+      volumeDefs
     );
-    // Process each volume sequentially (to manage memory during processing)
+
     for (let i = 0; i < allPairings.length; i++) {
       const pairing = allPairings[i];
-      const volumeId = `vol-${i}`;
-      const volumeImageFiles = allVolumeFiles.get(volumeId) || new Map();
-
-      const processingProgress = 70 + (i / totalVolumes) * 25;
-      onProgress?.(
-        `Processing ${i + 1}/${totalVolumes}: ${pairing.basePath}...`,
-        processingProgress
-      );
-
-      // Create DecompressedVolume for processing
-      const decompressed: DecompressedVolume = {
-        mokuroFile: pairing.mokuroFile,
-        thumbnailSidecar: null,
-        imageFiles: volumeImageFiles,
-        basePath: pairing.basePath,
-        titlePath: pairing.titlePath,
-        importNames: pairing.importNames,
-        sourceType: 'local',
-        nestedArchives: []
-      };
-
-      const thumbCandidates = pairingThumbPaths.get(pairing.id) || [];
-      for (const candidate of thumbCandidates) {
-        const thumb = thumbnailByPath.get(candidate.toLowerCase());
-        if (thumb) {
-          decompressed.thumbnailSidecar = thumb;
-          break;
-        }
-      }
+      // Entry path in the archive → path inside the volume.
+      const pages = pagePlan.get(`vol-${i}`) ?? new Map<string, string>();
+      // Each volume's share of 20…95%: the first half extracting, the rest processing and saving.
+      const share = 75 / totalVolumes;
+      const base = 20 + i * share;
+      const label = totalVolumes > 1 ? ` ${i + 1}/${totalVolumes}` : '';
+      onProgress?.(`Extracting${label}...`, base);
 
       try {
-        // Check for missing files before processing (same as directory flow)
-        if (decompressed.mokuroFile) {
-          const mokuroData = await parseMokuroFile(decompressed.mokuroFile);
-          const matchResult = matchImagesToPages(mokuroData.pages, decompressed.imageFiles);
+        await withArchiveFiles(
+          archiveFile,
+          pages.keys(),
+          (done, total) =>
+            onProgress?.(
+              `Extracting${label}... ${Math.round((done / Math.max(1, total)) * 100)}%`,
+              base + (done / Math.max(1, total)) * share * 0.5
+            ),
+          async (entryFiles) => {
+            const volumeImageFiles = new Map<string, File>();
+            for (const [entryPath, file] of entryFiles) {
+              volumeImageFiles.set(pages.get(entryPath) ?? entryPath, file);
+            }
+            onProgress?.(`Processing${label}: ${pairing.basePath}...`, base + share * 0.5);
 
-          if (matchResult.missing.length > 0) {
-            // Show warning modal and wait for user decision
-            const shouldContinue = await promptForMissingFiles({
-              volumeName: mokuroData.volume || pairing.basePath,
-              missingFiles: matchResult.missing,
-              totalPages: mokuroData.pages.length
-            });
+            const decompressed: DecompressedVolume = {
+              mokuroFile: pairing.mokuroFile,
+              thumbnailSidecar: null,
+              imageFiles: volumeImageFiles,
+              basePath: pairing.basePath,
+              titlePath: pairing.titlePath,
+              importNames: pairing.importNames,
+              sourceType: 'local',
+              nestedArchives: []
+            };
 
-            if (!shouldContinue) {
-              lastError = `Import cancelled - ${matchResult.missing.length} missing files`;
-              continue; // Skip this volume, continue with next
+            const thumbCandidates = pairingThumbPaths.get(pairing.id) || [];
+            for (const candidate of thumbCandidates) {
+              const thumb = thumbnailByPath.get(candidate.toLowerCase());
+              if (thumb) {
+                decompressed.thumbnailSidecar = thumb;
+                break;
+              }
+            }
+
+            // Check for missing files before processing (same as directory flow)
+            if (decompressed.mokuroFile) {
+              const mokuroData = await parseMokuroFile(decompressed.mokuroFile);
+              decompressed.parsedMokuro = mokuroData;
+              const matchResult = matchImagesToPages(mokuroData.pages, decompressed.imageFiles);
+
+              if (matchResult.missing.length > 0) {
+                // Show warning modal and wait for user decision
+                const shouldContinue = await promptForMissingFiles({
+                  volumeName: mokuroData.volume || pairing.basePath,
+                  missingFiles: matchResult.missing,
+                  totalPages: mokuroData.pages.length
+                });
+
+                if (!shouldContinue) {
+                  lastError = `Import cancelled - ${matchResult.missing.length} missing files`;
+                  return; // Skip this volume, continue with next
+                }
+              }
+            }
+
+            const processed = await processVolume(decompressed);
+
+            if (await volumeExists(processed.metadata.volumeUuid)) {
+              lastError = `Volume "${processed.metadata.volume}" already exists`;
+            } else {
+              // Saved before `withArchiveFiles` lets go of what the page Files point at.
+              await saveLinkVolume(processed, seriesGuard);
+              noteImportedVolume(processed, batch);
+              successCount++;
+            }
+
+            if (processed.nestedSources.length > 0) {
+              allNestedSources.push(...processed.nestedSources);
             }
           }
-        }
-
-        // Process the volume
-        const processed = await processVolume(decompressed);
-
-        // Check for duplicates
-        if (await volumeExists(processed.metadata.volumeUuid)) {
-          lastError = `Volume "${processed.metadata.volume}" already exists`;
-        } else {
-          // Save to database
-          await saveLinkVolume(processed, seriesGuard);
-          noteImportedVolume(processed, batch);
-          successCount++;
-        }
-
-        // Collect nested sources
-        if (processed.nestedSources.length > 0) {
-          allNestedSources.push(...processed.nestedSources);
-        }
+        );
       } catch (err) {
         lastError = err instanceof Error ? err.message : 'Unknown error';
         console.error(`[Archive Import] Error processing volume ${i + 1}:`, err);
       }
-
-      // Clear this volume's files to free memory before next volume
-      volumeImageFiles.clear();
-      allVolumeFiles.delete(volumeId);
     }
   }
 
-  // Extract nested archives if any
+  // Nested archives: each becomes a File of its own (a reference into this
+  // archive where the browser allows), queued like a picked archive. What is
+  // behind that File is let go of when its own import has finished.
   if (nestedArchivePaths.length > 0) {
     onProgress?.('Extracting nested archives...', 95);
-    const nestedResult = await decompressArchiveRaw(archiveFile, undefined, {
-      extensions: ['zip', 'cbz', 'cbr', 'rar', '7z']
-    });
-
-    for (const entry of nestedResult.entries) {
-      const filename = entry.filename.split('/').pop() || entry.filename;
-      const file = new File([entry.data], filename, { lastModified: Date.now() });
+    const sizes = new Map(reader.entries.map((entry) => [entry.filename, entry.size]));
+    for (const path of nestedArchivePaths) {
+      const extracted = await reader.files([path], { readOnly: true });
+      const inner = extracted.files.get(path);
+      if (!inner) {
+        await extracted.release();
+        continue;
+      }
+      const filename = path.split('/').pop() || path;
       allNestedSources.push({
         id: generateUUID(),
         mokuroFile: null,
-        source: { type: 'archive', file },
+        source: { type: 'archive', file: inner },
         basePath: filename.replace(/\.(zip|cbz|cbr|rar|7z)$/i, ''),
-        titlePath: joinTitlePath(archivePath, stripArchiveExtension(entry.filename)),
-        estimatedSize: entry.data.byteLength,
+        titlePath: joinTitlePath(archivePath, stripArchiveExtension(path)),
+        estimatedSize: sizes.get(path) ?? inner.size,
         imageOnly: false,
         batch,
+        dispose: extracted.release,
         ...(seriesGuard ? { seriesGuard } : {})
       });
     }
@@ -948,83 +818,77 @@ async function processSingleVolume(
     // For archive + external mokuro, process as a single explicit pair.
     // This avoids generic intra-archive pairing that can split CBZ and sidecar imports.
     if (source.source.type === 'archive' && source.mokuroFile) {
-      onProgress?.('Decompressing...', 20);
-      const archiveEntries = await decompressArchiveRaw(source.source.file, (status, progress) => {
-        onProgress?.(status, progress);
+      const archiveFile = source.source.file;
+      const mokuroFile = source.mokuroFile;
+      onProgress?.('Scanning archive...', 10);
+      const reader = await readArchive(archiveFile);
+      const names = reader.entries
+        .map((entry) => entry.filename)
+        .filter((filename) => !isSystemFile(filename));
+
+      for (const [filename, data] of await reader.read(names.filter(isSeriesFilePath))) {
+        collectSeriesFileFromBytes(filename, data, archiveFile.lastModified, source.seriesGuard);
+      }
+
+      const archiveStem = archiveFile.name.replace(/\.(zip|cbz|cbr|rar|7z)$/i, '').toLowerCase();
+      const pagePaths = names.filter((path) => {
+        const ext = path.split('.').pop()?.toLowerCase() || '';
+        if (!isImageExtension(ext)) return false;
+        // Ignore embedded cover sidecar if it matches archive stem.
+        const lowerFilename = (path.split('/').pop() || path).toLowerCase();
+        return !(lowerFilename.endsWith('.webp') && lowerFilename === `${archiveStem}.webp`);
       });
 
-      const archiveStem = source.source.file.name
-        .replace(/\.(zip|cbz|cbr|rar|7z)$/i, '')
-        .toLowerCase();
-      const imageFiles = new Map<string, File>();
-      for (const entry of archiveEntries.entries) {
-        if (isSystemFile(entry.filename)) continue;
-        if (isSeriesFilePath(entry.filename)) {
-          collectSeriesFileFromBytes(
-            entry.filename,
-            entry.data,
-            source.source.file.lastModified,
-            source.seriesGuard
-          );
-          continue;
-        }
-        const ext = entry.filename.split('.').pop()?.toLowerCase() || '';
-        if (!isImageExtension(ext)) continue;
-
-        // Ignore embedded cover sidecar if it matches archive stem.
-        const filename = entry.filename.split('/').pop() || entry.filename;
-        const lowerFilename = filename.toLowerCase();
-        if (lowerFilename.endsWith('.webp') && lowerFilename === `${archiveStem}.webp`) {
-          continue;
-        }
-
-        imageFiles.set(
-          entry.filename,
-          new File([entry.data], filename, { lastModified: Date.now() })
-        );
-      }
-
-      const decompressed: DecompressedVolume = {
-        mokuroFile: source.mokuroFile,
-        thumbnailSidecar: null,
-        imageFiles,
-        basePath: source.basePath,
-        sourceType: 'local',
-        nestedArchives: []
-      };
-
-      onProgress?.('Checking files...', 45);
-      const mokuroData = await parseMokuroFile(source.mokuroFile);
-      const matchResult = matchImagesToPages(mokuroData.pages, decompressed.imageFiles);
-      if (matchResult.missing.length > 0) {
-        const shouldContinue = await promptForMissingFiles({
-          volumeName: mokuroData.volume || source.basePath,
-          missingFiles: matchResult.missing,
-          totalPages: mokuroData.pages.length
-        });
-        if (!shouldContinue) {
-          return {
-            success: false,
-            error: `Import cancelled - ${matchResult.missing.length} missing files`
+      return await withArchiveFiles(
+        archiveFile,
+        pagePaths,
+        (done, total) => onProgress?.('Extracting...', 10 + (done / Math.max(1, total)) * 35),
+        async (imageFiles) => {
+          const decompressed: DecompressedVolume = {
+            mokuroFile,
+            thumbnailSidecar: null,
+            imageFiles,
+            basePath: source.basePath,
+            sourceType: 'local',
+            nestedArchives: []
           };
+
+          onProgress?.('Checking files...', 45);
+          const mokuroData = await parseMokuroFile(mokuroFile);
+          decompressed.parsedMokuro = mokuroData;
+          const matchResult = matchImagesToPages(mokuroData.pages, decompressed.imageFiles);
+          if (matchResult.missing.length > 0) {
+            const shouldContinue = await promptForMissingFiles({
+              volumeName: mokuroData.volume || source.basePath,
+              missingFiles: matchResult.missing,
+              totalPages: mokuroData.pages.length
+            });
+            if (!shouldContinue) {
+              return {
+                success: false,
+                error: `Import cancelled - ${matchResult.missing.length} missing files`
+              };
+            }
+          }
+
+          onProgress?.('Processing...', 60);
+          const processed = await processVolume(decompressed);
+
+          if (await volumeExists(processed.metadata.volumeUuid)) {
+            return {
+              success: false,
+              error: `Volume "${processed.metadata.volume}" already exists`
+            };
+          }
+
+          onProgress?.('Saving...', 85);
+          // Saved before `withArchiveFiles` lets go of what the page Files point at.
+          await saveLinkVolume(processed, source.seriesGuard);
+          noteImportedVolume(processed, source.batch);
+          onProgress?.('Complete', 100);
+          return { success: true };
         }
-      }
-
-      onProgress?.('Processing...', 60);
-      const processed = await processVolume(decompressed);
-
-      if (await volumeExists(processed.metadata.volumeUuid)) {
-        return {
-          success: false,
-          error: `Volume "${processed.metadata.volume}" already exists`
-        };
-      }
-
-      onProgress?.('Saving...', 85);
-      await saveLinkVolume(processed, source.seriesGuard);
-      noteImportedVolume(processed, source.batch);
-      onProgress?.('Complete', 100);
-      return { success: true };
+      );
     }
 
     // For archive-only sources, use two-pass extraction for memory efficiency.
@@ -1065,12 +929,15 @@ async function processSingleVolume(
     } else {
       decompressed = directoryToDecompressed(source);
     }
+    // Picked files, in the form this browser can be trusted to store (`storableFiles`).
+    decompressed.imageFiles = await storableFiles(decompressed.imageFiles);
 
     // Check for missing files before processing (only for volumes with mokuro files)
     if (decompressed.mokuroFile) {
       onProgress?.('Checking files...', 45);
 
       const mokuroData = await parseMokuroFile(decompressed.mokuroFile);
+      decompressed.parsedMokuro = mokuroData;
       const matchResult = matchImagesToPages(mokuroData.pages, decompressed.imageFiles);
 
       if (matchResult.missing.length > 0) {
@@ -1126,6 +993,9 @@ async function processSingleVolume(
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error';
     return { success: false, error: message };
+  } finally {
+    // A nested archive's File may point into scratch space: its import is over.
+    await source.dispose?.();
   }
 }
 
@@ -1144,7 +1014,6 @@ async function processQueue(): Promise<void> {
 
   processingQueue = true;
   isImporting.set(true);
-  incrementPoolUsers(); // Track pool usage for proper cleanup
 
   try {
     while (true) {
@@ -1209,7 +1078,6 @@ async function processQueue(): Promise<void> {
     processingQueue = false;
     isImporting.set(false);
     currentImport.set(null);
-    decrementPoolUsers(); // Release pool when queue is empty
     wakeTurnWaiters();
     // The queue is drained and no review step is still open: every volume of
     // this batch has a stored title, so any `series.json` that came with it
@@ -1515,13 +1383,7 @@ async function runImportFiles(files: File[], options?: ImportOptions): Promise<I
     // instead of stopping the queue archive by archive (#285).
     const imageOnlyFolders = pairingResult.pairings.filter((p) => p.imageOnly);
     const others = pairingResult.pairings.filter((p) => !p.imageOnly);
-    incrementPoolUsers();
-    let scans: Map<string, ArchiveScan>;
-    try {
-      scans = await prescanArchives(others, listArchiveNames);
-    } finally {
-      decrementPoolUsers();
-    }
+    const scans = await prescanArchives(others, listArchiveNames);
 
     const plain: PairedSource[] = [];
     const candidates: ReviewCandidate[] = [];
@@ -1672,7 +1534,7 @@ interface HeldArchive {
  * even `.mokuro`): the pre-scan must not raise an import's peak memory.
  */
 async function listArchiveNames(file: File): Promise<ListedEntry[]> {
-  return (await decompressArchiveRaw(file, undefined, undefined, true)).entries;
+  return listArchive(file);
 }
 
 /** Queue `sources` behind everything already queued; `tracked` collects each progress row added. */

@@ -34,8 +34,26 @@ vi.mock('#lib/catalog/ocr-upgrade-pass.js', () => ({
 }));
 
 const upsertFromSeriesFile = vi.fn(async (_title: string, _file: unknown) => {});
+const upsertManyFromSeriesFiles = vi.fn(
+  async (
+    entries: Array<{ seriesTitle: string; file: unknown }>,
+    onError?: (seriesTitle: string, error: unknown) => void
+  ) => {
+    for (const entry of entries) {
+      try {
+        await upsertFromSeriesFile(entry.seriesTitle, entry.file);
+      } catch (error) {
+        onError?.(entry.seriesTitle, error);
+      }
+    }
+  }
+);
 vi.mock('#lib/metadata/store.js', () => ({
-  upsertFromSeriesFile: (title: string, file: unknown) => upsertFromSeriesFile(title, file)
+  upsertFromSeriesFile: (title: string, file: unknown) => upsertFromSeriesFile(title, file),
+  upsertManyFromSeriesFiles: (
+    entries: Array<{ seriesTitle: string; file: unknown }>,
+    onError?: (seriesTitle: string, error: unknown) => void
+  ) => upsertManyFromSeriesFiles(entries, onError)
 }));
 
 // Counts every folder-key fold the refresh performs (the real function runs).

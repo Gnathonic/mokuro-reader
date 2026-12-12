@@ -195,32 +195,52 @@ function putFrom(
 }
 
 export const googleDriveCore: CloudProviderCore = {
-  async downloadFile({ fileId, credentials, onProgress, refreshAuth }): Promise<ArrayBuffer> {
+  async downloadFile({
+    fileId,
+    credentials,
+    onProgress,
+    expectedSize,
+    refreshAuth
+  }): Promise<ArrayBuffer> {
     const withToken = renewingToken(credentials, refreshAuth);
     // A worker's bases come in its credentials (see cloudTestCredentials).
     const api = __MOKURO_TEST_HOOKS__
       ? credentialBase(credentials, 'driveApi', driveApiBase())
       : driveApiBase();
 
+    // Only probe `?fields=size` when a caller actually wants progress AND
+    // didn't already supply the file's size from the listing. Google Drive's
+    // `?alt=media` responses are often chunked (event.lengthComputable = false),
+    // so skipping this when `onProgress` is absent avoids doubling HTTP
+    // round-trips on small JSON/sidecar/cover downloads while keeping accurate
+    // progress percentages on archive downloads.
     // Each request retries rate limits (429, or a 403 naming one) and 5xx
     // on its own; a full account or a real auth failure is not retried (an
     // expired token is renewed once, `renewingToken`).
-    const sizeResponse = await withToken((accessToken) =>
-      withDriveRetry(async () => {
-        const response = await fetch(`${api}/drive/v3/files/${fileId}?fields=size`, {
-          headers: {
-            Authorization: `Bearer ${accessToken}`
+    let knownSize = expectedSize && expectedSize > 0 ? expectedSize : 0;
+    if (onProgress && knownSize === 0) {
+      const sizeResponse = await withToken((accessToken) =>
+        withDriveRetry(async () => {
+          const response = await fetch(`${api}/drive/v3/files/${fileId}?fields=size`, {
+            headers: {
+              Authorization: `Bearer ${accessToken}`
+            }
+          });
+          if (!response.ok) {
+            throw driveRefusal(
+              await driveHttpErrorFromResponse(response, 'Failed to get file size')
+            );
           }
-        });
-        if (!response.ok) {
-          throw driveRefusal(await driveHttpErrorFromResponse(response, 'Failed to get file size'));
-        }
-        return response;
-      })
-    );
+          return response;
+        })
+      );
 
-    const sizeData = await sizeResponse.json();
-    const totalSize = parseInt(sizeData.size, 10);
+      const sizeData = await sizeResponse.json();
+      const parsed = parseInt(sizeData.size, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        knownSize = parsed;
+      }
+    }
 
     // A GET is idempotent: a rejected attempt is simply asked again.
     return await withToken((accessToken) =>
@@ -232,9 +252,15 @@ export const googleDriveCore: CloudProviderCore = {
             xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
             xhr.responseType = 'arraybuffer';
 
-            xhr.onprogress = (event) => {
-              onProgress(event.loaded, totalSize);
-            };
+            if (onProgress) {
+              xhr.onprogress = (event) => {
+                const totalSize =
+                  knownSize > 0 ? knownSize : event.lengthComputable ? event.total : 0;
+                if (totalSize > 0) {
+                  onProgress(event.loaded, totalSize);
+                }
+              };
+            }
 
             xhr.onerror = () => reject(new Error('Network error during download'));
             xhr.ontimeout = () => reject(new Error('Download timed out'));

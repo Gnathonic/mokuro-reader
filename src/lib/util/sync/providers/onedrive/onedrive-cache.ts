@@ -88,11 +88,11 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
 
   getBySeries(seriesTitle: string): CloudFileMetadata[] {
     const current = this.cache.read();
-    const result: CloudFileMetadata[] = [];
-    for (const files of current.values()) {
-      result.push(...files.filter((file) => file.path.startsWith(`${seriesTitle}/`)));
-    }
-    return result;
+    const topSeries = seriesTitle.split('/')[0];
+    const files = current.get(topSeries);
+    if (!files) return [];
+    const prefix = `${seriesTitle}/`;
+    return files.filter((file) => file.path.startsWith(prefix));
   }
 
   getAllFiles(): CloudFileMetadata[] {

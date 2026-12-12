@@ -613,7 +613,22 @@ describe('driveFilesCache dedup refetch', () => {
     let fetches = 0;
     listFiles.mockImplementation(async () => {
       fetches += 1;
-      return [];
+      // Duplicate folders with the same `(parentId, name)` so the in-memory
+      // duplicate check triggers `runDeduplication()`.
+      return [
+        {
+          id: `dup-a-${fetches}`,
+          name: 'One Piece',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['root']
+        },
+        {
+          id: `dup-b-${fetches}`,
+          name: 'One Piece',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['root']
+        }
+      ];
     });
     (googleDriveProvider.isAuthenticated as unknown as ReturnType<typeof vi.fn>).mockReturnValue(
       true
@@ -683,7 +698,30 @@ describe('driveFilesCache dedup under a cloud-direct Bunko', () => {
     now = heartbeat;
     resetCloudBunkoMarkersForTest(() => now);
     driveFilesCache.clear();
-    vi.mocked(driveApiClient.listFiles).mockReset().mockResolvedValue([]);
+    // Seed a duplicate folder pair so the fast-path sees duplicates and enters
+    // `runDeduplication()`, letting these tests exercise the Bunko lease gate.
+    vi.mocked(driveApiClient.listFiles)
+      .mockReset()
+      .mockResolvedValue([
+        {
+          id: 'root',
+          name: 'mokuro-reader',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['MY_DRIVE']
+        },
+        {
+          id: 'dup-1',
+          name: 'DupSeries',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['root']
+        },
+        {
+          id: 'dup-2',
+          name: 'DupSeries',
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: ['root']
+        }
+      ] as never);
     vi.mocked(googleDriveProvider.isAuthenticated).mockReturnValue(true);
     deduplicateAll.mockReset().mockResolvedValue({ groupsMerged: 0 });
     readControlFile.mockReset().mockResolvedValue(null);

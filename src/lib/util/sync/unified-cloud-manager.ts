@@ -370,51 +370,60 @@ class UnifiedCloudManager {
     return this.listingWork.size > 0;
   }
 
+  // Lazily memoized derived store so every subscriber (VolumeItem, BackupButton,
+  // SeriesView, catalog, etc.) shares ONE O(files) mapping pass instead of
+  // cloning the entire cloud file map once per mounted component, without
+  // touching `cacheManager.allFiles` at module import time.
+  private cloudFilesStore: Readable<Map<string, CloudVolumeWithProvider[]>> | null = null;
+
   /**
    * Store containing cloud volumes from the current provider
    * Returns Map<seriesTitle, CloudVolumeWithProvider[]> for efficient series-based operations
    * Delegates to cacheManager and adds provider field to each file
    */
   get cloudFiles(): Readable<Map<string, CloudVolumeWithProvider[]>> {
-    return derived(
-      cacheManager.allFiles,
-      ($filesMap) => {
-        const provider = this.getActiveProvider();
-        if (!provider) return new Map();
+    if (!this.cloudFilesStore) {
+      this.cloudFilesStore = derived(
+        cacheManager.allFiles,
+        ($filesMap) => {
+          const provider = this.getActiveProvider();
+          if (!provider) return new Map();
 
-        // Reading history (`history/<device>/…`) is not part of the catalog.
-        // Leaving it out — and handing back the SAME map when nothing else
-        // changed — matters: the catalog re-derives every placeholder whenever
-        // this map's identity changes, and a history upload lands in the
-        // listing cache on every sync. The signature is content, not array
-        // identity: caches update their per-folder arrays in place.
-        let signature = provider.type;
-        for (const [seriesTitle, files] of $filesMap.entries()) {
-          if (seriesTitle === HISTORY_FOLDER) continue;
-          signature += `\n${seriesTitle}`;
-          for (const f of files) {
-            signature += `\t${f.fileId}|${f.path}|${f.modifiedTime}|${f.size}|${f.description ?? ''}`;
+          // Reading history (`history/<device>/…`) is not part of the catalog.
+          // Leaving it out — and handing back the SAME map when nothing else
+          // changed — matters: the catalog re-derives every placeholder whenever
+          // this map's identity changes, and a history upload lands in the
+          // listing cache on every sync. The signature is content, not array
+          // identity: caches update their per-folder arrays in place.
+          let signature = provider.type;
+          for (const [seriesTitle, files] of $filesMap.entries()) {
+            if (seriesTitle === HISTORY_FOLDER) continue;
+            signature += `\n${seriesTitle}`;
+            for (const f of files) {
+              signature += `\t${f.fileId}|${f.path}|${f.modifiedTime}|${f.size}|${f.description ?? ''}`;
+            }
           }
-        }
-        if (this.lastCloudFiles?.signature === signature) return this.lastCloudFiles.map;
+          if (this.lastCloudFiles?.signature === signature) return this.lastCloudFiles.map;
 
-        // Add provider field to each file in the map
-        const resultMap = new Map<string, CloudVolumeWithProvider[]>();
-        for (const [seriesTitle, files] of $filesMap.entries()) {
-          if (seriesTitle === HISTORY_FOLDER) continue;
-          resultMap.set(
-            seriesTitle,
-            files.map((file) => ({
-              ...file,
-              provider: provider.type
-            }))
-          );
-        }
-        this.lastCloudFiles = { signature, map: resultMap };
-        return resultMap;
-      },
-      new Map()
-    );
+          // Add provider field to each file in the map
+          const resultMap = new Map<string, CloudVolumeWithProvider[]>();
+          for (const [seriesTitle, files] of $filesMap.entries()) {
+            if (seriesTitle === HISTORY_FOLDER) continue;
+            resultMap.set(
+              seriesTitle,
+              files.map((file) => ({
+                ...file,
+                provider: provider.type
+              }))
+            );
+          }
+          this.lastCloudFiles = { signature, map: resultMap };
+          return resultMap;
+        },
+        new Map()
+      );
+    }
+    return this.cloudFilesStore;
   }
 
   private lastCloudFiles: {

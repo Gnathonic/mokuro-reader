@@ -630,14 +630,26 @@ const initialCurrentProfile = storedCurrentProfile || platformDefaultProfile;
 
 export const currentProfile = writable(initialCurrentProfile);
 
-// Save internal store (including tombstones) to localStorage
+// Save internal store (including tombstones) to localStorage.
+// Skip the synchronous initial emission when profiles were already stored
+// (if no profiles existed yet, persist the initialized defaults).
+let _profilesPersistedInit = false;
 _profilesInternal.subscribe((profiles) => {
+  if (!_profilesPersistedInit) {
+    _profilesPersistedInit = true;
+    if (storedProfiles) return;
+  }
   if (browser) {
     window.localStorage.setItem('profiles', JSON.stringify(profiles));
   }
 });
 
+let _currentProfilePersistedInit = false;
 currentProfile.subscribe((currentProfile) => {
+  if (!_currentProfilePersistedInit) {
+    _currentProfilePersistedInit = true;
+    if (storedCurrentProfile) return;
+  }
   if (browser) {
     window.localStorage.setItem('currentProfile', currentProfile);
   }

@@ -146,7 +146,12 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
 
 export const miscSettings = writable<MiscSettings>(loadMiscSettings());
 
+let _miscPersistedInit = false;
 miscSettings.subscribe((miscSettings) => {
+  if (!_miscPersistedInit) {
+    _miscPersistedInit = true;
+    return;
+  }
   if (browser) {
     window.localStorage.setItem('miscSettings', JSON.stringify(miscSettings));
   }

@@ -190,21 +190,53 @@ beforeEach(() => {
 });
 
 // Mock Worker for jsdom environment
-// Web Workers aren't available in jsdom, but some modules import them
+// Web Workers aren't available in jsdom, but some modules import them.
+//
+// One protocol is NOT mocked: the import's archive extraction
+// (`inflate-entries` / `inflate-ack`, see `import/archive-inflate.ts`). The
+// worker's side of it is a plain function, so this stand-in runs the real one
+// in-process — an import under test goes through the same messages, the same
+// acknowledgement window and the same failure handling as in a browser.
 class MockWorker {
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
+  private terminated = false;
+  private inflateGate: { acknowledged(bytes: number): void } | null = null;
 
   constructor(_scriptURL: string | URL) {
     // No-op constructor
   }
 
-  postMessage(_message: any) {
-    // No-op - tests should mock specific worker behavior if needed
+  postMessage(message: any) {
+    if (message?.mode === 'inflate-ack') {
+      this.inflateGate?.acknowledged(message.bytes);
+      return;
+    }
+    if (message?.mode !== 'inflate-entries') return; // tests mock any other worker behavior they need
+    void (async () => {
+      const [{ inflateEntries, InflateGate }, { configure }] = await Promise.all([
+        import('#lib/import/archive-inflate.js'),
+        import('@zip.js/zip.js')
+      ]);
+      // zip.js would start codec workers of its own — which here are this mock.
+      configure({ useWebWorkers: false });
+      const gate = new InflateGate();
+      this.inflateGate = gate;
+      const deliver = (data: unknown) =>
+        // A message event, never a synchronous call back into the sender.
+        setTimeout(() => {
+          if (!this.terminated) this.onmessage?.({ data } as MessageEvent);
+        }, 0);
+      try {
+        await inflateEntries(message, deliver, gate);
+      } catch (error) {
+        deliver({ type: 'error', fileId: message.fileId, error: String(error) });
+      }
+    })();
   }
 
   terminate() {
-    // No-op
+    this.terminated = true;
   }
 
   addEventListener(_type: string, _listener: EventListener) {

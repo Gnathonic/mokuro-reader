@@ -96,6 +96,24 @@ function parseCloudPath(
  * `seriesIndexMap` is built with, and folding it differently here would just
  * miss every record.
  */
+// Cache normalized volume_title → SeriesFileVolume per SeriesIndexRecord so
+// lookups during `generatePlaceholders` and `indexCloudFilesByUuid` are O(1)
+// instead of O(M) linear scans with repeated Unicode normalization.
+const indexRecordLookupCache = new WeakMap<SeriesIndexRecord, Map<string, SeriesFileVolume>>();
+
+function getRecordVolumeLookup(record: SeriesIndexRecord): Map<string, SeriesFileVolume> {
+  let lookup = indexRecordLookupCache.get(record);
+  if (!lookup) {
+    lookup = new Map();
+    for (const entry of record.file.volumes) {
+      const key = normalizeVolumeTitleKey(entry.volume_title);
+      if (!lookup.has(key)) lookup.set(key, entry);
+    }
+    indexRecordLookupCache.set(record, lookup);
+  }
+  return lookup;
+}
+
 function findIndexEntry(
   indexMap: Map<string, SeriesIndexRecord> | undefined,
   folderName: string,
@@ -104,10 +122,7 @@ function findIndexEntry(
   const record = indexMap?.get(normalizeSeriesKey(folderName));
   if (!record) return undefined;
 
-  const wanted = normalizeVolumeTitleKey(volumeTitle);
-  return record.file.volumes.find(
-    (entry) => normalizeVolumeTitleKey(entry.volume_title) === wanted
-  );
+  return getRecordVolumeLookup(record).get(normalizeVolumeTitleKey(volumeTitle));
 }
 
 /** Every file of a listing, flattened. */

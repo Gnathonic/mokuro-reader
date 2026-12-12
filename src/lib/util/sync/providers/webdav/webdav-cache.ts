@@ -115,12 +115,11 @@ class WebDAVCacheManager implements CloudCache<CloudFileMetadata> {
 
   getBySeries(seriesTitle: string): CloudFileMetadata[] {
     const currentCache = this.cache.read();
-
-    const result: CloudFileMetadata[] = [];
-    for (const files of currentCache.values()) {
-      result.push(...files.filter((file) => file.path.startsWith(`${seriesTitle}/`)));
-    }
-    return result;
+    const topSeries = seriesTitle.split('/')[0];
+    const files = currentCache.get(topSeries);
+    if (!files) return [];
+    const prefix = `${seriesTitle}/`;
+    return files.filter((file) => file.path.startsWith(prefix));
   }
 
   getAllFiles(): CloudFileMetadata[] {

@@ -328,9 +328,10 @@
     // activation — but still brings up the Drive client, gapi, first.)
     preloadGoogleScripts();
     filesystemSupported = isFilesystemProviderSupported();
-    // Clear service worker cache for Google Drive downloads
-    // This is cloud-page-specific and not part of global init
-    clearServiceWorkerCache();
+    // Clear service worker cache for Google Drive downloads only when Google Drive is active
+    if (providerManager.getActiveProvider()?.type === 'google-drive') {
+      clearServiceWorkerCache();
+    }
     // Storage quota is fetched reactively via $effect when auth state changes
 
     // Deep-link prefill (#/cloud?server=...&username=...). It only FILLS the
@@ -343,31 +344,41 @@
     if (linkPrefill?.username) webdavUsername = linkPrefill.username;
     if (linkPrefill?.server || linkPrefill?.refused) webdavFormOpen = true;
 
-    // Pre-fill WebDAV form fields from last session (if not already set by deep link)
-    if (!webdavUrl || !webdavUsername) {
-      try {
-        const webdavProviderInstance = await providerManager.getOrLoadProvider('webdav');
-        const lastUrl = webdavProviderInstance.getLastServerUrl?.();
-        const lastUsername = webdavProviderInstance.getLastUsername?.();
-        if (!webdavUrl && lastUrl) webdavUrl = lastUrl;
-        if (!webdavUsername && lastUsername) webdavUsername = lastUsername;
-      } catch {
-        // Provider not loadable, ignore
-      }
+    // Pre-fill WebDAV form fields from localStorage directly instead of eagerly
+    // loading the entire WebDAV provider bundle on every CloudView mount.
+    if (!webdavUrl) {
+      const lastUrl = localStorage.getItem('webdav_server_url');
+      if (lastUrl) webdavUrl = lastUrl;
+    }
+    if (!webdavUsername) {
+      const lastUsername = localStorage.getItem('webdav_username');
+      if (lastUsername) webdavUsername = lastUsername;
     }
 
-    // Pre-fill MEGA email + reconnect banner from last session (needs-attention)
-    try {
-      const megaProviderInstance = await providerManager.getOrLoadProvider('mega');
-      const lastEmail = megaProviderInstance.getLastUsername?.();
+    // Pre-fill MEGA email from localStorage (or already-loaded provider) without
+    // eagerly importing `megajs` when MEGA isn't active.
+    const activeProvider = providerManager.getActiveProvider();
+    const loadedMega = activeProvider?.type === 'mega' ? activeProvider : null;
+    if (loadedMega) {
+      const lastEmail = loadedMega.getLastUsername?.();
       if (!megaEmail && lastEmail) megaEmail = lastEmail;
-      if (megaProviderInstance.getStatus().needsAttention) {
+      if (loadedMega.getStatus().needsAttention) {
         megaNeedsReLogin = true;
         const megaForm = document.getElementById('mega-login-form');
         if (megaForm) megaForm.classList.remove('hidden');
       }
-    } catch {
-      // Provider not loadable, ignore
+    } else if (!megaEmail) {
+      let lastEmail: string | null = null;
+      const sessionRaw = localStorage.getItem('mega_session');
+      if (sessionRaw) {
+        try {
+          lastEmail = JSON.parse(sessionRaw)?.options?.email ?? null;
+        } catch {
+          /* ignore */
+        }
+      }
+      lastEmail = lastEmail ?? localStorage.getItem('mega_email');
+      if (lastEmail) megaEmail = lastEmail;
     }
   });
 

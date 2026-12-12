@@ -290,16 +290,6 @@
         )
       : ''
   );
-  let volumeListRenderKey = $derived.by(() =>
-    manga
-      .map((vol) => {
-        const thumbSig = vol.thumbnail
-          ? `${vol.thumbnail.name}:${vol.thumbnail.size}:${vol.thumbnail.lastModified}:${vol.thumbnail.type}`
-          : 'none';
-        return `${vol.volume_uuid}:${thumbSig}:${vol.thumbnail_width ?? 0}:${vol.thumbnail_height ?? 0}`;
-      })
-      .join('|')
-  );
 
   let loading = $state(false);
 
@@ -788,11 +778,9 @@
           </div>
         {/if}
 
-        {#key volumeListRenderKey}
-          {#each listedVolumes as volume (volume.volume_uuid)}
-            <VolumeItem {volume} variant="list" />
-          {/each}
-        {/key}
+        {#each listedVolumes as volume (volume.volume_uuid)}
+          <VolumeItem {volume} variant="list" />
+        {/each}
 
         {#if showCloudSection}
           <div class="mt-4 mb-2 flex items-center justify-between px-4">
@@ -811,11 +799,9 @@
           </div>
           <!-- Real rows, drawn here rather than up in the list: still VolumeItem, so the
                download fills the row and hover + Delete still removes it. -->
-          {#key volumeListRenderKey}
-            {#each sectionVolumes as volume (volume.volume_uuid)}
-              <VolumeItem {volume} variant="list" />
-            {/each}
-          {/key}
+          {#each sectionVolumes as volume (volume.volume_uuid)}
+            <VolumeItem {volume} variant="list" />
+          {/each}
           <!-- A placeholder that adopted a `series.json` entry has a real uuid and real
                counts, so it gets the SAME row a metadata-only volume gets: progress,
                estimate, cover, badge, size. Only bare shares (derived uuid, zero
@@ -833,11 +819,9 @@
       <!-- Grid view -->
       <div class="flex flex-col gap-4">
         <div class="flex flex-col flex-wrap justify-center gap-5 sm:flex-row sm:justify-start">
-          {#key volumeListRenderKey}
-            {#each listedVolumes as volume (volume.volume_uuid)}
-              <VolumeItem {volume} variant="grid" />
-            {/each}
-          {/key}
+          {#each listedVolumes as volume (volume.volume_uuid)}
+            <VolumeItem {volume} variant="grid" />
+          {/each}
         </div>
 
         {#if showCloudSection}
@@ -856,11 +840,9 @@
           </div>
           <div class="flex flex-col flex-wrap justify-center gap-5 sm:flex-row sm:justify-start">
             <!-- Real rows (see the list view above): same component, same actions. -->
-            {#key volumeListRenderKey}
-              {#each sectionVolumes as volume (volume.volume_uuid)}
-                <VolumeItem {volume} variant="grid" />
-              {/each}
-            {/key}
+            {#each sectionVolumes as volume (volume.volume_uuid)}
+              <VolumeItem {volume} variant="grid" />
+            {/each}
             {#each placeholders as placeholder (placeholder.volume_uuid)}
               {#if isIndexedPlaceholder(placeholder)}
                 <VolumeItem volume={placeholder} variant="grid" />

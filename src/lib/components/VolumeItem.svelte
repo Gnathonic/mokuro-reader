@@ -109,44 +109,10 @@
 
   let volume_uuid = $derived(volume.volume_uuid);
   let volumeData = $derived($readingVolumes?.[volume.volume_uuid]);
-  let dbVolume = $state<VolumeMetadata | null>(null);
+  let catalogRow = $derived($catalogVolumes?.[volume.volume_uuid]);
+  let liveVolume = $derived(catalogRow ?? volume);
   let hasCompleteOcrLayer = $state(false);
   let hasIncompleteOcrLayer = $state(false);
-  let liveVolume = $derived(dbVolume ?? $catalogVolumes?.[volume.volume_uuid] ?? volume);
-  // Watch this specific row directly so thumbnail updates repaint immediately.
-  $effect(() => {
-    const uuid = volume.volume_uuid;
-    const subscription = liveQuery(() => db.volumes.get(uuid)).subscribe({
-      next: (value) => {
-        // Force a fresh object identity so Svelte reacts even if Dexie
-        // reuses object references while blob fields changed.
-        dbVolume = value ? { ...value } : null;
-      },
-      error: (err) => {
-        console.error('VolumeItem liveQuery error:', err);
-      }
-    });
-
-    const layerSub = db.volume_ocr_layers
-      ? liveQuery(() => listLayerMetas(db, uuid)).subscribe({
-          next: (rows) => {
-            hasCompleteOcrLayer = rows.some(
-              (l) => (l.kind === 'ocr' || l.kind === 'edit') && !l.incomplete
-            );
-            hasIncompleteOcrLayer = rows.some((l) => l.kind === 'ocr' && !!l.incomplete);
-          },
-          error: () => {
-            hasCompleteOcrLayer = false;
-            hasIncompleteOcrLayer = false;
-          }
-        })
-      : null;
-
-    return () => {
-      subscription.unsubscribe();
-      layerSub?.unsubscribe();
-    };
-  });
   let currentPage = $derived(getCurrentPage(volume.volume_uuid, $progress));
   let progressDisplay = $derived(getProgressDisplay(currentPage, volume.page_count));
   // The app's one completion rule (isVolumeFinished): the stored flag, or the RAW page —
@@ -160,6 +126,29 @@
       !!liveVolume.ocr_maker?.engine ||
       (liveVolume.character_count ?? 0) > 0
   );
+  // Only watch OCR layer metadata for volumes without legacy primary OCR so
+  // volumes that already have primary OCR incur zero extra IDB queries.
+  $effect(() => {
+    const uuid = volume.volume_uuid;
+    if (hasPrimaryOcr || (volume.isPlaceholder === true && !catalogRow) || !db.volume_ocr_layers) {
+      hasCompleteOcrLayer = false;
+      hasIncompleteOcrLayer = false;
+      return;
+    }
+    const layerSub = liveQuery(() => listLayerMetas(db, uuid)).subscribe({
+      next: (rows) => {
+        hasCompleteOcrLayer = rows.some(
+          (l) => (l.kind === 'ocr' || l.kind === 'edit') && !l.incomplete
+        );
+        hasIncompleteOcrLayer = rows.some((l) => l.kind === 'ocr' && !!l.incomplete);
+      },
+      error: () => {
+        hasCompleteOcrLayer = false;
+        hasIncompleteOcrLayer = false;
+      }
+    });
+    return () => layerSub.unsubscribe();
+  });
   let isIncompleteOcr = $derived(!hasPrimaryOcr && !hasCompleteOcrLayer && hasIncompleteOcrLayer);
   // Image-only when the volume has neither legacy primary OCR nor any OCR/edit layer.
   let isImageOnly = $derived(!hasPrimaryOcr && !hasCompleteOcrLayer && !hasIncompleteOcrLayer);
@@ -201,11 +190,11 @@
   // The last cloud upload of this volume failed for good (persisted until one succeeds).
   let uploadFailure = $derived($uploadFailures[volume_uuid]);
   // A cloud-only volume drawn as a full row (see `isIndexedPlaceholder`): it has
-  // no `volumes` row at all, so anything that deletes one is off. `dbVolume` is
+  // no `volumes` row at all, so anything that deletes one is off. `catalogRow` is
   // the live answer to "is there a row now" — the moment a download or a
   // materialization writes one under this uuid, the card stops being a
-  // placeholder even before the catalog re-renders it.
-  let isPlaceholderRow = $derived(volume.isPlaceholder === true && !dbVolume);
+  // placeholder.
+  let isPlaceholderRow = $derived(volume.isPlaceholder === true && !catalogRow);
   let downloadFileId = $derived(getCloudFileId(volume));
   // How big the download is. `getArchiveSize` prefers the connected provider's
   // listing and falls back to the size recorded on the row, so it still answers
@@ -281,17 +270,8 @@
     return () => unsubscribers.forEach((unsub) => unsub());
   });
 
-  // Count total files in the Map for loading check
-  let totalCloudFiles = $derived.by(() => {
-    let count = 0;
-    for (const files of cloudFiles.values()) {
-      count += files.length;
-    }
-    return count;
-  });
-
-  // Check if cloud cache is still loading (fetching with no files yet)
-  let isCloudLoading = $derived(isFetchingCloud && totalCloudFiles === 0);
+  // Check if cloud cache is still loading (fetching with no files yet) — O(1)
+  let isCloudLoading = $derived(isFetchingCloud && cloudFiles.size === 0);
 
   // Is this volume backed up? The ONE selector every backup surface asks
   // (see BackupButton): the same folded resolution the backup queue uploads
@@ -322,11 +302,16 @@
   let totalChars = $derived(metadataTotalChars ?? fallbackTotalChars);
 
   // Fallback for legacy/partial metadata. Never for a volume whose pages are
-  // not here: there is no OCR row to read (and for a placeholder, no row at
-  // all), so it would be one wasted query per card in a cloud-only series.
+  // not here, image-only volumes (no OCR data), or rows that already carry
+  // `page_char_counts`.
   $effect(() => {
     fallbackTotalChars = undefined;
-    if ((metadataTotalChars && metadataTotalChars > 0) || needsDownload(liveVolume)) {
+    if (
+      (metadataTotalChars && metadataTotalChars > 0) ||
+      needsDownload(liveVolume) ||
+      liveVolume.mokuro_version === '' ||
+      liveVolume.page_char_counts !== undefined
+    ) {
       return;
     }
 
@@ -423,44 +408,6 @@
 
   /** Row cover first, resolver cover second — a row that HAS a thumbnail always wins. */
   let displayUrl = $derived(thumbnailUrl ?? coverClaims.cover?.url);
-
-  // Some insert/update paths can miss live notifications for blob fields.
-  // While thumbnail is missing, poll this row until it appears. Not for a
-  // volume that is not installed: nothing is generating one, so it would poll
-  // for the lifetime of the page.
-  $effect(() => {
-    if (needsDownload(liveVolume) || liveVolume.thumbnail) {
-      return;
-    }
-
-    let canceled = false;
-    let timerId: ReturnType<typeof setTimeout> | undefined;
-
-    const pollForThumbnail = async () => {
-      const refreshed = await db.volumes.get(volume.volume_uuid);
-      if (canceled) return;
-
-      if (refreshed?.thumbnail) {
-        dbVolume = { ...refreshed };
-        return;
-      }
-
-      timerId = setTimeout(pollForThumbnail, 1000);
-    };
-
-    timerId = setTimeout(pollForThumbnail, 1000);
-
-    return () => {
-      canceled = true;
-      if (timerId) clearTimeout(timerId);
-    };
-  });
-
-  onDestroy(() => {
-    if (thumbnailUrl) {
-      URL.revokeObjectURL(thumbnailUrl);
-    }
-  });
 
   // Calculate estimated time remaining for incomplete volumes
   let estimatedMinutesLeft = $derived.by(() => {

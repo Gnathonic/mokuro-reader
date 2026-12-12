@@ -30,6 +30,7 @@ interface QueuedLoad {
   priority: number; // Stack position: 0 = front (highest), 1, 2... = behind
   timestamp: number; // For FILO within same priority
   element: HTMLElement | null; // For visibility check before dispatch
+  isVisibleCheck: (() => boolean) | null; // Fast O(1) visibility check (no forced reflow)
   resolve: (entry: CacheEntry) => void;
   reject: (error: Error) => void;
 }
@@ -37,6 +38,7 @@ interface QueuedLoad {
 interface PendingDecode {
   resolve: (bitmap: ImageBitmap) => void;
   reject: (error: Error) => void;
+  worker: Worker;
 }
 
 class ThumbnailCache {
@@ -49,15 +51,17 @@ class ThumbnailCache {
   private queue: QueuedLoad[] = [];
   private activeLoads = 0;
 
-  // Notified whenever a bitmap lands in the cache (see subscribeCommits).
+  // Notified whenever a bitmap lands in the cache (see subscribeCommits / subscribeVolumes).
   private commitListeners = new Set<(volumeUuid: string) => void>();
+  private volumeCommitListeners = new Map<string, Set<() => void>>();
 
-  // Worker pool
+  // Worker pool (initialized lazily on first worker decode, not at module import)
   private workers: Worker[] = [];
   private workerIndex = 0;
   private nextRequestId = 0;
   private pendingDecodes = new Map<number, PendingDecode>();
   private workersReady = false;
+  private workersInitialized = false;
   private maxConcurrentLoads = 4;
   // Worker cold-start can stall early catalog paints.
   // Use a short main-thread warm-up burst, then hand off to workers.
@@ -69,11 +73,17 @@ class ThumbnailCache {
   }
 
   /**
-   * Initialize decode workers (one per CPU core)
+   * Initialize decode workers lazily when worker decoding is actually needed.
    */
   private initWorkers(): void {
-    // Only initialize in browser environment
-    if (typeof window === 'undefined') return;
+    if (this.workersInitialized || typeof window === 'undefined' || typeof Worker === 'undefined') {
+      return;
+    }
+    this.workersInitialized = true;
+    // Start the 3s warmup window when workers actually begin booting (not at
+    // module import), so if the first import/render happens minutes after page
+    // load, decodes still run on the main thread while workers cold-start.
+    this.workerWarmupUntil = Date.now() + 3000;
 
     const userAgent = navigator.userAgent.toLowerCase();
     const isFirefox = userAgent.includes('firefox');
@@ -84,7 +94,6 @@ class ThumbnailCache {
 
     // Keep worker count bounded to avoid decode storms in very large catalogs.
     const numWorkers = Math.min(Math.max(navigator.hardwareConcurrency || 4, 2), maxWorkers);
-    this.workerWarmupUntil = Date.now() + 3000;
 
     for (let i = 0; i < numWorkers; i++) {
       const worker = new Worker(new URL('../workers/thumbnail-decode-worker.ts', import.meta.url), {
@@ -107,6 +116,14 @@ class ThumbnailCache {
 
       worker.onerror = (error) => {
         console.error('Thumbnail decode worker error:', error);
+        // Reject any decodes orphaned on this worker so `activeLoads` never
+        // leaks and callers can fall back to main-thread `createImageBitmap`.
+        for (const [id, pending] of this.pendingDecodes) {
+          if (pending.worker === worker) {
+            this.pendingDecodes.delete(id);
+            pending.reject(new Error('Thumbnail decode worker error'));
+          }
+        }
       };
 
       this.workers.push(worker);
@@ -116,38 +133,63 @@ class ThumbnailCache {
   }
 
   /**
-   * Decode an image using a worker (off-main-thread)
+   * Decode an image using a worker (off-main-thread), with a timeout and
+   * automatic fallback to main-thread `createImageBitmap` if the worker fails
+   * or stalls (e.g. under heavy import worker contention).
    */
   private decodeInWorker(file: File): Promise<ImageBitmap> {
-    return new Promise((resolve, reject) => {
-      // Fallback to main thread if workers not available
-      if (!this.workersReady || this.workers.length === 0) {
-        createImageBitmap(file).then(resolve).catch(reject);
-        return;
-      }
+    if (!this.workersInitialized) {
+      this.initWorkers();
+    }
+    if (!this.workersReady || this.workers.length === 0) {
+      return createImageBitmap(file);
+    }
 
+    return new Promise<ImageBitmap>((resolve, reject) => {
       const id = this.nextRequestId++;
-      this.pendingDecodes.set(id, { resolve, reject });
-
       // Round-robin worker selection
       const worker = this.workers[this.workerIndex];
       this.workerIndex = (this.workerIndex + 1) % this.workers.length;
 
-      worker.postMessage({ id, file } satisfies DecodeRequest);
-    });
+      const timer = setTimeout(() => {
+        if (this.pendingDecodes.delete(id)) {
+          reject(new Error('Thumbnail decode worker timed out'));
+        }
+      }, 8000);
+
+      this.pendingDecodes.set(id, {
+        worker,
+        resolve: (bitmap) => {
+          clearTimeout(timer);
+          resolve(bitmap);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+
+      try {
+        worker.postMessage({ id, file } satisfies DecodeRequest);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingDecodes.delete(id);
+        reject(err instanceof Error ? err : new Error('Worker postMessage failed'));
+      }
+    }).catch(() => createImageBitmap(file));
   }
 
   /**
    * Get or load a thumbnail bitmap
    * Coalesces concurrent requests for the same thumbnail
    * @param priority Stack position (0 = front/top, higher = further back)
-   * @param element Canvas element for visibility check before dispatch
+   * @param elementOrVisible Canvas element or O(1) visibility callback for priority check
    */
   async get(
     volumeUuid: string,
     file: File,
     priority: number = 0,
-    element: HTMLElement | null = null
+    elementOrVisible: HTMLElement | (() => boolean) | null = null
   ): Promise<CacheEntry> {
     // Check cache first
     const existing = this.cache.get(volumeUuid);
@@ -162,6 +204,16 @@ class ThumbnailCache {
       return pendingLoad;
     }
 
+    const isVisibleCheck = typeof elementOrVisible === 'function' ? elementOrVisible : null;
+    const element = typeof elementOrVisible === 'function' ? null : elementOrVisible;
+
+    // Pre-warm the worker pool on first actual thumbnail request (instead of
+    // at module import, or after the 3s warmup window expires) so workers boot
+    // in the background during the main-thread warmup burst with zero stall.
+    if (!this.workersInitialized) {
+      this.initWorkers();
+    }
+
     // Create promise and queue the load
     const loadPromise = new Promise<CacheEntry>((resolve, reject) => {
       this.queue.push({
@@ -170,6 +222,7 @@ class ThumbnailCache {
         priority,
         timestamp: Date.now(),
         element,
+        isVisibleCheck,
         resolve,
         reject
       });
@@ -186,9 +239,11 @@ class ThumbnailCache {
   }
 
   /**
-   * Check if an element is currently visible in the viewport
+   * Check if a queued item is currently visible in the viewport.
    */
-  private isVisible(element: HTMLElement | null): boolean {
+  private isItemVisible(item: QueuedLoad): boolean {
+    if (item.isVisibleCheck) return item.isVisibleCheck();
+    const element = item.element;
     if (!element) return true; // If no element provided, assume visible
 
     const rect = element.getBoundingClientRect();
@@ -229,7 +284,7 @@ class ThumbnailCache {
         bestAnyIndex = i;
       }
 
-      if (this.isVisible(item.element)) {
+      if (this.isItemVisible(item)) {
         if (bestVisibleIndex === -1 || this.isHigherPriority(item, this.queue[bestVisibleIndex])) {
           bestVisibleIndex = i;
         }
@@ -296,7 +351,41 @@ class ThumbnailCache {
     };
   }
 
+  /**
+   * Subscribe to commits for a specific set of volume UUIDs in O(1) dispatch
+   * time (instead of broadcasting every commit to every mounted canvas).
+   */
+  subscribeVolumes(volumeUuids: Iterable<string>, listener: () => void): () => void {
+    const keys = Array.from(new Set(volumeUuids));
+    for (const uuid of keys) {
+      let set = this.volumeCommitListeners.get(uuid);
+      if (!set) {
+        set = new Set();
+        this.volumeCommitListeners.set(uuid, set);
+      }
+      set.add(listener);
+    }
+    return () => {
+      for (const uuid of keys) {
+        const set = this.volumeCommitListeners.get(uuid);
+        if (!set) continue;
+        set.delete(listener);
+        if (set.size === 0) this.volumeCommitListeners.delete(uuid);
+      }
+    };
+  }
+
   private notifyCommit(volumeUuid: string): void {
+    const targeted = this.volumeCommitListeners.get(volumeUuid);
+    if (targeted) {
+      for (const listener of targeted) {
+        try {
+          listener();
+        } catch (error) {
+          console.error('Thumbnail cache commit listener failed:', error);
+        }
+      }
+    }
     for (const listener of this.commitListeners) {
       try {
         listener(volumeUuid);
@@ -424,6 +513,7 @@ class ThumbnailCache {
     }
     this.workers = [];
     this.workersReady = false;
+    this.workersInitialized = false;
   }
 }
 
