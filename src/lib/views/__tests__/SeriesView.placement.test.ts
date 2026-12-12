@@ -519,3 +519,64 @@ describe('SeriesView asks the manager whether a volume is backed up', () => {
     expect(container.textContent).toContain('Backup to Drive');
   });
 });
+
+describe('SeriesView ... dropdown menus', () => {
+  const popoverMethods = ['showPopover', 'hidePopover', 'togglePopover'] as const;
+  const stubbed: (typeof popoverMethods)[number][] = [];
+
+  beforeEach(() => {
+    for (const name of popoverMethods) {
+      if (typeof HTMLElement.prototype[name] === 'function') continue;
+      Object.defineProperty(HTMLElement.prototype, name, {
+        configurable: true,
+        writable: true,
+        value: () => {}
+      });
+      stubbed.push(name);
+    }
+  });
+
+  afterEach(() => {
+    cleanup();
+    for (const name of stubbed.splice(0)) {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
+    }
+    providerStatus.set({
+      hasAnyAuthenticated: false,
+      currentProviderType: null,
+      providers: {},
+      needsAttention: false
+    });
+  });
+
+  it('wraps #series-menu items in a <ul> so list bullets do not render outside the popover', async () => {
+    currentSeries.set([volume('Vol 1')]);
+    const { container, findByText } = render(SeriesView);
+    await fireEvent.mouseDown(container.querySelector('#series-menu') as HTMLElement);
+    const item = await findByText('View Series Text', {}, { timeout: 5000 });
+
+    const listItem = item.closest('li');
+    expect(listItem).not.toBeNull();
+    expect(listItem?.parentElement?.tagName).toBe('UL');
+  });
+
+  it('wraps #placeholder-series-menu items in a <ul> so list bullets do not render outside the popover', async () => {
+    currentSeries.set([
+      volume('Vol 1', { isPlaceholder: true, cloudFileId: 'file-1', cloudProvider: 'google-drive' })
+    ]);
+    providerStatus.set({
+      hasAnyAuthenticated: true,
+      currentProviderType: 'google-drive',
+      providers: {},
+      needsAttention: false
+    });
+    const { container, findByText } = render(SeriesView);
+    const trigger = container.querySelector('#placeholder-series-menu') as HTMLElement;
+    expect(trigger).not.toBeNull();
+    await fireEvent.mouseDown(trigger);
+    const item = await findByText('Delete from Drive', {}, { timeout: 5000 });
+    const listItem = item.closest('li');
+    expect(listItem).not.toBeNull();
+    expect(listItem?.parentElement?.tagName).toBe('UL');
+  });
+});

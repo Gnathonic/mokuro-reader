@@ -26,6 +26,7 @@ import {
   updateLayerMeta
 } from '#lib/catalog/layer-store.js';
 import { buildPageCharCounts } from '#lib/catalog/cloud-ocr-upgrade.js';
+import { syncLayerCharCounts } from '#lib/catalog/layer-char-counts.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { buildLayerMokuroMetadata } from '#lib/util/mokuro-metadata.js';
 import { LAYER_ID_RE, layerSidecarName } from '#lib/util/sync/syncable-file.js';
@@ -211,7 +212,7 @@ export async function createLayer(
   opts: CreateLayerOptions
 ): Promise<VolumeOcrLayerWithPages> {
   const now = new Date().toISOString();
-  return db.transaction('rw', layerTables(db), async () => {
+  const created = await db.transaction('rw', layerTables(db), async () => {
     const taken = await listLayerIds(db, volumeUuid);
     const source = opts.pages === 'empty' ? (opts.sourcePages ?? []) : opts.pages;
     const pages: Page[] = opts.pages === 'empty' ? source.map(blankPage) : structuredClone(source);
@@ -230,6 +231,8 @@ export async function createLayer(
     await putLayerWithPages(db, layer);
     return layer;
   });
+  await syncLayerCharCounts(volumeUuid);
+  return created;
 }
 
 export async function renameLayer(
@@ -250,6 +253,7 @@ export async function renameLayer(
 export async function deleteLayer(volumeUuid: string, layerId: string): Promise<void> {
   assertEditable(layerId);
   await deleteLayerRows(db, volumeUuid, layerId);
+  await syncLayerCharCounts(volumeUuid);
 }
 
 /** The editor's write path when an alternate layer is displayed. */
@@ -267,6 +271,7 @@ export async function persistLayerPageEdit(
     pages[pageIndex] = page;
     await putLayerWithPages(db, { ...row, pages, updated_at: new Date().toISOString() });
   });
+  await syncLayerCharCounts(volumeUuid);
   noteLayerEdited();
 }
 
@@ -519,7 +524,7 @@ export async function upsertLayerPages(
 ): Promise<VolumeOcrLayerWithPages | null> {
   assertPagesWritable(layerId);
   const now = new Date().toISOString();
-  return db.transaction('rw', [db.volumes, ...layerTables(db)], async () => {
+  const written = await db.transaction('rw', [db.volumes, ...layerTables(db)], async () => {
     const volume = await db.volumes.get(volumeUuid);
     if (!volume || !isVolumeInstalled(volume)) return null;
     const existing = await getLayerWithPages(db, volumeUuid, layerId);
@@ -568,4 +573,6 @@ export async function upsertLayerPages(
     await putLayerWithPages(db, layer);
     return layer;
   });
+  if (written) await syncLayerCharCounts(volumeUuid);
+  return written;
 }

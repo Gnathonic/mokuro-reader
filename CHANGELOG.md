@@ -1,14 +1,23 @@
 # Changelog
 
-## [Unreleased]
+## [1.12.0] - 2026-12-12
 
 ### Added
 
+- **In-browser OCR** — read image-only manga right in your browser with PP-OCR Manga
+  (WebGPU with WASM fallback), live text updates as you read, background queue, startup
+  resume, and Local OCR settings (#153)
+- Page Up, Page Down, and Space scroll tall or wide pages before turning (#283)
+- Edit a finished volume's completion date in the volume editor (#304)
 - Local Folder: see the OCR queue of a mokuro-bunko that manages the folder, and leave
   series.json and catalog.json to it (mokuro-bunko needs 0.8)
 
 ### Changed
 
+- Faster library startup, catalog covers, navigation, and cloud library listings
+- OCR layers and maker labels name the engine and version that made them; pending server
+  OCR jobs list soonest first
+- Cover and Anki image crops keep your selection anchored when resized
 - Server OCR status is read per series, and only while its series page is open: far
   less data, and no more freezes on a long queue (mokuro-bunko needs 0.8)
 - Server OCR says "starting", "soon" and "finishing"
@@ -17,6 +26,11 @@
 
 ### Fixed
 
+- Looking back in a finished volume keeps it finished with its original date (#304)
+- Keys pressed right after opening or switching into continuous scroll act on the right
+  page instead of jumping back
+- Cover and Anki crops no longer stall under load on Chromium and Android
+- Volume and series dropdown menus no longer show stray list bullets outside the popover
 - Importing a large archive no longer runs out of memory on tablets and phones
 - A WebDAV server that hides its ETag from the page no longer makes two writes of one
   control file inside a second read as one: a Bunko's released marker is seen at once

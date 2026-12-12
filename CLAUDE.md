@@ -2098,12 +2098,13 @@ VITE_ANILIST_CLIENT_ID=your_anilist_client_id
 - `VITE_ANILIST_CLIENT_ID`: required only for pushing read progress to AniList.
   Register an AniList API client (implicit grant) whose redirect URL is the deploy
   origin with a trailing slash. Searching/linking series needs no key.
-- `VITE_BROWSER_OCR_MODEL_BASE`: mirrors for the in-browser OCR's model files
+- `VITE_BROWSER_OCR_MODEL_BASE`: extra mirrors for the in-browser OCR's model files
   (comma-separated base URLs, CORS, bunko's release names;
   `src/lib/browser-ocr/models.ts`). Every file is checked against bunko's
-  pinned sha256. Optional: without one the files come from Hugging Face at
-  bunko's pinned revision, which answers with CORS. (A GitHub release asset
-  is no mirror for a browser: it sends no CORS headers.)
+  pinned sha256. Optional: by default the files come from our pinned GitHub
+  mirror (`Gnathonic/mokuro-ocr-models` via `raw.githubusercontent.com`, CORS),
+  falling back to Hugging Face at bunko's pinned revision. (A GitHub release
+  asset is no mirror for a browser: it sends no CORS headers.)
 - MEGA, WebDAV, and Local Folder require no env vars.
 - `CSP_MODE` (build time, NOT a `VITE_` var — read by `vite.config.ts`):
   `off` (default) | `report-only` | `enforce`. See "Security headers and CSP".

@@ -68,7 +68,8 @@ describe('migrateLegacyBrowserOcr', () => {
 
     const vol = (await db.volumes.get('v1'))!;
     expect(vol.ocr_maker).toBeUndefined();
-    expect(vol.character_count).toBe(0);
+    expect(vol.character_count).toBe(4);
+    expect(vol.page_char_counts).toEqual([2, 4]);
     expect((await db.volume_ocr.get('v1'))!.pages.every((p) => p.blocks.length === 0)).toBe(true);
   });
 
