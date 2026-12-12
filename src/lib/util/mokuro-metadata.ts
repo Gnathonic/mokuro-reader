@@ -158,8 +158,23 @@ export function buildLayerMokuroMetadata(
   characterCount: number,
   opts: BuildMokuroMetadataOptions & { baseSeal?: string | null } = {}
 ): MokuroMetadata {
+  let version = volume.mokuro_version;
+  if (!version) {
+    for (const p of layer.pages) {
+      if (p && typeof p === 'object' && 'version' in p) {
+        const v =
+          typeof (p as { version?: unknown }).version === 'string'
+            ? (p as { version: string }).version.trim()
+            : '';
+        if (v) {
+          version = v;
+          break;
+        }
+      }
+    }
+  }
   const meta = buildMokuroMetadata(
-    { ...volume, character_count: characterCount },
+    { ...volume, mokuro_version: version, character_count: characterCount },
     layer.pages,
     opts
   );

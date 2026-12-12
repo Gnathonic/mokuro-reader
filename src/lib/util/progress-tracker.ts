@@ -69,3 +69,6 @@ function createProgressTrackerStore() {
 }
 
 export const progressTrackerStore = createProgressTrackerStore();
+
+/** Mirrors the Reader's `overlaysVisible` toggle so reader-anchored trays hide with the HUD. */
+export const readerOverlaysVisible = writable(true);

@@ -184,6 +184,53 @@ describe('layers store', () => {
 });
 
 describe('promoteLayer', () => {
+  // #153: the in-browser OCR on an image-only volume must not block the
+  // server's primary, which only an untouched image-only row takes.
+  const browserOcr = (pages: Page[]) =>
+    putLayerWithPages(db, {
+      volume_uuid: 'v1',
+      layer_id: 'ppocr-manga',
+      name: 'PP-OCR Manga',
+      kind: 'ocr',
+      engine: 'ppocr-manga',
+      created_at: 't',
+      updated_at: 't',
+      pages
+    });
+
+  it('machine OCR onto an untouched image-only primary is not stamped as a hand edit', async () => {
+    await db.volumes.update('v1', { mokuro_version: '' });
+    await db.volume_ocr.put({
+      volume_uuid: 'v1',
+      pages: [
+        { version: '', img_width: 10, img_height: 10, img_path: 'p.png', blocks: [] },
+        { version: '', img_width: 10, img_height: 10, img_path: 'q.png', blocks: [] }
+      ]
+    });
+    await browserOcr([pg('しん'), pg('き', 'q.png')]);
+    await promoteLayer('v1', 'ppocr-manga');
+    const row = (await db.volumes.get('v1'))!;
+    expect(row.ocr_edited_at).toBeUndefined();
+    expect(row.mokuro_version).toBe('');
+    expect(row.character_count).toBe(3);
+    expect(row.ocr_maker?.engine).toBe('ppocr-manga');
+    expect((await db.volume_ocr.get('v1'))?.pages[0].blocks[0].lines).toEqual(['しん']);
+    // No empty `original` snapshot created from a blank image-only primary.
+    expect((await listLayers('v1')).map((l) => l.layer_id)).toEqual(['ppocr-manga']);
+  });
+
+  it('a person’s layer onto an image-only primary, or machine OCR onto real OCR, still stamps', async () => {
+    await db.volumes.update('v1', { mokuro_version: '' });
+    await createLayer('v1', { name: 'Mine', pages: [pg('かき'), pg('さ', 'q.png')] });
+    await promoteLayer('v1', 'mine');
+    expect(typeof (await db.volumes.get('v1'))!.ocr_edited_at).toBe('string');
+
+    await db.volumes.update('v1', { mokuro_version: '0.2.1', ocr_edited_at: undefined });
+    await browserOcr([pg('しん'), pg('き', 'q.png')]);
+    await promoteLayer('v1', 'ppocr-manga');
+    expect(typeof (await db.volumes.get('v1'))!.ocr_edited_at).toBe('string');
+  });
+
   // `mokuro_sha256` is the primary's BASE revision (the OCR upgrade).
   it("promoting the upgrade's updated-ocr layer adopts the cloud file it mirrors as the base", async () => {
     await db.volumes.update('v1', {
@@ -510,6 +557,7 @@ describe('layerKindForId / layerNameForId', () => {
     expect(layerKindForId('original')).toBe('original');
     expect(layerKindForId('tr-en')).toBe('translation');
     expect(layerKindForId('paddle-manga')).toBe('ocr');
+    expect(layerKindForId('ppocr-manga')).toBe('ocr');
     expect(layerKindForId('gcv')).toBe('ocr');
     expect(layerKindForId('fix')).toBe('edit');
     expect(layerNameForId('paddle-manga')).toBe('Paddle Manga');

@@ -82,6 +82,7 @@
         total={step.total}
         {library}
         initialMode={$miscSettings.keepFolderNamesAsTitles ? 'folder' : 'cleaned'}
+        initialQueueOcr={$miscSettings.browserOcrOnImport}
         onDecide={decideCurrent}
         onSkipAll={skipAllRemaining}
       />

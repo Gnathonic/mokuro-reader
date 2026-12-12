@@ -1,67 +1,154 @@
 <script lang="ts">
-  import { Progressbar } from 'flowbite-svelte';
+  import { Progressbar, Spinner } from 'flowbite-svelte';
   import { CaretDownSolid, CaretUpSolid } from 'flowbite-svelte-icons';
   import { formatBytes } from '#lib/util/index.js';
-  import { progressTrackerStore } from '#lib/util/progress-tracker.js';
+  import { progressTrackerStore, readerOverlaysVisible } from '#lib/util/progress-tracker.js';
+  import { currentView } from '#lib/util/hash-router.js';
+  import { browserOcrStatus } from '#lib/browser-ocr/state.js';
+  import { settings } from '#lib/settings/index.js';
 
-  let expanded = $state(true);
+  let expanded = $state(false);
+
+  let isReader = $derived($currentView.type === 'reader');
+  let readerVolumeId = $derived($currentView.type === 'reader' ? $currentView.volumeId : null);
+
+  // Inside the reader, BrowserOcrStatus already renders a dedicated pill for
+  // the currently open volume's OCR run, so suppress the duplicate row here.
+  let visibleProcesses = $derived(
+    readerVolumeId
+      ? $progressTrackerStore.processes.filter((p) => p.id !== `browser-ocr-${readerVolumeId}`)
+      : $progressTrackerStore.processes
+  );
+
+  let shouldShow = $derived(visibleProcesses.length > 0 && (!isReader || $readerOverlaysVisible));
+
+  // Stack cleanly above the reader's BrowserOcrStatus pill when both are shown.
+  let hasReaderOcrPill = $derived(readerVolumeId !== null && $browserOcrStatus.has(readerVolumeId));
+
+  let summaryLabel = $derived(
+    visibleProcesses.length === 1
+      ? visibleProcesses[0].description
+      : `${visibleProcesses.length} tasks`
+  );
+
+  let aggregateProgress = $derived.by(() => {
+    if (visibleProcesses.length === 0) return 0;
+    const sum = visibleProcesses.reduce(
+      (acc, p) => acc + Math.max(0, Math.min(100, p.progress || 0)),
+      0
+    );
+    return Math.round(sum / visibleProcesses.length);
+  });
+
+  $effect(() => {
+    if (visibleProcesses.length === 0) expanded = false;
+  });
 
   function toggleExpanded() {
     expanded = !expanded;
   }
+
+  // Always stay anchored in the bottom-right corner across views; inside the
+  // reader, slide left of QuickActions (48px at end-3) so they never overlap.
+  // z-40 stays below modals/QuickActions (z-50) and Snackbar toasts (z-[60]).
+  let positionClass = $derived.by(() => {
+    if (!isReader) return 'right-4 bottom-4 max-w-[calc(100vw-2rem)]';
+    const right = $settings.quickActions
+      ? 'right-[4.5rem] max-w-[calc(100vw-5.5rem)]'
+      : 'right-3 max-w-[calc(100vw-1.5rem)]';
+    const bottom = hasReaderOcrPill ? 'bottom-14' : 'bottom-5';
+    return `${right} ${bottom}`;
+  });
 </script>
 
-{#if $progressTrackerStore.processes.length > 0}
+{#if shouldShow}
   <div
-    class="fixed right-4 bottom-4 z-50 w-80 overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg transition-all duration-200 dark:border-gray-700 dark:bg-gray-800"
+    class={`fixed z-40 transition-[right] duration-200 ${positionClass}`}
+    data-testid="progress-tracker"
   >
-    <div
-      class="flex cursor-pointer items-center justify-between bg-primary-100 p-3 dark:bg-primary-900"
-      onclick={toggleExpanded}
-      onkeydown={(e) => e.key === 'Enter' && toggleExpanded()}
-      role="button"
-      tabindex="0"
-    >
-      <div class="font-medium">
-        {#if $progressTrackerStore.processes.length === 1}
-          {$progressTrackerStore.processes[0].description}
-        {:else}
-          {$progressTrackerStore.processes.length} Background Tasks
-        {/if}
-      </div>
-      <div>
-        {#if expanded}
-          <CaretDownSolid class="h-4 w-4" />
-        {:else}
-          <CaretUpSolid class="h-4 w-4" />
-        {/if}
-      </div>
-    </div>
-
     {#if expanded}
-      <div class="max-h-96 overflow-y-auto p-3">
-        {#each $progressTrackerStore.processes as process (process.id)}
-          <div class="mb-4 last:mb-0">
-            <div class="mb-1 text-sm font-medium">{process.description}</div>
+      <div
+        class="w-72 max-w-full overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-gray-800"
+      >
+        <button
+          type="button"
+          class="flex w-full cursor-pointer items-center justify-between gap-2 bg-primary-100 px-3 py-2 text-left text-xs font-medium dark:bg-primary-900"
+          onclick={toggleExpanded}
+          aria-expanded="true"
+        >
+          <span class="truncate">{summaryLabel}</span>
+          <CaretDownSolid class="h-3.5 w-3.5 shrink-0" />
+        </button>
 
-            {#if process.status}
-              <div class="mb-1 text-xs text-gray-600 dark:text-gray-400">{process.status}</div>
-            {/if}
+        <div class="max-h-64 overflow-y-auto p-2.5">
+          {#each visibleProcesses as process (process.id)}
+            <div class="mb-3 last:mb-0">
+              <div class="mb-0.5 truncate text-xs font-medium">{process.description}</div>
 
-            {#if process.progress > 0}
-              <div class="mb-1 flex justify-between text-xs">
-                <span>{Math.round(process.progress)}%</span>
-                {#if process.bytesLoaded !== undefined && process.totalBytes !== undefined}
-                  <span>{formatBytes(process.bytesLoaded)} / {formatBytes(process.totalBytes)}</span
-                  >
-                {/if}
-              </div>
+              {#if process.status}
+                <div class="mb-1 truncate text-[11px] text-gray-600 dark:text-gray-400">
+                  {process.status}
+                </div>
+              {/if}
 
-              <Progressbar progress={process.progress.toString()} size="h-2" />
-            {/if}
-          </div>
-        {/each}
+              {#if process.progress > 0}
+                <div class="mb-1 flex justify-between text-[11px] tabular-nums">
+                  <span>{Math.round(process.progress)}%</span>
+                  {#if process.bytesLoaded !== undefined && process.totalBytes !== undefined}
+                    <span>
+                      {formatBytes(process.bytesLoaded)} / {formatBytes(process.totalBytes)}
+                    </span>
+                  {/if}
+                </div>
+
+                <Progressbar progress={process.progress.toString()} size="h-1.5" />
+              {/if}
+            </div>
+          {/each}
+        </div>
       </div>
+    {:else}
+      <button
+        type="button"
+        class={isReader
+          ? 'relative flex max-w-[15rem] cursor-pointer items-center gap-1.5 overflow-hidden rounded-full px-2.5 py-1 text-[11px] leading-tight text-white shadow-md hover:brightness-110'
+          : 'relative flex max-w-[16rem] cursor-pointer items-center gap-2 overflow-hidden rounded-full border border-gray-200 bg-white/95 px-3 py-1.5 text-xs text-gray-900 shadow-md backdrop-blur-sm hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800/95 dark:text-gray-100 dark:hover:bg-gray-700/95'}
+        style={isReader
+          ? 'backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.82);'
+          : undefined}
+        onclick={toggleExpanded}
+        aria-expanded="false"
+        title="Show background tasks"
+      >
+        <Spinner size="4" class="h-3 w-3 shrink-0" />
+        <span class="truncate font-medium">{summaryLabel}</span>
+        {#if aggregateProgress > 0}
+          <span
+            class={isReader
+              ? 'shrink-0 text-gray-300 tabular-nums'
+              : 'shrink-0 text-[11px] text-gray-500 tabular-nums dark:text-gray-400'}
+          >
+            {aggregateProgress}%
+          </span>
+        {/if}
+        <CaretUpSolid
+          class={isReader
+            ? 'h-3 w-3 shrink-0 text-gray-300'
+            : 'h-3 w-3 shrink-0 text-gray-500 dark:text-gray-400'}
+        />
+        {#if aggregateProgress > 0}
+          <span
+            class={isReader
+              ? 'pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/15'
+              : 'pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-gray-200 dark:bg-gray-700'}
+          >
+            <span
+              class="block h-full bg-primary-500 transition-[width] duration-200"
+              style:width={`${aggregateProgress}%`}
+            ></span>
+          </span>
+        {/if}
+      </button>
     {/if}
   </div>
 {/if}

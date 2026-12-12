@@ -1,7 +1,5 @@
 // Vitest setup file for global test configuration
 import { beforeEach, vi } from 'vitest';
-// @ts-expect-error - no @types/node in this browser-focused project; Node provides this
-// module (and the Blob/File it exports) at runtime regardless.
 import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
 
 // Use Node's native Blob/File instead of jsdom's for jsdom environment

@@ -27,6 +27,7 @@ import {
 import { registerUploadCanceller } from './sync/upload-cancellation';
 import { downloadFileBlob } from './volume-sidecars';
 import { stampLayersSynced, type LayerUploadSnapshot } from '#lib/metadata/layer-sync.js';
+import { migrateLegacyBrowserOcr } from '#lib/browser-ocr/migrate.js';
 import { personalLayerAccount } from '#lib/catalog/mokuro-hash.js';
 import { freshGateStatus } from '#lib/util/sync/identity-gates.js';
 import { uploadVolumeFiles } from './volume-upload-order';
@@ -827,6 +828,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
       // by not transferring file data through postMessage
       prepareData: async () => {
         getBackupUiBridge().updateProgress(processId, 'Preparing...', 5);
+        await migrateLegacyBrowserOcr();
 
         // Export-for-download (pseudo-provider) and main-thread-upload providers
         // both use the worker's "null provider" compress-only mode. For the

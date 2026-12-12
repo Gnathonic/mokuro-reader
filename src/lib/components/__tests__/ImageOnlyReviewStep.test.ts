@@ -61,7 +61,11 @@ describe('ImageOnlyReviewStep (#285)', () => {
   beforeEach(() => {
     existingVolumeCount.mockReset();
     existingVolumeCount.mockImplementation(async () => 0);
-    miscSettings.set({ ...get(miscSettings), keepFolderNamesAsTitles: false });
+    miscSettings.set({
+      ...get(miscSettings),
+      keepFolderNamesAsTitles: false,
+      browserOcrOnImport: false
+    });
   });
   afterEach(() => cleanup());
 
@@ -350,5 +354,24 @@ describe('ImageOnlyReviewStep (#285)', () => {
   it('lays the volumes out in one scrolling column', () => {
     const { q } = renderStep();
     expect(q('review-volumes').className).toContain('overflow-y-auto');
+  });
+
+  it('remembers the Queue local OCR toggle across steps and imports', async () => {
+    const { getByText, getByLabelText, onDecide, unmount } = renderStep();
+    await fireEvent.click(getByLabelText('Queue local OCR'));
+    await fireEvent.click(getByText('Import'));
+    expect(onDecide).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'import', queueOcr: true })
+    );
+    expect(get(miscSettings).browserOcrOnImport).toBe(true);
+    unmount();
+
+    // Starting with initialQueueOcr=true pre-checks the toggle; turning it off remembers false.
+    const step2 = renderStep({ initialQueueOcr: true });
+    expect((step2.getByLabelText('Queue local OCR') as HTMLInputElement).checked).toBe(true);
+    await fireEvent.click(step2.getByLabelText('Queue local OCR'));
+    await fireEvent.click(step2.getByText('Import'));
+    expect(step2.onDecide.mock.calls[0][0].queueOcr).toBeUndefined();
+    expect(get(miscSettings).browserOcrOnImport).toBe(false);
   });
 });

@@ -37,6 +37,7 @@ vi.mock('#lib/util/modals.js', () => ({
   promptMissingFiles: (_info: unknown, onContinue: () => void) => onContinue()
 }));
 vi.mock('#lib/metadata/series-file-sync.js', () => ({ scheduleSeriesFileWrite: vi.fn() }));
+vi.mock('#lib/browser-ocr/run-action.js', () => ({ startBrowserOcr: vi.fn() }));
 // Every archive read the import makes, so the pre-scan can be held to names only.
 const archiveReads = vi.hoisted(() => ({ bytes: [] as string[][], files: [] as string[][] }));
 vi.mock('../archive-reader', async (importOriginal) => {
@@ -81,6 +82,8 @@ import {
 } from './helpers/review-bridge';
 import { showSnackbar } from '#lib/util/snackbar.js';
 import { progressTrackerStore } from '#lib/util/progress-tracker.js';
+import { startBrowserOcr } from '#lib/browser-ocr/run-action.js';
+import { miscSettings, updateMiscSetting } from '#lib/settings/misc.js';
 import type { ReviewGroup } from '../image-only-review';
 
 // zip.js writes the archive through a Blob stream; jsdom's Blob has none.
@@ -703,5 +706,56 @@ describe('describeImportOutcome', () => {
       'Import failed: boom'
     );
     expect(describeImportOutcome(base)).toBe('Nothing was imported');
+  });
+});
+
+describe('queueing local OCR on image-only import', () => {
+  beforeEach(() => {
+    vi.mocked(startBrowserOcr).mockClear();
+    updateMiscSetting('browserOcrOnImport', false);
+  });
+  afterEach(() => {
+    updateMiscSetting('browserOcrOnImport', false);
+  });
+
+  it('queues OCR when the review decision requests it (Once) and stays quiet when Off', async () => {
+    reviewer = installReviewer('manual');
+    await importFiles([picked('OcrOnce/01/001.jpg')]);
+    reviewer.pending[0].decide({
+      action: 'import',
+      naming: defaultNaming(reviewer.pending[0].group, 'cleaned'),
+      queueOcr: true
+    });
+    await waitForQueue();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startBrowserOcr).toHaveBeenCalledTimes(1);
+    expect(startBrowserOcr).toHaveBeenCalledWith(
+      expect.objectContaining({ volume_title: 'OcrOnce 01' }),
+      { skipConfirm: true }
+    );
+
+    vi.mocked(startBrowserOcr).mockClear();
+    await importFiles([picked('OcrOff/01/001.jpg')]);
+    reviewer.pending[1].decide({
+      action: 'import',
+      naming: defaultNaming(reviewer.pending[1].group, 'cleaned')
+    });
+    await waitForQueue();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startBrowserOcr).not.toHaveBeenCalled();
+  });
+
+  it('queues OCR automatically for image-only volumes when browserOcrOnImport (Always) is enabled', async () => {
+    updateMiscSetting('browserOcrOnImport', true);
+    reviewer = installReviewer();
+    await importFiles([picked('OcrAlways/01/001.jpg')]);
+    await waitForQueue();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(get(miscSettings).browserOcrOnImport).toBe(true);
+    expect(startBrowserOcr).toHaveBeenCalledTimes(1);
+    expect(startBrowserOcr).toHaveBeenCalledWith(
+      expect.objectContaining({ volume_title: 'OcrAlways 01' }),
+      { skipConfirm: true }
+    );
   });
 });

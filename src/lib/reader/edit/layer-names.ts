@@ -13,6 +13,14 @@ const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The layer the reader's own in-browser OCR writes (#153): PP-OCR Manga run by
+ * bunko's page reader compiled to WebAssembly. Uses bunko's own `ppocr-manga`
+ * engine id so browser-generated and bunko-generated runs share one layer and
+ * never duplicate each other.
+ */
+export const BROWSER_OCR_LAYER_ID = 'ppocr-manga';
+
+/**
  * The layer the OCR editor saves a volume's corrections into (bunko design
  * 0.8 D4): pushed as `<Volume>.edit.mokuro`, never as the main sidecar.
  */

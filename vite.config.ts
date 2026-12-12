@@ -104,7 +104,7 @@ export default defineConfig({
     }
   },
   optimizeDeps: {
-    exclude: ['clsx', 'tailwind-merge', 'apexcharts', '@floating-ui/dom']
+    exclude: ['clsx', 'tailwind-merge', 'apexcharts', '@floating-ui/dom', 'onnxruntime-web']
   },
   build: {
     sourcemap: true,

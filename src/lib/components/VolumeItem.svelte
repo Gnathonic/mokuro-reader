@@ -41,11 +41,16 @@
     ImageOutline,
     ExclamationCircleOutline,
     EditOutline,
-    DownloadSolid
+    DownloadSolid,
+    LanguageOutline
   } from 'flowbite-svelte-icons';
+  import { browserOcrRuns, toggleBrowserOcr } from '#lib/browser-ocr/run-action.js';
+  import { browserOcrStatus } from '#lib/browser-ocr/state.js';
   import { promptVolumeEditor } from '#lib/util/modals.js';
   import { db } from '#lib/catalog/db.js';
+  import { listLayerMetas } from '#lib/catalog/layer-store.js';
   import { removeVolumeFiles, deleteVolumeCompletely } from '#lib/import/index.js';
+  import { liveQuery } from 'dexie';
   import { nav, routeParams } from '#lib/util/hash-router.js';
   import PositionOfferChip from './PositionOfferChip.svelte';
   import BackupButton from './BackupButton.svelte';
@@ -106,6 +111,8 @@
   let volumeData = $derived($readingVolumes?.[volume.volume_uuid]);
   let catalogRow = $derived($catalogVolumes?.[volume.volume_uuid]);
   let liveVolume = $derived(catalogRow ?? volume);
+  let hasCompleteOcrLayer = $state(false);
+  let hasIncompleteOcrLayer = $state(false);
   let currentPage = $derived(getCurrentPage(volume.volume_uuid, $progress));
   let progressDisplay = $derived(getProgressDisplay(currentPage, volume.page_count));
   // The app's one completion rule (isVolumeFinished): the stored flag, or the RAW page —
@@ -114,8 +121,51 @@
   // back in keeps it (#304), and the row must not offer "Mark as read" for it.
   let isComplete = $derived(isVolumeFinished(volume, volumeData));
 
-  // Check if this is an image-only volume (no mokuro OCR data)
-  let isImageOnly = $derived(volume.mokuro_version === '');
+  let hasPrimaryOcr = $derived(
+    liveVolume.mokuro_version !== '' ||
+      !!liveVolume.ocr_maker?.engine ||
+      (liveVolume.character_count ?? 0) > 0
+  );
+  // Only watch OCR layer metadata for volumes without legacy primary OCR so
+  // volumes that already have primary OCR incur zero extra IDB queries.
+  $effect(() => {
+    const uuid = volume.volume_uuid;
+    if (hasPrimaryOcr || (volume.isPlaceholder === true && !catalogRow) || !db.volume_ocr_layers) {
+      hasCompleteOcrLayer = false;
+      hasIncompleteOcrLayer = false;
+      return;
+    }
+    const layerSub = liveQuery(() => listLayerMetas(db, uuid)).subscribe({
+      next: (rows) => {
+        hasCompleteOcrLayer = rows.some(
+          (l) => (l.kind === 'ocr' || l.kind === 'edit') && !l.incomplete
+        );
+        hasIncompleteOcrLayer = rows.some((l) => l.kind === 'ocr' && !!l.incomplete);
+      },
+      error: () => {
+        hasCompleteOcrLayer = false;
+        hasIncompleteOcrLayer = false;
+      }
+    });
+    return () => layerSub.unsubscribe();
+  });
+  let isIncompleteOcr = $derived(!hasPrimaryOcr && !hasCompleteOcrLayer && hasIncompleteOcrLayer);
+  // Image-only when the volume has neither legacy primary OCR nor any OCR/edit layer.
+  let isImageOnly = $derived(!hasPrimaryOcr && !hasCompleteOcrLayer && !hasIncompleteOcrLayer);
+  let browserOcrProgress = $derived($browserOcrStatus.get(volume_uuid) ?? null);
+  let browserOcrBadgeText = $derived.by(() => {
+    const s = browserOcrProgress;
+    if (!s) return '';
+    if (s.phase === 'downloading') {
+      const pct = s.downloadTotal
+        ? Math.min(100, Math.round(((s.downloadLoaded ?? 0) / s.downloadTotal) * 100))
+        : 0;
+      return `OCR model ${pct}%`;
+    }
+    if (s.phase === 'starting') return 'OCR starting…';
+    if (s.phase === 'queued') return 'OCR queued';
+    return `OCR ${s.donePages}/${s.totalPages}`;
+  });
 
   // The pages are not on this device: everything that reads them (open, view
   // text, extract, back up, edit) is replaced by a download. The row is still
@@ -549,6 +599,13 @@
     if (seriesId) nav.toVolumeText(seriesId, volume_uuid);
   }
 
+  let browserOcrRunning = $derived($browserOcrRuns.has(volume_uuid));
+
+  function onBrowserOcrClicked(e?: Event) {
+    e?.stopPropagation();
+    toggleBrowserOcr(volume);
+  }
+
   function onEditClicked(e?: Event) {
     e?.stopPropagation();
     promptVolumeEditor(volume_uuid);
@@ -728,11 +785,18 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       use:gate
-      class="divide-y divide-gray-200 rounded-lg border border-gray-200 dark:divide-gray-600 dark:border-gray-700"
+      onclick={onOpenClicked}
+      onkeydown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onOpenClicked();
+        }
+      }}
+      class="cursor-pointer divide-y divide-gray-200 rounded-lg border border-gray-200 dark:divide-gray-600 dark:border-gray-700"
       onmouseenter={() => (isHovered = true)}
       onmouseleave={() => (isHovered = false)}
     >
-      <ListgroupItem onclick={onOpenClicked} class="py-4">
+      <ListgroupItem class="py-4">
         <!-- Wrapper exists only to anchor the badge; the cover keeps its own box. -->
         <div class="relative flex-shrink-0" style="margin-right:10px;">
           {#if displayUrl}
@@ -765,7 +829,17 @@
               >
                 {volName}
               </p>
-              {#if isImageOnly}
+              {#if browserOcrProgress}
+                <Badge color="indigo" class="text-xs">
+                  <Spinner size="4" class="me-1 inline h-3 w-3" />
+                  {browserOcrBadgeText}
+                </Badge>
+              {:else if isIncompleteOcr}
+                <Badge color="yellow" class="text-xs">
+                  <LanguageOutline class="me-1 inline h-3 w-3" />
+                  OCR Incomplete
+                </Badge>
+              {:else if isImageOnly}
                 <Badge color="blue" class="text-xs">
                   <ImageOutline class="me-1 inline h-3 w-3" />
                   Image Only
@@ -832,6 +906,17 @@
                 title="View text only"
               >
                 <FileLinesOutline class="z-10 text-blue-400 hover:text-blue-500" />
+              </button>
+              <button
+                onclick={onBrowserOcrClicked}
+                class="flex items-center justify-center"
+                title={browserOcrRunning ? 'Stop OCR' : 'Run OCR'}
+              >
+                <LanguageOutline
+                  class="z-10 {browserOcrRunning
+                    ? 'animate-pulse text-blue-400'
+                    : 'text-gray-400 hover:text-gray-300'}"
+                />
               </button>
               <button
                 onclick={onExtractClicked}
@@ -926,6 +1011,13 @@
           >
             <FileLinesOutline class="me-2 h-5 w-5 flex-shrink-0" />
             <span class="flex-1 text-left">View text</span>
+          </DropdownItem>
+          <DropdownItem
+            onclick={onBrowserOcrClicked}
+            class="flex w-full items-center text-gray-700 dark:text-gray-200"
+          >
+            <LanguageOutline class="me-2 h-5 w-5 flex-shrink-0" />
+            <span class="flex-1 text-left">{browserOcrRunning ? 'Stop OCR' : 'Run OCR'}</span>
           </DropdownItem>
           <DropdownItem
             onclick={onExtractClicked}
@@ -1066,7 +1158,17 @@
               <CheckCircleSolid class="h-5 w-5 flex-shrink-0 text-green-400" />
             {/if}
           </div>
-          {#if isImageOnly}
+          {#if browserOcrProgress}
+            <Badge color="indigo" class="w-fit text-xs">
+              <Spinner size="4" class="me-1 inline h-3 w-3" />
+              {browserOcrBadgeText}
+            </Badge>
+          {:else if isIncompleteOcr}
+            <Badge color="yellow" class="w-fit text-xs">
+              <LanguageOutline class="me-1 inline h-3 w-3" />
+              OCR Incomplete
+            </Badge>
+          {:else if isImageOnly}
             <Badge color="blue" class="w-fit text-xs">
               <ImageOutline class="me-1 inline h-3 w-3" />
               Image Only

@@ -665,7 +665,8 @@ and provenance as the cloud has them, unreadable = no rename) — rebuilt from
 `original` it would put the older OCR back for every account. Exports keep the primary.
 A layer made by name never takes a RESERVED id (`isReservedLayerId`,
 `layer-names.ts` — bunko's set: `original`, `gcv`, `updated-ocr`, `edit`,
-`curated`, the `tr-` prefix, and `edit-<n>`/`curated-<n>`): `slugifyLayerId` turns such a slug (or one with no
+`curated`, the `tr-` prefix, and `edit-<n>`/`curated-<n>`; plus the reader's own `ppocr-web`,
+which bunko does not reserve): `slugifyLayerId` turns such a slug (or one with no
 letter) into `layer-<slug>` before de-duplicating with `-<n>` ("Edit" →
 `layer-edit`, "2024" → `layer-2024`). Edits made before this change live
 only in the primary: `migrateEditedPrimariesToEditLayers` (once per device,
@@ -803,6 +804,7 @@ exported or embedded:
 | `edit`, `edit-<n>`                | the account's own corrections ("Your corrections")                 | the editor         | where `editLayerSync` is `local`                                               |
 | `curated`                         | the library's shared corrections ("Shared corrections", read-only) | Publish only       | always                                                                         |
 | `curated-<n>`                     | bunko's copy of a second `curated` a case merge found              | bunko only         | on bunko                                                                       |
+| `ppocr-web`                       | the reader's in-browser OCR (#153)                                 | this browser       | on bunko                                                                       |
 | `tr-*`, engine ids, hand-made ids | translations, server OCR, user layers                              | engines / the user | server OCR a cloud vouches for, on bunko (pulled from bunko: on that provider) |
 
 So `edit` lives per account on a bunko that lists it in `per_user_layers`
@@ -990,7 +992,7 @@ runs without a checkout — and `src/lib/metadata/layer-sync.ts`
 syncs layers for rows that already exist locally (installed or metadata-only), newest-wins, no merge. A
 layer with no local record is filed by inferring its kind from the id alone:
 `original` stays `original`, `tr-<lang>` is a `translation`, a known engine id
-(`gcv`, `hayai`, `paddle-manga`, `ppocr-manga`, `mokuro-fp16`, `mokuro`) is
+(`gcv`, `hayai`, `paddle-manga`, `ppocr-manga`, `ppocr-web`, `mokuro-fp16`, `mokuro`) is
 `ocr`, anything else is a manual `edit`.
 
 A pulled file must plausibly be a layer OF THAT VOLUME: the volume's page
@@ -1926,7 +1928,8 @@ Three-tier settings system:
 Tracked per volume in the `volumes` store:
 
 - Pages read
-- Characters read (cumulative from mokuro data)
+- Characters read (cumulative from the PRIMARY's pages, whatever layer is on screen —
+  `statPages` in `Reader.svelte`; a translation or the in-browser OCR layer never moves it)
 - Time spent reading (tracked by Timer component)
 - Last read date and current page
 
@@ -2095,6 +2098,12 @@ VITE_ANILIST_CLIENT_ID=your_anilist_client_id
 - `VITE_ANILIST_CLIENT_ID`: required only for pushing read progress to AniList.
   Register an AniList API client (implicit grant) whose redirect URL is the deploy
   origin with a trailing slash. Searching/linking series needs no key.
+- `VITE_BROWSER_OCR_MODEL_BASE`: mirrors for the in-browser OCR's model files
+  (comma-separated base URLs, CORS, bunko's release names;
+  `src/lib/browser-ocr/models.ts`). Every file is checked against bunko's
+  pinned sha256. Optional: without one the files come from Hugging Face at
+  bunko's pinned revision, which answers with CORS. (A GitHub release asset
+  is no mirror for a browser: it sends no CORS headers.)
 - MEGA, WebDAV, and Local Folder require no env vars.
 - `CSP_MODE` (build time, NOT a `VITE_` var — read by `vite.config.ts`):
   `off` (default) | `report-only` | `enforce`. See "Security headers and CSP".
