@@ -264,8 +264,7 @@
     <datalist id="review-series-{group.id}">
       {#each library as entry (entry.title)}
         <option value={entry.title}>
-          {entry.count}
-          {entry.count === 1 ? 'volume' : 'volumes'}
+          {`${entry.count} ${entry.count === 1 ? 'volume' : 'volumes'}`}
         </option>
       {/each}
     </datalist>
