@@ -2,6 +2,7 @@
   import { catalog } from '#lib/catalog/index.js';
   import { nav, routeParams } from '#lib/util/hash-router.js';
   import { db } from '#lib/catalog/db.js';
+  import { loadEffectiveVolumePages } from '#lib/catalog/layer-char-counts.js';
   import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
   import { getCharCount } from '#lib/util/count-chars.js';
   import { Button, Alert } from 'flowbite-svelte';
@@ -45,8 +46,9 @@
           try {
             const ocr = await db.volume_ocr.get(volume.volume_uuid);
             if (!ocr) return null;
+            const effectivePages = await loadEffectiveVolumePages(volume, ocr.pages);
             // Create a minimal data object with just pages for text extraction
-            const data = { volume_uuid: volume.volume_uuid, pages: ocr.pages };
+            const data = { volume_uuid: volume.volume_uuid, pages: effectivePages };
             return { volume, data };
           } catch (error) {
             console.error(`Failed to load data for ${volume.volume_title}:`, error);

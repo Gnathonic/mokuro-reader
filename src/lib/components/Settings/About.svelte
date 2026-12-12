@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { PPOCR_LICENSE_URL, PPOCR_NOTICE_URL } from '#lib/browser-ocr/models.js';
   import { READER_VERSION } from '#lib/consts/index.js';
   import { toClipboard } from '#lib/util/index.js';
   import { A, AccordionItem, Helper } from 'flowbite-svelte';
@@ -54,6 +55,10 @@
       >
         kha-white
       </A> & <A href="https://github.com/Gnathonic">Gnathonic</A>
+    </Helper>
+    <Helper>
+      In-browser OCR uses PP-OCR Manga (<A href={PPOCR_LICENSE_URL} target="_blank">Apache-2.0</A>,
+      <A href={PPOCR_NOTICE_URL} target="_blank">third-party notices</A>).
     </Helper>
   </div>
 </AccordionItem>

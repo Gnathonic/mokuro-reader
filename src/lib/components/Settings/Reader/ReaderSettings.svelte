@@ -28,6 +28,7 @@
   import { isCuratedLayerId } from '#lib/reader/edit/layer-names.js';
   import { beforeLayerMutation } from '#lib/reader/edit/reader-edit-rules.js';
   import { db } from '#lib/catalog/db.js';
+  import { hasPrimaryOcrMetadata } from '#lib/catalog/layer-char-counts.js';
   import type { Page } from '#lib/types/index.js';
 
   // Derived visibility flags
@@ -107,11 +108,7 @@
       .then((row) => {
         if (!cancelled) {
           primaryName = primaryLayerName(row);
-          hasPrimaryOcr =
-            !row ||
-            (row.mokuro_version ?? '').trim() !== '' ||
-            !!row.ocr_edited_at ||
-            (row.character_count ?? 0) > 0;
+          hasPrimaryOcr = !row || hasPrimaryOcrMetadata(row);
         }
       })
       .catch(() => {});

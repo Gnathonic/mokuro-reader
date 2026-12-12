@@ -5,8 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
   PPOCR_FILES,
+  PPOCR_MIRROR_BASE,
   PPOCR_REVISION,
   configuredModelBases,
+  defaultModelBases,
   loadModelFile,
   modelUrl,
   modelUrls,
@@ -97,6 +99,18 @@ describe('model files', () => {
 });
 
 describe('model sources', () => {
+  it('defaults to the hosted GitHub mirror first, then falls back to upstream', () => {
+    expect(defaultModelBases('')).toEqual([PPOCR_MIRROR_BASE]);
+    expect(modelUrls(file, defaultModelBases(''))).toEqual([
+      `${PPOCR_MIRROR_BASE}/model_d.txt`,
+      modelUrl(file)
+    ]);
+    expect(defaultModelBases(`https://custom.example.com/m, ${PPOCR_MIRROR_BASE}`)).toEqual([
+      'https://custom.example.com/m',
+      PPOCR_MIRROR_BASE
+    ]);
+  });
+
   it('are the configured mirrors under bunko’s release names, then upstream', () => {
     const bases = configuredModelBases(
       ' https://models.example.com/ocr/, nonsense ,http://localhost:5180/m'

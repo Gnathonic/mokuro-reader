@@ -734,7 +734,7 @@
       <Button id="series-menu" color="light" class="!min-w-0 !p-2.5">
         <DotsVerticalOutline class="h-5 w-5" />
       </Button>
-      <Dropdown triggeredBy="#series-menu" placement="bottom-end">
+      <Dropdown simple triggeredBy="#series-menu" placement="bottom-end">
         {#if isCloudReady && anyBackedUp && !isReadOnlyMode}
           <DropdownItem
             onclick={onDeleteFromCloud}
@@ -910,7 +910,7 @@
       <Button id="placeholder-series-menu" color="light" class="!min-w-0 !p-2.5">
         <DotsVerticalOutline class="h-5 w-5" />
       </Button>
-      <Dropdown triggeredBy="#placeholder-series-menu" placement="bottom-end">
+      <Dropdown simple triggeredBy="#placeholder-series-menu" placement="bottom-end">
         {#if hasAnyProvider && !isReadOnlyMode}
           <DropdownItem
             onclick={onDeleteFromCloud}

@@ -17,6 +17,7 @@
     markVolumeAsUnread
   } from '#lib/settings/index.js';
   import { volumes as catalogVolumes } from '#lib/catalog/index.js';
+  import { hasPrimaryOcrMetadata } from '#lib/catalog/layer-char-counts.js';
   import { personalizedReadingSpeed } from '#lib/settings/reading-speed.js';
   import { figuresFor, readingStats } from '#lib/reading-history/stats-store.js';
   import { seriesSpeeds } from '#lib/reading-history/series-speeds.js';
@@ -121,11 +122,7 @@
   // back in keeps it (#304), and the row must not offer "Mark as read" for it.
   let isComplete = $derived(isVolumeFinished(volume, volumeData));
 
-  let hasPrimaryOcr = $derived(
-    liveVolume.mokuro_version !== '' ||
-      !!liveVolume.ocr_maker?.engine ||
-      (liveVolume.character_count ?? 0) > 0
-  );
+  let hasPrimaryOcr = $derived(hasPrimaryOcrMetadata(liveVolume));
   // Only watch OCR layer metadata for volumes without legacy primary OCR so
   // volumes that already have primary OCR incur zero extra IDB queries.
   $effect(() => {
@@ -983,6 +980,7 @@
         <DotsVerticalOutline class="h-4 w-4 text-white" />
       </button>
       <Dropdown
+        simple
         triggeredBy="#volume-menu-{volume_uuid}"
         placement="bottom-end"
         bind:isOpen={menuOpen}

@@ -24,6 +24,7 @@
 import { get } from 'svelte/store';
 import { db } from '#lib/catalog/db.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
+import { syncLayerCharCounts } from '#lib/catalog/layer-char-counts.js';
 import { matchFilesToPages } from '#lib/reader/image-cache.js';
 import {
   deleteLayerRows,
@@ -417,6 +418,7 @@ export class BrowserOcrScheduler {
         if (forcedResult.status === 'stopped') {
           if (job.done === 0 && job.writtenCount === 0) {
             await deleteLayerRows(db, job.volumeUuid, BROWSER_OCR_LAYER_ID).catch(() => {});
+            await syncLayerCharCounts(job.volumeUuid).catch(() => {});
           } else {
             await updateLayerMeta(db, job.volumeUuid, BROWSER_OCR_LAYER_ID, {
               paused: true
@@ -433,6 +435,7 @@ export class BrowserOcrScheduler {
       if (job.aborted) {
         if (job.done === 0 && job.writtenCount === 0) {
           await deleteLayerRows(db, job.volumeUuid, BROWSER_OCR_LAYER_ID).catch(() => {});
+          await syncLayerCharCounts(job.volumeUuid).catch(() => {});
         } else {
           await updateLayerMeta(db, job.volumeUuid, BROWSER_OCR_LAYER_ID, {
             paused: true

@@ -36,6 +36,7 @@ import {
   isPersonalLayerId
 } from '#lib/reader/edit/layer-names.js';
 import { migrateLegacyBrowserOcr } from '#lib/browser-ocr/migrate.js';
+import { syncLayerCharCounts } from '#lib/catalog/layer-char-counts.js';
 import { editLayerEpoch } from '#lib/reader/edit/edit-layer-epoch.js';
 import { isCloudModelOutput } from '#lib/reader/edit/layer-kind.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
@@ -998,6 +999,7 @@ async function storePulledLayer(
     }
   };
   await putLayerWithPages(db, { ...layer, pages });
+  await syncLayerCharCounts(layer.volume_uuid);
   return true;
 }
 
@@ -2015,6 +2017,7 @@ export async function publishCuratedLayer(volumeUuid: string): Promise<CuratedPu
       },
       pages: structuredClone(edit.pages)
     });
+    await syncLayerCharCounts(volumeUuid);
     clearPendingLayerDelete(volumeUuid, CURATED_LAYER_ID);
     // An engine's `.gz` of the layer would sit shadowed behind the plain file.
     await removeGzSiblings(provider, gzCopiesOf(listedLayerOf(listing, row, CURATED_LAYER_ID)));
@@ -2094,6 +2097,7 @@ export async function unpublishCuratedLayer(volumeUuid: string): Promise<Curated
     }
     if (outcome === 'gone') clearPendingLayerDelete(volumeUuid, CURATED_LAYER_ID);
     await deleteLayerRows(db, volumeUuid, CURATED_LAYER_ID);
+    await syncLayerCharCounts(volumeUuid);
     return outcome;
   } catch (error) {
     console.warn('[layer-sync] could not unpublish the shared corrections:', error);

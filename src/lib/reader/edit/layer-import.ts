@@ -1,5 +1,6 @@
 import { db } from '#lib/catalog/db.js';
 import { getLayerMeta, layerTables, putLayerWithPages } from '#lib/catalog/layer-store.js';
+import { syncLayerCharCounts } from '#lib/catalog/layer-char-counts.js';
 import { volumesForFoldedSeriesTitle } from '#lib/catalog/volumes-by-series.js';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import type { Page, VolumeMetadata, VolumeOcrLayer } from '#lib/types/index.js';
@@ -228,7 +229,7 @@ export async function attachLayerToVolume(
   } = {}
 ): Promise<VolumeOcrLayer> {
   const now = new Date().toISOString();
-  return db.transaction('rw', layerTables(db), async () => {
+  const written = await db.transaction('rw', layerTables(db), async () => {
     // Metadata decides everything here; the stored pages are never needed.
     const existing = await getLayerMeta(db, volumeUuid, layerId);
     if (options.passive && existing && holdsUnsyncedWork(existing)) return existing;
@@ -258,6 +259,8 @@ export async function attachLayerToVolume(
     await putLayerWithPages(db, { ...layer, pages });
     return layer;
   });
+  await syncLayerCharCounts(volumeUuid);
+  return written;
 }
 
 /**

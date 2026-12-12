@@ -7,7 +7,12 @@
     type BrowserOcrAutoRun,
     type BrowserOcrBackendPreference
   } from '#lib/settings/misc.js';
-  import { clearModelCache, getModelCacheBytes } from '#lib/browser-ocr/models.js';
+  import {
+    PPOCR_LICENSE_URL,
+    PPOCR_NOTICE_URL,
+    clearModelCache,
+    getModelCacheBytes
+  } from '#lib/browser-ocr/models.js';
   import { showSnackbar } from '#lib/util/index.js';
 
   const autoRunItems: { value: BrowserOcrAutoRun; name: string }[] = [
@@ -144,5 +149,24 @@
         {clearing ? 'Clearing…' : 'Clear cache'}
       </Button>
     </div>
+
+    <p class="text-xs text-gray-500 dark:text-gray-400">
+      Uses PP-OCR Manga (<a
+        href={PPOCR_LICENSE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="underline hover:text-gray-700 dark:hover:text-gray-200"
+      >
+        Apache-2.0
+      </a>;
+      <a
+        href={PPOCR_NOTICE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="underline hover:text-gray-700 dark:hover:text-gray-200"
+      >
+        notices &amp; dataset attribution
+      </a>).
+    </p>
   </div>
 </AccordionItem>

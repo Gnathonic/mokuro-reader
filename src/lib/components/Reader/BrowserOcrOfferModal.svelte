@@ -19,10 +19,11 @@
   import { miscSettings, updateMiscSetting } from '#lib/settings/misc.js';
   import { BROWSER_OCR_LAYER_ID } from '#lib/reader/edit/layer-names.js';
   import {
-    browserOcrLicenseNotice,
+    browserOcrDownloadNote,
     isBrowserOcrAccepted,
     startBrowserOcr
   } from '#lib/browser-ocr/run-action.js';
+  import { PPOCR_NOTICE_URL } from '#lib/browser-ocr/models.js';
   import {
     browserOcrStatus,
     dismissBrowserOcrOffer,
@@ -77,7 +78,7 @@
   );
   let isResume = $derived(hasIncompleteBrowserLayer);
   let autoRunMode = $derived($miscSettings.browserOcrAutoRun);
-  let needsLicenseNotice = $derived(!isBrowserOcrAccepted());
+  let needsDownloadNote = $derived(!isBrowserOcrAccepted());
 
   $effect(() => {
     const uuid = volume.volume_uuid;
@@ -164,11 +165,17 @@
         appears as you read.
       {/if}
     </p>
-    {#if needsLicenseNotice}
-      <p
-        class="mb-4 rounded-lg bg-gray-100 p-2.5 text-left text-xs text-gray-600 dark:bg-gray-800 dark:text-gray-400"
-      >
-        {browserOcrLicenseNotice()}
+    {#if needsDownloadNote}
+      <p class="mb-4 text-xs text-gray-500 dark:text-gray-400">
+        {browserOcrDownloadNote()}
+        <a
+          href={PPOCR_NOTICE_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="underline hover:text-gray-700 dark:hover:text-gray-200"
+        >
+          Model licenses
+        </a>
       </p>
     {/if}
     <!-- relative z-10: night mode's filter on <dialog> resets stacking (see CLAUDE.md). -->

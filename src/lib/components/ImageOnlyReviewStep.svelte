@@ -13,7 +13,8 @@
   import { existingVolumeCount } from '#lib/import/library-series.js';
   import type { GroupDecision } from '#lib/import/review-session.js';
   import { updateMiscSetting } from '#lib/settings/misc.js';
-  import { browserOcrLicenseNotice, isBrowserOcrAccepted } from '#lib/browser-ocr/run-action.js';
+  import { browserOcrDownloadNote, isBrowserOcrAccepted } from '#lib/browser-ocr/run-action.js';
+  import { PPOCR_NOTICE_URL } from '#lib/browser-ocr/models.js';
 
   interface Props {
     group: ReviewGroup;
@@ -380,7 +381,15 @@
   </div>
   {#if queueOcr && !isBrowserOcrAccepted()}
     <p class="text-xs text-gray-500 dark:text-gray-400" data-testid="review-ocr-notice">
-      {browserOcrLicenseNotice()}
+      {browserOcrDownloadNote()}
+      <a
+        href={PPOCR_NOTICE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="underline hover:text-gray-700 dark:hover:text-gray-200"
+      >
+        Model licenses
+      </a>
     </p>
   {/if}
 

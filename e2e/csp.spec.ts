@@ -323,10 +323,19 @@ for (const mode of MODES) {
         x: Math.round(box.x + box.width * 0.15),
         y: Math.round(box.y + box.height * 0.85)
       };
-      const [r0, g0, b0] = await pixel(page, probe.x, probe.y);
-      expect(Math.abs(g0 - volume.colour[1]), `page colour before night mode`).toBeLessThan(12);
-      expect(Math.abs(b0 - volume.colour[2])).toBeLessThan(12);
-      expect(r0).toBeGreaterThan(150);
+      await expect
+        .poll(
+          async () => {
+            const [r0, g0, b0] = await pixel(page, probe.x, probe.y);
+            return (
+              Math.abs(g0 - volume.colour[1]) < 12 &&
+              Math.abs(b0 - volume.colour[2]) < 12 &&
+              r0 > 150
+            );
+          },
+          { message: 'page colour before night mode' }
+        )
+        .toBe(true);
 
       // Settings panel → Night mode, through the real controls.
       await page.locator('button.reader-hud.right-3').click();
