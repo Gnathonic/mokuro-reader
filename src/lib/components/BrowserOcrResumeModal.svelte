@@ -13,11 +13,12 @@
     type InterruptedBrowserOcrVolume
   } from '#lib/browser-ocr/resume.js';
   import {
-    browserOcrLicenseNotice,
+    browserOcrDownloadNote,
     browserOcrRuns,
     isBrowserOcrAccepted,
     startBrowserOcr
   } from '#lib/browser-ocr/run-action.js';
+  import { PPOCR_NOTICE_URL } from '#lib/browser-ocr/models.js';
   import { dismissBrowserOcrOffer } from '#lib/browser-ocr/state.js';
 
   let open = $state(false);
@@ -32,7 +33,7 @@
     visibleItems.reduce((n, item) => n + (selected.has(item.volume_uuid) ? 1 : 0), 0)
   );
   let allSelected = $derived(visibleItems.length > 0 && selectedCount === visibleItems.length);
-  let needsLicenseNotice = $derived(!isBrowserOcrAccepted());
+  let needsDownloadNote = $derived(!isBrowserOcrAccepted());
 
   $effect(() => {
     const items = visibleItems;
@@ -184,11 +185,17 @@
       {/each}
     </ul>
 
-    {#if needsLicenseNotice}
-      <p
-        class="mb-4 rounded-lg bg-gray-100 p-2.5 text-left text-xs text-gray-600 dark:bg-gray-800 dark:text-gray-400"
-      >
-        {browserOcrLicenseNotice()}
+    {#if needsDownloadNote}
+      <p class="mb-4 text-center text-xs text-gray-500 dark:text-gray-400">
+        {browserOcrDownloadNote()}
+        <a
+          href={PPOCR_NOTICE_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="underline hover:text-gray-700 dark:hover:text-gray-200"
+        >
+          Model licenses
+        </a>
       </p>
     {/if}
 

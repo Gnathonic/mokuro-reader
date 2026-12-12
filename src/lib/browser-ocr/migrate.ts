@@ -18,8 +18,10 @@ import {
   putLayerWithPages
 } from '#lib/catalog/layer-store.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
+import { syncLayerCharCounts } from '#lib/catalog/layer-char-counts.js';
 import { BROWSER_OCR_LAYER_ID, layerNameForId } from '#lib/reader/edit/layer-names.js';
 import type { Page, VolumeMetadata } from '#lib/types/index.js';
+import { buildPageCharCounts } from '#lib/catalog/cloud-ocr-upgrade.js';
 
 const LEGACY_LAYER_ID = 'ppocr-web';
 
@@ -78,6 +80,7 @@ async function runMigration(): Promise<number> {
   );
   for (const meta of legacyLayers) {
     const complete = await migrateLegacyLayerRow(meta.volume_uuid);
+    await syncLayerCharCounts(meta.volume_uuid);
     if (complete) completedMigrated++;
   }
 
@@ -152,10 +155,14 @@ async function migrateLegacyPrimaryRow(volumeUuid: string): Promise<boolean> {
       });
     }
     await db.volume_ocr.put({ volume_uuid: volumeUuid, pages: ocr.pages.map(blankCopy) });
+    const statsPages = existing
+      ? ((await getLayerWithPages(db, volumeUuid, BROWSER_OCR_LAYER_ID))?.pages ?? ocr.pages)
+      : ocr.pages;
+    const { totalChars, cumulative } = buildPageCharCounts(statsPages);
     await db.volumes.update(volumeUuid, {
       ocr_maker: undefined,
-      character_count: 0,
-      page_char_counts: ocr.pages.map(() => 0)
+      character_count: totalChars,
+      page_char_counts: cumulative
     });
     return !existing && !incomplete;
   });

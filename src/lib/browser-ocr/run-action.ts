@@ -9,8 +9,8 @@
 import { writable, get } from 'svelte/store';
 import { progress } from '#lib/settings/index.js';
 import { progressTrackerStore } from '#lib/util/progress-tracker.js';
-import { promptConfirmation, showSnackbar } from '#lib/util/index.js';
-import { PPOCR_DOWNLOAD_BYTES, PPOCR_REPO } from './models';
+import { showSnackbar } from '#lib/util/index.js';
+import { PPOCR_DOWNLOAD_BYTES } from './models';
 import { runBrowserOcr } from './run-volume';
 
 /** Volumes queued or running in THIS tab, and how to stop each. */
@@ -18,24 +18,9 @@ export const browserOcrRuns = writable<ReadonlyMap<string, AbortController>>(new
 
 const ACCEPTED_KEY = 'browser-ocr:accepted';
 
-export function browserOcrLicenseNotice(): string {
+export function browserOcrDownloadNote(): string {
   const mb = Math.round(PPOCR_DOWNLOAD_BYTES / 1e6);
-  return (
-    `Uses PP-OCR Manga (${PPOCR_REPO} on Hugging Face; ~${mb} MB one-time download kept on this device). ` +
-    'The model is Apache-2.0; its training data includes AnimeText (CC BY-NC-SA 4.0) and Manga109-s, ' +
-    'whose terms may restrict commercial use of its output.'
-  );
-}
-
-function confirmMessage(): string {
-  const mb = Math.round(PPOCR_DOWNLOAD_BYTES / 1e6);
-  return (
-    `Read this volume's text in your browser with PP-OCR Manga (${PPOCR_REPO} on Hugging Face). ` +
-    `The first run downloads about ${mb} MB of model files and keeps them on this device. ` +
-    'The text is saved as the PP-OCR Manga layer. ' +
-    'The model is published under Apache-2.0; its training data includes AnimeText ' +
-    '(CC BY-NC-SA 4.0) and Manga109-s, whose terms may restrict commercial use of its output.'
-  );
+  return `First run downloads ~${mb} MB of OCR models once and caches them on this device.`;
 }
 
 export function isBrowserOcrAccepted(): boolean {
@@ -72,16 +57,8 @@ export function startBrowserOcr(
   opts: StartBrowserOcrOptions = {}
 ): void {
   if (get(browserOcrRuns).has(volume.volume_uuid)) return;
-  const start = () => void run(volume, opts);
-  if (opts.skipConfirm || isBrowserOcrAccepted()) {
-    if (opts.skipConfirm) markBrowserOcrAccepted();
-    start();
-    return;
-  }
-  promptConfirmation(confirmMessage(), () => {
-    markBrowserOcrAccepted();
-    start();
-  });
+  markBrowserOcrAccepted();
+  void run(volume, opts);
 }
 
 export function toggleBrowserOcr(

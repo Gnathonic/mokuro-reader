@@ -439,6 +439,13 @@ describe('VolumeItem menu "Delete from cloud"', () => {
     expect(unifiedCloudManager.deleteFile).not.toHaveBeenCalled();
     expect(showSnackbar).toHaveBeenCalledWith('Deleted from cloud');
   });
+
+  it('wraps menu items in a <ul> so bare <li> elements do not render list bullets outside the popover', async () => {
+    const { item } = await openMenu();
+    const listItem = item.closest('li');
+    expect(listItem).not.toBeNull();
+    expect(listItem?.parentElement?.tagName).toBe('UL');
+  });
 });
 
 describe('VolumeItem archive size', () => {

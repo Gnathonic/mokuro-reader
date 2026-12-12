@@ -24,6 +24,16 @@
 export const PPOCR_REPO = 'Kellenok/PP-OCRv6_manga';
 export const PPOCR_REVISION = 'd65838996a00ef6b1c73ca3a700d7a8c5fbbef8a';
 
+/**
+ * First-party unmodified mirror hosted on GitHub (served via raw.githubusercontent.com
+ * with CORS headers) so browsers do not depend on Hugging Face keeping history intact.
+ */
+export const PPOCR_MIRROR_REPO = 'Gnathonic/mokuro-ocr-models';
+export const PPOCR_MIRROR_REVISION = '74d6481bb5bcfd94a3f8d178572969b035dbf574';
+export const PPOCR_MIRROR_BASE = `https://raw.githubusercontent.com/${PPOCR_MIRROR_REPO}/${PPOCR_MIRROR_REVISION}/ppocr-manga-v0.3`;
+export const PPOCR_NOTICE_URL = `https://github.com/${PPOCR_MIRROR_REPO}/blob/${PPOCR_MIRROR_REVISION}/NOTICE.md`;
+export const PPOCR_LICENSE_URL = `https://github.com/${PPOCR_MIRROR_REPO}/blob/${PPOCR_MIRROR_REVISION}/LICENSE-APACHE-2.0.txt`;
+
 export interface ModelFile {
   /** What the engine calls it. */
   role: 'detector' | 'recognizer' | 'dictionary';
@@ -76,8 +86,17 @@ export function configuredModelBases(
     .filter((base) => /^https?:\/\//.test(base));
 }
 
-/** Every URL to try for a file, in order: the mirrors, then upstream. */
-export function modelUrls(file: ModelFile, bases: string[] = configuredModelBases()): string[] {
+/** Configured mirrors plus the default first-party GitHub mirror (deduped). */
+export function defaultModelBases(
+  raw: string | undefined = import.meta.env.VITE_BROWSER_OCR_MODEL_BASE
+): string[] {
+  const bases = configuredModelBases(raw);
+  if (!bases.includes(PPOCR_MIRROR_BASE)) bases.push(PPOCR_MIRROR_BASE);
+  return bases;
+}
+
+/** Every URL to try for a file, in order: configured mirrors, first-party GitHub mirror, then upstream. */
+export function modelUrls(file: ModelFile, bases: string[] = defaultModelBases()): string[] {
   return [...bases.map((base) => `${base}/${file.name}`), modelUrl(file)];
 }
 
