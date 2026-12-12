@@ -164,7 +164,7 @@ jobs:
         run: npm ci
 
       - name: Cache browser OCR models
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.cache/browser-ocr-models
           key: browser-ocr-models-v0.3-74d6481
@@ -173,7 +173,9 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run Playwright E2E
-        run: npx playwright test --shard=${{ matrix.shard }}/2
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: npx playwright test --shard="$SHARD/2"
 
       - name: Upload test results on failure
         if: failure()
@@ -206,14 +208,17 @@ jobs:
         run: npm ci
 
       - name: Install ${{ matrix.project }}
-        run: npx playwright install --with-deps ${{ matrix.project }}
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: npx playwright install --with-deps "$PROJECT"
 
       - name: Run cross-engine import suite (production build)
         env:
           IMPORT_E2E_SERVER: preview
+          PROJECT: ${{ matrix.project }}
         run: >-
           npx playwright test -c playwright.import.config.ts
-          --project=${{ matrix.project }}
+          --project="$PROJECT"
           platform integrity durability sources image-size
 
       - name: Upload import test results on failure

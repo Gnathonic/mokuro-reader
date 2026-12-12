@@ -378,11 +378,16 @@ for (const mode of MODES) {
       expect(appViolations, JSON.stringify(appViolations, null, 2)).toEqual([]);
       expect(consoleLog.csp).toEqual([]);
       // vercel.json's Permissions-Policy names only features Chromium knows —
-      // but `bluetooth`, a spec feature Chromium does not parse yet: denied
-      // ahead of time on purpose, one console warning per load.
-      expect(consoleLog.permissions).toEqual([
-        "Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'."
+      // except `bluetooth` (denied ahead of time) and `browsing-topics` (removed
+      // in newer Chromium builds): at most those expected warnings, nothing else.
+      const allowedPermissionsWarnings = new Set([
+        "Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'.",
+        "Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'."
       ]);
+      expect(consoleLog.permissions.filter((w) => !allowedPermissionsWarnings.has(w))).toEqual([]);
+      expect(consoleLog.permissions).toContain(
+        "Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'."
+      );
 
       // ...and the zero above covers the app's workers too: a violation in one
       // fires on the worker, never on the document, and reaches no console this

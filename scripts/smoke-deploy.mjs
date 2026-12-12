@@ -79,7 +79,12 @@ async function checkHeaders() {
   const origin = new URL(baseUrl).origin;
   const refresh = await fetch(`${baseUrl}/api/gdrive/refresh`, {
     method: 'POST',
-    headers: { Origin: origin }
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: origin,
+      'X-Requested-With': 'XMLHttpRequest'
+    },
+    body: '{}'
   });
   assert(
     (refresh.headers.get('cache-control') || '').includes('no-store'),
