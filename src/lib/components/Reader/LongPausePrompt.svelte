@@ -74,38 +74,50 @@
         class="relative z-10 -mt-1 -mr-2 shrink-0 rounded px-2 py-1 text-gray-400 hover:text-white"
         aria-label="Close"
         title="Keep {counted}"
-        onclick={() => answer('keep')}>✕</button
+        onclick={() => answer('keep')}
       >
+        ✕
+      </button>
     </div>
     <div class="relative z-10 flex flex-wrap items-center gap-2">
       {#if away}
         <button
           type="button"
           class="rounded bg-primary-700 px-3 py-1 font-medium hover:bg-primary-600"
-          onclick={() => answer('keep')}>Keep {counted}</button
+          onclick={() => answer('keep')}
         >
+          Keep {counted}
+        </button>
         <button
           type="button"
           class="rounded bg-gray-700 px-3 py-1 hover:bg-gray-600"
-          onclick={() => answer('all')}>Count all {elapsed}</button
+          onclick={() => answer('all')}
         >
+          Count all {elapsed}
+        </button>
         <button
           type="button"
           class="rounded bg-gray-700 px-3 py-1 hover:bg-gray-600"
-          onclick={() => answer('none')}>Count none</button
+          onclick={() => answer('none')}
         >
+          Count none
+        </button>
       {:else}
         <button
           type="button"
           class="rounded bg-primary-700 px-3 py-1 font-medium hover:bg-primary-600"
-          onclick={() => answer('still-reading')}>Still reading</button
+          onclick={() => answer('still-reading')}
         >
+          Still reading
+        </button>
       {/if}
       <button
         type="button"
         class="ml-auto rounded px-2 py-1 text-xs text-gray-400 hover:text-white hover:underline"
-        onclick={() => answer('stop-asking')}>Don’t ask again</button
+        onclick={() => answer('stop-asking')}
       >
+        Don’t ask again
+      </button>
     </div>
   </div>
 {/if}

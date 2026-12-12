@@ -50,9 +50,9 @@
       </Label>
       {#if $layerNamePrompt.askSource}
         <div class="flex flex-col gap-1">
-          <Radio name="layer-source" value="copy" bind:group={source}
-            >Copy of the current layer</Radio
-          >
+          <Radio name="layer-source" value="copy" bind:group={source}>
+            Copy of the current layer
+          </Radio>
           <Radio name="layer-source" value="empty" bind:group={source}>Empty</Radio>
         </div>
       {/if}

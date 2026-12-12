@@ -736,8 +736,10 @@
               style:font-size={`${lineLayouts[lineIndex].fontSize}px`}
               style:letter-spacing={lineLayouts[lineIndex].letterSpacing
                 ? `${lineLayouts[lineIndex].letterSpacing}px`
-                : undefined}>{line}</span
-            >{/if}{/each}
+                : undefined}
+            >
+              {line}
+            </span>{/if}{/each}
       {:else}
         {#each lines as line}<span class="ocr-line">{line}</span>{/each}
       {/if}

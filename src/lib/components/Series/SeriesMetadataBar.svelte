@@ -108,9 +108,9 @@
     {/key}
     {#if trackingStatus}
       {#key trackingStatus}
-        <span class="text-xs text-gray-500 dark:text-gray-400" title={trackingHint}
-          >{trackingStatus}</span
-        >
+        <span class="text-xs text-gray-500 dark:text-gray-400" title={trackingHint}>
+          {trackingStatus}
+        </span>
       {/key}
     {/if}
   </div>

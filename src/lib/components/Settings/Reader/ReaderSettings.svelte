@@ -299,11 +299,9 @@
               <option value="" selected={currentLayer === ''}>{primaryName}</option>
             {/if}
             {#each layers as layer (layer.layer_id)}
-              <option value={layer.layer_id} selected={currentLayer === layer.layer_id}
-                >{layer.name} ({layer.incomplete
-                  ? 'Incomplete'
-                  : LAYER_KIND_LABEL[layer.kind]})</option
-              >
+              <option value={layer.layer_id} selected={currentLayer === layer.layer_id}>
+                {layer.name} ({layer.incomplete ? 'Incomplete' : LAYER_KIND_LABEL[layer.kind]})
+              </option>
             {/each}
           </select>
         </Label>
@@ -312,31 +310,39 @@
             size="xs"
             color="alternative"
             aria-label="New layer"
-            onclick={() => layerAction('new')}>New layer…</Button
+            onclick={() => layerAction('new')}
           >
+            New layer…
+          </Button>
           {#if currentLayer}
             {#if currentLayer !== ORIGINAL_LAYER_ID}
               <Button
                 size="xs"
                 color="alternative"
                 aria-label="Rename layer"
-                onclick={() => layerAction('rename')}>Rename</Button
+                onclick={() => layerAction('rename')}
               >
+                Rename
+              </Button>
               <Button
                 size="xs"
                 color="alternative"
                 aria-label="Promote layer"
                 disabled={promoteBlocked}
                 title={promoteBlocked ? TRANSLATION_PROMOTE_BLOCKED : undefined}
-                onclick={() => layerAction('promote')}>Promote to primary</Button
+                onclick={() => layerAction('promote')}
               >
+                Promote to primary
+              </Button>
             {/if}
             <Button
               size="xs"
               color="alternative"
               aria-label="Export layer"
-              onclick={() => layerAction('export')}>Export</Button
+              onclick={() => layerAction('export')}
             >
+              Export
+            </Button>
             <!-- Never on the shared layer: Unpublish (the layer menu) removes it. -->
             {#if currentLayer !== ORIGINAL_LAYER_ID && !isCuratedLayerId(currentLayer)}
               <Button
@@ -344,8 +350,10 @@
                 color="red"
                 outline
                 aria-label="Delete layer"
-                onclick={() => layerAction('delete')}>Delete</Button
+                onclick={() => layerAction('delete')}
               >
+                Delete
+              </Button>
             {/if}
           {/if}
         </div>

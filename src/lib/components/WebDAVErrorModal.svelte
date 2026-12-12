@@ -85,8 +85,9 @@ Access-Control-Allow-Credentials: true`);
 
         <Accordion>
           <AccordionItem open>
-            {#snippet header()}<span class="text-gray-200">CORS Not Configured (most common)</span
-              >{/snippet}
+            {#snippet header()}<span class="text-gray-200">
+                CORS Not Configured (most common)
+              </span>{/snippet}
             <div class="space-y-3">
               <p class="text-sm text-gray-400">
                 Console shows: <code class="text-red-400">net::ERR_FAILED</code> with a CORS policy message

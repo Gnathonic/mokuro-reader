@@ -263,8 +263,9 @@
     />
     <datalist id="review-series-{group.id}">
       {#each library as entry (entry.title)}
-        <option value={entry.title}>{entry.count} {entry.count === 1 ? 'volume' : 'volumes'}</option
-        >
+        <option value={entry.title}>
+          {`${entry.count} ${entry.count === 1 ? 'volume' : 'volumes'}`}
+        </option>
       {/each}
     </datalist>
   </label>
@@ -330,16 +331,17 @@
       {@const match = group.matches?.get(candidate.id)}
       <li class="flex flex-col gap-0.5 px-3 py-2">
         {#if match}
-          <span class="px-1 py-0.5 text-sm text-gray-500 dark:text-gray-400"
-            >{locateVolume(candidate).own}</span
-          >
+          <span class="px-1 py-0.5 text-sm text-gray-500 dark:text-gray-400">
+            {locateVolume(candidate).own}
+          </span>
           <span
             class="px-1 text-xs text-gray-500 dark:text-gray-400"
             data-testid="review-volume-match"
-            >{match.installed
-              ? 'Already in your library'
-              : 'Removed from this device — its pages come back'}</span
           >
+            {match.installed
+              ? 'Already in your library'
+              : 'Removed from this device — its pages come back'}
+          </span>
         {:else}
           <input
             type="text"
@@ -358,8 +360,10 @@
         <span
           class="truncate px-1 text-xs text-gray-400 dark:text-gray-500"
           title={candidate.source}
-          data-testid="review-volume-source">{candidate.source}</span
+          data-testid="review-volume-source"
         >
+          {candidate.source}
+        </span>
       </li>
     {/each}
   </ul>
@@ -387,8 +391,8 @@
     <Button color="alternative" size="sm" disabled={deciding} onclick={skipGroup}>Skip</Button>
     <!-- The dialog's first focus: otherwise it lands on the close button, where a
          stray Enter would skip every series still pending. -->
-    <Button color="blue" size="sm" disabled={!canImport} onclick={importGroup} data-autofocus
-      >Import</Button
-    >
+    <Button color="blue" size="sm" disabled={!canImport} onclick={importGroup} data-autofocus>
+      Import
+    </Button>
   </div>
 </div>

@@ -126,8 +126,10 @@
             This reader is designed for manga processed with <a
               href="https://github.com/kha-white/mokuro"
               target="_blank"
-              class="text-primary-600 hover:underline dark:text-primary-500">mokuro</a
-            >, which extracts Japanese text from manga pages for use with popup dictionaries like
+              class="text-primary-600 hover:underline dark:text-primary-500"
+            >
+              mokuro
+            </a>, which extracts Japanese text from manga pages for use with popup dictionaries like
             Yomitan.
           </p>
           <p>
@@ -153,8 +155,10 @@
             <a
               href="https://github.com/kha-white/mokuro"
               target="_blank"
-              class="text-primary-600 hover:underline dark:text-primary-500">Mokuro</a
+              class="text-primary-600 hover:underline dark:text-primary-500"
             >
+              Mokuro
+            </a>
             is an OCR tool that analyzes manga pages and extracts Japanese text. It generates a
             <code>.mokuro</code> file for each volume, which this reader uses to display selectable text
             overlays on top of your manga images.
@@ -171,8 +175,10 @@
             See the <a
               href="https://github.com/kha-white/mokuro"
               target="_blank"
-              class="text-primary-600 hover:underline dark:text-primary-500">mokuro documentation</a
-            > for detailed usage and options.
+              class="text-primary-600 hover:underline dark:text-primary-500"
+            >
+              mokuro documentation
+            </a> for detailed usage and options.
           </p>
         </div>
       </AccordionItem>

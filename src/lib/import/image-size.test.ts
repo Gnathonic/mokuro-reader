@@ -1,11 +1,7 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
-// @ts-expect-error no type declarations for node:child_process in this project
 import { spawnSync } from 'node:child_process';
-// @ts-expect-error no type declarations for node:fs in this project
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-// @ts-expect-error no type declarations for node:os in this project
 import { tmpdir } from 'node:os';
-// @ts-expect-error no type declarations for node:path in this project
 import { join } from 'node:path';
 import { imageSizeFromHead, readImageSize, type ImageSize } from './image-size';
 

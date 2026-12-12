@@ -2030,8 +2030,10 @@ Expected: FAIL — `Failed to resolve import "../ImageOnlyReviewStep.svelte"` / 
     />
     <datalist id="review-series-{group.id}">
       {#each library as entry (entry.title)}
-        <option value={entry.title}>{entry.count} {entry.count === 1 ? 'volume' : 'volumes'}</option
-        >
+        <option value={entry.title}>
+          {entry.count}
+          {entry.count === 1 ? 'volume' : 'volumes'}
+        </option>
       {/each}
     </datalist>
   </label>
@@ -2111,8 +2113,10 @@ Expected: FAIL — `Failed to resolve import "../ImageOnlyReviewStep.svelte"` / 
         <span
           class="truncate px-1 text-xs text-gray-400 dark:text-gray-500"
           title={candidate.source}
-          data-testid="review-volume-source">{candidate.source}</span
+          data-testid="review-volume-source"
         >
+          {candidate.source}
+        </span>
       </li>
     {/each}
   </ul>

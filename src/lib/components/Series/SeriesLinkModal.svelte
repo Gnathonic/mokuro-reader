@@ -233,8 +233,10 @@
         size="sm"
         color="light"
         onclick={linkById}
-        disabled={loading || linking || !editGate.allowed}>Link by ID</Button
+        disabled={loading || linking || !editGate.allowed}
       >
+        Link by ID
+      </Button>
     </div>
   </div>
 

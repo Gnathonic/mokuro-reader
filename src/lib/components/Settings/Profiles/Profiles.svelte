@@ -91,9 +91,9 @@
   <div class="flex flex-col gap-5">
     <div class="flex flex-col gap-2">
       <Select {items} bind:value={profile} onchange={onChange} placeholder="Select profile ..." />
-      <Button size="sm" outline color="dark" onclick={() => (manageModalOpen = true)}
-        >Manage profiles</Button
-      >
+      <Button size="sm" outline color="dark" onclick={() => (manageModalOpen = true)}>
+        Manage profiles
+      </Button>
     </div>
     <hr class="border-gray-100 opacity-10" />
     <div class="flex flex-col gap-2">
@@ -103,9 +103,9 @@
         accept=".json"
         bind:files
       />
-      <Button onclick={importProfile} disabled={!files} size="sm" outline color="blue"
-        >Import profiles</Button
-      >
+      <Button onclick={importProfile} disabled={!files} size="sm" outline color="blue">
+        Import profiles
+      </Button>
       <Button onclick={exportProfiles} size="sm" color="light">Export profiles</Button>
     </div>
   </div>
