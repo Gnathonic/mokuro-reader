@@ -66,6 +66,7 @@ import {
   type ReviewGroup
 } from './image-only-review';
 import { skipAllRemaining, type GroupDecision } from './review-session';
+import { miscSettings } from '#lib/settings/misc.js';
 import {
   existingVolumeCount,
   matchLibraryVolumes,
@@ -233,10 +234,23 @@ function carriedUuids(source: PairedSource): string[] {
   return carriedNames(source).map((n) => n.uuid);
 }
 
+/** Volume uuids whose import review requested local OCR once saved. */
+const ocrQueuedOnImport = new Set<string>();
+
 /** Approved volumes now on their way: they count toward their series until they land. */
-function noteApproved(names: Iterable<ImportNames>): void {
+function noteApproved(names: Iterable<ImportNames>, decision?: GroupDecision): void {
   // A restored volume already has its row (under its own series).
-  noteVolumesInFlight([...names].filter((n) => !n.restore));
+  const list = [...names];
+  noteVolumesInFlight(list.filter((n) => !n.restore));
+  if (decision?.action === 'import' && decision.queueOcr) {
+    for (const { uuid } of list) ocrQueuedOnImport.add(uuid);
+  }
+}
+
+function settleInFlight(uuids: Iterable<string>): void {
+  const list = [...uuids];
+  for (const uuid of list) ocrQueuedOnImport.delete(uuid);
+  settleVolumesInFlight(list);
 }
 
 /**
@@ -337,14 +351,26 @@ async function waitForImportTurn(): Promise<void> {
  */
 function noteImportedVolume(processed: ProcessedVolume, batch: number | undefined): void {
   const seriesTitle = savedTitle(processed);
+  const uuid = processed.metadata.volumeUuid;
+  const shouldQueueOcr =
+    ocrQueuedOnImport.delete(uuid) ||
+    (processed.metadata.imageOnly && get(miscSettings).browserOcrOnImport);
   // Saved: its series counts it from the database now.
-  settleVolumesInFlight([processed.metadata.volumeUuid]);
-  recordImportedSeriesTitle(seriesTitle, processed.metadata.volumeUuid, batch);
+  settleInFlight([uuid]);
+  recordImportedSeriesTitle(seriesTitle, uuid, batch);
   // Layer files that rode beside this volume in the batch attach now that its
   // row exists. Never throws; a layer that finds no volume simply stays behind.
-  void applyStashedLayersFor(processed.metadata.volumeUuid, processed.metadata.volume);
+  void applyStashedLayersFor(uuid, processed.metadata.volume);
   if (hasWritableNonServerProvider()) {
     scheduleSeriesFileWrite(seriesTitle);
+  }
+  if (shouldQueueOcr && processed.metadata.imageOnly) {
+    const title = storedTitleSegment(processed.metadata.volume);
+    void import('#lib/browser-ocr/run-action.js')
+      .then(({ startBrowserOcr }) =>
+        startBrowserOcr({ volume_uuid: uuid, volume_title: title }, { skipConfirm: true })
+      )
+      .catch((error) => console.error('[Import] Failed to queue local OCR:', error));
   }
 }
 
@@ -1020,7 +1046,7 @@ async function processSingleVolume(
           source.seriesGuard
         );
       } finally {
-        settleVolumesInFlight(reviewed);
+        settleInFlight(reviewed);
       }
 
       return {
@@ -1146,7 +1172,7 @@ async function processQueue(): Promise<void> {
         updateProgressTracker(nextItem.id, status, progress);
       });
       // Saved or failed, what it carried from the review is no longer on its way.
-      settleVolumesInFlight(carriedUuids(nextItem.source));
+      settleInFlight(carriedUuids(nextItem.source));
 
       // Queue additional sources (from multi-volume archives or nested archives)
       // Add at FRONT of queue so all volumes from same archive complete together
@@ -1759,7 +1785,7 @@ async function offerForReview(
     const names = cancelled ? new Map<string, ImportNames>() : approvedNames(group, decision);
     // On their way from now on — an archive also holding another series'
     // volumes is queued only after that series' decision.
-    noteApproved(names.values());
+    noteApproved(names.values(), decision);
     const ready: PairedSource[] = [];
     for (const candidate of group.candidates) {
       const target = targets.get(candidate.id);
@@ -1781,7 +1807,7 @@ async function offerForReview(
           held.pairing.archiveReview = { approved: true, names: held.names };
           ready.push(held.pairing);
         } else {
-          settleVolumesInFlight([...held.names.values()].map((n) => n.uuid));
+          settleInFlight([...held.names.values()].map((n) => n.uuid));
         }
       }
     }
@@ -1797,7 +1823,7 @@ async function offerForReview(
         applyImportedSeriesFiles().catch((error) => reportDecisionFailure(error));
       }
     } catch (error) {
-      settleVolumesInFlight([...names.values(), ...ready.flatMap(carriedNames)].map((n) => n.uuid));
+      settleInFlight([...names.values(), ...ready.flatMap(carriedNames)].map((n) => n.uuid));
       reportDecisionFailure(error, tracked);
     }
   });
@@ -1852,7 +1878,7 @@ async function reviewInQueue(
       offerGroups(groups, (group, decision, undecided) => {
         noteSkipAll(batch, decision);
         const names = approvedNames(group, decision, () => (outcome.failed = true));
-        noteApproved(names.values());
+        noteApproved(names.values(), decision);
         for (const [id, approvedName] of names) approved.set(id, approvedName);
         // The queue resumes after the last decision, whatever became of it.
         if (undecided === 0) resolve();
@@ -1893,7 +1919,7 @@ export function cancelQueuedImports(): void {
     if (item.source.batch !== undefined) skippedBatches.set(item.source.batch, 'cancel');
   }
   for (const item of queue) {
-    if (item.status === 'queued') settleVolumesInFlight(carriedUuids(item.source));
+    if (item.status === 'queued') settleInFlight(carriedUuids(item.source));
   }
   importQueue.update((q) => q.filter((item) => item.status === 'processing'));
   cancelling = true;

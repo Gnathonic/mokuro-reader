@@ -35,6 +35,7 @@ import {
   isCuratedLayerId,
   isPersonalLayerId
 } from '#lib/reader/edit/layer-names.js';
+import { migrateLegacyBrowserOcr } from '#lib/browser-ocr/migrate.js';
 import { editLayerEpoch } from '#lib/reader/edit/edit-layer-epoch.js';
 import { isCloudModelOutput } from '#lib/reader/edit/layer-kind.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
@@ -507,7 +508,7 @@ export function layerNeedsPull(
   providerType: string,
   account?: string
 ): boolean {
-  if (!row || isPassiveSnapshot(row)) return true;
+  if (!row || isPassiveSnapshot(row) || row.incomplete) return true;
   if (row.cloud && row.cloud.provider !== providerType) return !editedSinceSync(row);
   if (syncedForOtherAccount(row, account)) return !editedSinceSync(row);
   if (!cloudCopyMoved(row, file)) return false;
@@ -1307,6 +1308,7 @@ async function runSync(
   const gate = pushGateOf(provider);
 
   await migrateEditedPrimariesToEditLayers();
+  await migrateLegacyBrowserOcr();
   await dropPendingDeletesOfMissingVolumes().catch(() => {});
   await dropRejectedFilesOfMissingVolumes().catch(() => {});
   const pendingDeletes = pendingDeletesFor(providerType, gate.account);

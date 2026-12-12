@@ -61,6 +61,35 @@ describe('uploadVolumeFiles', () => {
     warn.mockRestore();
   });
 
+  it('retries a 409 no-volume layer right after the archive lands so it uploads in the same backup', async () => {
+    const order: string[] = [];
+    let archiveSent = false;
+    const result = await uploadVolumeFiles(
+      { layers: [layer('ppocr-manga')], thumbnail: file('Vol 1.webp') },
+      {
+        sidecar: async (f) => {
+          if (f.filename.includes('.ppocr-manga.') && !archiveSent) {
+            throw new WebdavUploadError('409 Conflict', {
+              status: 409,
+              reason: 'no-volume',
+              detail: 'no archive to anchor on',
+              retryable: false
+            });
+          }
+          order.push(f.filename);
+          return {};
+        },
+        archive: async () => {
+          archiveSent = true;
+          order.push('Vol 1.cbz');
+          return 'ok';
+        }
+      }
+    );
+    expect(order).toEqual(['Vol 1.webp', 'Vol 1.cbz', 'Vol 1.ppocr-manga.mokuro']);
+    expect(result.layers.map((l) => l.layerId)).toEqual(['ppocr-manga']);
+  });
+
   it('any sidecar before the archive still fails the backup, and the archive is not sent', async () => {
     const archive = vi.fn(async () => 'ok');
     await expect(

@@ -65,6 +65,35 @@ describe('model files', () => {
     expect([...(await loadModelFile(file, store, fetchImpl as typeof fetch))]).toEqual([...bytes]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+
+  it('does not emit download progress when served from the store', async () => {
+    const store = memoryStore();
+    store.map.set(sha, bytes);
+    const onProgress = vi.fn();
+    const fetchImpl = vi.fn(async () => new Response(bytes));
+    expect([...(await loadModelFile(file, store, fetchImpl as typeof fetch, onProgress))]).toEqual([
+      ...bytes
+    ]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(onProgress).not.toHaveBeenCalled();
+  });
+
+  it('stops immediately when aborted instead of trying fallback mirrors', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetchImpl = vi.fn(async () => new Response(bytes));
+    await expect(
+      loadModelFile(
+        file,
+        null,
+        fetchImpl as unknown as typeof fetch,
+        undefined,
+        ['https://a.example.com/x', 'https://b.example.com/x'],
+        controller.signal
+      )
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 });
 
 describe('model sources', () => {

@@ -36,7 +36,6 @@ import type {
   VolumeOcrLayerWithPages
 } from '#lib/types/index.js';
 import {
-  BROWSER_OCR_LAYER_ID,
   EDIT_LAYER_ID,
   isCuratedLayerId,
   isPersonalLayerId,
@@ -79,7 +78,6 @@ export const KNOWN_ENGINE_IDS: ReadonlySet<string> = new Set([
   'hayai-nova',
   'paddle-manga',
   'ppocr-manga',
-  BROWSER_OCR_LAYER_ID,
   'mokuro-fp16',
   'mokuro'
 ]);
@@ -389,18 +387,24 @@ export async function promoteLayer(
         !volume.ocr_edited_at;
 
       // Pages only: whether an original exists is all its metadata could add.
+      // An untouched image-only primary with no text has nothing worth keeping
+      // in an `original` snapshot — saving empty pages there only adds a
+      // do-nothing "Original" entry to the layer picker.
+      const primaryHasText = ocr.pages.some((p) => (p.blocks?.length ?? 0) > 0);
       const originalPages = await getLayerPages(db, volumeUuid, ORIGINAL_LAYER_ID);
       let replaced: string | null = null;
       if (!originalPages) {
-        await putLayerWithPages(db, {
-          volume_uuid: volumeUuid,
-          layer_id: ORIGINAL_LAYER_ID,
-          name: 'Original',
-          kind: 'original',
-          created_at: editedAt,
-          updated_at: editedAt,
-          pages: ocr.pages
-        });
+        if (!machineOntoImageOnly || primaryHasText) {
+          await putLayerWithPages(db, {
+            volume_uuid: volumeUuid,
+            layer_id: ORIGINAL_LAYER_ID,
+            name: 'Original',
+            kind: 'original',
+            created_at: editedAt,
+            updated_at: editedAt,
+            pages: ocr.pages
+          });
+        }
       } else if (!samePages(ocr.pages, originalPages)) {
         replaced = replacedLayerId(now, await listLayerIds(db, volumeUuid));
         await putLayerWithPages(db, {
@@ -477,6 +481,18 @@ export interface UpsertLayerPagesOptions {
    * page content is the only per-page signal there is. Omitted: no guard.
    */
   baseline?: Page[] | null;
+  /** Override `version` on unread blank pages when creating a new layer. */
+  blankVersion?: string;
+  /** Mark the layer as incomplete while an OCR run is still in progress or stopped early. */
+  incomplete?: boolean;
+  /** Mark an incomplete layer as deliberately paused by the user (`false` clears it). */
+  paused?: boolean;
+  /**
+   * Stamp `passive_at = updated_at` when complete so layer-sync uploads it
+   * automatically when the cloud has no copy yet, but yields if a server copy
+   * (e.g. bunko's own `ppocr-manga`) is already listed.
+   */
+  passive?: boolean;
 }
 
 function samePage(a: Page, b: Page): boolean {
@@ -507,10 +523,15 @@ export async function upsertLayerPages(
     const volume = await db.volumes.get(volumeUuid);
     if (!volume || !isVolumeInstalled(volume)) return null;
     const existing = await getLayerWithPages(db, volumeUuid, layerId);
-    const base: Page[] = existing ? existing.pages.slice() : opts.sourcePages.map(blankPage);
+    const blank = (i: number): Page => {
+      const p = blankPage(opts.sourcePages[i]);
+      return opts.blankVersion !== undefined ? { ...p, version: opts.blankVersion } : p;
+    };
+    const base: Page[] = existing
+      ? existing.pages.slice()
+      : opts.sourcePages.map((_, i) => blank(i));
     // A run writes each page once, so until then the stored page is whatever
     // the run started from — or the blank a layer it created begins with.
-    const blank = (i: number): Page => blankPage(opts.sourcePages[i]);
     for (const [i, page] of opts.pages) {
       if (opts.baseline !== undefined) {
         const atStart = opts.baseline?.[i] ?? blank(i);
@@ -530,8 +551,20 @@ export async function upsertLayerPages(
     };
     // Still all the run's own text? Then the mark moves with this write. Once
     // a hand edit has moved `updated_at` away from it, it stays behind.
-    if (!existing || existing.machine_at === existing.updated_at) layer.machine_at = now;
+    const untouchedByHand = !existing || existing.machine_at === existing.updated_at;
+    if (untouchedByHand) layer.machine_at = now;
     else if (existing.machine_at) layer.machine_at = existing.machine_at;
+    if (opts.incomplete === true) layer.incomplete = true;
+    else if (opts.incomplete === undefined && existing?.incomplete) layer.incomplete = true;
+    if (layer.incomplete) {
+      if (opts.paused === true) layer.paused = true;
+      else if (opts.paused === undefined && existing?.paused) layer.paused = true;
+    }
+    if (opts.passive && !layer.incomplete && untouchedByHand) {
+      layer.passive_at = now;
+    } else if (existing?.passive_at && !opts.passive) {
+      layer.passive_at = existing.passive_at;
+    }
     await putLayerWithPages(db, layer);
     return layer;
   });

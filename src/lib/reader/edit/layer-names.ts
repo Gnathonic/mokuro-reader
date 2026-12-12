@@ -9,17 +9,16 @@
  * "Ppocr Manga", and the engine is PP-OCR (PaddlePaddle OCR).
  */
 const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  'ppocr-manga': 'PP-OCR Manga',
-  'ppocr-web': 'PP-OCR Manga (this browser)'
+  'ppocr-manga': 'PP-OCR Manga'
 };
 
 /**
- * The one layer the reader's own in-browser OCR writes (#153): PP-OCR Manga
- * run by bunko's page reader compiled to WebAssembly. One shared id, reserved
- * here (bunko does not reserve it: it names no generation of its own), so no
- * layer made by name can take it.
+ * The layer the reader's own in-browser OCR writes (#153): PP-OCR Manga run by
+ * bunko's page reader compiled to WebAssembly. Uses bunko's own `ppocr-manga`
+ * engine id so browser-generated and bunko-generated runs share one layer and
+ * never duplicate each other.
  */
-export const BROWSER_OCR_LAYER_ID = 'ppocr-web';
+export const BROWSER_OCR_LAYER_ID = 'ppocr-manga';
 
 /**
  * The layer the OCR editor saves a volume's corrections into (bunko design
@@ -62,15 +61,13 @@ export function isServerKeepsakeLayerId(layerId: string): boolean {
 
 /**
  * Ids bunko reserves (its `RESERVED_NAMES` / `RESERVED_PREFIXES`, plus the
- * `edit-<n>` and `curated-<n>` families) and the reader's own
- * `BROWSER_OCR_LAYER_ID`: no generation, and no layer this
+ * `edit-<n>` and `curated-<n>` families): no generation, and no layer this
  * reader mints by name (`slugifyLayerId`), may take one.
  */
 const RESERVED_NAMES: ReadonlySet<string> = new Set([
   'original',
   'gcv',
   'updated-ocr',
-  BROWSER_OCR_LAYER_ID,
   EDIT_LAYER_ID,
   CURATED_LAYER_ID
 ]);

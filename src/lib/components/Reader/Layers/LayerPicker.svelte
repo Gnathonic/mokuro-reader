@@ -32,6 +32,8 @@
     current: string | null;
     /** Label of the primary row (`mokuro <version>`); "Primary" stays as its badge. */
     primaryName?: string;
+    /** False on image-only volumes with no primary OCR so the empty "mokuro" row is hidden. */
+    showPrimary?: boolean;
     /** May the account publish this volume's shared corrections (`canPublishCurated`)? */
     canPublish?: boolean;
     /** The connected provider's status: which layers an edit forks from (`forksOnEdit`). */
@@ -44,6 +46,7 @@
     layers,
     current,
     primaryName = 'Primary',
+    showPrimary = true,
     canPublish = false,
     status = null,
     onSelect,
@@ -51,8 +54,9 @@
     onClose
   }: Props = $props();
 
-  /** `curated` is the library's; `edit`/`edit-<n>` the account's own. Else the kind. */
+  /** `incomplete` wins; else `curated` is the library's; `edit`/`edit-<n>` the account's own. Else the kind. */
   function badgeOf(layer: LayerSummary): string {
+    if (layer.incomplete) return 'Incomplete';
     if (isCuratedLayerId(layer.layer_id)) return 'Shared';
     if (isPersonalLayerId(layer.layer_id)) return 'Yours';
     return LAYER_KIND_LABEL[layer.kind];
@@ -92,12 +96,19 @@
       ><CloseOutline size="sm" /></button
     >
   </div>
-  <div class="flex items-center">
-    <button role="radio" aria-checked={current === null} class={row} onclick={() => onSelect(null)}>
-      <span class="flex-1 truncate">{primaryName}</span>
-      <span class="rounded bg-gray-800 px-1 text-[10px]">Primary</span>
-    </button>
-  </div>
+  {#if showPrimary || layers.length === 0}
+    <div class="flex items-center">
+      <button
+        role="radio"
+        aria-checked={current === null}
+        class={row}
+        onclick={() => onSelect(null)}
+      >
+        <span class="flex-1 truncate">{primaryName}</span>
+        <span class="rounded bg-gray-800 px-1 text-[10px]">Primary</span>
+      </button>
+    </div>
+  {/if}
   {#each layers as layer (layer.layer_id)}
     {@const actions = layerRowActions(layer, { canPublish, status })}
     <div class="flex items-center">
@@ -108,7 +119,11 @@
         onclick={() => onSelect(layer.layer_id)}
       >
         <span class="flex-1 truncate">{layer.name}</span>
-        <span class="rounded bg-gray-800 px-1 text-[10px]">{badgeOf(layer)}</span>
+        <span
+          class={`rounded px-1 text-[10px] ${
+            layer.incomplete ? 'bg-amber-600/80 text-white' : 'bg-gray-800'
+          }`}>{badgeOf(layer)}</span
+        >
       </button>
       <div class="flex shrink-0">
         {#if layer.layer_id !== ORIGINAL_LAYER_ID}
@@ -118,16 +133,18 @@
             title="Rename"
             onclick={() => onAction('rename', layer.layer_id)}><EditOutline size="sm" /></button
           >
-          <!-- Shown but disabled for a translation, so the tooltip can say why
-               the action every other layer has is missing here. -->
-          <button
-            class={icon}
-            aria-label={`Promote layer ${layer.name}`}
-            disabled={isTranslationLayer(layer)}
-            title={isTranslationLayer(layer) ? TRANSLATION_PROMOTE_BLOCKED : 'Promote to primary'}
-            onclick={() => !isTranslationLayer(layer) && onAction('promote', layer.layer_id)}
-            ><ArrowUpOutline size="sm" /></button
-          >
+          {#if showPrimary}
+            <!-- Shown but disabled for a translation, so the tooltip can say why
+                 the action every other layer has is missing here. -->
+            <button
+              class={icon}
+              aria-label={`Promote layer ${layer.name}`}
+              disabled={isTranslationLayer(layer)}
+              title={isTranslationLayer(layer) ? TRANSLATION_PROMOTE_BLOCKED : 'Promote to primary'}
+              onclick={() => !isTranslationLayer(layer) && onAction('promote', layer.layer_id)}
+              ><ArrowUpOutline size="sm" /></button
+            >
+          {/if}
         {/if}
         {#if actions.publish}
           <button

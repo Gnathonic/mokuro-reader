@@ -90,9 +90,88 @@ export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string>
 export interface ModelStore {
   get(sha256: string): Promise<Uint8Array<ArrayBuffer> | null>;
   put(sha256: string, bytes: Uint8Array<ArrayBuffer>): Promise<void>;
+  /** Remove cached entries whose names are not in `keep` (old revisions, stray `.part` files). */
+  prune?(keep: ReadonlySet<string>): Promise<void>;
 }
 
 const OPFS_DIR = 'ocr-models';
+
+/** Total bytes currently stored in OPFS under `ocr-models`, or 0 when unavailable/empty. */
+export async function getModelCacheBytes(): Promise<number> {
+  try {
+    const root = await navigator.storage.getDirectory();
+    const dir = (await root.getDirectoryHandle(OPFS_DIR)) as FileSystemDirectoryHandle & {
+      values?: () => AsyncIterable<FileSystemHandle>;
+      entries?: () => AsyncIterable<[string, FileSystemHandle]>;
+    };
+    let total = 0;
+    const handles: FileSystemHandle[] = [];
+    if (typeof dir.values === 'function') {
+      for await (const h of dir.values()) handles.push(h);
+    } else if (typeof dir.entries === 'function') {
+      for await (const [, h] of dir.entries()) handles.push(h);
+    }
+    for (const h of handles) {
+      if (h.kind === 'file') {
+        const f = await (h as FileSystemFileHandle).getFile();
+        total += f.size;
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+/** Delete all cached in-browser OCR model files from OPFS. */
+export async function clearModelCache(): Promise<void> {
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(OPFS_DIR, { recursive: true });
+  } catch {
+    // Directory absent or OPFS unavailable — nothing to clear.
+  }
+}
+
+interface SyncAccessHandle {
+  truncate(newSize: number): void;
+  write(buffer: BufferSource, options?: { at?: number }): number;
+  flush(): void;
+  close(): void;
+}
+
+type OpfsFileHandle = FileSystemFileHandle & {
+  createSyncAccessHandle?: () => Promise<SyncAccessHandle>;
+  move?: ((name: string) => Promise<void>) &
+    ((dir: FileSystemDirectoryHandle, name: string) => Promise<void>);
+};
+
+async function writeOpfsHandle(
+  handle: OpfsFileHandle,
+  bytes: Uint8Array<ArrayBuffer>
+): Promise<void> {
+  // Dedicated workers support createSyncAccessHandle across Chrome, Firefox and
+  // Safari/WebKit (Safari historically lacks createWritable on OPFS handles).
+  if (typeof handle.createSyncAccessHandle === 'function') {
+    const sync = await handle.createSyncAccessHandle();
+    try {
+      sync.truncate(0);
+      sync.write(bytes, { at: 0 });
+      sync.flush();
+    } finally {
+      sync.close();
+    }
+    return;
+  }
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(bytes);
+    await writable.close();
+  } catch (error) {
+    await writable.abort?.().catch(() => {});
+    throw error;
+  }
+}
 
 /** The OPFS store, or null where the browser has none (it then downloads every run). */
 export async function opfsModelStore(): Promise<ModelStore | null> {
@@ -113,24 +192,48 @@ export async function opfsModelStore(): Promise<ModelStore | null> {
       }
     },
     async put(sha256, bytes) {
-      // Written under a temporary name and moved into place, so a tab closed
-      // mid-write never leaves a truncated file under the hash.
+      // Write under a temporary name and move into place, so a tab closed
+      // mid-write never leaves a truncated file under the hash. WebKit may
+      // throw on single-arg `move(name)` (leaving `.part` files stranded), so
+      // try `move(name)`, then `move(dir, name)`, then direct write + cleanup.
       const tmp = `${sha256}.part`;
-      const handle = await dir.getFileHandle(tmp, { create: true });
-      const writable = await handle.createWritable();
-      await writable.write(bytes);
-      await writable.close();
-      const movable = handle as FileSystemFileHandle & {
-        move?: (name: string) => Promise<void>;
+      const handle = (await dir.getFileHandle(tmp, { create: true })) as OpfsFileHandle;
+      await writeOpfsHandle(handle, bytes);
+      let moved = false;
+      if (typeof handle.move === 'function') {
+        try {
+          await handle.move(sha256);
+          moved = true;
+        } catch {
+          try {
+            await handle.move(dir, sha256);
+            moved = true;
+          } catch {
+            moved = false;
+          }
+        }
+      }
+      if (!moved) {
+        const target = (await dir.getFileHandle(sha256, { create: true })) as OpfsFileHandle;
+        await writeOpfsHandle(target, bytes);
+        await dir.removeEntry(tmp).catch(() => {});
+      }
+    },
+    async prune(keep) {
+      const iterable = dir as FileSystemDirectoryHandle & {
+        keys?: () => AsyncIterable<string>;
+        entries?: () => AsyncIterable<[string, FileSystemHandle]>;
       };
-      if (movable.move) {
-        await movable.move(sha256);
-      } else {
-        const target = await dir.getFileHandle(sha256, { create: true });
-        const out = await target.createWritable();
-        await out.write(bytes);
-        await out.close();
-        await dir.removeEntry(tmp);
+      const names: string[] = [];
+      if (typeof iterable.keys === 'function') {
+        for await (const name of iterable.keys()) names.push(name);
+      } else if (typeof iterable.entries === 'function') {
+        for await (const [name] of iterable.entries()) names.push(name);
+      }
+      for (const name of names) {
+        if (!keep.has(name)) {
+          await dir.removeEntry(name).catch(() => {});
+        }
       }
     }
   };
@@ -141,31 +244,36 @@ export type DownloadProgress = (loaded: number, total: number) => void;
 /**
  * One model file: from the store when it holds the file's hash, else
  * downloaded, checked against the pinned sha256 (a mismatch throws and stores
- * nothing) and stored. A stored copy is checked by size only.
+ * nothing) and stored. A stored copy is checked by size only and does not
+ * report download progress.
  */
 export async function loadModelFile(
   file: ModelFile,
   store: ModelStore | null,
   fetchImpl: typeof fetch = fetch,
   onProgress?: DownloadProgress,
-  urls: string[] = modelUrls(file)
+  urls: string[] = modelUrls(file),
+  signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
   const kept = await store?.get(file.sha256);
   if (kept && kept.byteLength === file.size) {
-    onProgress?.(file.size, file.size);
     return kept;
   }
   const failures: string[] = [];
   for (const url of urls) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     let bytes: Uint8Array<ArrayBuffer>;
     try {
-      const res = await fetchImpl(url);
+      const res = await fetchImpl(url, signal ? { signal } : undefined);
       if (!res.ok) {
         failures.push(`HTTP ${res.status}`);
         continue;
       }
-      bytes = await readWithProgress(res, file.size, onProgress);
+      bytes = await readWithProgress(res, file.size, onProgress, signal);
     } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw error;
+      }
       failures.push(error instanceof Error ? error.message : String(error));
       continue;
     }
@@ -185,18 +293,24 @@ export async function loadModelFile(
 async function readWithProgress(
   res: Response,
   expected: number,
-  onProgress?: DownloadProgress
+  onProgress?: DownloadProgress,
+  signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
   if (!res.body || !onProgress) return new Uint8Array(await res.arrayBuffer());
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let loaded = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    onProgress(loaded, Math.max(expected, loaded));
+  try {
+    for (;;) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress(loaded, Math.max(expected, loaded));
+    }
+  } finally {
+    reader.releaseLock();
   }
   const out = new Uint8Array(loaded);
   let at = 0;

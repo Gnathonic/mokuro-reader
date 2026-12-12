@@ -10,7 +10,6 @@
  */
 
 import {
-  BROWSER_OCR_LAYER_ID,
   isCuratedLayerId,
   isPersonalLayerId,
   isServerKeepsakeLayerId
@@ -207,9 +206,11 @@ export function layerStaysLocal(
     kind?: VolumeOcrLayerKind;
     engine?: string;
     cloud?: unknown;
+    incomplete?: boolean;
   },
   target: LayerTarget
 ): boolean {
+  if (layer.incomplete) return true;
   if (isUntouchedUpgradeLayer(layer)) return true;
   // Or pulled from this provider while it said so: still its OCR, though the
   // status may read plain storage again.
@@ -233,9 +234,7 @@ export function layerStaysLocal(
  *   keepsake, a case merge's `curated-<n>`, which only the server writes (a
  *   PUT is refused, and a delete from here would remove the one copy every
  *   account reads). Plain storage keeps `original`: there it is this user's
- *   own file. The same holds for the reader's in-browser OCR (`ppocr-web`):
- *   bunko OCRs its library itself, and one browser's output must not become
- *   every account's layer.
+ *   own file. Incomplete browser OCR layers stay local via `layer.incomplete`.
  *
  * Any other id is a hand-made layer (`pre-upgrade…` and `previous-ocr…`
  * included: bunko neither writes nor reserves them) and goes wherever the
@@ -245,9 +244,5 @@ export function layerIdStaysLocal(layerId: string, target: LayerTarget): boolean
   if (isCuratedLayerId(layerId)) return true;
   if (isPersonalLayerId(layerId)) return target.editLayerSync === 'local';
   if (!target.serverCompilesMetadata) return false;
-  return (
-    layerId === ORIGINAL_LAYER ||
-    layerId === BROWSER_OCR_LAYER_ID ||
-    isServerKeepsakeLayerId(layerId)
-  );
+  return layerId === ORIGINAL_LAYER || isServerKeepsakeLayerId(layerId);
 }

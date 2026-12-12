@@ -6,30 +6,49 @@
  * reads it (byte-identical page JSON in Chrome).
  *
  * Messages: `init` → `ready` (or `error`), then `page` → `page` (or `error`),
- * with `download` progress while the models load. One page at a time.
+ * with `download` progress while the models load. One page at a time per worker.
  */
 import { forwardWorkerCspViolations } from '#lib/security/csp-violations.js';
 import * as ort from 'onnxruntime-web/webgpu';
 import initBunkoWeb, { PageReader } from '#lib/browser-ocr/bunko-web/bunko_web.js';
 import ctcStepsUrl from '#lib/browser-ocr/bunko-web/ctc-steps.onnx?url';
 import { PPOCR_FILES, loadModelFile, opfsModelStore } from '#lib/browser-ocr/models.js';
-import type { BrowserOcrBackend, WorkerReply, WorkerRequest } from '#lib/browser-ocr/protocol.js';
+import type {
+  BrowserOcrBackend,
+  WorkerErrorCode,
+  WorkerReply,
+  WorkerRequest
+} from '#lib/browser-ocr/protocol.js';
 
 // A violation here fires on this worker, where the page's buffer cannot see it.
 forwardWorkerCspViolations();
 
 // The app is not cross-origin isolated (Drive's sign-in popup), so WASM runs
-// one thread; asking for more only warns.
+// one thread per worker; asking for more only warns. Multi-core throughput
+// comes from the engine's worker pool.
 ort.env.wasm.numThreads = 1;
 ort.env.logLevel = 'error';
 
 let reader: PageReader | null = null;
+let lowMemoryMode = false;
+
+// Reused OffscreenCanvas handle. In low-memory mode (iOS/iPadOS/mobile) its
+// dimensions are collapsed to 1×1 right after `getImageData` so the IOSurface
+// backing store is returned to the OS before ONNX inference starts.
+let scratchCanvas: OffscreenCanvas | null = null;
+let scratchCtx: OffscreenCanvasRenderingContext2D | null = null;
+let scratchBgr: Uint8Array | null = null;
 
 const post = (reply: WorkerReply) => self.postMessage(reply);
+
+class DecodeError extends Error {
+  readonly code: WorkerErrorCode = 'decode';
+}
 
 async function session(
   bytes: Uint8Array,
   backend: BrowserOcrBackend,
+  lowMemory: boolean,
   extra: ort.InferenceSession.SessionOptions = {}
 ): Promise<ort.InferenceSession> {
   return ort.InferenceSession.create(bytes, {
@@ -37,17 +56,25 @@ async function session(
     graphOptimizationLevel: 'all',
     // Node placement notes ("some nodes were not assigned…") are not errors.
     logSeverityLevel: 3,
+    // On iOS/iPadOS and tight-RAM mobile devices, unbounded memory arenas across
+    // variable-width manga text batches can push Safari past its Jetsam cap.
+    ...(lowMemory ? { enableCpuMemArena: false, enableMemPattern: false } : {}),
     ...extra
   });
 }
 
-async function init(backend: BrowserOcrBackend): Promise<void> {
+async function init(backend: BrowserOcrBackend, prune: boolean, lowMemory: boolean): Promise<void> {
+  lowMemoryMode = lowMemory;
   if (backend === 'webgpu') {
     const adapter = await (
       navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }
     ).gpu?.requestAdapter();
     if (!adapter) throw new Error('WebGPU has no adapter here');
-    if ((adapter as { info?: { isFallbackAdapter?: boolean } }).info?.isFallbackAdapter) {
+    const a = adapter as {
+      info?: { isFallbackAdapter?: boolean };
+      isFallbackAdapter?: boolean;
+    };
+    if (a.info?.isFallbackAdapter || a.isFallbackAdapter) {
       throw new Error('WebGPU only offers a software adapter here');
     }
   }
@@ -71,22 +98,44 @@ async function init(backend: BrowserOcrBackend): Promise<void> {
       );
     })
   );
-  const det = await session(bytes.get('detector')!, backend);
+  if (prune && store?.prune) {
+    await store.prune(new Set(PPOCR_FILES.map((f) => f.sha256))).catch(() => {});
+  }
+  const ctcRes = await fetch(ctcStepsUrl);
+  if (!ctcRes.ok) {
+    throw new Error(`Couldn't load ctc-steps.onnx (HTTP ${ctcRes.status})`);
+  }
+  const ctcBytes = new Uint8Array(await ctcRes.arrayBuffer());
+
+  // Release each raw model buffer right after its session is created so the
+  // ~23 MB download buffers do not sit beside the initialized ONNX sessions.
+  const detBytes = bytes.get('detector')!;
+  bytes.delete('detector');
+  const det = await session(detBytes, backend, lowMemory);
+
+  const recBytes = bytes.get('recognizer')!;
+  bytes.delete('recognizer');
   // Under WebGPU the recognizer's [n, T, classes] probabilities stay on the
   // GPU and only the reduced steps come back (`ctc-steps.onnx`).
   const rec = await session(
-    bytes.get('recognizer')!,
+    recBytes,
     backend,
+    lowMemory,
     backend === 'webgpu' ? { preferredOutputLocation: 'gpu-buffer' } : {}
   );
-  const steps = await session(
-    new Uint8Array(await (await fetch(ctcStepsUrl)).arrayBuffer()),
-    backend
-  );
+
+  const steps = await session(ctcBytes, backend, lowMemory);
   const dictionary = new TextDecoder().decode(bytes.get('dictionary')!);
+  bytes.clear();
 
   const runDetector = async (dims: number[], data: Float32Array) => {
-    const out = await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', data, dims) });
+    const input = new ort.Tensor('float32', data, dims);
+    let out: ort.InferenceSession.OnnxValueMapType;
+    try {
+      out = await det.run({ [det.inputNames[0]]: input });
+    } finally {
+      input.dispose();
+    }
     const map = out[det.outputNames[0]];
     try {
       return { dims: [...map.dims], data: (await map.getData()) as Float32Array };
@@ -95,7 +144,13 @@ async function init(backend: BrowserOcrBackend): Promise<void> {
     }
   };
   const runRecognizer = async (dims: number[], data: Float32Array) => {
-    const out = await rec.run({ [rec.inputNames[0]]: new ort.Tensor('float32', data, dims) });
+    const input = new ort.Tensor('float32', data, dims);
+    let out: ort.InferenceSession.OnnxValueMapType;
+    try {
+      out = await rec.run({ [rec.inputNames[0]]: input });
+    } finally {
+      input.dispose();
+    }
     const probs = out[rec.outputNames[0]];
     let reduced: ort.InferenceSession.OnnxValueMapType;
     try {
@@ -122,17 +177,52 @@ async function init(backend: BrowserOcrBackend): Promise<void> {
  * pages, #153).
  */
 async function pageBgr(file: Blob): Promise<{ bgr: Uint8Array; width: number; height: number }> {
-  const bitmap = await createImageBitmap(file, {
-    colorSpaceConversion: 'none',
-    premultiplyAlpha: 'none'
-  });
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file, {
+      colorSpaceConversion: 'none',
+      premultiplyAlpha: 'none'
+    });
+  } catch (error) {
+    throw new DecodeError(error instanceof Error ? error.message : String(error));
+  }
   const { width, height } = bitmap;
-  const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('No 2D canvas in this worker');
-  ctx.drawImage(bitmap, 0, 0);
-  bitmap.close();
-  const rgba = ctx.getImageData(0, 0, width, height, { colorSpace: 'srgb' }).data;
-  const bgr = new Uint8Array(width * height * 3);
+  let rgba: Uint8ClampedArray;
+  try {
+    if (!scratchCanvas || !scratchCtx) {
+      scratchCanvas = new OffscreenCanvas(width, height);
+      scratchCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
+      if (!scratchCtx) throw new DecodeError('No 2D canvas in this worker');
+    } else if (scratchCanvas.width !== width || scratchCanvas.height !== height) {
+      scratchCanvas.width = width;
+      scratchCanvas.height = height;
+    }
+    scratchCtx.drawImage(bitmap, 0, 0);
+    rgba = scratchCtx.getImageData(0, 0, width, height, { colorSpace: 'srgb' }).data;
+  } catch (error) {
+    if (error instanceof DecodeError) throw error;
+    throw new DecodeError(error instanceof Error ? error.message : String(error));
+  } finally {
+    bitmap.close();
+    // Collapse the canvas IOSurface on mobile/iPadOS so its backing store does
+    // not overlap with ONNX activation memory during inference.
+    if (lowMemoryMode && scratchCanvas) {
+      scratchCanvas.width = 1;
+      scratchCanvas.height = 1;
+    }
+  }
+  const needed = width * height * 3;
+  let bgr: Uint8Array;
+  if (lowMemoryMode) {
+    // Allocate transiently so `bgr` can be collected right after wasm-bindgen
+    // copies it into WASM linear memory, before ONNX inference starts.
+    bgr = new Uint8Array(needed);
+  } else {
+    if (!scratchBgr || scratchBgr.byteLength !== needed) {
+      scratchBgr = new Uint8Array(needed);
+    }
+    bgr = scratchBgr;
+  }
   for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
     bgr[j] = rgba[i + 2];
     bgr[j + 1] = rgba[i + 1];
@@ -141,24 +231,36 @@ async function pageBgr(file: Blob): Promise<{ bgr: Uint8Array; width: number; he
   return { bgr, width, height };
 }
 
+/**
+ * Decode a page and kick off `reader.read_page` so the temporary `bgr` buffer
+ * drops out of scope before the returned inference promise settles.
+ */
+async function readPageFile(activeReader: PageReader, file: Blob): Promise<string> {
+  const { bgr, width, height } = await pageBgr(file);
+  // `read_page` copies `bgr` synchronously into WASM linear memory before returning its Promise.
+  return activeReader.read_page(bgr, width, height) as Promise<string>;
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
     if (msg.type === 'init') {
-      await init(msg.backend);
+      await init(msg.backend, msg.prune ?? false, msg.lowMemory ?? false);
       post({ type: 'ready', backend: msg.backend });
     } else if (msg.type === 'page') {
       if (!reader) throw new Error('The engine is not loaded');
-      const { bgr, width, height } = await pageBgr(msg.file);
-      const json = JSON.parse(await reader.read_page(bgr, width, height)) as {
+      const json = JSON.parse(await readPageFile(reader, msg.file)) as {
         page: Record<string, unknown>;
       };
       post({ type: 'page', id: msg.id, page: json.page });
     }
   } catch (error) {
+    const code: WorkerErrorCode | undefined =
+      msg.type === 'page' ? (error instanceof DecodeError ? 'decode' : 'inference') : undefined;
     post({
       type: 'error',
       id: msg.type === 'page' ? msg.id : undefined,
+      ...(code ? { code } : {}),
       message: error instanceof Error ? error.message : String(error)
     });
   }

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Button } from 'flowbite-svelte';
+  import { Button, Toggle } from 'flowbite-svelte';
   import { CloseOutline } from 'flowbite-svelte-icons';
   import { locateVolume, storedTitle } from '#lib/import/image-only-naming.js';
   import {
@@ -13,6 +13,7 @@
   import { existingVolumeCount } from '#lib/import/library-series.js';
   import type { GroupDecision } from '#lib/import/review-session.js';
   import { updateMiscSetting } from '#lib/settings/misc.js';
+  import { browserOcrLicenseNotice, isBrowserOcrAccepted } from '#lib/browser-ocr/run-action.js';
 
   interface Props {
     group: ReviewGroup;
@@ -20,11 +21,21 @@
     total: number;
     library: LibrarySeries[];
     initialMode: NamingMode;
+    initialQueueOcr?: boolean;
     onDecide: (decision: GroupDecision) => void;
     onSkipAll: () => void;
   }
 
-  let { group, step, total, library, initialMode, onDecide, onSkipAll }: Props = $props();
+  let {
+    group,
+    step,
+    total,
+    library,
+    initialMode,
+    initialQueueOcr = false,
+    onDecide,
+    onSkipAll
+  }: Props = $props();
 
   // The dialog re-creates this step per group ({#key}), so these start from
   // the group once and are the user's from then on.
@@ -32,6 +43,8 @@
   let series = $state(group.series);
   // svelte-ignore state_referenced_locally
   let mode = $state<NamingMode>(initialMode);
+  // svelte-ignore state_referenced_locally
+  let queueOcr = $state(initialQueueOcr);
   // svelte-ignore state_referenced_locally
   let start = $state(group.existingCount + 1);
   let startEdited = $state(false);
@@ -169,11 +182,13 @@
     }
     if (destroyed) return;
     updateMiscSetting('keepFolderNamesAsTitles', mode === 'folder');
+    updateMiscSetting('browserOcrOnImport', queueOcr);
     const typed: Record<string, string> = {};
     for (const [id, name] of Object.entries(overrides)) if (name.trim()) typed[id] = name;
     onDecide({
       action: 'import',
-      naming: { series: final, mode, start, overrides: typed }
+      naming: { series: final, mode, start, overrides: typed },
+      ...(queueOcr ? { queueOcr: true } : {})
     });
   }
 
@@ -348,6 +363,22 @@
       </li>
     {/each}
   </ul>
+
+  <div class="pt-0.5">
+    <Toggle
+      size="small"
+      checked={queueOcr}
+      onchange={() => (queueOcr = !queueOcr)}
+      data-testid="review-ocr-toggle"
+    >
+      Queue local OCR
+    </Toggle>
+  </div>
+  {#if queueOcr && !isBrowserOcrAccepted()}
+    <p class="text-xs text-gray-500 dark:text-gray-400" data-testid="review-ocr-notice">
+      {browserOcrLicenseNotice()}
+    </p>
+  {/if}
 
   <div class="relative z-10 flex flex-wrap justify-end gap-2 pt-1">
     {#if total > step}

@@ -251,6 +251,18 @@ export interface VolumeOcrLayer {
    * never replaced by the label a file gives (`ocr-label.ts`). Unindexed.
    */
   named_by_user?: true;
+  /**
+   * True while in-browser OCR is still running on this layer (or stopped
+   * before every page was read). Keeps the layer local-only (never pushed or
+   * backed up while incomplete) and marks it as incomplete in the UI.
+   */
+  incomplete?: true;
+  /**
+   * True when the user explicitly stopped/dismissed an incomplete in-browser
+   * OCR run. Distinguishes deliberate pauses from runs interrupted by a page
+   * refresh or crash so startup only prompts to resume unexpected interruptions.
+   */
+  paused?: true;
   created_at: string;
   /** Moves on every write of the layer's pages (the pages row carries no stamp). */
   updated_at: string;

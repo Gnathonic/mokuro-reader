@@ -97,6 +97,7 @@
   );
   // The primary row is named after what made it, from the volume's DB row (`ocr-label.ts`).
   let primaryName = $state('mokuro');
+  let hasPrimaryOcr = $state(true);
   $effect(() => {
     const id = inReader ? volumeId : '';
     if (!id) return;
@@ -104,7 +105,14 @@
     db.volumes
       .get(id)
       .then((row) => {
-        if (!cancelled) primaryName = primaryLayerName(row);
+        if (!cancelled) {
+          primaryName = primaryLayerName(row);
+          hasPrimaryOcr =
+            !row ||
+            (row.mokuro_version ?? '').trim() !== '' ||
+            !!row.ocr_edited_at ||
+            (row.character_count ?? 0) > 0;
+        }
       })
       .catch(() => {});
     return () => {
@@ -287,10 +295,14 @@
             value={currentLayer}
             onchange={onLayerChange}
           >
-            <option value="" selected={currentLayer === ''}>{primaryName}</option>
+            {#if hasPrimaryOcr || layers.length === 0}
+              <option value="" selected={currentLayer === ''}>{primaryName}</option>
+            {/if}
             {#each layers as layer (layer.layer_id)}
               <option value={layer.layer_id} selected={currentLayer === layer.layer_id}
-                >{layer.name} ({LAYER_KIND_LABEL[layer.kind]})</option
+                >{layer.name} ({layer.incomplete
+                  ? 'Incomplete'
+                  : LAYER_KIND_LABEL[layer.kind]})</option
               >
             {/each}
           </select>

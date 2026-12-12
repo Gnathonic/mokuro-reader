@@ -42,6 +42,7 @@
     layers?: LayerSummary[];
     currentLayer?: string | null;
     primaryLayerName?: string;
+    showPrimaryLayer?: boolean;
     /** Passed to the picker: may the account publish this volume's shared corrections? */
     canPublishLayers?: boolean;
     /** Passed to the picker: the connected provider's status (`forksOnEdit`). */
@@ -74,6 +75,7 @@
     layers = [],
     currentLayer = null,
     primaryLayerName = 'Primary',
+    showPrimaryLayer = true,
     canPublishLayers = false,
     layerStatus = null,
     onSelectLayer,
@@ -240,6 +242,7 @@
         {layers}
         current={currentLayer}
         primaryName={primaryLayerName}
+        showPrimary={showPrimaryLayer}
         canPublish={canPublishLayers}
         status={layerStatus}
         onSelect={(id) => {

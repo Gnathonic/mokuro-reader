@@ -18,6 +18,7 @@
   import SeriesEditorModal from '#lib/components/Series/SeriesEditorModal.svelte';
   import AnkiFieldModal from '#lib/components/Reader/AnkiFieldModal.svelte';
   import ImportPreparingModal from '#lib/components/ImportPreparingModal.svelte';
+  import BrowserOcrResumeModal from '#lib/components/BrowserOcrResumeModal.svelte';
   import ProgressTracker from '#lib/components/ProgressTracker.svelte';
   import NightModeFilter from '#lib/components/NightModeFilter.svelte';
   import ThemeController from '#lib/components/ThemeController.svelte';
@@ -198,6 +199,22 @@
       .then(() => fillSetAsideLayerVersions())
       .catch((error) => console.debug('[layers] set-aside version fill skipped:', error));
 
+    void import('#lib/browser-ocr/migrate.js')
+      .then(({ migrateLegacyBrowserOcr }) => migrateLegacyBrowserOcr())
+      .then((migrated) => {
+        if (migrated > 0) {
+          void import('#lib/metadata/layer-sync.js').then(({ scheduleLayerPush }) =>
+            scheduleLayerPush()
+          );
+        }
+      })
+      .catch((error) => console.debug('[Browser OCR] legacy migration skipped:', error))
+      .finally(() => {
+        void import('#lib/browser-ocr/resume.js')
+          .then(({ checkInterruptedBrowserOcr }) => checkInterruptedBrowserOcr())
+          .catch((error) => console.debug('[Browser OCR] resume check skipped:', error));
+      });
+
     // Prune expired cloud cover cache, fire-and-forget
     void import('#lib/catalog/cloud-covers.js')
       .then((m) => m.pruneExpiredCloudCovers())
@@ -259,6 +276,7 @@
     <SeriesEditorModal />
     <AnkiFieldModal />
     <ImportPreparingModal />
+    <BrowserOcrResumeModal />
     <ProgressTracker />
     <NightModeFilter />
     <ThemeController />
