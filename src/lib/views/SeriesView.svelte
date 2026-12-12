@@ -668,22 +668,22 @@
         </button>
       </div>
       <div class="flex flex-row gap-2 px-2 text-base">
-        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700"
-          >Volumes: {mangaStats.completed} / {manga.length}</Badge
-        >
+        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
+          Volumes: {mangaStats.completed} / {manga.length}
+        </Badge>
         <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
           Characters: {formatCharCount(charsReadInSeries)}
           {#if totalSeriesChars > 0}
             / {formatCharCount(totalSeriesChars)}
           {/if}
         </Badge>
-        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700"
-          >Time Read: {formatTime(mangaStats.timeReadInMinutes)}</Badge
-        >
+        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
+          Time Read: {formatTime(mangaStats.timeReadInMinutes)}
+        </Badge>
         {#if estimatedMinutesLeft !== null}
-          <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700"
-            >Time Left: ~{formatTime(estimatedMinutesLeft)}</Badge
-          >
+          <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
+            Time Left: ~{formatTime(estimatedMinutesLeft)}
+          </Badge>
         {/if}
       </div>
     </div>
@@ -696,9 +696,9 @@
       {#if isCloudReady && !allBackedUp && !isReadOnlyMode}
         <Button color="light" onclick={backupSeries} class="!min-w-0 self-stretch">
           <CloudArrowUpOutline class="me-2 h-4 w-4 shrink-0" />
-          <span class="break-words"
-            >{anyBackedUp ? 'Backup remaining' : `Backup to ${providerDisplayName}`}</span
-          >
+          <span class="break-words">
+            {anyBackedUp ? 'Backup remaining' : `Backup to ${providerDisplayName}`}
+          </span>
         </Button>
       {/if}
 
@@ -716,8 +716,8 @@
             Reverse default
           {:else}
             Default
-          {/if}</span
-        >
+          {/if}
+        </span>
       </Button>
 
       <Button color="light" onclick={toggleViewMode} class="!min-w-0 self-stretch">

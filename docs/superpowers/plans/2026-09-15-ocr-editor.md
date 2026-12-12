@@ -2164,8 +2164,10 @@ export function pageScaleOf(el: HTMLElement | null | undefined, page: Page): num
           class="line positioned"
           style:left={`${lineLayouts[i].left}px`}
           style:top={`${lineLayouts[i].top}px`}
-          style:font-size={`${lineLayouts[i].fontSize}px`}>{line}</span
+          style:font-size={`${lineLayouts[i].fontSize}px`}
         >
+          {line}
+        </span>
       {/if}
     {/each}
   {:else}

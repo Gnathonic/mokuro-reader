@@ -92,9 +92,9 @@
 >
   <div class="mb-1 flex items-center justify-between px-1">
     <span class="text-xs font-semibold tracking-wide text-gray-300 uppercase">OCR layers</span>
-    <button class={icon} aria-label="Close layers" onclick={onClose}
-      ><CloseOutline size="sm" /></button
-    >
+    <button class={icon} aria-label="Close layers" onclick={onClose}>
+      <CloseOutline size="sm" />
+    </button>
   </div>
   {#if showPrimary || layers.length === 0}
     <div class="flex items-center">
@@ -122,8 +122,10 @@
         <span
           class={`rounded px-1 text-[10px] ${
             layer.incomplete ? 'bg-amber-600/80 text-white' : 'bg-gray-800'
-          }`}>{badgeOf(layer)}</span
+          }`}
         >
+          {badgeOf(layer)}
+        </span>
       </button>
       <div class="flex shrink-0">
         {#if layer.layer_id !== ORIGINAL_LAYER_ID}
@@ -131,8 +133,10 @@
             class={icon}
             aria-label={`Rename layer ${layer.name}`}
             title="Rename"
-            onclick={() => onAction('rename', layer.layer_id)}><EditOutline size="sm" /></button
+            onclick={() => onAction('rename', layer.layer_id)}
           >
+            <EditOutline size="sm" />
+          </button>
           {#if showPrimary}
             <!-- Shown but disabled for a translation, so the tooltip can say why
                  the action every other layer has is missing here. -->
@@ -142,8 +146,9 @@
               disabled={isTranslationLayer(layer)}
               title={isTranslationLayer(layer) ? TRANSLATION_PROMOTE_BLOCKED : 'Promote to primary'}
               onclick={() => !isTranslationLayer(layer) && onAction('promote', layer.layer_id)}
-              ><ArrowUpOutline size="sm" /></button
             >
+              <ArrowUpOutline size="sm" />
+            </button>
           {/if}
         {/if}
         {#if actions.publish}
@@ -151,8 +156,10 @@
             class={icon}
             aria-label={`Publish layer ${layer.name}`}
             title="Publish as the shared corrections"
-            onclick={() => onAction('publish', layer.layer_id)}><UploadOutline size="sm" /></button
+            onclick={() => onAction('publish', layer.layer_id)}
           >
+            <UploadOutline size="sm" />
+          </button>
         {/if}
         {#if actions.unpublish}
           <button
@@ -160,8 +167,9 @@
             aria-label={`Unpublish layer ${layer.name}`}
             title="Remove the shared corrections for everyone"
             onclick={() => onAction('unpublish', layer.layer_id)}
-            ><CloseCircleOutline size="sm" /></button
           >
+            <CloseCircleOutline size="sm" />
+          </button>
         {/if}
         {#if actions.copyToEdit}
           <button
@@ -169,22 +177,27 @@
             aria-label={`Copy layer ${layer.name} to your corrections`}
             title="Copy to your corrections"
             onclick={() => onAction('copy-to-edit', layer.layer_id)}
-            ><FileCopyOutline size="sm" /></button
           >
+            <FileCopyOutline size="sm" />
+          </button>
         {/if}
         <button
           class={icon}
           aria-label={`Export layer ${layer.name}`}
           title="Export as .mokuro"
-          onclick={() => onAction('export', layer.layer_id)}><DownloadOutline size="sm" /></button
+          onclick={() => onAction('export', layer.layer_id)}
         >
+          <DownloadOutline size="sm" />
+        </button>
         {#if actions.delete}
           <button
             class={icon}
             aria-label={`Delete layer ${layer.name}`}
             title="Delete"
-            onclick={() => onAction('delete', layer.layer_id)}><TrashBinOutline size="sm" /></button
+            onclick={() => onAction('delete', layer.layer_id)}
           >
+            <TrashBinOutline size="sm" />
+          </button>
         {/if}
       </div>
     </div>

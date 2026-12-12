@@ -185,8 +185,9 @@
             {#if src2}
               <span
                 class="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-primary-600 text-xs text-white"
-                >1</span
               >
+                1
+              </span>
             {/if}
           </button>
         {/if}
@@ -199,8 +200,9 @@
             <ImageOutline size="xl" />
             <span
               class="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-primary-600 text-xs text-white"
-              >2</span
             >
+              2
+            </span>
           </button>
         {/if}
         <button

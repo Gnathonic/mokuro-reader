@@ -131,9 +131,9 @@
   <div class="flex flex-col gap-5">
     <!-- Setup Instructions -->
     <Helper>
-      To use AnkiConnect integration, add this reader (<code class="text-primary-500"
-        >{page.url.origin}</code
-      >) to your AnkiConnect <b class="text-primary-500">webCorsOriginList</b> setting.
+      To use AnkiConnect integration, add this reader (<code class="text-primary-500">
+        {page.url.origin}
+      </code>) to your AnkiConnect <b class="text-primary-500">webCorsOriginList</b> setting.
     </Helper>
 
     <!-- Connection Section -->
@@ -285,10 +285,10 @@
         <hr />
         <div>
           <h4 class="mb-2 text-gray-900 dark:text-white">Update Mode Configurations</h4>
-          <Helper class="mb-2"
-            >Configure how each note type is updated. The note type is detected from the card being
-            updated.</Helper
-          >
+          <Helper class="mb-2">
+            Configure how each note type is updated. The note type is detected from the card being
+            updated.
+          </Helper>
 
           {#if configuredModels.length > 0}
             <div class="space-y-1">
@@ -329,9 +329,9 @@
         >
           Double-tap to capture
         </Toggle>
-        <Helper class="mt-1"
-          >Right-click (long press on mobile) any text box for more options</Helper
-        >
+        <Helper class="mt-1">
+          Right-click (long press on mobile) any text box for more options
+        </Helper>
       </div>
 
       <!-- Image Quality Settings -->

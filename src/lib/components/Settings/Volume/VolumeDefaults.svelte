@@ -13,9 +13,9 @@
   <div class="flex flex-col gap-5">
     <Helper>The default settings that are applied when you start a new volume</Helper>
     {#each toggles as { key, text, value }}
-      <Toggle size="small" checked={value} onchange={() => updateVolumeDefaults(key, !value)}
-        >{text}</Toggle
-      >
+      <Toggle size="small" checked={value} onchange={() => updateVolumeDefaults(key, !value)}>
+        {text}
+      </Toggle>
     {/each}
   </div>
 </AccordionItem>

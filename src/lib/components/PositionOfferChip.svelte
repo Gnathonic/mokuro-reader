@@ -48,12 +48,16 @@
     <button
       class="rounded px-1 font-medium hover:bg-indigo-200 dark:hover:bg-indigo-800"
       aria-label="Go to page {offer.page}"
-      onclick={(e) => answer(e, 'jump')}>Go</button
+      onclick={(e) => answer(e, 'jump')}
     >
+      Go
+    </button>
     <button
       class="rounded px-1 hover:bg-indigo-200 dark:hover:bg-indigo-800"
       aria-label="Stay where you are"
-      onclick={(e) => answer(e, 'stay')}>Stay</button
+      onclick={(e) => answer(e, 'stay')}
     >
+      Stay
+    </button>
   </span>
 {/if}

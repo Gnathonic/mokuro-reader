@@ -439,8 +439,9 @@
                    stale, and these two change under the display setting (see CLAUDE.md). -->
               <h4 class="text-lg font-semibold text-gray-400">
                 Available in {providerDisplayName}
-                {#key placeholderSeries.length}<span>({placeholderSeries.length} series)</span
-                  >{/key}
+                {#key placeholderSeries.length}<span>
+                    ({placeholderSeries.length} series)
+                  </span>{/key}
               </h4>
               {#if providerBreakdown}
                 {#key providerBreakdown}

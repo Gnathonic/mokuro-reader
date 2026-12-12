@@ -192,8 +192,10 @@
     <span
       class={`truncate text-center text-xs text-gray-200 ${vertical ? 'max-w-10' : 'max-w-28'}`}
       title={`OCR layer: ${currentLayerName}`}
-      data-edit-toolbar-layer>{currentLayerName}</span
+      data-edit-toolbar-layer
     >
+      {currentLayerName}
+    </span>
     <button
       class={btn}
       aria-label="Next layer"

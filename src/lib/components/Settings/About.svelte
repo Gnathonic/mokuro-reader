@@ -28,15 +28,17 @@
       </div>
     </div>
     <p class="text-gray-900 dark:text-white">
-      An online reader, gallery and stat tracker for <A href="https://github.com/kha-white/mokuro"
-        >mokuro</A
-      > processed manga.
+      An online reader, gallery and stat tracker for <A href="https://github.com/kha-white/mokuro">
+        mokuro
+      </A> processed manga.
     </p>
     <div>
       <p class="text-gray-900 dark:text-white">
         To use the reader, manga must be processed with mokuro <A
-          href="https://github.com/kha-white/mokuro">0.2.0</A
-        > or later which can be installed via:
+          href="https://github.com/kha-white/mokuro"
+        >
+          0.2.0
+        </A> or later which can be installed via:
       </p>
       <div role="none" onclick={toClipboard}>
         <code class="bg-gray-900 text-primary-600">pip install mokuro</code>
@@ -46,10 +48,12 @@
       Once processed, upload your manga along with the <span class="text-primary-500">.mokuro</span>
       file.
     </p>
-    <Helper
-      >Created by <A href="https://github.com/ZXY101">ZXY101</A>, <A
-        href="https://github.com/kha-white">kha-white</A
-      > & <A href="https://github.com/Gnathonic">Gnathonic</A></Helper
-    >
+    <Helper>
+      Created by <A href="https://github.com/ZXY101">ZXY101</A>, <A
+        href="https://github.com/kha-white"
+      >
+        kha-white
+      </A> & <A href="https://github.com/Gnathonic">Gnathonic</A>
+    </Helper>
   </div>
 </AccordionItem>

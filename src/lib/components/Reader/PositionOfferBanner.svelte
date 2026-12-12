@@ -105,13 +105,19 @@
     <span class="relative z-10 flex gap-2">
       <button
         class="rounded bg-primary-700 px-2 py-1 font-medium hover:bg-primary-600"
-        onclick={() => answer('jump')}>Go to page {offer.page}</button
+        onclick={() => answer('jump')}
       >
-      <button class="rounded bg-gray-700 px-2 py-1 hover:bg-gray-600" onclick={() => answer('stay')}
-        >Stay on page {currentPage}</button
+        Go to page {offer.page}
+      </button>
+      <button
+        class="rounded bg-gray-700 px-2 py-1 hover:bg-gray-600"
+        onclick={() => answer('stay')}
       >
-      <button class="rounded px-2 py-1 text-gray-400 hover:text-white" onclick={later}>Later</button
-      >
+        Stay on page {currentPage}
+      </button>
+      <button class="rounded px-2 py-1 text-gray-400 hover:text-white" onclick={later}>
+        Later
+      </button>
     </span>
   </div>
 {/if}

@@ -761,9 +761,9 @@
                     >
                       <ChevronRightOutline class="h-3 w-3" />
                     </span>
-                    <span class="min-w-16 shrink-0 text-sm text-gray-500 dark:text-gray-400"
-                      >Deck</span
-                    >
+                    <span class="min-w-16 shrink-0 text-sm text-gray-500 dark:text-gray-400">
+                      Deck
+                    </span>
                     <span class="flex-1 text-sm text-gray-900 dark:text-white">
                       {resolvedDeckDisplay}
                     </span>

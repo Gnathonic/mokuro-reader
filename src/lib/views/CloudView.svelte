@@ -855,10 +855,10 @@
                 role="status"
               >
                 This server address was filled in from a link:
-                <span class="font-mono font-semibold break-words text-white"
-                  >{linkPrefilledHost}</span
-                >. Only sign in if you know and trust this server — the password you enter is sent
-                to it.
+                <span class="font-mono font-semibold break-words text-white">
+                  {linkPrefilledHost}
+                </span>. Only sign in if you know and trust this server — the password you enter is
+                sent to it.
               </div>
             {:else if linkPrefill?.refused}
               <div
@@ -1031,8 +1031,10 @@
               </p>
               <p class="text-center text-sm text-gray-500">
                 Or use the picker to download ZIP/CBZ files you've added to the <span
-                  class="text-primary-600">{CLOUD_ROOT_FOLDER}</span
-                > folder in Drive.
+                  class="text-primary-600"
+                >
+                  {CLOUD_ROOT_FOLDER}
+                </span> folder in Drive.
               </p>
             {:else}
               <p class="text-center text-gray-300">
@@ -1069,26 +1071,34 @@
                       name="ram-config-{currentProvider}"
                       value={4}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 4)}>4GB</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 4)}
                     >
+                      4GB
+                    </Radio>
                     <Radio
                       name="ram-config-{currentProvider}"
                       value={8}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 8)}>8GB</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 8)}
                     >
+                      8GB
+                    </Radio>
                     <Radio
                       name="ram-config-{currentProvider}"
                       value={16}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 16)}>16GB</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 16)}
                     >
+                      16GB
+                    </Radio>
                     <Radio
                       name="ram-config-{currentProvider}"
                       value={32}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 32)}>32GB+</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 32)}
                     >
+                      32GB+
+                    </Radio>
                   </div>
                   <p class="text-xs text-gray-500">
                     Configure your device's RAM to optimize parallel download performance and
@@ -1173,9 +1183,9 @@
                 <div class="space-y-2">
                   <div class="flex justify-between text-sm">
                     <span class="text-gray-300">{formatBytes(storageQuota.used)} used</span>
-                    <span class="text-gray-300"
-                      >{formatBytes(storageQuota.available ?? 0)} available</span
-                    >
+                    <span class="text-gray-300">
+                      {formatBytes(storageQuota.available ?? 0)} available
+                    </span>
                   </div>
                   <div class="h-2.5 w-full rounded-full bg-gray-700">
                     <div
