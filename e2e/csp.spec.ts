@@ -1,12 +1,14 @@
 import { test, expect, type BrowserContext, type Page } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { isAppViolation, type CspViolation } from '../src/lib/security/csp-violations';
 import { vercelHeadersFor } from './helpers/vercel-headers';
-import { writeSyntheticVolume } from './helpers/synthetic-volume';
+import { solidPng, writeSyntheticVolume, zip } from './helpers/synthetic-volume';
+import { ensureBrowserOcrModels, routeBrowserOcrModels } from './helpers/browser-ocr-models';
 import { importVolume } from './helpers/import-volume';
 import {
   ankiCropFlow,
@@ -515,6 +517,149 @@ for (const mode of MODES) {
       expect(consoleLog.csp).toEqual([]);
       await context.close();
     });
+
+    if (mode === 'enforce') {
+      test('in-browser OCR worker runs real ONNX WASM inference under enforced worker CSP', async ({
+        context,
+        page
+      }) => {
+        test.setTimeout(180_000);
+        const models = await ensureBrowserOcrModels();
+        const consoleLog = watchConsole(page);
+        const workers: string[] = [];
+        page.on('worker', (worker) => workers.push(new URL(worker.url()).pathname));
+
+        // routeLikeVercel first, then routeBrowserOcrModels (Playwright matches LIFO,
+        // so model mirror requests get served locally while every other host stays refused).
+        await routeLikeVercel(context, origin);
+        const requestedModels = await routeBrowserOcrModels(context, models);
+
+        await boot(page, origin);
+
+        // Build a 1-page image-only CBZ and import it through the real upload + review UI.
+        const dir = mkdtempSync(join(tmpdir(), 'csp-ocr-'));
+        const cbz = join(dir, 'CspOcr 01.cbz');
+        writeFileSync(cbz, zip([{ name: '001.png', data: solidPng(400, 600, [255, 255, 255]) }]));
+
+        try {
+          await page.locator('nav div.md\\:order-2 > button').nth(3).click();
+          const chooser = page.waitForEvent('filechooser');
+          await page.locator('dialog button', { hasText: 'choose files' }).click();
+          await (await chooser).setFiles([cbz]);
+          await page.locator('dialog button', { hasText: /^\s*Import\s*$/ }).click();
+
+          const review = page.locator('[data-testid="image-only-review"]');
+          await expect(review).toBeVisible({ timeout: 20_000 });
+          await review.locator('button', { hasText: /^\s*Import\s*$/ }).click();
+          await expect(review).toBeHidden();
+
+          // Wait for the imported volume row to land in IndexedDB.
+          const vol = await expect
+            .poll(
+              () =>
+                page.evaluate(
+                  () =>
+                    new Promise<{ series_uuid: string; volume_uuid: string } | null>((resolve) => {
+                      const open = indexedDB.open('mokuro_v3');
+                      open.onerror = () => resolve(null);
+                      open.onsuccess = () => {
+                        const db = open.result;
+                        if (!db.objectStoreNames.contains('volumes')) return resolve(null);
+                        const all = db.transaction('volumes').objectStore('volumes').getAll();
+                        all.onsuccess = () => {
+                          const row = (
+                            all.result as Array<{
+                              series_uuid: string;
+                              volume_uuid: string;
+                              metadata_only?: boolean;
+                            }>
+                          ).find((r) => !r.metadata_only);
+                          resolve(
+                            row
+                              ? { series_uuid: row.series_uuid, volume_uuid: row.volume_uuid }
+                              : null
+                          );
+                        };
+                        all.onerror = () => resolve(null);
+                      };
+                    })
+                ),
+              { timeout: 30_000, message: 'image-only volume never saved in IDB' }
+            )
+            .not.toBeNull()
+            .then(() =>
+              page.evaluate(
+                () =>
+                  new Promise<{ series_uuid: string; volume_uuid: string }>((resolve, reject) => {
+                    const open = indexedDB.open('mokuro_v3');
+                    open.onsuccess = () => {
+                      const all = open.result
+                        .transaction('volumes')
+                        .objectStore('volumes')
+                        .getAll();
+                      all.onsuccess = () => {
+                        const row = (
+                          all.result as Array<{
+                            series_uuid: string;
+                            volume_uuid: string;
+                            metadata_only?: boolean;
+                          }>
+                        ).find((r) => !r.metadata_only);
+                        if (row)
+                          resolve({ series_uuid: row.series_uuid, volume_uuid: row.volume_uuid });
+                        else reject(new Error('missing volume'));
+                      };
+                    };
+                  })
+              )
+            );
+
+          // Open Reader, click Run OCR in the offer modal, and wait for ppocr-manga to finish.
+          await page.evaluate(({ series_uuid, volume_uuid }) => {
+            window.location.hash = `#/reader/${series_uuid}/${volume_uuid}`;
+          }, vol);
+          const offer = page.locator('[data-testid="browser-ocr-offer"]');
+          await expect(offer).toBeVisible({ timeout: 20_000 });
+          await offer.getByRole('button', { name: 'Run OCR' }).click();
+
+          await expect
+            .poll(
+              () =>
+                page.evaluate(
+                  (uuid) =>
+                    new Promise<boolean>((resolve) => {
+                      const open = indexedDB.open('mokuro_v3');
+                      open.onerror = () => resolve(false);
+                      open.onsuccess = () => {
+                        const db = open.result;
+                        if (!db.objectStoreNames.contains('volume_ocr_layers'))
+                          return resolve(false);
+                        const get = db
+                          .transaction('volume_ocr_layers')
+                          .objectStore('volume_ocr_layers')
+                          .get([uuid, 'ppocr-manga']);
+                        get.onsuccess = () =>
+                          resolve(Boolean(get.result) && !get.result.incomplete);
+                        get.onerror = () => resolve(false);
+                      };
+                    }),
+                  vol.volume_uuid
+                ),
+              { timeout: 90_000, message: 'browser-ocr-worker never finished under enforced CSP' }
+            )
+            .toBe(true);
+
+          expect(requestedModels.length).toBeGreaterThanOrEqual(3);
+          expect(workers.some((w) => w.startsWith('/_app/immutable/workers/'))).toBe(true);
+
+          const appViolations = (await violations(page)).filter(isAppViolation);
+          expect(appViolations, JSON.stringify(appViolations, null, 2)).toEqual([]);
+          expect(consoleLog.csp).toEqual([]);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    }
   });
 }
 

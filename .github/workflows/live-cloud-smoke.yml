@@ -1,0 +1,86 @@
+name: Live Cloud & Deployment Smoke
+
+# On-demand pre-release smoke tests against real external targets using
+# repository secrets (never triggered automatically on PRs or pushes, and no
+# real URLs or credentials are stored in this repository).
+#
+# Configure optional repository secrets in GitHub Settings → Secrets → Actions:
+#   SMOKE_WEBDAV_URL        Real WebDAV / mokuro-bunko test endpoint
+#   SMOKE_WEBDAV_USER       Dedicated throwaway test account username
+#   SMOKE_WEBDAV_PASSWORD   Dedicated throwaway test account password
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_url:
+        description: 'Optional deployment URL to run scripts/smoke-deploy.mjs against'
+        required: false
+        default: ''
+        type: string
+      expect_gdrive_auth_backend:
+        description: 'Require /api/gdrive/refresh to be configured (not 501)'
+        required: false
+        default: true
+        type: boolean
+      run_webdav_live:
+        description: 'Run live WebDAV endpoint check (requires SMOKE_WEBDAV_* secrets)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-smoke:
+    name: Deployment smoke
+    if: inputs.deployment_url != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run deployment smoke script
+        env:
+          DEPLOYMENT_URL: ${{ inputs.deployment_url }}
+          EXPECT_GDRIVE_AUTH_BACKEND: ${{ inputs.expect_gdrive_auth_backend }}
+        run: node scripts/smoke-deploy.mjs
+
+  webdav-live:
+    name: Live WebDAV smoke
+    if: inputs.run_webdav_live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify live WebDAV endpoint reachability and PROPFIND
+        env:
+          WEBDAV_URL: ${{ secrets.SMOKE_WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.SMOKE_WEBDAV_USER }}
+          WEBDAV_PASSWORD: ${{ secrets.SMOKE_WEBDAV_PASSWORD }}
+        run: |
+          if [ -z "$WEBDAV_URL" ]; then
+            echo "::error::SMOKE_WEBDAV_URL secret is not configured"
+            exit 1
+          fi
+          base="${WEBDAV_URL%/}"
+          auth_args=()
+          if [ -n "$WEBDAV_USER" ] || [ -n "$WEBDAV_PASSWORD" ]; then
+            auth_args=(-u "${WEBDAV_USER}:${WEBDAV_PASSWORD}")
+          fi
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -X PROPFIND -H 'Depth: 0' \
+            "${auth_args[@]}" "${base}/mokuro-reader/")
+          echo "PROPFIND /mokuro-reader/ -> HTTP $status"
+          test "$status" = "207" -o "$status" = "200"
