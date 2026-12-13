@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.1] - 2026-12-13
+
+### Fixed
+
+- Volumes open again on iPhone when “Open reader in fullscreen” is enabled
+
 ## [1.12.0] - 2026-12-13
 
 ### Added

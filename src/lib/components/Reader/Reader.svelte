@@ -531,11 +531,8 @@
   }
 
   onMount(() => {
-    // Enter fullscreen on initial load if defaultFullscreen setting is enabled
     if ($settings.defaultFullscreen && !document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch((err) => {
-        console.error('Failed to enter fullscreen:', err);
-      });
+      void toggleFullScreen();
     }
 
     // Prevent scrollbars from appearing when in reader mode
