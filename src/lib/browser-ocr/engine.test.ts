@@ -82,6 +82,26 @@ function engineWith(
 const page = new Blob(['x']);
 
 describe('BrowserOcrEngine: the backend ladder', () => {
+  it('requests unshared WASM on an iPad even when WebGPU is exposed', async () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel', maxTouchPoints: 5, gpu: {} });
+    try {
+      const worker = new FakeWorker({});
+      const init = vi.spyOn(worker, 'postMessage');
+      const engine = new BrowserOcrEngine({}, () => worker as unknown as Worker, undefined, 4);
+      expect(await engine.start()).toBe('wasm');
+      expect(init).toHaveBeenCalledExactlyOnceWith({
+        type: 'init',
+        backend: 'wasm',
+        prune: true,
+        lowMemory: true,
+        unsharedWasm: true
+      });
+      engine.stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('runs on WebGPU where it loads', async () => {
     const { engine, onDownload } = engineWith({});
     expect(await engine.start()).toBe('webgpu');

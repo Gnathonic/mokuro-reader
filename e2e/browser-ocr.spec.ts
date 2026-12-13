@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test as base, devices, expect, type Page } from '@playwright/test';
 import { gotoApp, waitForBoot } from './helpers/app';
 import { ensureBrowserOcrModels, routeBrowserOcrModels } from './helpers/browser-ocr-models';
 
@@ -32,6 +32,25 @@ import { ensureBrowserOcrModels, routeBrowserOcrModels } from './helpers/browser
 const SERIES_TITLE = 'Browser OCR E2E';
 const SERIES_UUID = 'e2e-browser-ocr-series';
 const VOLUME_UUID = 'e2e-browser-ocr-volume';
+
+// WebKit's ephemeral context rejects File values in IndexedDB, including the
+// image-only volume used here. A fresh persistent profile matches Safari.
+const test = base.extend({
+  context: async ({ context, browserName, playwright, baseURL, viewport }, use, testInfo) => {
+    if (browserName !== 'webkit') return use(context);
+    const persistent = await playwright.webkit.launchPersistentContext(
+      testInfo.outputPath('webkit-profile'),
+      // Exercise the Apple mobile runtime with this engine. The other two
+      // projects exercise the standard CPU fallback.
+      { baseURL, viewport, hasTouch: true, userAgent: devices['iPad Mini'].userAgent }
+    );
+    try {
+      await use(persistent);
+    } finally {
+      await persistent.close();
+    }
+  }
+});
 
 let models: Map<string, Buffer>;
 
@@ -136,6 +155,7 @@ async function seedImageOnlyVolume(page: Page, pageLines: string[][]): Promise<v
 test.describe('In-browser OCR (real ONNX WASM)', () => {
   test('offer modal → real WASM OCR → live text boxes → decoupled stats, text views, and cache clear', async ({
     context,
+    browserName,
     page
   }) => {
     test.setTimeout(180_000);
@@ -180,12 +200,14 @@ test.describe('In-browser OCR (real ONNX WASM)', () => {
       timeout: 90_000
     });
 
-    // Models were fetched from the default first-party GitHub mirror.
-    expect(
-      requestedUrls.some((u) =>
-        u.startsWith('https://raw.githubusercontent.com/Gnathonic/mokuro-ocr-models/')
-      )
-    ).toBe(true);
+    // Playwright WebKit does not report dedicated-worker requests to
+    // context.route. The cache assertion below still checks the full download.
+    if (browserName !== 'webkit')
+      expect(
+        requestedUrls.some((u) =>
+          u.startsWith('https://raw.githubusercontent.com/Gnathonic/mokuro-ocr-models/')
+        )
+      ).toBe(true);
 
     // Verify decoupled storage: legacy primary volume_ocr remains empty, ppocr-manga
     // layer holds the OCR text, and volume character_count is populated.
@@ -220,6 +242,60 @@ test.describe('In-browser OCR (real ONNX WASM)', () => {
     expect(dbState.characterCount).toBeGreaterThan(0);
     expect(dbState.pageCharCounts.length).toBe(2);
     expect(dbState.ppocrText.length).toBeGreaterThan(0);
+
+    // A later OCR flush only changes the other page. Keep the actual nodes a
+    // dictionary or annotation tool would be using, including the selected text.
+    const visible = await page.locator('[data-page-index="0"]').evaluateHandle((root) => {
+      const image = root.querySelector<HTMLElement>('.pageImage')!;
+      const line = root.querySelector('.ocr-line')!;
+      const text = line.firstChild!;
+      const selection = window.getSelection()!;
+      selection.setBaseAndExtent(text, 0, text, text.textContent!.length);
+      return {
+        image,
+        url: image.style.backgroundImage,
+        line,
+        text,
+        start: selection.anchorNode,
+        end: selection.focusOffset
+      };
+    });
+    await page.evaluate(async (uuid) => {
+      const { db } = await import('/src/lib/catalog/db.ts');
+      const { getLayerPages } = await import('/src/lib/catalog/layer-store.ts');
+      const { emitBrowserOcrPage } = await import('/src/lib/browser-ocr/state.ts');
+      const { currentVolume } = await import('/src/lib/catalog/index.ts');
+      const pages = await getLayerPages(db, uuid, 'ppocr-manga');
+      const second = pages[1];
+      second.blocks[0].lines[0] += '次';
+      emitBrowserOcrPage({ volumeUuid: uuid, layerId: 'ppocr-manga', pageIndex: 1, page: second });
+      const row = await db.volumes.get(uuid);
+      const count = row.character_count + 1;
+      await db.volumes.update(uuid, {
+        character_count: count,
+        page_char_counts: [row.page_char_counts[0], count]
+      });
+      await new Promise<void>((resolve) => {
+        const off = currentVolume.subscribe((v) => {
+          if (v?.character_count === count) {
+            queueMicrotask(() => off());
+            resolve();
+          }
+        });
+      });
+    }, VOLUME_UUID);
+    await expect(textBoxes.first()).toBeAttached();
+    expect(
+      await visible.evaluate(({ image, url, line, text, start, end }) => ({
+        image: image.isConnected && image.style.backgroundImage === url && url !== '',
+        line: line.isConnected && line.firstChild === text,
+        selected:
+          start === text &&
+          end > 0 &&
+          window.getSelection()?.anchorNode === text &&
+          window.getSelection()?.focusOffset === end
+      }))
+    ).toEqual({ image: true, line: true, selected: true });
 
     // Series view: badges clear and character count is shown.
     await page.evaluate((seriesUuid) => {
@@ -259,6 +335,11 @@ test.describe('In-browser OCR (real ONNX WASM)', () => {
     await expect(settingsDrawer).toBeVisible({ timeout: 10_000 });
     await settingsDrawer.getByRole('button', { name: 'Local OCR' }).click();
 
+    if (browserName === 'webkit') {
+      await expect(settingsDrawer).toContainText('one CPU worker');
+    } else {
+      await expect(settingsDrawer.locator('#local-ocr-backend')).toBeVisible();
+    }
     await expect(settingsDrawer).toContainText(/23\.\d MB cached/, { timeout: 10_000 });
     await expect(settingsDrawer.getByRole('link', { name: 'Apache-2.0' })).toHaveAttribute(
       'href',
@@ -336,13 +417,12 @@ test.describe('In-browser OCR (real ONNX WASM)', () => {
 
     await page.reload();
     await waitForBoot(page);
-    await page.waitForTimeout(1000);
+    const series = page.getByRole('link', { name: SERIES_TITLE });
+    await expect(series).toBeVisible();
     await expect(resumeModal).toHaveCount(0);
 
     // Series view shows the OCR Incomplete badge for the paused partial layer.
-    await page.evaluate((seriesUuid) => {
-      window.location.hash = `#/series/${seriesUuid}`;
-    }, SERIES_UUID);
+    await series.click();
     await expect(page.getByText('OCR Incomplete')).toBeVisible({ timeout: 15_000 });
   });
 });

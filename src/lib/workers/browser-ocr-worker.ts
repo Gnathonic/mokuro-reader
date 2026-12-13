@@ -9,7 +9,9 @@
  * with `download` progress while the models load. One page at a time per worker.
  */
 import { forwardWorkerCspViolations } from '#lib/security/csp-violations.js';
-import * as ort from 'onnxruntime-web/webgpu';
+import type * as Ort from 'onnxruntime-web/webgpu';
+// ORT 1.18 packages the single-threaded binary without a subpath export.
+import singleWasmUrl from '../../../node_modules/onnxruntime-web-single/dist/ort-wasm-simd.wasm?url';
 import initBunkoWeb, { PageReader } from '#lib/browser-ocr/bunko-web/bunko_web.js';
 import ctcStepsUrl from '#lib/browser-ocr/bunko-web/ctc-steps.onnx?url';
 import { PPOCR_FILES, loadModelFile, opfsModelStore } from '#lib/browser-ocr/models.js';
@@ -22,12 +24,6 @@ import type {
 
 // A violation here fires on this worker, where the page's buffer cannot see it.
 forwardWorkerCspViolations();
-
-// The app is not cross-origin isolated (Drive's sign-in popup), so WASM runs
-// one thread per worker; asking for more only warns. Multi-core throughput
-// comes from the engine's worker pool.
-ort.env.wasm.numThreads = 1;
-ort.env.logLevel = 'error';
 
 let reader: PageReader | null = null;
 let lowMemoryMode = false;
@@ -46,11 +42,12 @@ class DecodeError extends Error {
 }
 
 async function session(
+  ort: Pick<typeof Ort, 'InferenceSession'>,
   bytes: Uint8Array,
   backend: BrowserOcrBackend,
   lowMemory: boolean,
-  extra: ort.InferenceSession.SessionOptions = {}
-): Promise<ort.InferenceSession> {
+  extra: Ort.InferenceSession.SessionOptions = {}
+): Promise<Ort.InferenceSession> {
   return ort.InferenceSession.create(bytes, {
     executionProviders: [backend],
     graphOptimizationLevel: 'all',
@@ -63,7 +60,25 @@ async function session(
   });
 }
 
-async function init(backend: BrowserOcrBackend, prune: boolean, lowMemory: boolean): Promise<void> {
+async function loadRuntime(unsharedWasm: boolean) {
+  if (unsharedWasm) {
+    // numThreads=1 still reserves up to 4 GiB of shared memory in the
+    // threaded build. iOS WebKit can reject this or terminate the page.
+    const ort = await import('onnxruntime-web-single/wasm');
+    ort.env.wasm.wasmPaths = {
+      'ort-wasm-simd.wasm': new URL(singleWasmUrl, self.location.href).href
+    };
+    return ort;
+  }
+  return import('onnxruntime-web/webgpu');
+}
+
+async function init({
+  backend,
+  prune,
+  lowMemory = false,
+  unsharedWasm = false
+}: Extract<WorkerRequest, { type: 'init' }>): Promise<void> {
   lowMemoryMode = lowMemory;
   if (backend === 'webgpu') {
     const adapter = await (
@@ -78,6 +93,21 @@ async function init(backend: BrowserOcrBackend, prune: boolean, lowMemory: boole
       throw new Error('WebGPU only offers a software adapter here');
     }
   }
+  const ort = await loadRuntime(unsharedWasm);
+  // The app is not cross-origin isolated (Drive's sign-in popup), so WASM runs
+  // one thread per worker; asking for more only warns. Multi-core throughput
+  // comes from the engine's worker pool.
+  ort.env.wasm.numThreads = 1;
+  ort.env.logLevel = 'error';
+  const ctcRes = await fetch(ctcStepsUrl);
+  if (!ctcRes.ok) {
+    throw new Error(`Couldn't load ctc-steps.onnx (HTTP ${ctcRes.status})`);
+  }
+  const ctcBytes = new Uint8Array(await ctcRes.arrayBuffer());
+
+  // Initialize the runtime with the tiny CTC graph before loading either
+  // large model so their download buffers don't overlap WASM compilation.
+  const steps = await session(ort, ctcBytes, backend, lowMemory);
   await initBunkoWeb();
   const store = await opfsModelStore();
   const total = PPOCR_FILES.reduce((sum, f) => sum + f.size, 0);
@@ -101,36 +131,30 @@ async function init(backend: BrowserOcrBackend, prune: boolean, lowMemory: boole
   if (prune && store?.prune) {
     await store.prune(new Set(PPOCR_FILES.map((f) => f.sha256))).catch(() => {});
   }
-  const ctcRes = await fetch(ctcStepsUrl);
-  if (!ctcRes.ok) {
-    throw new Error(`Couldn't load ctc-steps.onnx (HTTP ${ctcRes.status})`);
-  }
-  const ctcBytes = new Uint8Array(await ctcRes.arrayBuffer());
-
   // Release each raw model buffer right after its session is created so the
   // ~23 MB download buffers do not sit beside the initialized ONNX sessions.
   const detBytes = bytes.get('detector')!;
   bytes.delete('detector');
-  const det = await session(detBytes, backend, lowMemory);
+  const det = await session(ort, detBytes, backend, lowMemory);
 
   const recBytes = bytes.get('recognizer')!;
   bytes.delete('recognizer');
   // Under WebGPU the recognizer's [n, T, classes] probabilities stay on the
   // GPU and only the reduced steps come back (`ctc-steps.onnx`).
   const rec = await session(
+    ort,
     recBytes,
     backend,
     lowMemory,
     backend === 'webgpu' ? { preferredOutputLocation: 'gpu-buffer' } : {}
   );
 
-  const steps = await session(ctcBytes, backend, lowMemory);
   const dictionary = new TextDecoder().decode(bytes.get('dictionary')!);
   bytes.clear();
 
   const runDetector = async (dims: number[], data: Float32Array) => {
     const input = new ort.Tensor('float32', data, dims);
-    let out: ort.InferenceSession.OnnxValueMapType;
+    let out: Ort.InferenceSession.OnnxValueMapType;
     try {
       out = await det.run({ [det.inputNames[0]]: input });
     } finally {
@@ -145,14 +169,14 @@ async function init(backend: BrowserOcrBackend, prune: boolean, lowMemory: boole
   };
   const runRecognizer = async (dims: number[], data: Float32Array) => {
     const input = new ort.Tensor('float32', data, dims);
-    let out: ort.InferenceSession.OnnxValueMapType;
+    let out: Ort.InferenceSession.OnnxValueMapType;
     try {
       out = await rec.run({ [rec.inputNames[0]]: input });
     } finally {
       input.dispose();
     }
     const probs = out[rec.outputNames[0]];
-    let reduced: ort.InferenceSession.OnnxValueMapType;
+    let reduced: Ort.InferenceSession.OnnxValueMapType;
     try {
       reduced = await steps.run({ probs });
     } finally {
@@ -245,7 +269,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
     if (msg.type === 'init') {
-      await init(msg.backend, msg.prune ?? false, msg.lowMemory ?? false);
+      await init(msg);
       post({ type: 'ready', backend: msg.backend });
     } else if (msg.type === 'page') {
       if (!reader) throw new Error('The engine is not loaded');

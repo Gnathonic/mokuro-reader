@@ -34,4 +34,22 @@ describe('volumeRowSignature', () => {
     const other = new File([new Uint8Array(9)], 't.webp', { type: 'image/webp' });
     expect(volumeRowSignature(row({ thumbnail: other }))).not.toBe(volumeRowSignature(row()));
   });
+
+  it('ignores layer-mirrored char count updates on image-only rows without primary OCR', () => {
+    const imageOnly = (over: Partial<VolumeMetadata> = {}) =>
+      row({
+        mokuro_version: '',
+        character_count: 0,
+        page_char_counts: [0, 0],
+        ...over
+      });
+    const base = volumeRowSignature(imageOnly());
+    expect(volumeRowSignature(imageOnly({ character_count: 42, page_char_counts: [20, 42] }))).toBe(
+      base
+    );
+    // Writing real primary OCR onto the same image-only row still invalidates the signature.
+    expect(volumeRowSignature(imageOnly({ mokuro_version: '0.2.5' }))).not.toBe(base);
+    expect(volumeRowSignature(imageOnly({ ocr_edited_at: '2026-12-13T00:00:00Z' }))).not.toBe(base);
+    expect(volumeRowSignature(imageOnly({ ocr_maker: { engine: 'ppocr-manga' } }))).not.toBe(base);
+  });
 });
