@@ -1,0 +1,284 @@
+# Root sync files and what syncs where
+
+Part of the agent instructions for this repository: `CLAUDE.md` lists this file. Read it
+in full before changing or reviewing code in this area.
+
+### Root `catalog.json`
+
+The library's name/mapping/search data in one root file. It joins the same
+root-config allowlist as `volume-data.json`/`profiles.json`
+(`isRootConfigFile` in `syncable-file.ts`) — every provider lists, caches and
+syncs it the same way — but for writes it is one of the two best-effort
+compiled files, along with `series.json` (see Best-effort writes below).
+
+### Root `goals.json`
+
+This user's reading goals, the frozen snapshots of closed goal periods, and
+per-volume reading deadlines (`src/lib/goals/goals-file.ts`, `GOALS_FILE_NAME`).
+
+A ROOT CONFIG file, **not** a best-effort compiled one: best-effort exists for
+files a bunko server compiles itself and rejects a scoped user's PUT of by
+design, and no server compiles a user's personal goals. It is the user's own
+state, like progress and profiles, so a failed write must surface. It is
+therefore in `isRootConfigFile` and deliberately NOT in
+`isBestEffortMetadataPath`.
+
+Rules:
+
+- **Keyed records with tombstones.** Every section is
+  `Record<key, entry>` and every entry carries `lastUpdated`; targets, custom
+  goals and deadlines also carry `deletedOn`. Arrays cannot merge per key, and
+  a hard delete resurrects on the next sync with any device that still has the
+  goal. Merge keys: `` `${goalType}:${periodKey}` `` for targets and snapshots,
+  the goal uuid for custom goals, the volume uuid for deadlines.
+- **Merge** is `mergeGoalSection`: newest `max(lastUpdated, deletedOn)` wins, a
+  tie prefers the live record over a tombstone. Parse-time
+  `FUTURE_TOLERANCE_MS` clamping, plus FORFEIT-ON-BOGUS detected on the RAW
+  pre-clamp stamps (`detectBogusGoalKeys`) and unioned across every readable
+  duplicate copy. The upload comparison is against the RAW cloud sections,
+  never the parsed ones — a clamped value compares equal to the poison once
+  parsed, so the file would never heal.
+- **Snapshots merge by UNION, not newest-wins** (`mergeSnapshotEntries`):
+  completions unioned with the earlier claim kept, `partialProgress` per volume
+  by `Math.max`, `closedAt` the earlier. Newest-wins loses a real case — a
+  laptop last synced in November finalizes `year:2026` from the 8 completions
+  it knows on Jan 2, and the phone's honest 20 is erased permanently, because
+  nothing ever rewrites a snapshot. Union makes convergence order-independent.
+  Snapshots have no tombstone: an archived period must not be erasable by a
+  device that merely never saw it.
+- **Not per-device state.** `activeSelection` (which goal card is on screen)
+  and the five `miscSettings` progress keys stay in localStorage. Syncing the
+  selection would mean opening Manage Goals on the phone switches the card on
+  the laptop, and every tap would dirty the file.
+- **No file until there is a goal.** The default 52-volume year target is
+  minted when the user opens the tracker, not at module evaluation — otherwise
+  every user in the world gets a `goals.json` they never asked for on their
+  first sync.
+- **mokuro-bunko** must list `goals.json` in `PathMapper.PER_USER_FILES`.
+  Anything else under `/mokuro-reader/` resolves into the SHARED library, so a
+  goals file left off that set is one file for every account, each overwriting
+  the others, and rejected outright for any account without library write
+  permission.
+
+### What syncs where
+
+| Data                                                               | File                                      | Merge key                              |
+| ------------------------------------------------------------------ | ----------------------------------------- | -------------------------------------- |
+| Read progress, per-volume settings                                 | `volume-data.json` (volume uuid keys)     | `lastProgressUpdate` per volume        |
+| Series reading state (`read_count`, re-read mute, tracking)        | `volume-data.json` → `series` section     | `lastUpdated` per `series_key`         |
+| Settings profiles                                                  | `profiles.json`                           | `lastUpdated` per profile              |
+| Series facts (link, titles, synonyms, tag, unit)                   | `<Series>/series.json` (+ `catalog.json`) | `updated_at` = the facts stamp         |
+| Shelf alignment (`spine_offset`, per-volume `offset`)              | `<Series>/series.json` (index fields)     | local wins, else the published value   |
+| Primary OCR identity (`mokuro_sha256`)                             | `<Series>/series.json` (index field)      | rides with its file's `mokuro_*` stamp |
+| Volume completion date (`completedAt`)                             | `volume-data.json` (volume uuid keys)     | rides the whole-entry volume merge     |
+| Reading goals, custom goals, closed-period snapshots               | `goals.json`                              | `lastUpdated` per key; snapshots union |
+| Per-volume reading deadlines                                       | `goals.json` → `volumeDeadlines`          | `lastUpdated` per volume uuid          |
+| Idle cutoff (automatic / manual override, `k`), long-pause default | `volume-data.json` → `tracking` section   | `lastUpdated` per key                  |
+| Pre-history reading snapshot (`legacyStats`)                       | `volume-data.json` (volume uuid keys)     | later `before` wins                    |
+| Device names, class corrections, merges                            | `volume-data.json` → `tracking.devices`   | `lastUpdated` per device id            |
+| Newest reading position (30 days)                                  | `positions.json`                          | newest `t` per volume                  |
+
+`positions.json` (`src/lib/positions/`) is the newest position per volume at a
+FIXED path, so a device that was just picked up can learn where the user
+stopped without the full listing: it is checked when the reader opens (≤ 1 s),
+rides every sync right after the volume data, and is pushed 3 s after page
+turns settle (at once when the tab is hidden); the push's own receipt seeds the
+root-file memo (below), so neither the next push nor the next sync downloads it
+back. Before the first listing has loaded (a cold start) the QUICK tier
+(`util/sync/quick-sync.ts`) runs beside that listing: `fetchAllCloudVolumes` starts it, and it reads by known path
+with no listing — `volume-data.json` merged (`quickMergeVolumeData`),
+`positions.json` adopted (`probePositions`; the open/focus checks use the
+probe too while the listing runs), and other devices' history imported from a
+listing of `history/` alone (`SyncProvider.listFolder` + `importHistory`).
+Providers do this through `readRootFileCopies` and `listFolder` (all five;
+Drive walks reader → `history` → device folders, one `files.list` per level,
+never the account-wide listing). The quick tier is READ-ONLY: every write
+waits for the full sync, the only thing that shows every copy an upload must
+not clobber, and each half merges newest-wins or unions by id, so the full
+sync redoing it changes nothing. Opening a page never stamps a
+position, and an adopted position keeps the other device's stamp. Not
+authoritative: history and `volume-data.json` still carry every position.
+mokuro-bunko gets it only when it lists it in `per_user_files`
+(`ProviderStatus.positionsSync`; no version floor, unlike `historySync`) — a
+bunko server through its identity, a cloud-direct folder through the lease
+holder's marker (`withCloudBunkoStatus`); before that the path is a shared
+library file, and the client neither reads nor writes it. Sync merges every listed copy (newest `t` per volume), so it is
+in `MERGED_ACROSS_COPIES` (`syncable-file.ts`) with `volume-data.json` and
+`goals.json`: the folder dedup moves a duplicate copy in beside the other
+instead of trashing it.
+
+**Root-file reads are conditional** (`util/sync/root-file-memo.ts`). Every
+read of `volume-data.json`, `profiles.json`, `goals.json` and `positions.json`
+in the full sync and the position push (`unified-sync-service.ts`,
+`positions-sync.ts`, each duplicate copy on its own) goes through
+`readRootFile`: an IN-MEMORY memo per provider type + account scope + file id
+holds the bytes of the last copy this device read or wrote under the server
+stamp they had, and `SyncProvider.statFile` (the stamp of ONE known file, no
+body; `null` = gone → NOT_FOUND) decides whether to download. Only a change
+TOKEN (`FileStamp.revision`) may say "unchanged" — Drive `version`, OneDrive
+`cTag` else `eTag`, WebDAV `getetag` (PROPFIND Depth 0), the MEGA node id
+(in-memory, no request) — never size + mtime: WebDAV's one-second
+`getlastmodified` would merge two same-size writes within a second as one. A
+provider with no token (Local Folder, a WebDAV server without `getetag`) is
+read by plain download for the session after its first tokenless stat. The
+stamp is sampled BEFORE the body, so a racing write costs a re-download, never
+a stale hit. Uploads seed it from their RECEIPT (`UploadFileResult.revision`,
+via `noteRootFileUpload` in `unifiedCloudManager.uploadFile` and the sync's
+writers): this device's own write is never downloaded back; a receipt with no
+token, or whose size disagrees with the bytes sent, drops that file's memo
+(a WebDAV PUT whose `ETag` header was not readable records NO revision — never
+a stat after the PUT: another device's write landing in between would bind our
+bytes to its revision). Bounded (16 entries), cleared on logout, provider switch and cache
+clear. Never a custom `If-None-Match`: plain servers' CORS allow-lists refuse
+unknown request headers, and a refused preflight looks like a network
+failure. Transport only — what a caller reads is byte-identical and no merge
+rule moves. WebDAV also memoizes `ensureMokuroFolder` per connection for
+uploads only (every listing asks the server again, so a reader folder deleted
+there is made again), and a download whose size the stat already gave skips
+its HEAD probe. `positions-cloud.ts`'s memo is cleared on the same occasions
+and on every connect (`cacheManager.setActiveProvider`): Local Folder's
+account scope is a folder basename, which two folders can share.
+
+**Mid-session page turns do not upload `volume-data.json`**
+(`util/sync/volume-data-deferral.ts`, pure; inputs gathered by
+`deferVolumeDataUpload` in `unified-sync-service.ts`). While a reading session
+is active — reader open on a volume (`positions/reader-open.ts`) AND the
+document visible, read at decision time after the sync's downloads
+(`util/sync/reading-session.ts`) — a sync whose merged file differs from the
+cloud survivor copy ONLY in `progress`/`chars`/`lastProgressUpdate` of
+records that exist on both sides with `progress > 0` (same series and tracking
+sections) skips the upload, provided it is covered: `historySyncAllowed`, not
+read-only, `positionsWriteAllowed`, `legacyCarriedBy` the provider, and every
+moved volume is on its way through `positions.json` (a changed-mark EQUAL to
+the record's stamp — the push sends only those, and a look-up restore leaves a
+mark above it — or a known cloud entry with `t >=` it, `positions-cloud.ts`).
+Anything else — a first read, a reset, a `completed` flip (positions entries
+carry no flag, and an adopting device keeps its own for a closed volume), a new
+or removed record, any other field — uploads as before. The session's END
+uploads: `ReaderView` calls `noteReaderClosed` BEFORE `activityTracker.flush()`,
+a hidden tab is already `hidden` when the flush runs, and a deferral sets
+`noteVolumeDataDeferred` so that flush syncs even with no turn since. The flush
+CONSUMES the flag when it starts that sync (`takeVolumeDataDeferred`) — offline
+or read-only, the upload never lands, and every later hide would otherwise run
+a full sync — and a provider disconnect or switch clears it. Every
+sync outside a session uploads normally. `noteUploaded` escape reports run
+only where the upload runs. `e2e/sync-bandwidth.spec.ts` holds the budgets
+(no root-file body re-downloaded, no mid-session `volume-data.json` PUT, an
+idle sync ≤ 4 stat requests and no bytes up) and `e2e/sync-session-deferral.spec.ts` the
+two-device behaviour.
+
+**Look-up visits claim nothing** (`reading-history/visits.ts`, live side
+`positions/visit.ts`). A visit is one device's run of page views of one volume,
+split on a gap over 10 min; it is a look-up when it has ≥ 2 views, ends on its
+first view's pages, and read at most 2 other pages (≥ 3 s each, not skip-fast).
+On coming home the record is put back as it was when the reader opened — its
+own stamp when nothing of the visit was uploaded, else 1 ms above the newest
+upload (`positions/escapes.ts`, reported before each PUT starts) — unless the
+page on screen would move, or another device's position landed during the
+visit (even while the reader was closed between two opens of it). After a
+restore a newer position elsewhere is an offer, never a silent move. A
+completion is held only while the visit could still be a look-up, and a
+restore drops it; offers, characters read and speed samples ignore look-up
+views. "Last read" (smart sort, progress tracker) comes from history
+(`reading-history/last-read.ts`): the newest reading view, else a
+`lastProgressUpdate` from before the volume's first event (reading history
+never saw), else 0 — a re-stamp never moves a series. Another device's reading
+that arrived ahead of its events counts too (`reading-history/remote-reads.ts`):
+a position adopted from `positions.json` (with its device), or — where history
+does not sync — a record `volume-data.json`'s merge moved to a newer stamp
+(device unknown). It counts until that device's own page events reach the
+stamp; then history judges it, look-ups and all.
+
+Read progress, the series section, settings profiles and goals all sync
+automatically on every `syncProvider` call — there is no per-file opt-in and no
+separate "Sync profiles" button; `profiles.json` and `goals.json` ride along
+unconditionally, the same way `volume-data.json` always has (whose UPLOAD alone
+may wait for the reading session's end, above). Goals sync AFTER
+volume data, because a closed period's snapshot is permanent and must be built
+from the progress that sync just merged.
+
+`series-metadata.json` was retired on 2026-08-23 before it ever shipped. A stale
+copy in an existing cloud folder is inert junk — never listed, never read.
+
+Clock-skew hazard: a cloud stamp more than 5 minutes into the future
+(`FUTURE_TOLERANCE_MS`) is bogus — a fast-clock device's edit, or corruption.
+The series section and `profiles.json` merges clamp such a cloud stamp to
+`now` on read, but clamping alone can let the clamped value tie-or-beat a
+genuine pending local edit on the first sync after the poisoning. Both merges
+add FORFEIT-ON-BOGUS on top: detected on the _raw_, pre-clamp stamp, a bogus
+cloud entry never outranks an existing local entry for that key — the clamped
+value is only adopted when local has no entry at all. See
+`detectBogusSeriesKeys`/`mergeSeriesSections` (`series-data.ts`) and
+`isBogusCloudProfile`/`clampCloudProfileStamps` (`unified-sync-service.ts`).
+`goals.json` gets the same clamp and FORFEIT-ON-BOGUS treatment, on every
+section that has a tombstone. `completedAt` is guarded differently — read-side,
+in the goals module, where a stamp beyond `FUTURE_TOLERANCE_MS` is treated as
+absent. It is not a merge key but it IS a goal-period key, so a fast clock
+would otherwise park a volume in a future period permanently, on every device;
+a merge-side clamp would re-clamp to a fresher `now` per device per sync and
+ping-pong the file forever.
+
+Known and out of scope (pre-existing): only the `series` section of
+`volume-data.json` got the clamp and FORFEIT-ON-BOGUS. The volume half still
+merges on the raw, unclamped stamps (`lastProgressUpdate`/`addedOn`/`deletedOn`),
+so a fast-clock device can still out-rank a local progress edit there.
+
+```json
+{
+  "version": 1,
+  "updated_at": "2026-08-23T00:00:00.000Z",
+  "series": [
+    {
+      "series_title": "Dr Stone (HD Scan)",
+      "titles": { "native": "Dr.STONE", "romaji": "Dr. STONE", "english": "Dr. STONE" },
+      "synonyms": [],
+      "tag": "HD Scan",
+      "unit": "volumes",
+      "external_ids": { "anilist": 98416 },
+      "updated_at": "2026-08-18T19:36:24.324Z"
+    }
+  ]
+}
+```
+
+Rules:
+
+- **Names only.** Each entry is the FACTS subset of that series' `series.json` —
+  same keys, same meaning, same facts stamp. No counts, no covers, no volume
+  lists: those live in `series.json` and arrive when the series is opened. A
+  series with no facts still gets an entry carrying just `series_title` and
+  `FACTLESS_UPDATED_AT`, so the cached table stays complete for the
+  size/mtime staleness check.
+- **Load schedule.** Catalog open / provider connect → fetch `catalog.json` when
+  its size/mtime changed (`catalog-index-sync.ts`), cache the entries in
+  `catalog_index`, apply each entry's facts through `upsertFromSeriesFile` (so
+  the factless rules apply unchanged). Series open → refresh that ONE
+  `series.json` and materialize its volumes (`series-open.ts`).
+- **Search enrichment, not cards.** `catalog.json` never mints a catalog card —
+  a stale file would otherwise produce dead-end "Open to load volumes" cards
+  for folders that no longer exist. Its facts merge into `series_metadata`
+  the same way regardless: a series that already has rows or a cloud listing
+  becomes searchable by every synonym/alt title/tag the file carries (same
+  `seriesSearchTerms` as any other series), while a catalog-only entry with
+  nothing local at all gets a `series_metadata` record but no card until it
+  becomes real.
+- **Materialization.** Series open promotes each index entry into a real
+  `volumes` row in the metadata-only state (real uuid, counts, `mokuro_version`,
+  `spine_width`), so progress attaches and stats count before anything is
+  downloaded. It never overwrites an installed row, never gives a volume title a
+  second row, and only ever FILLS gaps on an existing metadata-only row — the
+  index stays unauthoritative (local wins). Covers come from the existing
+  per-volume sidecars (`cover-install.ts`), never from the metadata files.
+- **Produced by the client** for plain storage backends (Drive/MEGA/WebDAV/
+  OneDrive/Local Folder): debounced globally after a fact edit and once per
+  backup run, union-by-key with the cloud copy (newest facts stamp wins), pruned
+  against the listing, never written from a stale listing. Never produced when
+  the provider reports `serverCompilesMetadata` (mokuro-bunko compiles both files
+  itself and is their sole producer).
+- **Best-effort writes.** A failed `series.json` or `catalog.json` write logs at
+  debug and changes nothing else: no read-only fallback, no cleared credentials,
+  no snackbar (`isBestEffortMetadataPath`). A server that rejects metadata writes
+  while serving reads is a first-class configuration.
+- **Hole patching.** Synced progress referencing a series with no local rows and
+  no cached index pulls that series' `series.json` and materializes it
+  (`hole-patch.ts`), so stats views never dangle.
