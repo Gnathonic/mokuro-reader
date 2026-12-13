@@ -145,6 +145,9 @@ export class BrowserOcrEngine {
   private bootingWorkers = new Set<Worker>();
   private backend: BrowserOcrBackend | null = null;
   private stopped = false;
+  // The WebGPU runtime also allocates shared WASM memory, even with one thread.
+  // Detect iPad desktop mode here, where navigator.maxTouchPoints is available.
+  private readonly unsharedWasm = isAppleMobile();
   private generation = 0;
   private nextId = 1;
   private maxWorkersHint = Infinity;
@@ -200,7 +203,7 @@ export class BrowserOcrEngine {
     this.terminateAll(new EngineStoppedError());
 
     let chosen: BrowserOcrBackend = 'wasm';
-    if (this.hasWebGpu()) {
+    if (!this.unsharedWasm && this.hasWebGpu()) {
       try {
         const slot = await this.bootWorker('webgpu', true, gen);
         if (this.stopped || gen !== this.generation) {
@@ -403,6 +406,9 @@ export class BrowserOcrEngine {
   }
 
   private targetConcurrency(backend: BrowserOcrBackend): number {
+    // Each worker has its own model sessions. A saved desktop preference
+    // for more workers would multiply the peak memory on iOS.
+    if (this.unsharedWasm) return 1;
     const desired = this.concurrency ?? defaultConcurrency(backend);
     return Math.max(1, Math.min(desired, this.maxWorkersHint));
   }
@@ -547,7 +553,8 @@ export class BrowserOcrEngine {
         type: 'init',
         backend,
         prune,
-        lowMemory: this.lowMemory
+        lowMemory: this.lowMemory,
+        unsharedWasm: this.unsharedWasm
       } satisfies WorkerRequest);
     });
   }

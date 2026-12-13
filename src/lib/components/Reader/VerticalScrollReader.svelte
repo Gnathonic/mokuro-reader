@@ -37,6 +37,7 @@
 
   interface Props {
     pages: Page[];
+    pageAt?: (index: number) => Page;
     files: Record<string, File>;
     volume: VolumeMetadata;
     volumeSettings: VolumeSettings;
@@ -53,6 +54,7 @@
 
   let {
     pages,
+    pageAt,
     files,
     volume,
     volumeSettings,
@@ -688,7 +690,7 @@
             >
               {#if nearPages.has(i)}
                 <MangaPage
-                  {page}
+                  page={pageAt?.(i) ?? page}
                   src={indexedFiles[i]}
                   volumeUuid={volume.volume_uuid}
                   pageIndex={i}
