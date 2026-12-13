@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.2] - 2026-12-13
+
+### Fixed
+
+- Local OCR uses less memory on iPhone and iPad to prevent crashes when starting a volume
+- Local OCR updates only the page it finishes. Images and text on other pages stay in place, so you can keep using dictionary and selection tools while OCR runs
+
 ## [1.12.1] - 2026-12-13
 
 ### Fixed
