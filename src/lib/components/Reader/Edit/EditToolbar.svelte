@@ -96,7 +96,7 @@
 </script>
 
 <div
-  class={`fixed z-50 flex items-center gap-2 bg-gray-900/90 shadow-lg ${vertical ? 'px-2 py-3' : 'px-3 py-2'} ${DOCK_CLASS[effectiveDock]}`}
+  class={`fixed z-50 flex items-center gap-2 border border-gray-600/60 bg-gray-900/90 shadow-lg ${vertical ? 'px-2 py-3' : 'px-3 py-2'} ${DOCK_CLASS[effectiveDock]}`}
   data-edit-toolbar
   data-dock={effectiveDock}
   role="toolbar"

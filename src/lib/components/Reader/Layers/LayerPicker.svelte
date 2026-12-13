@@ -88,7 +88,7 @@
   tabindex="-1"
   data-popover
   onkeydown={(e) => e.stopPropagation()}
-  class="fixed end-3 bottom-20 z-50 w-72 rounded-lg bg-gray-700 p-2 text-gray-100 shadow-xl"
+  class="fixed end-3 bottom-20 z-50 w-72 rounded-lg border border-gray-600 bg-gray-700 p-2 text-gray-100 shadow-xl"
 >
   <div class="mb-1 flex items-center justify-between px-1">
     <span class="text-xs font-semibold tracking-wide text-gray-300 uppercase">OCR layers</span>
@@ -121,7 +121,7 @@
         <span class="flex-1 truncate">{layer.name}</span>
         <span
           class={`rounded px-1 text-[10px] ${
-            layer.incomplete ? 'bg-amber-600/80 text-white' : 'bg-gray-800'
+            layer.incomplete ? 'bg-amber-900 text-amber-300' : 'bg-gray-800'
           }`}
         >
           {badgeOf(layer)}

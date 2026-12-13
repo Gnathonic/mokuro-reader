@@ -827,7 +827,7 @@
                 {volName}
               </p>
               {#if browserOcrProgress}
-                <Badge color="indigo" class="text-xs">
+                <Badge color="primary" class="text-xs">
                   <Spinner size="4" class="me-1 inline h-3 w-3" />
                   {browserOcrBadgeText}
                 </Badge>
@@ -1028,8 +1028,10 @@
         {#if !isNotInstalled && hasAuthenticatedProvider && !isReadOnlyMode}
           {#if isCloudLoading}
             <DropdownItem class="flex w-full items-center opacity-50" disabled>
-              <span class="me-2 h-5 w-5 flex-shrink-0 animate-spin">⏳</span>
-              <span class="flex-1 text-left text-gray-500">Loading cloud status...</span>
+              <Spinner size="5" class="me-2 flex-shrink-0" />
+              <span class="flex-1 text-left text-gray-500 dark:text-gray-400">
+                Loading cloud status...
+              </span>
             </DropdownItem>
           {:else if isBackedUp}
             <DropdownItem onclick={onBackupClicked} class="flex w-full items-center">
@@ -1141,7 +1143,7 @@
             <span
               data-testid="upload-failed"
               title={`Upload failed: ${uploadFailure.reason}`}
-              class="absolute top-1 left-1 rounded bg-red-600/85 px-1.5 py-0.5 text-xs whitespace-nowrap text-white"
+              class="absolute top-1 left-1 rounded bg-red-600 px-1.5 py-0.5 text-xs whitespace-nowrap text-white"
             >
               Upload failed
             </span>
@@ -1157,7 +1159,7 @@
             {/if}
           </div>
           {#if browserOcrProgress}
-            <Badge color="indigo" class="w-fit text-xs">
+            <Badge color="primary" class="w-fit text-xs">
               <Spinner size="4" class="me-1 inline h-3 w-3" />
               {browserOcrBadgeText}
             </Badge>

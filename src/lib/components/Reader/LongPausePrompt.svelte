@@ -56,8 +56,7 @@
 
 {#if pause}
   <div
-    class="fixed bottom-16 left-1/2 z-20 flex w-[min(34rem,calc(100vw-2rem))] -translate-x-1/2 flex-col gap-2 rounded-lg px-4 py-3 text-sm text-white shadow-lg"
-    style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.9);"
+    class="fixed bottom-16 left-1/2 z-20 flex w-[min(34rem,calc(100vw-2rem))] -translate-x-1/2 flex-col gap-2 rounded-lg border border-gray-600/60 bg-gray-900/90 px-4 py-3 text-sm text-white shadow-lg backdrop-blur-sm"
     role="status"
     data-testid="long-pause"
   >

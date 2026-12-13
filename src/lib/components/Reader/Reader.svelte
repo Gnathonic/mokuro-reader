@@ -1991,8 +1991,7 @@
   {#if notificationMessage}
     {#key notificationKey}
       <div
-        class="fixed top-5 left-1/2 z-30 -translate-x-1/2 rounded-lg bg-gray-900 px-4 py-2 text-white shadow-lg transition-opacity"
-        style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.9);"
+        class="fixed top-5 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-gray-600/60 bg-gray-900/90 px-4 py-2 text-white shadow-lg backdrop-blur-sm transition-opacity"
       >
         <p class="text-sm font-medium whitespace-nowrap">{notificationMessage}</p>
       </div>
