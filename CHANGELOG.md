@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.12.0] - 2026-12-13
+
+### Added
+
+- Run OCR on image-only manga in your browser (#153, @brianhvo02)
+- Use Page Up, Page Down, or Space to scroll through pages larger than the screen (#283, @jakobnator)
+- Edit a volume's completion date (#304, @kos-mos-cow-bunkle)
+- Support for seeing OCR ETAs on all volumes with Mokuro-Bunko 0.8 (coming soon)
+
+### Changed
+
+- The library opens faster and covers appear sooner
+- ZIP and CBZ files import faster and use less memory
+- OCR layers show which engine created them
+
+### Fixed
+
+- Revisiting a finished volume keeps it marked as read with its original date (#304, @kos-mos-cow-bunkle)
+- Series can be renamed after image-only volumes receive server OCR
+
 ## [1.11.0] - 2026-11-07
 
 ### Added

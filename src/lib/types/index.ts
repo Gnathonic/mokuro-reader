@@ -1,4 +1,4 @@
-import type { ProviderType } from '$lib/util/sync/provider-interface';
+import type { ProviderType } from '#lib/util/sync/provider-interface.js';
 
 export type Block = {
   box: number[];
@@ -86,7 +86,7 @@ export interface VolumeMetadata {
    * stamps still match this one. Cleared whenever the hash is set from bytes
    * that did not come from a listed cloud file.
    */
-  mokuro_sha256_cloud?: import('$lib/catalog/mokuro-hash').MokuroCloudAttestation;
+  mokuro_sha256_cloud?: import('#lib/catalog/mokuro-hash.js').MokuroCloudAttestation;
 
   /**
    * The provenance blocks (`ocr_engine`, or an EDITED file's `edited`) of the
@@ -99,7 +99,15 @@ export interface VolumeMetadata {
    * regenerated primary carries a block only while its pages reproduce that
    * entry's digest — the reader never mints one. Not indexed (no schema version).
    */
-  ocr_provenance?: import('$lib/catalog/ocr-provenance').OcrProvenance[];
+  ocr_provenance?: import('#lib/catalog/ocr-provenance.js').OcrProvenance[];
+  /**
+   * What made the CURRENT main OCR (engine id, parts, version): set when a
+   * main is installed, replaced by the OCR upgrade or promoted from a layer;
+   * an edit keeps it. Names the primary (`primaryLayerName`). Absent on rows
+   * from before it was recorded, and after installing an EDITED main (its
+   * maker is unknown). Unindexed.
+   */
+  ocr_maker?: import('#lib/reader/edit/ocr-label.js').MainOcrMaker;
 
   /**
    * Edited volumes only: the newest cloud primary OCR (by `mokuro_sha256`) the
@@ -220,6 +228,41 @@ export interface VolumeOcrLayer {
   name: string;
   kind: VolumeOcrLayerKind;
   engine?: string;
+  /**
+   * The `ocr_engine.parts` of the file the row was last read from (each tool
+   * a server's OCR was made with): what the layer is called while nobody
+   * renamed it (`ocr-label.ts`). Unindexed; absent on older rows.
+   */
+  ocr_parts?: import('#lib/reader/edit/ocr-label.js').OcrPart[];
+  /**
+   * That file's own `version`: names a set-aside main sidecar mokuro made
+   * (`pre-upgrade…`, `previous-ocr…` → "mokuro 0.2.2"). Unindexed; absent on
+   * older rows.
+   */
+  mokuro_version?: string;
+  /**
+   * The engine the file named, kept for naming only: set on `updated-ocr`,
+   * which is never filed by its engine (`engine` would make it server model
+   * output). Unindexed.
+   */
+  maker_engine?: string;
+  /**
+   * The user typed this row's name (a rename, or a layer made by name): it is
+   * never replaced by the label a file gives (`ocr-label.ts`). Unindexed.
+   */
+  named_by_user?: true;
+  /**
+   * True while in-browser OCR is still running on this layer (or stopped
+   * before every page was read). Keeps the layer local-only (never pushed or
+   * backed up while incomplete) and marks it as incomplete in the UI.
+   */
+  incomplete?: true;
+  /**
+   * True when the user explicitly stopped/dismissed an incomplete in-browser
+   * OCR run. Distinguishes deliberate pauses from runs interrupted by a page
+   * refresh or crash so startup only prompts to resume unexpected interruptions.
+   */
+  paused?: true;
   created_at: string;
   /** Moves on every write of the layer's pages (the pages row carries no stamp). */
   updated_at: string;
@@ -268,6 +311,14 @@ export interface VolumeOcrLayer {
    * mark dies, and the row is the user's own layer from then on.
    */
   source_at?: string;
+  /**
+   * Equal to `updated_at` while every page of the row is as an OCR run wrote
+   * it (`upsertLayerPages`) — compared, never cleared, like `passive_at`. A
+   * hand edit moves `updated_at` and the mark dies for good: promoting the row
+   * then stamps the volume as edited (`promoteLayer`), so a server's OCR does
+   * not replace the corrections. Absent on rows no run of this kind wrote.
+   */
+  machine_at?: string;
 }
 
 /** The `volume_ocr_layer_pages` row: a layer's pages and nothing else. */

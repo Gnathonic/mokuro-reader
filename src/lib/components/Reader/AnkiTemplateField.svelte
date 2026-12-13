@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ChevronRightOutline } from 'flowbite-svelte-icons';
   import { slide } from 'svelte/transition';
-  import { fieldHtmlToPreviewText } from '$lib/anki-connect/field-html';
+  import { fieldHtmlToPreviewText } from '#lib/anki-connect/field-html.js';
 
   type TemplateButton = {
     readonly template: string;
@@ -169,15 +169,15 @@
     <span class="mt-0.5 text-gray-400 transition-transform duration-200" class:rotate-90={expanded}>
       <ChevronRightOutline class="h-3 w-3" />
     </span>
-    <span class="mt-0.5 min-w-16 shrink-0 text-sm text-gray-500 dark:text-gray-400"
-      >{fieldName}</span
-    >
+    <span class="mt-0.5 min-w-16 shrink-0 text-sm text-gray-500 dark:text-gray-400">
+      {fieldName}
+    </span>
     <!-- Preview - truncated to keep rows compact -->
     <span class="flex-1 truncate text-sm text-gray-900 dark:text-white">
       {#if disabled}
-        <span class="text-xs text-gray-400 italic dark:text-gray-500"
-          >{disabledReason || 'Disabled'}</span
-        >
+        <span class="text-xs text-gray-400 italic dark:text-gray-500">
+          {disabledReason || 'Disabled'}
+        </span>
       {:else if configureMode}
         <code class="rounded bg-gray-100 px-1 dark:bg-gray-700">{template || '(not set)'}</code>
       {:else}
@@ -227,8 +227,7 @@
             class="block w-full resize-none overflow-hidden rounded-lg border border-gray-300 bg-gray-50 p-2 font-mono text-sm text-gray-900 focus:border-blue-500 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white dark:placeholder-gray-400 dark:focus:border-blue-500 dark:focus:ring-blue-500"
             rows="1"
             oninput={handleInput}
-            use:initTextarea
-          ></textarea>
+            use:initTextarea></textarea>
 
           {#if hint}
             <p class="text-xs text-gray-500 dark:text-gray-400">{hint}</p>
@@ -261,8 +260,7 @@
             class="block w-full resize-none overflow-hidden rounded-lg border border-gray-300 bg-gray-50 p-2 font-mono text-xs text-gray-900 focus:border-blue-500 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white dark:placeholder-gray-400 dark:focus:border-blue-500 dark:focus:ring-blue-500"
             rows="1"
             oninput={handleInput}
-            use:initTextarea
-          ></textarea>
+            use:initTextarea></textarea>
 
           {#if hint}
             <p class="text-xs text-gray-500 dark:text-gray-400">{hint}</p>

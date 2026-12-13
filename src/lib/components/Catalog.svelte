@@ -21,7 +21,7 @@
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { catalog } from '$lib/catalog';
+  import { catalog } from '#lib/catalog/index.js';
   import { Button, Listgroup, Search } from 'flowbite-svelte';
   import CatalogItem from './CatalogItem.svelte';
   import Loader from './Loader.svelte';
@@ -32,18 +32,18 @@
     DownloadSolid,
     UploadSolid
   } from 'flowbite-svelte-icons';
-  import { miscSettings, updateMiscSetting, volumes } from '$lib/settings';
-  import { partitionCatalogSeries } from '$lib/catalog/catalog';
+  import { miscSettings, updateMiscSetting, volumes } from '#lib/settings/index.js';
+  import { partitionCatalogSeries } from '#lib/catalog/catalog.js';
   import CatalogListItem from './CatalogListItem.svelte';
-  import { isUpgrading } from '$lib/catalog/db';
-  import { unifiedCloudManager } from '$lib/util/sync/unified-cloud-manager';
-  import { queueSeriesVolumes } from '$lib/util/download-queue';
-  import { getCloudFileId, getCloudProvider } from '$lib/util/cloud-fields';
-  import { needsDownload } from '$lib/catalog/volume-state';
-  import { isSeriesFinished } from '$lib/util/volume-helpers';
-  import { lastReadTimes, seriesLastRead } from '$lib/reading-history/last-read';
-  import { showSnackbar } from '$lib/util';
-  import type { ProviderType } from '$lib/util/sync/provider-interface';
+  import { isUpgrading } from '#lib/catalog/db.js';
+  import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+  import { queueSeriesVolumes } from '#lib/util/download-queue.js';
+  import { getCloudFileId, getCloudProvider } from '#lib/util/cloud-fields.js';
+  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { isSeriesFinished } from '#lib/util/volume-helpers.js';
+  import { lastReadTimes, seriesLastRead } from '#lib/reading-history/last-read.js';
+  import { showSnackbar } from '#lib/util/index.js';
+  import type { ProviderType } from '#lib/util/sync/provider-interface.js';
 
   const CATALOG_SCROLL_Y_KEY = 'mokuro:catalog:scroll-y';
 
@@ -190,73 +190,66 @@
       updateMiscSetting('gallerySorting', 'SMART');
     }
   }
-  let sortedCatalog = $derived.by(() => {
+  const naturalTitleCollator = new Intl.Collator(undefined, {
+    numeric: true,
+    sensitivity: 'base'
+  });
+
+  // Sort once per catalog/sorting/progress change (never re-sort on search keystrokes).
+  let sortedAllCatalog = $derived.by(() => {
     if ($catalog === null) return [];
 
-    // Snapshot volumes state before sorting to prevent race conditions.
-    // Reading $volumes inside the sort comparator can cause deadlocks if the
-    // store updates mid-sort, violating the comparator's transitivity requirement.
-    const volumesSnapshot = $volumes;
-    // Each series' recency once per sort, never inside the comparator.
-    const recency = new Map<(typeof $catalog)[number], number>();
-    if ($miscSettings.gallerySorting === 'SMART') {
-      const readTimes = $lastReadTimes;
-      for (const item of $catalog) {
-        const ids = item.volumes.map((vol) => vol.volume_uuid);
-        recency.set(item, seriesLastRead(ids, volumesSnapshot, readTimes));
-      }
+    const sorting = $miscSettings.gallerySorting;
+    if (sorting === 'ASC') {
+      return [...$catalog].sort((a, b) =>
+        naturalTitleCollator.compare(a.displayTitle, b.displayTitle)
+      );
+    }
+    if (sorting === 'DESC') {
+      return [...$catalog].sort((a, b) =>
+        naturalTitleCollator.compare(b.displayTitle, a.displayTitle)
+      );
     }
 
-    return [...$catalog]
-      .sort((a, b) => {
-        if ($miscSettings.gallerySorting === 'ASC') {
-          return a.displayTitle.localeCompare(b.displayTitle, undefined, {
-            numeric: true,
-            sensitivity: 'base'
-          });
-        } else if ($miscSettings.gallerySorting === 'DESC') {
-          return b.displayTitle.localeCompare(a.displayTitle, undefined, {
-            numeric: true,
-            sensitivity: 'base'
-          });
-        } else {
-          // SMART sorting
-          // Check if series are completed — through the app's ONE series-completion rule,
-          // the same call the cards colour themselves by (`$lib/util/volume-helpers`).
-          // This used to read the stored `completed` flag alone, which the card did not,
-          // so a finished series could sort to the bottom and never turn green.
-          const aCompleted = isSeriesFinished(a.volumes, volumesSnapshot);
-          const bCompleted = isSeriesFinished(b.volumes, volumesSnapshot);
+    // SMART sorting — Schwartzian transform: compute completion and latest
+    // reading timestamp ONCE per series in O(S * V) instead of O(S log S * V).
+    // Snapshot volumes state before sorting to prevent race conditions.
+    const volumesSnapshot = $volumes;
+    const readTimes = $lastReadTimes;
 
-          // If completion status differs, completed series go to the end
-          if (aCompleted !== bCompleted) {
-            return aCompleted ? 1 : -1;
-          }
+    const decorated = $catalog.map((series) => {
+      // Check if series is completed — through the app's ONE series-completion rule,
+      // the same call the cards colour themselves by (`#lib/util/volume-helpers.js`).
+      const completed = isSeriesFinished(series.volumes, volumesSnapshot);
+      // Most recently READ first — from reading history (look-ups and merge
+      // re-stamps never move it), over the volumes with actual progress (page > 1).
+      const ids = series.volumes.map((vol) => vol.volume_uuid);
+      const lastUpdated = seriesLastRead(ids, volumesSnapshot, readTimes);
+      return { series, completed, lastUpdated };
+    });
 
-          // Same completion status: most recently READ first — from reading
-          // history (look-ups and merge re-stamps never move it), over the
-          // volumes with actual progress (page > 1).
-          const aLastUpdated = recency.get(a) ?? 0;
-          const bLastUpdated = recency.get(b) ?? 0;
+    decorated.sort((a, b) => {
+      // Completed series go to the end
+      if (a.completed !== b.completed) {
+        return a.completed ? 1 : -1;
+      }
+      // Most recently read first
+      if (a.lastUpdated !== b.lastUpdated) {
+        return b.lastUpdated - a.lastUpdated;
+      }
+      // Fallback: natural sort on display title
+      return naturalTitleCollator.compare(a.series.displayTitle, b.series.displayTitle);
+    });
 
-          if (aLastUpdated !== bLastUpdated) {
-            // Most recently read first
-            return bLastUpdated - aLastUpdated;
-          }
+    return decorated.map((entry) => entry.series);
+  });
 
-          // If all else is equal, use natural sorting on display title
-          return a.displayTitle.localeCompare(b.displayTitle, undefined, {
-            numeric: true,
-            sensitivity: 'base'
-          });
-        }
-      })
-      .filter((item) => {
-        const query = search.trim().toLowerCase();
-        if (!query) return true;
-        // Matches folder title, AniList titles, synonyms, tag and the display title
-        return item.searchTerms.some((term) => term.includes(query));
-      });
+  // Filter separately so typing in the search box is O(S) without re-sorting.
+  let sortedCatalog = $derived.by(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return sortedAllCatalog;
+    // Matches folder title, AniList titles, synonyms, tag and the display title
+    return sortedAllCatalog.filter((item) => item.searchTerms.some((term) => term.includes(query)));
   });
 
   // The three regions, decided in ONE pass over the sorted catalog (never per card).
@@ -446,8 +439,9 @@
                    stale, and these two change under the display setting (see CLAUDE.md). -->
               <h4 class="text-lg font-semibold text-gray-400">
                 Available in {providerDisplayName}
-                {#key placeholderSeries.length}<span>({placeholderSeries.length} series)</span
-                  >{/key}
+                {#key placeholderSeries.length}<span>
+                    ({placeholderSeries.length} series)
+                  </span>{/key}
               </h4>
               {#if providerBreakdown}
                 {#key providerBreakdown}

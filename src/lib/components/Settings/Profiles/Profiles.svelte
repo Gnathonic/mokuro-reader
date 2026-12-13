@@ -1,16 +1,21 @@
 <script lang="ts">
-  import { changeProfile, currentProfile, profiles, profilesWithTrash } from '$lib/settings';
+  import {
+    changeProfile,
+    currentProfile,
+    profiles,
+    profilesWithTrash
+  } from '#lib/settings/index.js';
   import {
     importNotice,
     overwriteWarning,
     parseProfilesFile,
     planProfileImport,
     type ProfileImportPlan
-  } from '$lib/settings/profile-import';
+  } from '#lib/settings/profile-import.js';
   import { AccordionItem, Button, Select } from 'flowbite-svelte';
   import { get } from 'svelte/store';
   import ManageProfilesModal from './ManageProfilesModal.svelte';
-  import { promptConfirmation, showSnackbar } from '$lib/util';
+  import { promptConfirmation, showSnackbar } from '#lib/util/index.js';
 
   interface Props {
     onClose: () => void;
@@ -86,9 +91,9 @@
   <div class="flex flex-col gap-5">
     <div class="flex flex-col gap-2">
       <Select {items} bind:value={profile} onchange={onChange} placeholder="Select profile ..." />
-      <Button size="sm" outline color="dark" onclick={() => (manageModalOpen = true)}
-        >Manage profiles</Button
-      >
+      <Button size="sm" outline color="dark" onclick={() => (manageModalOpen = true)}>
+        Manage profiles
+      </Button>
     </div>
     <hr class="border-gray-100 opacity-10" />
     <div class="flex flex-col gap-2">
@@ -98,9 +103,9 @@
         accept=".json"
         bind:files
       />
-      <Button onclick={importProfile} disabled={!files} size="sm" outline color="blue"
-        >Import profiles</Button
-      >
+      <Button onclick={importProfile} disabled={!files} size="sm" outline color="blue">
+        Import profiles
+      </Button>
       <Button onclick={exportProfiles} size="sm" color="light">Export profiles</Button>
     </div>
   </div>

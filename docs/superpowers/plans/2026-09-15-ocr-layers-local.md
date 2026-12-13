@@ -1344,9 +1344,9 @@ Check the exact `promptConfirmation` signature in `src/lib/util/modals.ts` (mess
       </Label>
       {#if $layerNamePrompt.askSource}
         <div class="flex flex-col gap-1">
-          <Radio name="layer-source" value="copy" bind:group={source}
-            >Copy of the current layer</Radio
-          >
+          <Radio name="layer-source" value="copy" bind:group={source}>
+            Copy of the current layer
+          </Radio>
           <Radio name="layer-source" value="empty" bind:group={source}>Empty</Radio>
         </div>
       {/if}
@@ -1356,8 +1356,10 @@ Check the exact `promptConfirmation` signature in `src/lib/util/modals.ts` (mess
           color="primary"
           type="submit"
           aria-label="Confirm layer name"
-          disabled={!name.trim()}>OK</Button
+          disabled={!name.trim()}
         >
+          OK
+        </Button>
       </div>
     </form>
   </Modal>
@@ -1474,9 +1476,9 @@ describe('LayerPicker', () => {
 >
   <div class="mb-1 flex items-center justify-between px-1">
     <span class="text-xs font-semibold tracking-wide text-gray-300 uppercase">OCR layers</span>
-    <button class={icon} aria-label="Close layers" onclick={onClose}
-      ><CloseOutline size="sm" /></button
-    >
+    <button class={icon} aria-label="Close layers" onclick={onClose}>
+      <CloseOutline size="sm" />
+    </button>
   </div>
   <button role="radio" aria-checked={current === null} class={row} onclick={() => onSelect(null)}>
     <span class="flex-1">Primary</span>
@@ -1498,26 +1500,34 @@ describe('LayerPicker', () => {
           <button
             class={icon}
             aria-label={`Rename layer ${layer.name}`}
-            onclick={() => onAction('rename', layer.layer_id)}><EditOutline size="sm" /></button
+            onclick={() => onAction('rename', layer.layer_id)}
           >
+            <EditOutline size="sm" />
+          </button>
           <button
             class={icon}
             aria-label={`Promote layer ${layer.name}`}
             title="Promote to primary"
-            onclick={() => onAction('promote', layer.layer_id)}><ArrowUpOutline size="sm" /></button
+            onclick={() => onAction('promote', layer.layer_id)}
           >
+            <ArrowUpOutline size="sm" />
+          </button>
         {/if}
         <button
           class={icon}
           aria-label={`Export layer ${layer.name}`}
-          onclick={() => onAction('export', layer.layer_id)}><DownloadOutline size="sm" /></button
+          onclick={() => onAction('export', layer.layer_id)}
         >
+          <DownloadOutline size="sm" />
+        </button>
         {#if layer.layer_id !== ORIGINAL_LAYER_ID}
           <button
             class={icon}
             aria-label={`Delete layer ${layer.name}`}
-            onclick={() => onAction('delete', layer.layer_id)}><TrashBinOutline size="sm" /></button
+            onclick={() => onAction('delete', layer.layer_id)}
           >
+            <TrashBinOutline size="sm" />
+          </button>
         {/if}
       </div>
     </div>
@@ -1545,8 +1555,10 @@ QuickActions: add the props listed above; `let layersOpen = $state(false)`; in t
       layersOpen = !layersOpen;
     }}
     class="…same button classes…"
-    aria-label="OCR layers"><LayersOutline size="xl" /></button
+    aria-label="OCR layers"
   >
+    <LayersOutline size="xl" />
+  </button>
 {/if}
 ```
 
@@ -1754,38 +1766,46 @@ Markup, after the "First page is cover" toggle block and before "Offset spreads"
     </Select>
   </Label>
   <div class="flex flex-wrap gap-1">
-    <Button size="xs" color="alternative" aria-label="New layer" onclick={() => layerAction('new')}
-      >New layer…</Button
-    >
+    <Button size="xs" color="alternative" aria-label="New layer" onclick={() => layerAction('new')}>
+      New layer…
+    </Button>
     {#if currentLayer}
       {#if currentLayer !== ORIGINAL_LAYER_ID}
         <Button
           size="xs"
           color="alternative"
           aria-label="Rename layer"
-          onclick={() => layerAction('rename')}>Rename</Button
+          onclick={() => layerAction('rename')}
         >
+          Rename
+        </Button>
         <Button
           size="xs"
           color="alternative"
           aria-label="Promote layer"
-          onclick={() => layerAction('promote')}>Promote to primary</Button
+          onclick={() => layerAction('promote')}
         >
+          Promote to primary
+        </Button>
       {/if}
       <Button
         size="xs"
         color="alternative"
         aria-label="Export layer"
-        onclick={() => layerAction('export')}>Export</Button
+        onclick={() => layerAction('export')}
       >
+        Export
+      </Button>
       {#if currentLayer !== ORIGINAL_LAYER_ID}
         <Button
           size="xs"
           color="red"
           outline
           aria-label="Delete layer"
-          onclick={() => layerAction('delete')}>Delete</Button
+          onclick={() => layerAction('delete')}
         >
+          Delete
+        </Button>
       {/if}
     {/if}
   </div>

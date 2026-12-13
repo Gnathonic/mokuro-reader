@@ -41,30 +41,34 @@ function brightness(hex: string): number {
 
 /**
  * Build a full Tailwind colour ramp (50..950) for `prefix` from a single `base`
- * token, used to recolour the saturated semantic scales (blue/green/red).
+ * token, used to recolour the semantic scales (primary/blue/green/red/amber/yellow/indigo).
  *
- * Components hardcode stop 400 (and 300) as *accent text* (e.g. download labels,
- * "mark as read"). Those were authored for dark backgrounds, so a plain lightened
- * tint is unreadable on a light theme. We orient those text stops by the theme
- * background: lighter on dark themes, darker on light themes — so the text always
- * contrasts the page it sits on. `bg` is the theme background token.
+ * Components use stops 200-400 as *accent text* (e.g. download labels, "mark as read",
+ * badge text) and stops 900/950 as *tinted surfaces* (Flowbite Badges, Alerts, and
+ * callout banners via `dark:bg-*-900 dark:text-*-300`). Those were authored for dark
+ * backgrounds, so we orient BOTH ends by the theme background `bg`:
+ * - Dark themes: lightened 200-400 text over deep darkened 900/950 surfaces.
+ * - Light themes: darkened 200-400 text over soft 900/950 tints blended toward `bg`.
  */
 function colorRamp(prefix: string, base: string, bg: string): Record<string, string> {
   const onLight = brightness(bg) >= 128;
-  const text300 = onLight ? shade(base, -0.08) : mix(base, '#ffffff', 0.5);
+  const text200 = onLight ? shade(base, -0.34) : mix(base, '#ffffff', 0.6);
+  const text300 = onLight ? shade(base, -0.34) : mix(base, '#ffffff', 0.5);
   const text400 = onLight ? shade(base, -0.24) : mix(base, '#ffffff', 0.34);
+  const tint900 = onLight ? mix(base, bg, 0.84) : shade(base, -0.52);
+  const tint950 = onLight ? mix(base, bg, 0.9) : shade(base, -0.62);
   return {
     [`${prefix}-50`]: mix(base, '#ffffff', 0.9),
     [`${prefix}-100`]: mix(base, '#ffffff', 0.8),
-    [`${prefix}-200`]: mix(base, '#ffffff', 0.6),
+    [`${prefix}-200`]: text200,
     [`${prefix}-300`]: text300,
     [`${prefix}-400`]: text400,
     [`${prefix}-500`]: base,
     [`${prefix}-600`]: shade(base, -0.15),
     [`${prefix}-700`]: shade(base, -0.28),
     [`${prefix}-800`]: shade(base, -0.4),
-    [`${prefix}-900`]: shade(base, -0.52),
-    [`${prefix}-950`]: shade(base, -0.62)
+    [`${prefix}-900`]: tint900,
+    [`${prefix}-950`]: tint950
   };
 }
 
@@ -108,26 +112,25 @@ export function deriveVars(tokens: ThemeTokens): Record<string, string> {
   vars['--color-gray-950'] = background;
   vars['--color-black'] = background;
 
-  // Accent -> primary scale (buttons, links, focus rings, Flowbite --color-brand)
-  vars['--color-primary-300'] = shade(accent, 0.2);
-  vars['--color-primary-400'] = shade(accent, 0.1);
-  vars['--color-primary-500'] = accent;
-  vars['--color-primary-600'] = shade(accent, -0.1);
-  vars['--color-primary-700'] = shade(accent, -0.18);
-  vars['--color-primary-800'] = shade(accent, -0.28);
-  vars['--color-brand'] = accent;
-
-  // Semantic scales recoloured from their tokens, so every button/icon/badge that
-  // uses them follows the theme:
-  //   secondary -> blue  (download / cloud actions, info states, focus rings)
+  // Accent & semantic scales recoloured from their tokens, so every button/icon/badge
+  // that uses them follows the theme:
+  //   accent    -> primary (buttons, links, focus rings, Flowbite --color-brand)
+  //   secondary -> blue / indigo (download / cloud actions, info states, focus rings)
   //   success   -> green (mark-as-read, sync badge, completed indicators)
-  //   danger    -> red   (warnings, delete / destructive buttons)
+  //   danger    -> red (delete / destructive buttons)
+  //   warning   -> amber / yellow (harmonized warm warning tone derived from danger)
+  const warning = mix('#c26706', danger, 0.3);
   Object.assign(
     vars,
+    colorRamp('--color-primary', accent, background),
     colorRamp('--color-blue', secondary, background),
+    colorRamp('--color-indigo', secondary, background),
     colorRamp('--color-green', success, background),
-    colorRamp('--color-red', danger, background)
+    colorRamp('--color-red', danger, background),
+    colorRamp('--color-amber', warning, background),
+    colorRamp('--color-yellow', warning, background)
   );
+  vars['--color-brand'] = accent;
 
   // Label colour forced onto strong coloured buttons/badges (see app.css), so a
   // remapped `text-white` (= theme text colour) never collides with the accent fill.

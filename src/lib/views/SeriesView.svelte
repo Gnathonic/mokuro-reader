@@ -1,17 +1,17 @@
 <script lang="ts">
-  import { catalog, currentSeries } from '$lib/catalog';
-  import VolumeItem from '$lib/components/VolumeItem.svelte';
-  import PlaceholderVolumeItem from '$lib/components/PlaceholderVolumeItem.svelte';
-  import SeriesMetadataBar from '$lib/components/Series/SeriesMetadataBar.svelte';
+  import { catalog, currentSeries } from '#lib/catalog/index.js';
+  import VolumeItem from '#lib/components/VolumeItem.svelte';
+  import PlaceholderVolumeItem from '#lib/components/PlaceholderVolumeItem.svelte';
+  import SeriesMetadataBar from '#lib/components/Series/SeriesMetadataBar.svelte';
   import { Button, Listgroup, Spinner, Badge, Dropdown, DropdownItem } from 'flowbite-svelte';
-  import { promptConfirmation, zipManga, showSnackbar } from '$lib/util';
-  import { promptExtraction, promptSeriesEditor } from '$lib/util/modals';
-  import { progressTrackerStore } from '$lib/util/progress-tracker';
-  import { volumes, progress, settings } from '$lib/settings';
-  import { figuresFor, readingStats } from '$lib/reading-history/stats-store';
-  import { seriesSpeeds } from '$lib/reading-history/series-speeds';
-  import { nav, routeParams, navigateBack } from '$lib/util/hash-router';
-  import { personalizedReadingSpeed } from '$lib/settings/reading-speed';
+  import { promptConfirmation, zipManga, showSnackbar } from '#lib/util/index.js';
+  import { promptExtraction, promptSeriesEditor } from '#lib/util/modals.js';
+  import { progressTrackerStore } from '#lib/util/progress-tracker.js';
+  import { volumes, progress, settings } from '#lib/settings/index.js';
+  import { figuresFor, readingStats } from '#lib/reading-history/stats-store.js';
+  import { seriesSpeeds } from '#lib/reading-history/series-speeds.js';
+  import { nav, routeParams, navigateBack } from '#lib/util/hash-router.js';
+  import { personalizedReadingSpeed } from '#lib/settings/reading-speed.js';
   import {
     CloudArrowUpOutline,
     TrashBinSolid,
@@ -23,27 +23,27 @@
     DotsVerticalOutline,
     EditOutline
   } from 'flowbite-svelte-icons';
-  import { backupQueue } from '$lib/util/backup-queue';
-  import { unifiedCloudManager } from '$lib/util/sync/unified-cloud-manager';
-  import { providerManager } from '$lib/util/sync';
+  import { backupQueue } from '#lib/util/backup-queue.js';
+  import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+  import { providerManager } from '#lib/util/sync/index.js';
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
-  import { browser } from '$app/environment';
-  import { preferredTitleLanguage } from '$lib/settings/settings';
-  import { partitionSeriesVolumes } from '$lib/catalog/catalog';
-  import { seriesMetadataMap } from '$lib/metadata/store';
-  import { reconcileMissingMetadataFiles } from '$lib/metadata/series-file-sync';
-  import { normalizeSeriesKey } from '$lib/metadata/series-key';
-  import { openSeries } from '$lib/metadata/series-open';
-  import { resolveDisplayTitle } from '$lib/metadata/display-title';
-  import { isVolumeInstalled, needsDownload } from '$lib/catalog/volume-state';
-  import { sortVolumes } from '$lib/catalog/sort-volumes';
-  import { isVolumeComplete } from '$lib/util/volume-helpers';
-  import { isIndexedPlaceholder } from '$lib/catalog/placeholders';
-  import { deleteSeriesFromCloudByTitle, promptSeriesRemoval } from '$lib/catalog/series-delete';
-  import { getCloudFileId } from '$lib/util/cloud-fields';
-  import type { VolumeMetadata } from '$lib/types';
-  import { downloadQueue } from '$lib/util/download-queue';
+  import { browser } from '$app/env';
+  import { preferredTitleLanguage } from '#lib/settings/settings.js';
+  import { partitionSeriesVolumes } from '#lib/catalog/catalog.js';
+  import { seriesMetadataMap } from '#lib/metadata/store.js';
+  import { reconcileMissingMetadataFiles } from '#lib/metadata/series-file-sync.js';
+  import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
+  import { openSeries } from '#lib/metadata/series-open.js';
+  import { resolveDisplayTitle } from '#lib/metadata/display-title.js';
+  import { isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
+  import { sortVolumes } from '#lib/catalog/sort-volumes.js';
+  import { isVolumeComplete } from '#lib/util/volume-helpers.js';
+  import { isIndexedPlaceholder } from '#lib/catalog/placeholders.js';
+  import { deleteSeriesFromCloudByTitle, promptSeriesRemoval } from '#lib/catalog/series-delete.js';
+  import { getCloudFileId } from '#lib/util/cloud-fields.js';
+  import type { VolumeMetadata } from '#lib/types/index.js';
+  import { downloadQueue } from '#lib/util/download-queue.js';
 
   // Calculate manga stats locally to avoid circular dependency
   let mangaStats = $derived.by(() => {
@@ -188,6 +188,27 @@
     });
   });
 
+  // Server OCR on this page: the series' own queue file (queue file v2), read
+  // only while the page is mounted and the tab visible. Nothing else in the
+  // app reads queue state for the connected library.
+  $effect(() => {
+    const title = $routeParams.manga;
+    if (!browser || !title) return;
+    let stop: (() => void) | null = null;
+    let gone = false;
+    void import('#lib/catalog/server-ocr-queue.js')
+      .then((m) => m.followSeriesQueue(title))
+      .then((s) => {
+        if (gone) s();
+        else stop = s;
+      })
+      .catch((error) => console.debug('[OCR queue] series queue skipped:', error));
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  });
+
   function toggleViewMode() {
     viewMode = viewMode === 'list' ? 'grid' : 'list';
   }
@@ -268,16 +289,6 @@
           $preferredTitleLanguage
         )
       : ''
-  );
-  let volumeListRenderKey = $derived.by(() =>
-    manga
-      .map((vol) => {
-        const thumbSig = vol.thumbnail
-          ? `${vol.thumbnail.name}:${vol.thumbnail.size}:${vol.thumbnail.lastModified}:${vol.thumbnail.type}`
-          : 'none';
-        return `${vol.volume_uuid}:${thumbSig}:${vol.thumbnail_width ?? 0}:${vol.thumbnail_height ?? 0}`;
-      })
-      .join('|')
   );
 
   let loading = $state(false);
@@ -508,7 +519,7 @@
     }
 
     try {
-      const { queueSeriesVolumes } = await import('$lib/util/download-queue');
+      const { queueSeriesVolumes } = await import('#lib/util/download-queue.js');
       const before = get(downloadQueue).length;
       queueSeriesVolumes(toDownload);
       if (get(downloadQueue).length === before) {
@@ -657,22 +668,22 @@
         </button>
       </div>
       <div class="flex flex-row gap-2 px-2 text-base">
-        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700"
-          >Volumes: {mangaStats.completed} / {manga.length}</Badge
-        >
+        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
+          Volumes: {mangaStats.completed} / {manga.length}
+        </Badge>
         <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
           Characters: {formatCharCount(charsReadInSeries)}
           {#if totalSeriesChars > 0}
             / {formatCharCount(totalSeriesChars)}
           {/if}
         </Badge>
-        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700"
-          >Time Read: {formatTime(mangaStats.timeReadInMinutes)}</Badge
-        >
+        <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
+          Time Read: {formatTime(mangaStats.timeReadInMinutes)}
+        </Badge>
         {#if estimatedMinutesLeft !== null}
-          <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700"
-            >Time Left: ~{formatTime(estimatedMinutesLeft)}</Badge
-          >
+          <Badge color="gray" class="!min-w-0 bg-gray-100 break-words dark:bg-gray-700">
+            Time Left: ~{formatTime(estimatedMinutesLeft)}
+          </Badge>
         {/if}
       </div>
     </div>
@@ -685,9 +696,9 @@
       {#if isCloudReady && !allBackedUp && !isReadOnlyMode}
         <Button color="light" onclick={backupSeries} class="!min-w-0 self-stretch">
           <CloudArrowUpOutline class="me-2 h-4 w-4 shrink-0" />
-          <span class="break-words"
-            >{anyBackedUp ? 'Backup remaining' : `Backup to ${providerDisplayName}`}</span
-          >
+          <span class="break-words">
+            {anyBackedUp ? 'Backup remaining' : `Backup to ${providerDisplayName}`}
+          </span>
         </Button>
       {/if}
 
@@ -705,8 +716,8 @@
             Reverse default
           {:else}
             Default
-          {/if}</span
-        >
+          {/if}
+        </span>
       </Button>
 
       <Button color="light" onclick={toggleViewMode} class="!min-w-0 self-stretch">
@@ -723,7 +734,7 @@
       <Button id="series-menu" color="light" class="!min-w-0 !p-2.5">
         <DotsVerticalOutline class="h-5 w-5" />
       </Button>
-      <Dropdown triggeredBy="#series-menu" placement="bottom-end">
+      <Dropdown simple triggeredBy="#series-menu" placement="bottom-end">
         {#if isCloudReady && anyBackedUp && !isReadOnlyMode}
           <DropdownItem
             onclick={onDeleteFromCloud}
@@ -767,11 +778,9 @@
           </div>
         {/if}
 
-        {#key volumeListRenderKey}
-          {#each listedVolumes as volume (volume.volume_uuid)}
-            <VolumeItem {volume} variant="list" />
-          {/each}
-        {/key}
+        {#each listedVolumes as volume (volume.volume_uuid)}
+          <VolumeItem {volume} variant="list" />
+        {/each}
 
         {#if showCloudSection}
           <div class="mt-4 mb-2 flex items-center justify-between px-4">
@@ -790,11 +799,9 @@
           </div>
           <!-- Real rows, drawn here rather than up in the list: still VolumeItem, so the
                download fills the row and hover + Delete still removes it. -->
-          {#key volumeListRenderKey}
-            {#each sectionVolumes as volume (volume.volume_uuid)}
-              <VolumeItem {volume} variant="list" />
-            {/each}
-          {/key}
+          {#each sectionVolumes as volume (volume.volume_uuid)}
+            <VolumeItem {volume} variant="list" />
+          {/each}
           <!-- A placeholder that adopted a `series.json` entry has a real uuid and real
                counts, so it gets the SAME row a metadata-only volume gets: progress,
                estimate, cover, badge, size. Only bare shares (derived uuid, zero
@@ -812,11 +819,9 @@
       <!-- Grid view -->
       <div class="flex flex-col gap-4">
         <div class="flex flex-col flex-wrap justify-center gap-5 sm:flex-row sm:justify-start">
-          {#key volumeListRenderKey}
-            {#each listedVolumes as volume (volume.volume_uuid)}
-              <VolumeItem {volume} variant="grid" />
-            {/each}
-          {/key}
+          {#each listedVolumes as volume (volume.volume_uuid)}
+            <VolumeItem {volume} variant="grid" />
+          {/each}
         </div>
 
         {#if showCloudSection}
@@ -835,11 +840,9 @@
           </div>
           <div class="flex flex-col flex-wrap justify-center gap-5 sm:flex-row sm:justify-start">
             <!-- Real rows (see the list view above): same component, same actions. -->
-            {#key volumeListRenderKey}
-              {#each sectionVolumes as volume (volume.volume_uuid)}
-                <VolumeItem {volume} variant="grid" />
-              {/each}
-            {/key}
+            {#each sectionVolumes as volume (volume.volume_uuid)}
+              <VolumeItem {volume} variant="grid" />
+            {/each}
             {#each placeholders as placeholder (placeholder.volume_uuid)}
               {#if isIndexedPlaceholder(placeholder)}
                 <VolumeItem volume={placeholder} variant="grid" />
@@ -907,7 +910,7 @@
       <Button id="placeholder-series-menu" color="light" class="!min-w-0 !p-2.5">
         <DotsVerticalOutline class="h-5 w-5" />
       </Button>
-      <Dropdown triggeredBy="#placeholder-series-menu" placement="bottom-end">
+      <Dropdown simple triggeredBy="#placeholder-series-menu" placement="bottom-end">
         {#if hasAnyProvider && !isReadOnlyMode}
           <DropdownItem
             onclick={onDeleteFromCloud}

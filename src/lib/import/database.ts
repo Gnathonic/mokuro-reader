@@ -8,14 +8,15 @@
  * - volume_files: image files
  */
 
-import { db } from '$lib/catalog/db';
-import { deleteLayersOfVolume, layerTables } from '$lib/catalog/layer-store';
-import { requestPersistentStorage } from '$lib/util/upload';
-import { sanitizeTitleSegment } from '$lib/util/sanitize-title';
+import { db } from '#lib/catalog/db.js';
+import { mainMakerOfFile } from '#lib/reader/edit/ocr-label.js';
+import { deleteLayersOfVolume, layerTables } from '#lib/catalog/layer-store.js';
+import { requestPersistentStorage } from '#lib/util/upload.js';
+import { sanitizeTitleSegment } from '#lib/util/sanitize-title.js';
 import type { ProcessedVolume } from './types';
-import type { VolumeMetadata } from '$lib/types';
-import { naturalSort } from '$lib/util/natural-sort';
-import { isVolumeInstalled } from '$lib/catalog/volume-state';
+import type { VolumeMetadata } from '#lib/types/index.js';
+import { naturalSort } from '#lib/util/natural-sort.js';
+import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 
 /**
  * The uuids of every volume row filed under a stored series title — keys only,
@@ -108,8 +109,12 @@ export async function saveVolume(
   const { metadata, ocrData, fileData } = volume;
   const canonicalVolumeUuid = metadata.volumeUuid;
 
-  // Request persistent storage
-  await requestPersistentStorage();
+  // Ask, never wait: Firefox answers this request with a permission prompt, and
+  // the promise stays pending until the user responds — an awaited request left
+  // every Firefox import sitting at "Importing…" behind an unanswered doorhanger.
+  // (Each import entry point already asks from its user gesture; this is the
+  // backstop for callers that do not.)
+  void requestPersistentStorage();
 
   // Sort files by name for consistent ordering
   const sortedFiles = Object.fromEntries(
@@ -118,6 +123,8 @@ export async function saveVolume(
 
   // Calculate page_char_counts from pages
   const pageCharCounts = ocrData.pages.map((page) => page.cumulativeChars);
+
+  const mainMaker = mainMakerOfFile(metadata.ocrProvenance, metadata.mokuroVersion);
 
   // Convert ProcessedMetadata to VolumeMetadata format
   const volumeMetadata: VolumeMetadata = {
@@ -149,7 +156,9 @@ export async function saveVolume(
       ? { mokuro_sha256_cloud: metadata.mokuroCloud }
       : {}),
     // Same rule: the file's block or none, never a previous install's.
-    ...(metadata.ocrProvenance ? { ocr_provenance: [metadata.ocrProvenance] } : {})
+    ...(metadata.ocrProvenance ? { ocr_provenance: [metadata.ocrProvenance] } : {}),
+    // What made this main (names the primary); unknown for an EDITED main.
+    ...(mainMaker ? { ocr_maker: mainMaker } : {})
   };
 
   // Strip cumulativeChars (it's stored in page_char_counts) — this is the

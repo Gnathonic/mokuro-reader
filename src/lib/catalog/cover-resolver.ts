@@ -2,7 +2,7 @@ import type { Readable, Subscriber, Unsubscriber } from 'svelte/store';
 import { db } from './db';
 import { activeAccountScope, normalizeCachePath } from './cloud-cache-key';
 import type { CloudCover } from './cloud-covers';
-import { rasterOrNull } from '$lib/util/raster-image';
+import { rasterOrNull } from '#lib/util/raster-image.js';
 
 /**
  * ONE CARD, ONE COVER, ONE KEYED READ.
@@ -497,6 +497,24 @@ export function refreshCoverKeys(keys: Iterable<string>): void {
   const scope = activeAccountScope();
   if (!scope) return;
   for (const key of keys) if (key) refreshOne(scope, key);
+}
+
+/**
+ * Directly deliver covers that were just written to `cloud_covers` into any
+ * live held handles — avoiding the round-trip through `cachedCoverPathSet`'s
+ * full-library `liveQuery` key scan + follow-up `db.cloud_covers.get()` read
+ * (which contends with concurrent `putCloudCovers` transactions in IndexedDB
+ * and stalls progressive paint during cover ingest).
+ */
+export function deliverCachedCovers(covers: CloudCover[]): void {
+  for (const cover of covers) {
+    const normalized = normalizeCachePath(cover.path);
+    if (!cover.account_scope || !normalized) continue;
+    const entry = entries.get(`${cover.account_scope}\u0000${normalized}`);
+    if (!entry || entry.value !== undefined) continue;
+    entry.pendingRefresh = false;
+    settle(entry, { ...cover, path: normalized });
+  }
 }
 
 /** One already-normalized path, for whoever is holding it. */

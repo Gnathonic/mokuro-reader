@@ -53,7 +53,6 @@ body {
     [class~='bg-primary-600'],
     [class~='bg-primary-700'],
     [class~='bg-primary-800'],
-    [class~='bg-primary-900'],
     [class~='bg-blue-600'],
     [class~='bg-blue-700'],
     [class~='bg-blue-800'],
@@ -61,6 +60,8 @@ body {
     [class~='bg-green-700'],
     [class~='bg-red-600'],
     [class~='bg-red-700'],
+    [class~='bg-yellow-400'],
+    [class~='bg-amber-600'],
     [class~='bg-indigo-600'],
     [class~='bg-indigo-700']
   ) {

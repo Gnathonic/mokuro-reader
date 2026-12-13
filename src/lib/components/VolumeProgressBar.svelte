@@ -22,9 +22,9 @@
   >
     {#key `${progressPercentString}|${remainingPages}`}
       <span class="progress-text text-gray-900">
-        <span class="progress">{progressPercentString}</span> (<span class="remaining"
-          >{remainingPages}</span
-        >p)
+        <span class="progress">{progressPercentString}</span> (<span class="remaining">
+          {remainingPages}
+        </span>p)
       </span>
     {/key}
   </div>

@@ -1,16 +1,16 @@
 <script lang="ts">
-  import { pageImageUrlFrom } from '$lib/reader/page-image-url';
+  import { pageImageUrlFrom } from '#lib/reader/page-image-url.js';
   import { run } from 'svelte/legacy';
   import type { TransitionConfig } from 'svelte/transition';
 
   import { get } from 'svelte/store';
-  import { currentSeries, currentVolume, currentVolumeData } from '$lib/catalog';
+  import { currentSeries, currentVolume, currentVolumeData } from '#lib/catalog/index.js';
   import PagedViewport from './PagedViewport.svelte';
-  import { pagedZoom } from '$lib/reader/paged-zoom';
-  import { spreadContentSize } from '$lib/reader/paged-zoom-layout';
-  import { setInstantAnimations } from '$lib/reader/animator';
-  import { keyboardShouldIgnore } from '$lib/reader/input/gesture-target';
-  import { toggleFullScreen } from '$lib/util/fullscreen';
+  import { pagedZoom } from '#lib/reader/paged-zoom.js';
+  import { spreadContentSize } from '#lib/reader/paged-zoom-layout.js';
+  import { setInstantAnimations } from '#lib/reader/animator.js';
+  import { keyboardShouldIgnore } from '#lib/reader/input/gesture-target.js';
+  import { toggleFullScreen } from '#lib/util/fullscreen.js';
   import {
     effectiveVolumeSettings,
     imageFilter,
@@ -27,16 +27,24 @@
     type VolumeSettings,
     type ContinuousZoomMode,
     type ScheduleSettingKey
-  } from '$lib/settings';
-  import { clamp, fireExstaticEvent, resetScrollPosition } from '$lib/util';
+  } from '#lib/settings/index.js';
+  import { clamp, fireExstaticEvent, resetScrollPosition } from '#lib/util/index.js';
+  import { readerOverlaysVisible } from '#lib/util/progress-tracker.js';
   import RereadPromptModal from './RereadPromptModal.svelte';
   import PositionOfferBanner from './PositionOfferBanner.svelte';
+  import BrowserOcrOfferModal from './BrowserOcrOfferModal.svelte';
+  import BrowserOcrStatus from './BrowserOcrStatus.svelte';
   import LongPausePrompt from './LongPausePrompt.svelte';
-  import { shouldOfferReread } from '$lib/metadata/reread';
-  import { getSeriesMetadataForTitle } from '$lib/metadata/store';
-  import { getSeriesReadingState } from '$lib/settings/series-data';
-  import { normalizeSeriesKey } from '$lib/metadata/series-key';
-  import { resolveDisplayTitle } from '$lib/metadata/display-title';
+  import {
+    setActiveReadingVolume,
+    setBrowserOcrAnchor,
+    subscribeBrowserOcrPages
+  } from '#lib/browser-ocr/state.js';
+  import { shouldOfferReread } from '#lib/metadata/reread.js';
+  import { getSeriesMetadataForTitle } from '#lib/metadata/store.js';
+  import { getSeriesReadingState } from '#lib/settings/series-data.js';
+  import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
+  import { resolveDisplayTitle } from '#lib/metadata/display-title.js';
   import { Input, Popover, Range, Spinner } from 'flowbite-svelte';
   import MangaPage from './MangaPage.svelte';
   import TextBoxContextMenu from './TextBoxContextMenu.svelte';
@@ -50,10 +58,12 @@
     getModelConfig,
     coverImageDataUrl,
     type VolumeMetadata
-  } from '$lib/anki-connect';
-  import { ankiUrlRefusal } from '$lib/anki-connect/url-trust';
-  import { db } from '$lib/catalog/db';
-  import { showSnackbar } from '$lib/util';
+  } from '#lib/anki-connect/index.js';
+  import { ankiUrlRefusal } from '#lib/anki-connect/url-trust.js';
+  import { db } from '#lib/catalog/db.js';
+  import { listLayerMetas } from '#lib/catalog/layer-store.js';
+  import { liveQuery } from 'dexie';
+  import { showSnackbar } from '#lib/util/index.js';
   import {
     BackwardStepSolid,
     CaretLeftSolid,
@@ -62,63 +72,72 @@
   } from 'flowbite-svelte-icons';
   import TextBoxPicker from './TextBoxPicker.svelte';
   import SettingsButton from './SettingsButton.svelte';
-  import { getCharCount } from '$lib/util/count-chars';
-  import { recordPagedPageView } from '$lib/reader/paged-progress';
+  import { getCharCount } from '#lib/util/count-chars.js';
+  import { recordPagedPageView } from '#lib/reader/paged-progress.js';
   import QuickActions from './QuickActions.svelte';
   import EditToolbar from './Edit/EditToolbar.svelte';
-  import { EditSession, type LineRef } from '$lib/reader/edit/edit-session.svelte';
-  import { ORIGINAL_LAYER_ID, hasOriginalLayer } from '$lib/reader/edit/edit-persist';
-  import { miscSettings, updateMiscSetting } from '$lib/settings/misc';
-  import type { Page } from '$lib/types';
+  import { EditSession, type LineRef } from '#lib/reader/edit/edit-session.svelte.js';
+  import { ORIGINAL_LAYER_ID, hasOriginalLayer } from '#lib/reader/edit/edit-persist.js';
+  import { miscSettings, updateMiscSetting } from '#lib/settings/misc.js';
+  import type { Page } from '#lib/types/index.js';
   import {
-    layerSummaries,
     nextLayerId,
     primaryLayerName,
+    summarizeLayers,
     type LayerSummary
-  } from '$lib/reader/edit/layer-list';
-  import { forkIntoEditLayer, loadLayerPages, persistLayerPageEdit } from '$lib/reader/edit/layers';
-  import { pullOwnEditLayerBeforeEdit } from '$lib/metadata/layer-sync';
-  import { forksOnEdit } from '$lib/reader/edit/layer-kind';
-  import { EDIT_LAYER_ID } from '$lib/reader/edit/layer-names';
-  import { activeProviderStatus } from '$lib/util/sync/active-provider-status';
-  import { canPublishCuratedVolume } from '$lib/util/sync/account-capabilities';
+  } from '#lib/reader/edit/layer-list.js';
+  import {
+    forkIntoEditLayer,
+    loadLayerPages,
+    persistLayerPageEdit
+  } from '#lib/reader/edit/layers.js';
+  import { pullOwnEditLayerBeforeEdit } from '#lib/metadata/layer-sync.js';
+  import { forksOnEdit, isTranslationLayer } from '#lib/reader/edit/layer-kind.js';
+  import { BROWSER_OCR_LAYER_ID, EDIT_LAYER_ID } from '#lib/reader/edit/layer-names.js';
+  import { activeProviderStatus } from '#lib/util/sync/active-provider-status.js';
+  import { canPublishCuratedVolume } from '#lib/util/sync/account-capabilities.js';
   import { layerNamePrompt, runLayerAction, type LayerAction } from './Layers/layer-actions';
   import LayerNameModal from './Layers/LayerNameModal.svelte';
-  import { editModeRequest, setEditModeActive } from '$lib/reader/edit/edit-mode';
+  import { editModeRequest, setEditModeActive } from '#lib/reader/edit/edit-mode.js';
   import {
     flushOnPageHide,
     layerUiKeyAction,
     registerBeforeLayerMutation
-  } from '$lib/reader/edit/reader-edit-rules';
+  } from '#lib/reader/edit/reader-edit-rules.js';
   import VerticalScrollReader from './VerticalScrollReader.svelte';
   import HorizontalScrollReader from './HorizontalScrollReader.svelte';
-  import { nav, navigateBack } from '$lib/util/hash-router';
+  import { nav, navigateBack } from '#lib/util/hash-router.js';
   import { onMount, onDestroy } from 'svelte';
-  import { activityTracker } from '$lib/util/activity-tracker';
-  import { shouldShowSinglePage } from '$lib/reader/page-mode-detection';
-  import { needsDownload } from '$lib/catalog/volume-state';
-  import { calculateForwardTarget, calculateBackwardTarget } from '$lib/reader/page-nav';
-  import { ImageCache, matchFilesToPages } from '$lib/reader/image-cache';
-  import { cancelInkPrefetch, prefetchPageInk } from '$lib/reader/ink-color';
-  import { ViewTracker, viewKey } from '$lib/reading-history/view-tracker';
-  import { endedView, endedViewMs, liveView, readingPaused } from '$lib/reading-history/live-view';
+  import { activityTracker } from '#lib/util/activity-tracker.js';
+  import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
+  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { calculateForwardTarget, calculateBackwardTarget } from '#lib/reader/page-nav.js';
+  import { ImageCache, matchFilesToPages } from '#lib/reader/image-cache.js';
+  import { cancelInkPrefetch, prefetchPageInk } from '#lib/reader/ink-color.js';
+  import { ViewTracker, viewKey } from '#lib/reading-history/view-tracker.js';
+  import {
+    endedView,
+    endedViewMs,
+    liveView,
+    readingPaused
+  } from '#lib/reading-history/live-view.js';
   import {
     describeView,
     rangeScopeKey,
     type ContinuousRange
-  } from '$lib/reading-history/describe-view';
-  import { recordView } from '$lib/reading-history/record';
-  import { PauseWatch, livePause } from '$lib/reading-history/pause-watch';
-  import { answerPause, type PauseAnswer } from '$lib/reading-history/pause-answer';
-  import { readingStats } from '$lib/reading-history/stats-store';
+  } from '#lib/reading-history/describe-view.js';
+  import { recordView } from '#lib/reading-history/record.js';
+  import { PauseWatch, livePause } from '#lib/reading-history/pause-watch.js';
+  import { answerPause, type PauseAnswer } from '#lib/reading-history/pause-answer.js';
+  import { readingStats } from '#lib/reading-history/stats-store.js';
   import {
     askOnLongPause,
     idleSettings,
     setAskOnLongPause,
     widenIdleK
-  } from '$lib/settings/tracking-data';
-  import { buildPageCharCounts } from '$lib/catalog/page-char-counts';
-  import '$lib/styles/page-transitions.css';
+  } from '#lib/settings/tracking-data.js';
+  import { buildPageCharCounts } from '#lib/catalog/page-char-counts.js';
+  import '#lib/styles/page-transitions.css';
 
   // TODO: Refactor this whole mess
   interface Props {
@@ -127,6 +146,11 @@
   }
 
   let { volumeSettings: _volumeSettingsProp, overlaysVisible = $bindable(true) }: Props = $props();
+
+  $effect(() => {
+    readerOverlaysVisible.set(overlaysVisible);
+    return () => readerOverlaysVisible.set(true);
+  });
 
   let volume = $derived($currentVolume);
   let volumeData = $derived($currentVolumeData);
@@ -230,6 +254,28 @@
     changePage(calculateBackwardTarget(page, pageNavContext()), ingoreTimeOut);
   }
 
+  /**
+   * Page Down / Space (#283): with "Page Up/Down scroll tall pages before
+   * turning" on, a page (or spread) taller than the screen scrolls down a
+   * screenful first; the page turns once its bottom is in view. Off: turn.
+   */
+  function pageKeyForward(): void {
+    if ($settings.pageKeysScrollFirst && $pagedZoom?.pageKeyScroll('forward')) return;
+    navigateForward(true);
+  }
+
+  /** Page Up — the mirror; the previous page then opens at its bottom. */
+  function pageKeyBackward(): void {
+    if ($settings.pageKeysScrollFirst && $pagedZoom) {
+      if ($pagedZoom.pageKeyScroll('backward')) return;
+      const target = calculateBackwardTarget(page, pageNavContext());
+      // Only a turn within this volume lands anywhere (the edge goes to the
+      // previous volume, which opens where its own progress says).
+      if (target >= 1 && target < page) $pagedZoom.landAtEndOf(target);
+    }
+    navigateBackward(true);
+  }
+
   function changePage(newPage: number, ingoreTimeOut = false) {
     const end = new Date();
     const clickDuration = ingoreTimeOut ? 0 : end.getTime() - start?.getTime();
@@ -271,7 +317,7 @@
       // Set page direction BEFORE the page changes (for animations)
       pageDirection = pageClamped > page ? 'forward' : 'backward';
 
-      recordPagedPageView(volume.volume_uuid, pageClamped, pages);
+      recordPagedPageView(volume.volume_uuid, pageClamped, statPages);
     }
   }
 
@@ -401,7 +447,7 @@
         $pagedZoom?.scrollImage('up');
         return;
       case 'PageUp':
-        navigateBackward(true);
+        pageKeyBackward();
         return;
       case 'ArrowRight':
         right(event, true);
@@ -411,7 +457,7 @@
         return;
       case 'PageDown':
       case 'Space':
-        navigateForward(true);
+        pageKeyForward();
         return;
       case 'Home':
         changePage(1, true);
@@ -551,7 +597,7 @@
   // Fire reader closed event when component is destroyed (navigating away)
   onDestroy(() => {
     if (volume) {
-      const { charCount, lineCount } = getCharCount(pages, page);
+      const { charCount, lineCount } = getCharCount(statPages, page);
 
       fireExstaticEvent('mokuro-reader:reader.closed', {
         title: volume.series_title,
@@ -571,12 +617,55 @@
   let pagesRevision = $state(0);
 
   // ---- OCR layers: which page set the reader shows ----
-  // The per-volume `ocrLayer` setting names an alternate layer; absent (or a
-  // layer this device does not have) means the primary row. Layer pages are
-  // loaded once per (volume, layer) and patched in place by the editor.
-  let displayedLayerId = $derived(
+  // The per-volume `ocrLayer` setting names an alternate layer; absent means
+  // the primary row — except on image-only volumes with no primary OCR, where
+  // the reader automatically displays `ppocr-manga` (or the first OCR layer)
+  // so browser/bunko OCR layers work without touching the legacy primary.
+  let layers = $state<LayerSummary[]>([]);
+  let layersLoaded = $state(false);
+  $effect(() => {
+    const uuid = volume?.volume_uuid;
+    layers = [];
+    layersLoaded = false;
+    if (!uuid) return;
+    // Subscribe to Dexie's liveQuery directly so `layersLoaded` flips true
+    // only after IndexedDB actually returns rows (not on a readable's initial []).
+    const sub = liveQuery(() => listLayerMetas(db, uuid)).subscribe({
+      next: (rows) => {
+        layers = summarizeLayers(rows);
+        layersLoaded = true;
+      },
+      error: (error) => {
+        console.debug('[Reader] layer liveQuery failed:', error);
+        layers = [];
+        layersLoaded = true;
+      }
+    });
+    return () => sub.unsubscribe();
+  });
+
+  let hasPrimaryOcr = $derived.by(() => {
+    void pagesRevision;
+    if (!volume) return false;
+    if ((volume.mokuro_version ?? '').trim() !== '' || !!volume.ocr_edited_at) return true;
+    return (volumeData?.pages ?? []).some(
+      (p) => (p.blocks?.length ?? 0) > 0 || (p.version ?? '').trim() !== ''
+    );
+  });
+
+  let explicitLayerId = $derived(
     (volume && $volumes[volume.volume_uuid]?.settings?.ocrLayer) || null
   );
+  let autoLayerId = $derived.by(() => {
+    if (hasPrimaryOcr || explicitLayerId || layers.length === 0) return null;
+    return (
+      layers.find((l) => l.layer_id === BROWSER_OCR_LAYER_ID)?.layer_id ??
+      layers.find((l) => l.kind === 'ocr')?.layer_id ??
+      layers[0].layer_id
+    );
+  });
+  let displayedLayerId = $derived(explicitLayerId ?? autoLayerId);
+
   // $state.raw: deep reactivity would wrap every page in a Proxy, and the
   // editor hands those objects straight to IndexedDB, which cannot clone a
   // Proxy (DataCloneError on every layer save). The primary path's pages come
@@ -585,15 +674,17 @@
   /** A layer load is in flight: edit mode waits, so a session never opens
    * against the primary while the user has asked for a layer. */
   let layerLoading = $state(false);
-  // Plain variable on purpose: as $state, the write below would re-run this
+  // Plain variables on purpose: as $state, the write below would re-run this
   // effect and its cleanup would cancel the load it had just started.
   let loadedLayerKey: string | null = null;
+  let pendingLivePages = new Map<number, Page>();
   $effect(() => {
     const uuid = volume?.volume_uuid;
     const id = displayedLayerId;
     const key = uuid && id ? `${uuid}:${id}` : null;
     if (key === loadedLayerKey) return;
     loadedLayerKey = key;
+    pendingLivePages = new Map();
     if (!uuid || !id) {
       layerPages = null;
       layerLoading = false;
@@ -604,7 +695,14 @@
     loadLayerPages(uuid, id)
       .then((p) => {
         if (cancelled) return;
+        if (p && pendingLivePages.size > 0) {
+          for (const [idx, page] of pendingLivePages) {
+            if (idx < p.length) p[idx] = page;
+          }
+          pendingLivePages.clear();
+        }
         layerPages = p; // null → primary (silent fallback, setting untouched)
+        if (p) pagesRevision++;
       })
       .catch(() => {
         if (!cancelled) layerPages = null;
@@ -616,27 +714,84 @@
       cancelled = true;
     };
   });
-  let layersStore = $derived(volume ? layerSummaries(volume.volume_uuid) : null);
-  let layers = $state<LayerSummary[]>([]);
-  $effect(() => {
-    const s = layersStore;
-    if (!s) {
-      layers = [];
-      return;
-    }
-    return s.subscribe((v) => (layers = v));
-  });
   /** The layer actually on screen (null when the setting names a missing layer). */
   let activeLayerId = $derived(layerPages ? displayedLayerId : null);
+  let activeLayerSummary = $derived(
+    activeLayerId ? (layers.find((l) => l.layer_id === activeLayerId) ?? null) : null
+  );
   /** The pre-edit snapshot is read-only: the user copies it to edit. */
   let editingBlocked = $derived(activeLayerId === ORIGINAL_LAYER_ID);
 
   let pages = $derived.by(() => {
     void pagesRevision;
-    return layerPages ?? volumeData?.pages ?? [];
+    const src = layerPages ?? volumeData?.pages;
+    return src ? src.slice() : [];
+  });
+  /**
+   * Progress, reading stats and the character counter count from the primary
+   * when one exists (so switching to a translation or alternate layer never
+   * makes `charsRead` jump); on layer-only volumes with no primary OCR, count
+   * from the active non-translation layer.
+   */
+  let statPages = $derived.by(() => {
+    void pagesRevision;
+    if (
+      !hasPrimaryOcr &&
+      layerPages &&
+      (!activeLayerSummary || !isTranslationLayer(activeLayerSummary))
+    ) {
+      return layerPages.slice();
+    }
+    return volumeData?.pages ? volumeData.pages.slice() : [];
   });
   let page = $derived($progress?.[volume?.volume_uuid || 0] || 1);
   let index = $derived(page - 1);
+  let visiblePageIndices = $derived.by(() => {
+    if (!pages.length) return [];
+    if (
+      !$settings.continuousScroll &&
+      !useSinglePage &&
+      showSecondPage() &&
+      index + 1 < pages.length
+    ) {
+      return [index, index + 1];
+    }
+    return [index];
+  });
+
+  // Tell the universal OCR pool which volume is currently open so its pages
+  // are always prioritized ahead of other queued volumes.
+  $effect(() => {
+    const uuid = volume?.volume_uuid ?? null;
+    setActiveReadingVolume(uuid);
+    return () => {
+      if (uuid) setActiveReadingVolume(null);
+    };
+  });
+
+  // Feed the user's current 0-based page index into any running in-browser OCR
+  // queue so remaining pages reorder dynamically around where the user reads.
+  $effect(() => {
+    const uuid = volume?.volume_uuid;
+    if (!uuid) return;
+    setBrowserOcrAnchor(uuid, index);
+  });
+
+  // Live-patch pages in memory as in-browser OCR finishes each page so text
+  // boxes appear immediately without reloading images or leaving the page.
+  $effect(() => {
+    const uuid = volume?.volume_uuid;
+    if (!uuid) return;
+    return subscribeBrowserOcrPages(uuid, (ev) => {
+      if (displayedLayerId !== ev.layerId) return;
+      if (layerPages && ev.pageIndex < layerPages.length) {
+        layerPages[ev.pageIndex] = ev.page;
+        pagesRevision++;
+      } else {
+        pendingLivePages.set(ev.pageIndex, ev.page);
+      }
+    });
+  });
 
   // Reading history: one `page` event per view, emitted when the view ends,
   // with its long-pause answer (if any) in the same transaction.
@@ -682,7 +837,7 @@
   }
   let pageHidden = $state(typeof document !== 'undefined' && document.visibilityState === 'hidden');
   let continuousRange = $state<ContinuousRange | null>(null);
-  let pageCharCumulative = $derived(buildPageCharCounts(pages).cumulative);
+  let pageCharCumulative = $derived(buildPageCharCounts(statPages).cumulative);
 
   // Set of missing page paths for checking if current page is a placeholder
   let missingPagePaths = $derived(new Set(volume?.missing_page_paths || []));
@@ -889,7 +1044,7 @@
   }
 
   // ---- layer switching and actions (the picker and the settings panel) ----
-  let primaryName = $derived(primaryLayerName(volume?.mokuro_version));
+  let primaryName = $derived(primaryLayerName(volume));
 
   function layerDisplayName(layerId: string | null): string {
     if (layerId === null) return primaryName;
@@ -925,7 +1080,7 @@
   let announcedLayerFor: { volume: string; layer: string | null } | null = null;
   $effect(() => {
     const uuid = volume?.volume_uuid;
-    const layer = displayedLayerId;
+    const layer = explicitLayerId;
     if (!uuid) return;
     if (announcedLayerFor?.volume !== uuid) {
       announcedLayerFor = { volume: uuid, layer };
@@ -943,7 +1098,7 @@
       showSnackbar('No OCR layers for this volume');
       return;
     }
-    void selectLayer(nextLayerId(activeLayerId, layers));
+    void selectLayer(nextLayerId(activeLayerId, layers, hasPrimaryOcr));
   }
 
   /**
@@ -1287,8 +1442,8 @@
       ? `${page},${page + 1} / ${pages?.length}`
       : `${page} / ${pages?.length}`;
   });
-  let charCount = $derived($settings.charCount ? getCharCount(pages, page).charCount : 0);
-  let maxCharCount = $derived(getCharCount(pages).charCount);
+  let charCount = $derived($settings.charCount ? getCharCount(statPages, page).charCount : 0);
+  let maxCharCount = $derived(getCharCount(statPages).charCount);
   let charDisplay = $derived(`${charCount} / ${maxCharCount}`);
 
   let currentView = $derived(
@@ -1329,10 +1484,10 @@
     const mode = effectiveScrollMode === 'horizontal' ? 'horizontal' : 'vertical';
     continuousRange = { scope: rangeScopeKey(volume?.volume_uuid, mode), first, last };
   }
-  let totalLineCount = $derived(getCharCount(pages).lineCount);
+  let totalLineCount = $derived(getCharCount(statPages).lineCount);
   run(() => {
     if (volume) {
-      const { charCount, lineCount } = getCharCount(pages, page);
+      const { charCount, lineCount } = getCharCount(statPages, page);
 
       fireExstaticEvent('mokuro-reader:page.change', {
         title: volume.series_title,
@@ -1643,9 +1798,11 @@
   }
 
   // Callback for ContinuousReader page changes
-  function handleContinuousPageChange(newPage: number, charCount: number, isComplete: boolean) {
+  // The scroll readers count from the pages they show; progress counts from the primary.
+  function handleContinuousPageChange(newPage: number, _shownChars: number, isComplete: boolean) {
     if (!volume) return;
-    updateProgress(volume.volume_uuid, newPage, charCount, isComplete);
+    const { charCount } = getCharCount(statPages, newPage);
+    updateProgress(volume.volume_uuid, newPage, charCount, isComplete, pages.length || undefined);
     activityTracker.recordActivity();
   }
 
@@ -1729,6 +1886,7 @@
     {layers}
     currentLayer={activeLayerId}
     primaryLayerName={primaryName}
+    showPrimaryLayer={hasPrimaryOcr}
     canPublishLayers={canPublishCuratedVolume($activeProviderStatus, volume)}
     layerStatus={$activeProviderStatus}
     onSelectLayer={selectLayer}
@@ -1816,13 +1974,24 @@
       pageCount={pages.length}
       currentPage={page}
     />
+    <BrowserOcrOfferModal
+      {volume}
+      {hasPrimaryOcr}
+      {layers}
+      {layersLoaded}
+      currentPageIndex={index}
+    />
+    <BrowserOcrStatus
+      volumeUuid={volume.volume_uuid}
+      {visiblePageIndices}
+      visible={overlaysVisible}
+    />
     <LongPausePrompt onAnswer={onPauseAnswer} />
   {/if}
   {#if notificationMessage}
     {#key notificationKey}
       <div
-        class="fixed top-5 left-1/2 z-20 -translate-x-1/2 rounded-lg bg-gray-900 px-4 py-2 text-white shadow-lg transition-opacity"
-        style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.9);"
+        class="fixed top-5 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-gray-600/60 bg-gray-900/90 px-4 py-2 text-white shadow-lg backdrop-blur-sm transition-opacity"
       >
         <p class="text-sm font-medium whitespace-nowrap">{notificationMessage}</p>
       </div>

@@ -1,18 +1,20 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Button } from 'flowbite-svelte';
+  import { Button, Toggle } from 'flowbite-svelte';
   import { CloseOutline } from 'flowbite-svelte-icons';
-  import { locateVolume, storedTitle } from '$lib/import/image-only-naming';
+  import { locateVolume, storedTitle } from '#lib/import/image-only-naming.js';
   import {
     canonicalSeriesTitle,
     nameGroup,
     type LibrarySeries,
     type NamingMode,
     type ReviewGroup
-  } from '$lib/import/image-only-review';
-  import { existingVolumeCount } from '$lib/import/library-series';
-  import type { GroupDecision } from '$lib/import/review-session';
-  import { updateMiscSetting } from '$lib/settings/misc';
+  } from '#lib/import/image-only-review.js';
+  import { existingVolumeCount } from '#lib/import/library-series.js';
+  import type { GroupDecision } from '#lib/import/review-session.js';
+  import { updateMiscSetting } from '#lib/settings/misc.js';
+  import { browserOcrDownloadNote, isBrowserOcrAccepted } from '#lib/browser-ocr/run-action.js';
+  import { PPOCR_NOTICE_URL } from '#lib/browser-ocr/models.js';
 
   interface Props {
     group: ReviewGroup;
@@ -20,11 +22,21 @@
     total: number;
     library: LibrarySeries[];
     initialMode: NamingMode;
+    initialQueueOcr?: boolean;
     onDecide: (decision: GroupDecision) => void;
     onSkipAll: () => void;
   }
 
-  let { group, step, total, library, initialMode, onDecide, onSkipAll }: Props = $props();
+  let {
+    group,
+    step,
+    total,
+    library,
+    initialMode,
+    initialQueueOcr = false,
+    onDecide,
+    onSkipAll
+  }: Props = $props();
 
   // The dialog re-creates this step per group ({#key}), so these start from
   // the group once and are the user's from then on.
@@ -32,6 +44,8 @@
   let series = $state(group.series);
   // svelte-ignore state_referenced_locally
   let mode = $state<NamingMode>(initialMode);
+  // svelte-ignore state_referenced_locally
+  let queueOcr = $state(initialQueueOcr);
   // svelte-ignore state_referenced_locally
   let start = $state(group.existingCount + 1);
   let startEdited = $state(false);
@@ -169,11 +183,13 @@
     }
     if (destroyed) return;
     updateMiscSetting('keepFolderNamesAsTitles', mode === 'folder');
+    updateMiscSetting('browserOcrOnImport', queueOcr);
     const typed: Record<string, string> = {};
     for (const [id, name] of Object.entries(overrides)) if (name.trim()) typed[id] = name;
     onDecide({
       action: 'import',
-      naming: { series: final, mode, start, overrides: typed }
+      naming: { series: final, mode, start, overrides: typed },
+      ...(queueOcr ? { queueOcr: true } : {})
     });
   }
 
@@ -248,8 +264,9 @@
     />
     <datalist id="review-series-{group.id}">
       {#each library as entry (entry.title)}
-        <option value={entry.title}>{entry.count} {entry.count === 1 ? 'volume' : 'volumes'}</option
-        >
+        <option value={entry.title}>
+          {`${entry.count} ${entry.count === 1 ? 'volume' : 'volumes'}`}
+        </option>
       {/each}
     </datalist>
   </label>
@@ -315,16 +332,17 @@
       {@const match = group.matches?.get(candidate.id)}
       <li class="flex flex-col gap-0.5 px-3 py-2">
         {#if match}
-          <span class="px-1 py-0.5 text-sm text-gray-500 dark:text-gray-400"
-            >{locateVolume(candidate).own}</span
-          >
+          <span class="px-1 py-0.5 text-sm text-gray-500 dark:text-gray-400">
+            {locateVolume(candidate).own}
+          </span>
           <span
             class="px-1 text-xs text-gray-500 dark:text-gray-400"
             data-testid="review-volume-match"
-            >{match.installed
-              ? 'Already in your library'
-              : 'Removed from this device — its pages come back'}</span
           >
+            {match.installed
+              ? 'Already in your library'
+              : 'Removed from this device — its pages come back'}
+          </span>
         {:else}
           <input
             type="text"
@@ -343,11 +361,37 @@
         <span
           class="truncate px-1 text-xs text-gray-400 dark:text-gray-500"
           title={candidate.source}
-          data-testid="review-volume-source">{candidate.source}</span
+          data-testid="review-volume-source"
         >
+          {candidate.source}
+        </span>
       </li>
     {/each}
   </ul>
+
+  <div class="pt-0.5">
+    <Toggle
+      size="small"
+      checked={queueOcr}
+      onchange={() => (queueOcr = !queueOcr)}
+      data-testid="review-ocr-toggle"
+    >
+      Queue local OCR
+    </Toggle>
+  </div>
+  {#if queueOcr && !isBrowserOcrAccepted()}
+    <p class="text-xs text-gray-500 dark:text-gray-400" data-testid="review-ocr-notice">
+      {browserOcrDownloadNote()}
+      <a
+        href={PPOCR_NOTICE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="underline hover:text-gray-700 dark:hover:text-gray-200"
+      >
+        Model licenses
+      </a>
+    </p>
+  {/if}
 
   <div class="relative z-10 flex flex-wrap justify-end gap-2 pt-1">
     {#if total > step}
@@ -356,8 +400,8 @@
     <Button color="alternative" size="sm" disabled={deciding} onclick={skipGroup}>Skip</Button>
     <!-- The dialog's first focus: otherwise it lands on the close button, where a
          stray Enter would skip every series still pending. -->
-    <Button color="blue" size="sm" disabled={!canImport} onclick={importGroup} data-autofocus
-      >Import</Button
-    >
+    <Button color="blue" size="sm" disabled={!canImport} onclick={importGroup} data-autofocus>
+      Import
+    </Button>
   </div>
 </div>

@@ -9,7 +9,7 @@ import 'fake-indexeddb/auto';
 import { get } from 'svelte/store';
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js';
 
-vi.mock('$lib/catalog/db', async () => {
+vi.mock('#lib/catalog/db.js', async () => {
   const { default: Dexie } = await import('dexie');
   const db: any = new Dexie('image-only-review-import-test');
   db.version(1).stores({
@@ -22,37 +22,48 @@ vi.mock('$lib/catalog/db', async () => {
   db.processThumbnails = async () => undefined;
   return { db };
 });
-vi.mock('$lib/catalog/thumbnails', () => ({
+vi.mock('#lib/catalog/thumbnails.js', () => ({
   generateThumbnail: async () => ({
     file: new File([new Uint8Array([1])], 'thumb.webp', { type: 'image/webp' }),
     width: 10,
     height: 14
   })
 }));
-vi.mock('$lib/util/snackbar', () => ({ showSnackbar: vi.fn() }));
-vi.mock('$lib/util/progress-tracker', () => ({
+vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar: vi.fn() }));
+vi.mock('#lib/util/progress-tracker.js', () => ({
   progressTrackerStore: { addProcess: vi.fn(), updateProcess: vi.fn(), removeProcess: vi.fn() }
 }));
-vi.mock('$lib/util/modals', () => ({
+vi.mock('#lib/util/modals.js', () => ({
   promptMissingFiles: (_info: unknown, onContinue: () => void) => onContinue()
 }));
-vi.mock('$lib/metadata/series-file-sync', () => ({ scheduleSeriesFileWrite: vi.fn() }));
+vi.mock('#lib/metadata/series-file-sync.js', () => ({ scheduleSeriesFileWrite: vi.fn() }));
+vi.mock('#lib/browser-ocr/run-action.js', () => ({ startBrowserOcr: vi.fn() }));
 // Every archive read the import makes, so the pre-scan can be held to names only.
-vi.mock('../archive-extraction', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../archive-extraction')>();
+const archiveReads = vi.hoisted(() => ({ bytes: [] as string[][], files: [] as string[][] }));
+vi.mock('../archive-reader', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../archive-reader')>();
   return {
     ...actual,
-    decompressArchive: vi.fn(actual.decompressArchive),
-    extractArchiveByVolumes: vi.fn(actual.extractArchiveByVolumes)
+    readArchive: async (archive: Blob) => {
+      const reader = await actual.readArchive(archive);
+      return {
+        entries: reader.entries,
+        read: (names: Iterable<string>) => {
+          const list = [...names];
+          archiveReads.bytes.push(list);
+          return reader.read(list);
+        },
+        files: (names: Iterable<string>, options?: Parameters<typeof reader.files>[1]) => {
+          const list = [...names];
+          archiveReads.files.push(list);
+          return reader.files(list, options);
+        }
+      };
+    }
   };
 });
-vi.mock('$lib/util/file-processing-pool', () => ({
-  getFileProcessingPool: async () => ({ addTask: () => {} }),
-  incrementPoolUsers: () => {},
-  decrementPoolUsers: () => {}
-}));
 
-import { db } from '$lib/catalog/db';
+import { db } from '#lib/catalog/db.js';
 import {
   cancelQueuedImports,
   describeImportOutcome,
@@ -60,7 +71,7 @@ import {
   importQueue,
   isImporting
 } from '../import-service';
-import { generateDeterministicUUID } from '$lib/util/series-extraction';
+import { generateDeterministicUUID } from '#lib/util/series-extraction.js';
 import { decideCurrent, reviewSession, skipAllRemaining } from '../review-session';
 import { defaultNaming } from '../image-only-review';
 import {
@@ -69,10 +80,11 @@ import {
   installReviewer,
   type Reviewer
 } from './helpers/review-bridge';
-import { showSnackbar } from '$lib/util/snackbar';
-import { progressTrackerStore } from '$lib/util/progress-tracker';
+import { showSnackbar } from '#lib/util/snackbar.js';
+import { progressTrackerStore } from '#lib/util/progress-tracker.js';
+import { startBrowserOcr } from '#lib/browser-ocr/run-action.js';
+import { miscSettings, updateMiscSetting } from '#lib/settings/misc.js';
 import type { ReviewGroup } from '../image-only-review';
-import { decompressArchive, extractArchiveByVolumes } from '../archive-extraction';
 
 // zip.js writes the archive through a Blob stream; jsdom's Blob has none.
 if (typeof Blob !== 'undefined' && !Blob.prototype.stream) {
@@ -145,8 +157,8 @@ function recordQueue() {
 let reviewer: Reviewer | undefined;
 
 beforeEach(async () => {
-  vi.mocked(decompressArchive).mockClear();
-  vi.mocked(extractArchiveByVolumes).mockClear();
+  archiveReads.bytes = [];
+  archiveReads.files = [];
   importQueue.set([]);
   reviewSession.set({ pending: [], decided: 0 });
   await Promise.all([db.volumes.clear(), db.volume_ocr.clear(), db.volume_files.clear()]);
@@ -240,22 +252,16 @@ describe('the pre-scan reads entry names only (mobile)', () => {
     );
     await importFiles([loose, mixed]);
 
-    // Offered, not decided: the only archive reads so far are the listings.
+    // Offered, not decided: both archives were listed, and not one entry was read.
     expect(reviewer.pending.map((p) => p.group.series)).toEqual(['Killing Bites', 'Pack']);
-    const listings = vi.mocked(decompressArchive).mock.calls;
-    expect(listings.map(([file, filter, listOnly]) => [file, filter, listOnly])).toEqual([
-      [loose, undefined, true],
-      [mixed, undefined, true]
-    ]);
-    const listed = await Promise.all(vi.mocked(decompressArchive).mock.results.map((r) => r.value));
-    expect(listed.flat().map((e) => e.filename)).toContain('A.mokuro');
-    expect(listed.flat().every((e) => e.data.byteLength === 0)).toBe(true);
-    expect(extractArchiveByVolumes).not.toHaveBeenCalled();
+    expect(archiveReads.bytes).toEqual([]);
+    expect(archiveReads.files).toEqual([]);
 
-    // Approved: the queue opens each archive as it always did — one image pass each.
+    // Approved: the queue reads the OCR, then each volume's pages on their own.
     for (const step of [...reviewer.pending]) step.decide(approveAsDialogWould(step.group));
     await waitForQueue();
-    expect(extractArchiveByVolumes).toHaveBeenCalledTimes(2);
+    expect(archiveReads.bytes.flat()).toContain('A.mokuro');
+    expect(archiveReads.files.sort()).toEqual([['001.jpg'], ['A/001.jpg'], ['B/001.jpg']]);
     expect((await rows()).map((r) => r.volume)).toEqual(['A', 'Killing Bites 01', 'Pack 01']);
   });
 });
@@ -700,5 +706,56 @@ describe('describeImportOutcome', () => {
       'Import failed: boom'
     );
     expect(describeImportOutcome(base)).toBe('Nothing was imported');
+  });
+});
+
+describe('queueing local OCR on image-only import', () => {
+  beforeEach(() => {
+    vi.mocked(startBrowserOcr).mockClear();
+    updateMiscSetting('browserOcrOnImport', false);
+  });
+  afterEach(() => {
+    updateMiscSetting('browserOcrOnImport', false);
+  });
+
+  it('queues OCR when the review decision requests it (Once) and stays quiet when Off', async () => {
+    reviewer = installReviewer('manual');
+    await importFiles([picked('OcrOnce/01/001.jpg')]);
+    reviewer.pending[0].decide({
+      action: 'import',
+      naming: defaultNaming(reviewer.pending[0].group, 'cleaned'),
+      queueOcr: true
+    });
+    await waitForQueue();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startBrowserOcr).toHaveBeenCalledTimes(1);
+    expect(startBrowserOcr).toHaveBeenCalledWith(
+      expect.objectContaining({ volume_title: 'OcrOnce 01' }),
+      { skipConfirm: true }
+    );
+
+    vi.mocked(startBrowserOcr).mockClear();
+    await importFiles([picked('OcrOff/01/001.jpg')]);
+    reviewer.pending[1].decide({
+      action: 'import',
+      naming: defaultNaming(reviewer.pending[1].group, 'cleaned')
+    });
+    await waitForQueue();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startBrowserOcr).not.toHaveBeenCalled();
+  });
+
+  it('queues OCR automatically for image-only volumes when browserOcrOnImport (Always) is enabled', async () => {
+    updateMiscSetting('browserOcrOnImport', true);
+    reviewer = installReviewer();
+    await importFiles([picked('OcrAlways/01/001.jpg')]);
+    await waitForQueue();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(get(miscSettings).browserOcrOnImport).toBe(true);
+    expect(startBrowserOcr).toHaveBeenCalledTimes(1);
+    expect(startBrowserOcr).toHaveBeenCalledWith(
+      expect.objectContaining({ volume_title: 'OcrAlways 01' }),
+      { skipConfirm: true }
+    );
   });
 });

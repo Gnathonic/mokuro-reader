@@ -1,22 +1,32 @@
 /// <reference types="@sveltejs/kit" />
-import { build, files, version } from '$service-worker';
+import { version } from '$app/env';
+import { assets, immutable } from '$app/manifest';
+import { resolve } from '$app/paths';
 
 // Create a unique cache name for this deployment
 const CACHE = `cache-${version}`;
 
 /**
  * Same-origin paths the service worker never touches: the Drive auth API
- * (`/api/`, every answer `no-store`) and the OAuth callback (`/oauth/`, whose
- * URL carries an authorization code). Not precached, not answered from the
- * cache, never written to it: the browser fetches them as if no worker ran.
+ * (`/api/`, every answer `no-store`), the OAuth callback (`/oauth/`, whose
+ * URL carries an authorization code) and WebAssembly (the in-browser OCR's
+ * runtime is ~29 MB: streamed through `respondWith` it would meet Firefox's
+ * idle-worker abort, #177/#261, and it is over the cache's 10 MB cap anyway;
+ * its hashed name keeps it in the browser's HTTP cache). Not precached, not
+ * answered from the cache, never written to it: the browser fetches them as
+ * if no worker ran.
  */
 function bypassesWorker(pathname) {
-  return pathname.startsWith('/api/') || pathname.startsWith('/oauth/');
+  return (
+    pathname.startsWith('/api/') || pathname.startsWith('/oauth/') || pathname.endsWith('.wasm')
+  );
 }
 
+// `$app/manifest` paths are relative to the base path: resolve them to the
+// absolute pathnames the `fetch` handler compares `url.pathname` against.
 const ASSETS = [
-  ...build, // the app itself
-  ...files // everything in `static`
+  ...immutable.map((file) => resolve(file.path)), // the app itself
+  ...assets.map((file) => resolve(file.path)) // everything in `static`
 ].filter((path) => !bypassesWorker(path));
 
 self.addEventListener('install', (event) => {
@@ -41,10 +51,12 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  // Remove previous cached data from disk
+  // Remove previous deployments' caches from disk. Only this worker's own
+  // `cache-<version>` keys: any other Cache Storage key belongs to someone
+  // else on this origin and survives a deploy.
   async function deleteOldCaches() {
     for (const key of await caches.keys()) {
-      if (key !== CACHE) await caches.delete(key);
+      if (key.startsWith('cache-') && key !== CACHE) await caches.delete(key);
     }
   }
 
@@ -82,7 +94,7 @@ self.addEventListener('fetch', (event) => {
   async function respond() {
     const cache = await caches.open(CACHE);
 
-    // `build`/`files` can always be served from the cache
+    // `immutable`/`assets` can always be served from the cache
     if (ASSETS.includes(url.pathname)) {
       const cachedResponse = await cache.match(url.pathname);
       if (cachedResponse) {

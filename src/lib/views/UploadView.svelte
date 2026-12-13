@@ -2,25 +2,27 @@
   import {
     describeImportOutcome,
     importFiles,
+    importsSettled,
     htmlDownloadProvider,
     getUploadParamsFromLocation,
-    parseHtmlDownloadRequest
-  } from '$lib/import';
-  import { db } from '$lib/catalog/db';
-  import { installedUuids, pickCoverTarget } from '$lib/import/cover-sidecar';
-  import { importDeepLinkedArchive, localSeriesKeys } from '$lib/import/deep-link-import';
-  import { buildLinkImportPrompt, linkDisplayName } from '$lib/import/link-import-prompt';
-  import { thumbnailCache } from '$lib/catalog/thumbnail-cache';
+    parseHtmlDownloadRequest,
+    type HtmlDownloadResult
+  } from '#lib/import/index.js';
+  import { db } from '#lib/catalog/db.js';
+  import { installedUuids, pickCoverTarget } from '#lib/import/cover-sidecar.js';
+  import { importDeepLinkedArchive, localSeriesKeys } from '#lib/import/deep-link-import.js';
+  import { buildLinkImportPrompt, linkDisplayName } from '#lib/import/link-import-prompt.js';
+  import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
   import {
     confirmationPopupStore,
     normalizeFilename,
     promptConfirmationWith,
     showSnackbar
-  } from '$lib/util';
-  import { requestPersistentStorage } from '$lib/util/upload';
-  import { nav } from '$lib/util/hash-router';
-  import { progressTrackerStore } from '$lib/util/progress-tracker';
-  import { toRasterImageFile } from '$lib/util/raster-image';
+  } from '#lib/util/index.js';
+  import { requestPersistentStorage } from '#lib/util/upload.js';
+  import { nav } from '#lib/util/hash-router.js';
+  import { progressTrackerStore } from '#lib/util/progress-tracker.js';
+  import { toRasterImageFile } from '#lib/util/raster-image.js';
   import { onDestroy, onMount } from 'svelte';
 
   const uploadParams = getUploadParamsFromLocation(window.location.search, window.location.hash);
@@ -121,8 +123,9 @@
       progress: 0
     });
 
+    let downloaded: HtmlDownloadResult | undefined;
     try {
-      const downloaded = await htmlDownloadProvider.download(request, (state) => {
+      downloaded = await htmlDownloadProvider.download(request, (state) => {
         progressTrackerStore.updateProcess(processId, {
           status: state.status,
           progress: state.progress
@@ -199,6 +202,11 @@
       setTimeout(() => {
         progressTrackerStore.removeProcess(processId);
       }, 5000);
+    } finally {
+      // The downloaded archive may sit in scratch space, and archives found
+      // inside it are imported from the queue after this import returns.
+      const dispose = downloaded?.dispose;
+      if (dispose) void importsSettled().then(dispose);
     }
   }
 

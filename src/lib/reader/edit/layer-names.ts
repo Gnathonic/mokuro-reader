@@ -13,6 +13,14 @@ const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The layer the reader's own in-browser OCR writes (#153): PP-OCR Manga run by
+ * bunko's page reader compiled to WebAssembly. Uses bunko's own `ppocr-manga`
+ * engine id so browser-generated and bunko-generated runs share one layer and
+ * never duplicate each other.
+ */
+export const BROWSER_OCR_LAYER_ID = 'ppocr-manga';
+
+/**
  * The layer the OCR editor saves a volume's corrections into (bunko design
  * 0.8 D4): pushed as `<Volume>.edit.mokuro`, never as the main sidecar.
  */
@@ -97,4 +105,33 @@ export function titleCasedLayerId(layerId: string): string {
     .filter(Boolean)
     .map((w) => w[0].toUpperCase() + w.slice(1))
     .join(' ');
+}
+
+/**
+ * The OCR upgrade's copy of a newer cloud main beside an EDITED primary
+ * (`cloud-ocr-upgrade.ts`), and the fixed name it had before layers were
+ * named by their maker.
+ */
+export const UPDATED_OCR_LAYER_ID = 'updated-ocr';
+export const UPDATED_OCR_LAYER_NAME = 'Updated OCR';
+
+/**
+ * v1.10.0's "Previous OCR" keepsakes of a replaced primary (`previous-ocr`,
+ * `previous-ocr-<n>`) and the names it gave them. Shared by their one-time
+ * cleanup (`layer-store.ts`) and the naming (`ocr-label.ts`), which counts
+ * such a name as the reader's, not the user's.
+ */
+export const PREVIOUS_OCR_ID_RE = /^previous-ocr(?:-\d+)?$/;
+export const PREVIOUS_OCR_NAME_RE = /^Previous OCR(?: \(\d+\))?$/;
+
+/**
+ * `pre-upgrade`, `previous-ocr` and their `-<n>` siblings: a volume's earlier
+ * main sidecar kept beside the one that replaced it (an older bunko's
+ * `<Volume>.pre-upgrade.mokuro`; reader v1.10.0's "Previous OCR"). Their id
+ * says why they exist, not who made them, so they are named by their maker.
+ */
+const SET_ASIDE_RE = /^(?:pre-upgrade|previous-ocr)(?:-\d+)?$/;
+
+export function isSetAsideLayerId(layerId: string): boolean {
+  return SET_ASIDE_RE.test(layerId);
 }

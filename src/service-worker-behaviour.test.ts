@@ -1,4 +1,25 @@
+// src/service-worker.js, tested from beside it: SvelteKit counts every
+// `src/service-worker.*` file as part of the worker, which the app's
+// tsconfig must exclude, so this test is not named after it.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
+
+// What SvelteKit hands a built worker: the deployment's version, the build's
+// immutable files and everything in `static`, as paths relative to the base
+// path, which `resolve` makes absolute (the base path is empty here).
+// Mocked, so this test cannot see the REAL precache list: the post-build gate
+// scripts/check-service-worker.mjs runs the built worker and checks every path
+// it precaches is deployed (src/check-service-worker.test.ts).
+vi.mock('$app/env', () => ({ version: 'test-version' }));
+vi.mock('$app/manifest', () => ({
+  immutable: [{ path: '_app/immutable/entry/app.js' }],
+  assets: [
+    { path: 'favicon.png' },
+    { path: 'oauth/google-callback.html' },
+    { path: 'oauth/google-callback.js' }
+  ],
+  prerendered: []
+}));
+vi.mock('$app/paths', () => ({ resolve: (path: string) => `/${path}` }));
 
 type FetchHandler = (event: {
   request: Request;
@@ -7,6 +28,7 @@ type FetchHandler = (event: {
 
 let fetchHandler: FetchHandler;
 let installHandler: (event: { waitUntil: (p: Promise<unknown>) => void }) => void;
+let activateHandler: (event: { waitUntil: (p: Promise<unknown>) => void }) => void;
 let cache: {
   addAll: ReturnType<typeof vi.fn>;
   match: ReturnType<typeof vi.fn>;
@@ -48,6 +70,7 @@ beforeAll(async () => {
   fetchHandler = listeners.get('fetch') as unknown as FetchHandler;
   expect(fetchHandler).toBeTypeOf('function');
   installHandler = listeners.get('install') as unknown as typeof installHandler;
+  activateHandler = listeners.get('activate') as unknown as typeof activateHandler;
 });
 
 function dispatch(url: string, method = 'GET') {
@@ -109,7 +132,8 @@ describe('the Drive auth API and the OAuth callback', () => {
     '/api/gdrive/refresh',
     '/api/anything',
     '/oauth/google-callback.html?code=4%2Fsecret&state=abc',
-    '/oauth/google-callback.js'
+    '/oauth/google-callback.js',
+    '/_app/immutable/workers/assets/ort-wasm-simd-threaded.asyncify-AbC123.wasm'
   ])('does not intercept same-origin %s', (path) => {
     const respondWith = dispatch(`${self.location.origin}${path}`);
     expect(respondWith).not.toHaveBeenCalled();
@@ -155,4 +179,22 @@ describe('the network-first cache', () => {
       expect(cache.put).not.toHaveBeenCalled();
     }
   );
+});
+
+describe('activation', () => {
+  // A deploy drops the previous deployments' caches and nothing else: a cache
+  // under any other key on this origin (a downloaded OCR model, say) survives.
+  it('deletes only the cache-<version> keys of older deployments', async () => {
+    const keys = ['cache-old-1', 'cache-test-version', 'ocr-models', 'cache-old-2', 'other'];
+    vi.mocked(caches.keys).mockResolvedValueOnce(keys);
+    vi.mocked(caches.delete).mockClear();
+    vi.stubGlobal('clients', { claim: vi.fn() });
+    let activated: Promise<unknown> = Promise.resolve();
+    activateHandler({ waitUntil: (p) => (activated = p) });
+    await activated;
+    expect(vi.mocked(caches.delete).mock.calls.map(([key]) => key)).toEqual([
+      'cache-old-1',
+      'cache-old-2'
+    ]);
+  });
 });

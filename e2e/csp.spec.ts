@@ -1,12 +1,22 @@
 import { test, expect, type BrowserContext, type Page } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { isAppViolation, type CspViolation } from '../src/lib/security/csp-violations';
 import { vercelHeadersFor } from './helpers/vercel-headers';
-import { writeSyntheticVolume, type SyntheticVolume } from './helpers/synthetic-volume';
+import { solidPng, writeSyntheticVolume, zip } from './helpers/synthetic-volume';
+import { ensureBrowserOcrModels, routeBrowserOcrModels } from './helpers/browser-ocr-models';
+import { importVolume } from './helpers/import-volume';
+import {
+  ankiCropFlow,
+  coverCropFlow,
+  enableAnkiCapture,
+  recordCanvasBlobs,
+  stubAnkiConnect
+} from './helpers/crop-flows';
 
 /**
  * The shell's Content-Security-Policy, per CSP_MODE, in a PRODUCTION build
@@ -218,44 +228,12 @@ async function boot(page: Page, origin: string) {
     .toBe('#/catalog');
 }
 
-async function importVolume(page: Page, volume: SyntheticVolume) {
-  // The navbar's upload icon (stats, progress tracker, settings, upload, cloud).
-  await page.locator('nav div.md\\:order-2 > button').nth(3).click();
-  const chooser = page.waitForEvent('filechooser');
-  await page.locator('dialog button', { hasText: 'choose files' }).click();
-  await (await chooser).setFiles([volume.mokuro, volume.cbz]);
-  await page.locator('dialog button', { hasText: /^\s*Import\s*$/ }).click();
-  // Saved = its image row exists. Read IndexedDB directly: a production build
-  // has no `/src/...` module to import.
-  await expect
-    .poll(
-      () =>
-        page.evaluate(
-          (uuid) =>
-            new Promise<boolean>((resolve) => {
-              const open = indexedDB.open('mokuro_v3');
-              open.onerror = () => resolve(false);
-              open.onsuccess = () => {
-                const db = open.result;
-                if (!db.objectStoreNames.contains('volume_files')) return resolve(false);
-                const get = db.transaction('volume_files').objectStore('volume_files').get(uuid);
-                get.onsuccess = () => resolve(get.result != null);
-                get.onerror = () => resolve(false);
-              };
-            }),
-          volume.volumeUuid
-        ),
-      { timeout: 60_000, message: 'the import never saved the volume' }
-    )
-    .toBe(true);
-}
-
 /** The colour of one screen pixel, from a 1×1 PNG screenshot (any filter type
  * reduces to the raw bytes for the first pixel of the first row). */
 async function pixel(page: Page, x: number, y: number): Promise<[number, number, number]> {
   const png = await page.screenshot({ clip: { x, y, width: 1, height: 1 } });
   const idat: Buffer[] = [];
-  for (let at = 8; at < png.length; ) {
+  for (let at = 8; at < png.length;) {
     const length = png.readUInt32BE(at);
     const type = png.toString('latin1', at + 4, at + 8);
     if (type === 'IDAT') idat.push(png.subarray(at + 8, at + 8 + length));
@@ -347,10 +325,19 @@ for (const mode of MODES) {
         x: Math.round(box.x + box.width * 0.15),
         y: Math.round(box.y + box.height * 0.85)
       };
-      const [r0, g0, b0] = await pixel(page, probe.x, probe.y);
-      expect(Math.abs(g0 - volume.colour[1]), `page colour before night mode`).toBeLessThan(12);
-      expect(Math.abs(b0 - volume.colour[2])).toBeLessThan(12);
-      expect(r0).toBeGreaterThan(150);
+      await expect
+        .poll(
+          async () => {
+            const [r0, g0, b0] = await pixel(page, probe.x, probe.y);
+            return (
+              Math.abs(g0 - volume.colour[1]) < 12 &&
+              Math.abs(b0 - volume.colour[2]) < 12 &&
+              r0 > 150
+            );
+          },
+          { message: 'page colour before night mode' }
+        )
+        .toBe(true);
 
       // Settings panel → Night mode, through the real controls.
       await page.locator('button.reader-hud.right-3').click();
@@ -391,11 +378,16 @@ for (const mode of MODES) {
       expect(appViolations, JSON.stringify(appViolations, null, 2)).toEqual([]);
       expect(consoleLog.csp).toEqual([]);
       // vercel.json's Permissions-Policy names only features Chromium knows —
-      // but `bluetooth`, a spec feature Chromium does not parse yet: denied
-      // ahead of time on purpose, one console warning per load.
-      expect(consoleLog.permissions).toEqual([
-        "Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'."
+      // except `bluetooth` (denied ahead of time) and `browsing-topics` (removed
+      // in newer Chromium builds): at most those expected warnings, nothing else.
+      const allowedPermissionsWarnings = new Set([
+        "Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'.",
+        "Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'."
       ]);
+      expect(consoleLog.permissions.filter((w) => !allowedPermissionsWarnings.has(w))).toEqual([]);
+      expect(consoleLog.permissions).toContain(
+        "Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'."
+      );
 
       // ...and the zero above covers the app's workers too: a violation in one
       // fires on the worker, never on the document, and reaches no console this
@@ -426,6 +418,37 @@ for (const mode of MODES) {
             .map((v) => `${v.context} ${v.blockedURI}`)
         )
         .toEqual([`worker ${workerPath} ${gadget}`]);
+      expect(consoleLog.csp).toEqual([]);
+    });
+
+    // cropperjs 2's elements style themselves from their shadow roots. Through
+    // constructed (adopted) stylesheets that is outside style-src altogether; a
+    // <style> in a shadow root (its fallback where those are missing) would need
+    // 'unsafe-inline'. The flows check the canvas got its styles that way.
+    test('the cover crop and the Anki crop: work, and no app violations', async ({
+      context,
+      page
+    }) => {
+      test.setTimeout(180_000);
+      const consoleLog = watchConsole(page);
+      await routeLikeVercel(context, origin);
+      await recordCanvasBlobs(page);
+      const anki = await stubAnkiConnect(page);
+      await boot(page, origin);
+      await enableAnkiCapture(page);
+      await boot(page, origin);
+      const volume = writeSyntheticVolume('CspCrop', 2, [0, 0, 128], {
+        width: 1200,
+        height: 900,
+        gradient: true
+      });
+      await importVolume(page, volume);
+
+      await coverCropFlow(page, volume);
+      await ankiCropFlow(page, volume, anki);
+
+      const appViolations = (await violations(page)).filter(isAppViolation);
+      expect(appViolations, JSON.stringify(appViolations, null, 2)).toEqual([]);
       expect(consoleLog.csp).toEqual([]);
     });
 
@@ -465,6 +488,20 @@ for (const mode of MODES) {
     test('the service worker registers under the policy', async ({ browser }) => {
       const context = await browser.newContext({ serviceWorkers: 'allow' });
       const page = await context.newPage();
+      // Every registration the page makes, with its options. A production
+      // build registers ONE classic worker (src/lib/util/sw-register.ts):
+      // SvelteKit 3's own registration is `{ type: 'module' }`, which a browser
+      // without module service workers rejects.
+      await page.addInitScript(() => {
+        const calls: unknown[] = [];
+        (window as unknown as { __e2eSwRegistrations: unknown[] }).__e2eSwRegistrations = calls;
+        const container = navigator.serviceWorker;
+        const register = container.register.bind(container);
+        container.register = (url, options) => {
+          calls.push({ url: String(url), options: options ?? null });
+          return register(url, options);
+        };
+      });
       const consoleLog = watchConsole(page);
       await boot(page, origin);
       const scope = await page.evaluate(async () => {
@@ -472,10 +509,162 @@ for (const mode of MODES) {
         return registration.scope;
       });
       expect(scope).toBe(`${origin}/`);
+      expect(
+        await page.evaluate(
+          () => (window as unknown as { __e2eSwRegistrations: unknown[] }).__e2eSwRegistrations
+        )
+      ).toEqual([{ url: '/service-worker.js', options: { type: 'classic' } }]);
+      // The classic worker installed: precached, active, controlling this origin.
+      await expect
+        .poll(() => page.evaluate(async () => (await navigator.serviceWorker.ready).active?.state))
+        .toBe('activated');
       expect((await violations(page)).filter(isAppViolation)).toEqual([]);
       expect(consoleLog.csp).toEqual([]);
       await context.close();
     });
+
+    if (mode === 'enforce') {
+      test('in-browser OCR worker runs real ONNX WASM inference under enforced worker CSP', async ({
+        context,
+        page
+      }) => {
+        test.setTimeout(180_000);
+        const models = await ensureBrowserOcrModels();
+        const consoleLog = watchConsole(page);
+        const workers: string[] = [];
+        page.on('worker', (worker) => workers.push(new URL(worker.url()).pathname));
+
+        // routeLikeVercel first, then routeBrowserOcrModels (Playwright matches LIFO,
+        // so model mirror requests get served locally while every other host stays refused).
+        await routeLikeVercel(context, origin);
+        const requestedModels = await routeBrowserOcrModels(context, models);
+
+        await boot(page, origin);
+
+        // Build a 1-page image-only CBZ and import it through the real upload + review UI.
+        const dir = mkdtempSync(join(tmpdir(), 'csp-ocr-'));
+        const cbz = join(dir, 'CspOcr 01.cbz');
+        writeFileSync(cbz, zip([{ name: '001.png', data: solidPng(400, 600, [255, 255, 255]) }]));
+
+        try {
+          await page.locator('nav div.md\\:order-2 > button').nth(3).click();
+          const chooser = page.waitForEvent('filechooser');
+          await page.locator('dialog button', { hasText: 'choose files' }).click();
+          await (await chooser).setFiles([cbz]);
+          await page.locator('dialog button', { hasText: /^\s*Import\s*$/ }).click();
+
+          const review = page.locator('[data-testid="image-only-review"]');
+          await expect(review).toBeVisible({ timeout: 20_000 });
+          await review.locator('button', { hasText: /^\s*Import\s*$/ }).click();
+          await expect(review).toBeHidden();
+
+          // Wait for the imported volume row to land in IndexedDB.
+          const vol = await expect
+            .poll(
+              () =>
+                page.evaluate(
+                  () =>
+                    new Promise<{ series_uuid: string; volume_uuid: string } | null>((resolve) => {
+                      const open = indexedDB.open('mokuro_v3');
+                      open.onerror = () => resolve(null);
+                      open.onsuccess = () => {
+                        const db = open.result;
+                        if (!db.objectStoreNames.contains('volumes')) return resolve(null);
+                        const all = db.transaction('volumes').objectStore('volumes').getAll();
+                        all.onsuccess = () => {
+                          const row = (
+                            all.result as Array<{
+                              series_uuid: string;
+                              volume_uuid: string;
+                              metadata_only?: boolean;
+                            }>
+                          ).find((r) => !r.metadata_only);
+                          resolve(
+                            row
+                              ? { series_uuid: row.series_uuid, volume_uuid: row.volume_uuid }
+                              : null
+                          );
+                        };
+                        all.onerror = () => resolve(null);
+                      };
+                    })
+                ),
+              { timeout: 30_000, message: 'image-only volume never saved in IDB' }
+            )
+            .not.toBeNull()
+            .then(() =>
+              page.evaluate(
+                () =>
+                  new Promise<{ series_uuid: string; volume_uuid: string }>((resolve, reject) => {
+                    const open = indexedDB.open('mokuro_v3');
+                    open.onsuccess = () => {
+                      const all = open.result
+                        .transaction('volumes')
+                        .objectStore('volumes')
+                        .getAll();
+                      all.onsuccess = () => {
+                        const row = (
+                          all.result as Array<{
+                            series_uuid: string;
+                            volume_uuid: string;
+                            metadata_only?: boolean;
+                          }>
+                        ).find((r) => !r.metadata_only);
+                        if (row)
+                          resolve({ series_uuid: row.series_uuid, volume_uuid: row.volume_uuid });
+                        else reject(new Error('missing volume'));
+                      };
+                    };
+                  })
+              )
+            );
+
+          // Open Reader, click Run OCR in the offer modal, and wait for ppocr-manga to finish.
+          await page.evaluate(({ series_uuid, volume_uuid }) => {
+            window.location.hash = `#/reader/${series_uuid}/${volume_uuid}`;
+          }, vol);
+          const offer = page.locator('[data-testid="browser-ocr-offer"]');
+          await expect(offer).toBeVisible({ timeout: 20_000 });
+          await offer.getByRole('button', { name: 'Run OCR' }).click();
+
+          await expect
+            .poll(
+              () =>
+                page.evaluate(
+                  (uuid) =>
+                    new Promise<boolean>((resolve) => {
+                      const open = indexedDB.open('mokuro_v3');
+                      open.onerror = () => resolve(false);
+                      open.onsuccess = () => {
+                        const db = open.result;
+                        if (!db.objectStoreNames.contains('volume_ocr_layers'))
+                          return resolve(false);
+                        const get = db
+                          .transaction('volume_ocr_layers')
+                          .objectStore('volume_ocr_layers')
+                          .get([uuid, 'ppocr-manga']);
+                        get.onsuccess = () =>
+                          resolve(Boolean(get.result) && !get.result.incomplete);
+                        get.onerror = () => resolve(false);
+                      };
+                    }),
+                  vol.volume_uuid
+                ),
+              { timeout: 90_000, message: 'browser-ocr-worker never finished under enforced CSP' }
+            )
+            .toBe(true);
+
+          expect(requestedModels.length).toBeGreaterThanOrEqual(3);
+          expect(workers.some((w) => w.startsWith('/_app/immutable/workers/'))).toBe(true);
+
+          const appViolations = (await violations(page)).filter(isAppViolation);
+          expect(appViolations, JSON.stringify(appViolations, null, 2)).toEqual([]);
+          expect(consoleLog.csp).toEqual([]);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    }
   });
 }
 

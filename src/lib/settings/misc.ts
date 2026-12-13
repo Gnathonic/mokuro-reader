@@ -1,14 +1,13 @@
-import { browser } from '$app/environment';
+import { browser } from '$app/env';
 import { writable } from 'svelte/store';
 
 export type ProgressTrackerSorting =
-  | 'last-read'
-  | 'pages-per-period'
-  | 'pages-to-goal'
-  | 'fewest-pages'
-  | 'deadline';
+  'last-read' | 'pages-per-period' | 'pages-to-goal' | 'fewest-pages' | 'deadline';
 export type ProgressTargetMode = 'daily' | 'weekly';
 export type CompletedVolumesViewMode = 'volumes' | 'series';
+
+export type BrowserOcrAutoRun = 'ask' | 'always' | 'never';
+export type BrowserOcrBackendPreference = 'auto' | 'webgpu' | 'wasm';
 
 export type MiscSettings = {
   galleryLayout: 'grid' | 'list';
@@ -30,6 +29,16 @@ export type MiscSettings = {
    * false = "Cleaned up" (series name + number). Only the review's starting
    * mode — the review's choice is what names the volumes. */
   keepFolderNamesAsTitles: boolean;
+  /** What to do when opening an image-only volume with no OCR yet. */
+  browserOcrAutoRun: BrowserOcrAutoRun;
+  /** What to do on startup when in-browser OCR jobs were interrupted by a refresh or crash. */
+  browserOcrAutoResume: BrowserOcrAutoRun;
+  /** Whether to automatically queue local OCR when importing image-only volumes. */
+  browserOcrOnImport: boolean;
+  /** Preferred execution backend for in-browser OCR (`auto` tries WebGPU then CPU). */
+  browserOcrBackend: BrowserOcrBackendPreference;
+  /** Worker pool size override for in-browser OCR (`0` = automatic). */
+  browserOcrWorkers: number;
 };
 
 export type EditToolbarDock = 'top' | 'left';
@@ -62,7 +71,12 @@ const defaultSettings: MiscSettings = {
   turboMode: false, // Default to single-operation mode (patient users)
   gdriveAutoReAuth: true, // Keep users synced during long reading sessions
   editToolbarDock: 'top',
-  keepFolderNamesAsTitles: false
+  keepFolderNamesAsTitles: false,
+  browserOcrAutoRun: 'ask',
+  browserOcrAutoResume: 'ask',
+  browserOcrOnImport: false,
+  browserOcrBackend: 'auto',
+  browserOcrWorkers: 0
 };
 
 /**
@@ -95,6 +109,29 @@ function loadMiscSettings(): MiscSettings {
     // Invalid Date period rather than a wrong-but-usable one.
     merged.progressResetHour = clampInt(merged.progressResetHour, 0, 23, 0);
     merged.progressResetDay = clampInt(merged.progressResetDay, 0, 6, 1);
+    merged.browserOcrOnImport = Boolean(merged.browserOcrOnImport);
+    merged.browserOcrWorkers = clampInt(merged.browserOcrWorkers, 0, 8, 0);
+    if (
+      merged.browserOcrAutoRun !== 'ask' &&
+      merged.browserOcrAutoRun !== 'always' &&
+      merged.browserOcrAutoRun !== 'never'
+    ) {
+      merged.browserOcrAutoRun = 'ask';
+    }
+    if (
+      merged.browserOcrAutoResume !== 'ask' &&
+      merged.browserOcrAutoResume !== 'always' &&
+      merged.browserOcrAutoResume !== 'never'
+    ) {
+      merged.browserOcrAutoResume = 'ask';
+    }
+    if (
+      merged.browserOcrBackend !== 'auto' &&
+      merged.browserOcrBackend !== 'webgpu' &&
+      merged.browserOcrBackend !== 'wasm'
+    ) {
+      merged.browserOcrBackend = 'auto';
+    }
 
     return merged;
   } catch {
@@ -109,7 +146,12 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
 
 export const miscSettings = writable<MiscSettings>(loadMiscSettings());
 
+let _miscPersistedInit = false;
 miscSettings.subscribe((miscSettings) => {
+  if (!_miscPersistedInit) {
+    _miscPersistedInit = true;
+    return;
+  }
   if (browser) {
     window.localStorage.setItem('miscSettings', JSON.stringify(miscSettings));
   }

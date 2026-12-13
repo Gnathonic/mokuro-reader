@@ -1,7 +1,7 @@
-import type { VolumeMetadata } from '$lib/types';
-import type { DisplayTitleLanguage, SeriesMetadata } from '$lib/metadata/types';
-import { normalizeSeriesKey } from '$lib/metadata/series-key';
-import { resolveDisplayTitle, seriesSearchTerms } from '$lib/metadata/display-title';
+import type { VolumeMetadata } from '#lib/types/index.js';
+import type { DisplayTitleLanguage, SeriesMetadata } from '#lib/metadata/types.js';
+import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
+import { resolveDisplayTitle, seriesSearchTerms } from '#lib/metadata/display-title.js';
 import { sortVolumes } from './sort-volumes';
 import { isVolumeInstalled, needsDownload } from './volume-state';
 
@@ -16,8 +16,10 @@ export interface Series {
   volumes: VolumeMetadata[];
 }
 
+const displayTitleCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 function sortByDisplayTitle(a: Series, b: Series) {
-  return a.displayTitle.localeCompare(b.displayTitle, undefined, { sensitivity: 'base' });
+  return displayTitleCollator.compare(a.displayTitle, b.displayTitle);
 }
 
 /**

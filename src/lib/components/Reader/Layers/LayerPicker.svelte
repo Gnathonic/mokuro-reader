@@ -5,15 +5,15 @@
    * `ocrLayer` setting through the reader (`onSelect`); actions go to the
    * shared orchestrator (`onAction`).
    */
-  import type { LayerSummary } from '$lib/reader/edit/layer-list';
-  import { LAYER_KIND_LABEL } from '$lib/reader/edit/layers';
-  import { ORIGINAL_LAYER_ID } from '$lib/reader/edit/edit-persist';
+  import type { LayerSummary } from '#lib/reader/edit/layer-list.js';
+  import { LAYER_KIND_LABEL } from '#lib/reader/edit/layers.js';
+  import { ORIGINAL_LAYER_ID } from '#lib/reader/edit/edit-persist.js';
   import {
     TRANSLATION_PROMOTE_BLOCKED,
     isTranslationLayer,
     layerRowActions
-  } from '$lib/reader/edit/layer-kind';
-  import { isCuratedLayerId, isPersonalLayerId } from '$lib/reader/edit/layer-names';
+  } from '#lib/reader/edit/layer-kind.js';
+  import { isCuratedLayerId, isPersonalLayerId } from '#lib/reader/edit/layer-names.js';
   import type { LayerAction } from './layer-actions';
   import {
     ArrowUpOutline,
@@ -32,6 +32,8 @@
     current: string | null;
     /** Label of the primary row (`mokuro <version>`); "Primary" stays as its badge. */
     primaryName?: string;
+    /** False on image-only volumes with no primary OCR so the empty "mokuro" row is hidden. */
+    showPrimary?: boolean;
     /** May the account publish this volume's shared corrections (`canPublishCurated`)? */
     canPublish?: boolean;
     /** The connected provider's status: which layers an edit forks from (`forksOnEdit`). */
@@ -44,6 +46,7 @@
     layers,
     current,
     primaryName = 'Primary',
+    showPrimary = true,
     canPublish = false,
     status = null,
     onSelect,
@@ -51,8 +54,9 @@
     onClose
   }: Props = $props();
 
-  /** `curated` is the library's; `edit`/`edit-<n>` the account's own. Else the kind. */
+  /** `incomplete` wins; else `curated` is the library's; `edit`/`edit-<n>` the account's own. Else the kind. */
   function badgeOf(layer: LayerSummary): string {
+    if (layer.incomplete) return 'Incomplete';
     if (isCuratedLayerId(layer.layer_id)) return 'Shared';
     if (isPersonalLayerId(layer.layer_id)) return 'Yours';
     return LAYER_KIND_LABEL[layer.kind];
@@ -84,20 +88,27 @@
   tabindex="-1"
   data-popover
   onkeydown={(e) => e.stopPropagation()}
-  class="fixed end-3 bottom-20 z-50 w-72 rounded-lg bg-gray-700 p-2 text-gray-100 shadow-xl"
+  class="fixed end-3 bottom-20 z-50 w-72 rounded-lg border border-gray-600 bg-gray-700 p-2 text-gray-100 shadow-xl"
 >
   <div class="mb-1 flex items-center justify-between px-1">
     <span class="text-xs font-semibold tracking-wide text-gray-300 uppercase">OCR layers</span>
-    <button class={icon} aria-label="Close layers" onclick={onClose}
-      ><CloseOutline size="sm" /></button
-    >
-  </div>
-  <div class="flex items-center">
-    <button role="radio" aria-checked={current === null} class={row} onclick={() => onSelect(null)}>
-      <span class="flex-1 truncate">{primaryName}</span>
-      <span class="rounded bg-gray-800 px-1 text-[10px]">Primary</span>
+    <button class={icon} aria-label="Close layers" onclick={onClose}>
+      <CloseOutline size="sm" />
     </button>
   </div>
+  {#if showPrimary || layers.length === 0}
+    <div class="flex items-center">
+      <button
+        role="radio"
+        aria-checked={current === null}
+        class={row}
+        onclick={() => onSelect(null)}
+      >
+        <span class="flex-1 truncate">{primaryName}</span>
+        <span class="rounded bg-gray-800 px-1 text-[10px]">Primary</span>
+      </button>
+    </div>
+  {/if}
   {#each layers as layer (layer.layer_id)}
     {@const actions = layerRowActions(layer, { canPublish, status })}
     <div class="flex items-center">
@@ -108,7 +119,13 @@
         onclick={() => onSelect(layer.layer_id)}
       >
         <span class="flex-1 truncate">{layer.name}</span>
-        <span class="rounded bg-gray-800 px-1 text-[10px]">{badgeOf(layer)}</span>
+        <span
+          class={`rounded px-1 text-[10px] ${
+            layer.incomplete ? 'bg-amber-900 text-amber-300' : 'bg-gray-800'
+          }`}
+        >
+          {badgeOf(layer)}
+        </span>
       </button>
       <div class="flex shrink-0">
         {#if layer.layer_id !== ORIGINAL_LAYER_ID}
@@ -116,26 +133,33 @@
             class={icon}
             aria-label={`Rename layer ${layer.name}`}
             title="Rename"
-            onclick={() => onAction('rename', layer.layer_id)}><EditOutline size="sm" /></button
+            onclick={() => onAction('rename', layer.layer_id)}
           >
-          <!-- Shown but disabled for a translation, so the tooltip can say why
-               the action every other layer has is missing here. -->
-          <button
-            class={icon}
-            aria-label={`Promote layer ${layer.name}`}
-            disabled={isTranslationLayer(layer)}
-            title={isTranslationLayer(layer) ? TRANSLATION_PROMOTE_BLOCKED : 'Promote to primary'}
-            onclick={() => !isTranslationLayer(layer) && onAction('promote', layer.layer_id)}
-            ><ArrowUpOutline size="sm" /></button
-          >
+            <EditOutline size="sm" />
+          </button>
+          {#if showPrimary}
+            <!-- Shown but disabled for a translation, so the tooltip can say why
+                 the action every other layer has is missing here. -->
+            <button
+              class={icon}
+              aria-label={`Promote layer ${layer.name}`}
+              disabled={isTranslationLayer(layer)}
+              title={isTranslationLayer(layer) ? TRANSLATION_PROMOTE_BLOCKED : 'Promote to primary'}
+              onclick={() => !isTranslationLayer(layer) && onAction('promote', layer.layer_id)}
+            >
+              <ArrowUpOutline size="sm" />
+            </button>
+          {/if}
         {/if}
         {#if actions.publish}
           <button
             class={icon}
             aria-label={`Publish layer ${layer.name}`}
             title="Publish as the shared corrections"
-            onclick={() => onAction('publish', layer.layer_id)}><UploadOutline size="sm" /></button
+            onclick={() => onAction('publish', layer.layer_id)}
           >
+            <UploadOutline size="sm" />
+          </button>
         {/if}
         {#if actions.unpublish}
           <button
@@ -143,8 +167,9 @@
             aria-label={`Unpublish layer ${layer.name}`}
             title="Remove the shared corrections for everyone"
             onclick={() => onAction('unpublish', layer.layer_id)}
-            ><CloseCircleOutline size="sm" /></button
           >
+            <CloseCircleOutline size="sm" />
+          </button>
         {/if}
         {#if actions.copyToEdit}
           <button
@@ -152,22 +177,27 @@
             aria-label={`Copy layer ${layer.name} to your corrections`}
             title="Copy to your corrections"
             onclick={() => onAction('copy-to-edit', layer.layer_id)}
-            ><FileCopyOutline size="sm" /></button
           >
+            <FileCopyOutline size="sm" />
+          </button>
         {/if}
         <button
           class={icon}
           aria-label={`Export layer ${layer.name}`}
           title="Export as .mokuro"
-          onclick={() => onAction('export', layer.layer_id)}><DownloadOutline size="sm" /></button
+          onclick={() => onAction('export', layer.layer_id)}
         >
+          <DownloadOutline size="sm" />
+        </button>
         {#if actions.delete}
           <button
             class={icon}
             aria-label={`Delete layer ${layer.name}`}
             title="Delete"
-            onclick={() => onAction('delete', layer.layer_id)}><TrashBinOutline size="sm" /></button
+            onclick={() => onAction('delete', layer.layer_id)}
           >
+            <TrashBinOutline size="sm" />
+          </button>
         {/if}
       </div>
     </div>

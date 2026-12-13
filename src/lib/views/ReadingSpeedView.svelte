@@ -9,17 +9,17 @@
     formatRelativeDate,
     type FiguresOf,
     type VolumeSpeedData
-  } from '$lib/util/reading-speed-history';
-  import { figuresFor, readingStats } from '$lib/reading-history/stats-store';
+  } from '#lib/util/reading-speed-history.js';
+  import { figuresFor, readingStats } from '#lib/reading-history/stats-store.js';
   import {
     volumes,
     deleteVolume as deleteVolumeStats,
     clearOrphanedVolumeData,
     isOrphanedVolumeData
-  } from '$lib/settings/volume-data';
-  import { volumes as catalogStore } from '$lib/catalog';
-  import { enrichAllOrphanedVolumes } from '$lib/settings';
-  import { personalizedReadingSpeed } from '$lib/settings/reading-speed';
+  } from '#lib/settings/volume-data.js';
+  import { volumes as catalogStore } from '#lib/catalog/index.js';
+  import { enrichAllOrphanedVolumes } from '#lib/settings/index.js';
+  import { personalizedReadingSpeed } from '#lib/settings/reading-speed.js';
   import {
     Badge,
     Card,
@@ -42,7 +42,7 @@
     ChartLineUpOutline,
     TrashBinSolid
   } from 'flowbite-svelte-icons';
-  import type { VolumeMetadata } from '$lib/types';
+  import type { VolumeMetadata } from '#lib/types/index.js';
   import Chart from 'chart.js/auto';
 
   // All possible achievements for test mode (10 levels per category + 1 special)
@@ -1246,8 +1246,10 @@
               large
               class="{showAllAchievements && !isUnlocked
                 ? 'opacity-40'
-                : ''} {animation} {tierClass}">{badge}</Badge
+                : ''} {animation} {tierClass}"
             >
+              {badge}
+            </Badge>
           </span>
         {/each}
       </div>
@@ -1459,16 +1461,16 @@
     <TrashBinSolid size="lg" class="mx-auto mb-4 text-gray-400 dark:text-gray-200" />
     <h3 class="mb-4 text-xl font-semibold text-gray-300">Remove Orphaned Volume Data?</h3>
     <p class="mb-4 text-base text-gray-400">
-      This removes reading data for the <span class="font-semibold text-gray-900 dark:text-white"
-        >{orphanedBucketIds.length} volume(s)</span
-      > listed in this row.
+      This removes reading data for the <span class="font-semibold text-gray-900 dark:text-white">
+        {orphanedBucketIds.length} volume(s)
+      </span> listed in this row.
     </p>
     {#if orphanedCounts.total > orphanedBucketIds.length}
       <div class="mb-4 rounded bg-gray-800 p-3 text-left text-sm text-gray-400">
         <p>
-          <span class="font-semibold text-gray-300"
-            >{orphanedCounts.total - orphanedBucketIds.length} other volume(s)</span
-          >
+          <span class="font-semibold text-gray-300">
+            {orphanedCounts.total - orphanedBucketIds.length} other volume(s)
+          </span>
           in your reading history are also missing series information — volumes with no speed data, or
           only marked as read.
           <span class="font-semibold text-gray-300">They are not touched by this.</span>

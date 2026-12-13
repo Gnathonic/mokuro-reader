@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { browser } from '$app/environment';
-  import { webdavErrorModalStore, closeWebDAVError } from '$lib/util/modals';
+  import { browser } from '$app/env';
+  import { webdavErrorModalStore, closeWebDAVError } from '#lib/util/modals.js';
   import { Modal, Button, AccordionItem, Accordion } from 'flowbite-svelte';
   import { ExclamationCircleOutline, ClipboardListOutline } from 'flowbite-svelte-icons';
-  import { showSnackbar } from '$lib/util/snackbar';
-  import type { WebDAVErrorType } from '$lib/util/modals';
+  import { showSnackbar } from '#lib/util/snackbar.js';
+  import type { WebDAVErrorType } from '#lib/util/modals.js';
 
   let open = $state(false);
 
@@ -85,8 +85,9 @@ Access-Control-Allow-Credentials: true`);
 
         <Accordion>
           <AccordionItem open>
-            {#snippet header()}<span class="text-gray-200">CORS Not Configured (most common)</span
-              >{/snippet}
+            {#snippet header()}<span class="text-gray-200">
+                CORS Not Configured (most common)
+              </span>{/snippet}
             <div class="space-y-3">
               <p class="text-sm text-gray-400">
                 Console shows: <code class="text-red-400">net::ERR_FAILED</code> with a CORS policy message

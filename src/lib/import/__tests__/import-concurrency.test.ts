@@ -11,7 +11,7 @@ import 'fake-indexeddb/auto';
 import { get } from 'svelte/store';
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js';
 
-vi.mock('$lib/catalog/db', async () => {
+vi.mock('#lib/catalog/db.js', async () => {
   const { default: Dexie } = await import('dexie');
   const db: any = new Dexie('import-concurrency-test');
   db.version(1).stores({
@@ -24,42 +24,29 @@ vi.mock('$lib/catalog/db', async () => {
   db.processThumbnails = async () => undefined;
   return { db };
 });
-vi.mock('$lib/catalog/thumbnails', () => ({
+vi.mock('#lib/catalog/thumbnails.js', () => ({
   generateThumbnail: async () => ({
     file: new File([new Uint8Array([1])], 'thumb.webp', { type: 'image/webp' }),
     width: 10,
     height: 14
   })
 }));
-vi.mock('$lib/util/snackbar', () => ({ showSnackbar: vi.fn() }));
-vi.mock('$lib/util/progress-tracker', () => ({
+vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar: vi.fn() }));
+vi.mock('#lib/util/progress-tracker.js', () => ({
   progressTrackerStore: { addProcess: vi.fn(), updateProcess: vi.fn(), removeProcess: vi.fn() }
 }));
-vi.mock('$lib/metadata/series-file-sync', () => ({ scheduleSeriesFileWrite: vi.fn() }));
+vi.mock('#lib/metadata/series-file-sync.js', () => ({ scheduleSeriesFileWrite: vi.fn() }));
 
 /** The missing-files prompt holds a direct import mid-flight until released. */
 const held = vi.hoisted(() => ({ release: [] as (() => void)[], cancel: [] as (() => void)[] }));
-vi.mock('$lib/util/modals', () => ({
+vi.mock('#lib/util/modals.js', () => ({
   promptMissingFiles: (_info: unknown, onContinue: () => void, onCancel: () => void) => {
     held.release.push(onContinue);
     held.cancel.push(onCancel);
   }
 }));
 
-/** The shared pool's user tally, as `file-processing-pool.ts` keeps it. */
-const pool = vi.hoisted(() => ({ users: 0, terminations: 0 }));
-vi.mock('$lib/util/file-processing-pool', () => ({
-  getFileProcessingPool: async () => ({ addTask: () => {} }),
-  incrementPoolUsers: () => {
-    pool.users++;
-  },
-  decrementPoolUsers: () => {
-    pool.users = Math.max(0, pool.users - 1);
-    if (pool.users === 0) pool.terminations++;
-  }
-}));
-
-import { db } from '$lib/catalog/db';
+import { db } from '#lib/catalog/db.js';
 import {
   importArchiveWithOptionalMokuro,
   importFiles,
@@ -68,7 +55,7 @@ import {
 } from '../import-service';
 import { reviewSession } from '../review-session';
 import { protectedSeriesKey, resetImportedSeriesFiles } from '../series-file-import';
-import { createEmptySeriesMetadata } from '$lib/metadata/types';
+import { createEmptySeriesMetadata } from '#lib/metadata/types.js';
 import { installReviewer, type Reviewer } from './helpers/review-bridge';
 
 // zip.js writes the archive through a Blob stream; jsdom's Blob has none.
@@ -140,8 +127,6 @@ beforeEach(async () => {
   reviewSession.set({ pending: [], decided: 0 });
   held.release = [];
   held.cancel = [];
-  pool.users = 0;
-  pool.terminations = 0;
   resetImportedSeriesFiles();
   await Promise.all([
     db.volumes.clear(),
@@ -158,23 +143,6 @@ afterEach(() => {
 });
 
 describe('a direct import in flight', () => {
-  it("holds the worker pool, so a second drop's pre-scan cannot terminate it", async () => {
-    const first = importFiles([await volumeArchive('First', ['001.jpg', '002.jpg'])]);
-    await until(() => held.release.length === 1);
-    expect(pool.users).toBeGreaterThan(0);
-    const terminationsBefore = pool.terminations;
-
-    // Dropped meanwhile: its pre-scan counts in and out of the pool.
-    await importFiles([await volumeArchive('Second')]);
-    expect(pool.terminations).toBe(terminationsBefore);
-
-    held.release.shift()!();
-    await first;
-    await waitForQueue();
-    expect(await titles()).toEqual(['First', 'Second']);
-    expect(pool.users).toBe(0);
-  });
-
   it('makes a second lone .mokuro volume wait its turn in the queue', async () => {
     const first = importFiles([await volumeArchive('First', ['001.jpg', '002.jpg'])]);
     await until(() => held.release.length === 1);
@@ -314,7 +282,6 @@ describe('a deep link (final review #8)', () => {
     await deep;
     await waitForQueue();
     expect(await titles()).toEqual(['Deep', 'Queued A', 'Queued B']);
-    expect(pool.users).toBe(0);
   });
 });
 

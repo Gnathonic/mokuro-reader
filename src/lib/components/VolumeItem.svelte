@@ -15,16 +15,21 @@
     settings,
     markVolumeAsComplete,
     markVolumeAsUnread
-  } from '$lib/settings';
-  import { volumes as catalogVolumes } from '$lib/catalog';
-  import { personalizedReadingSpeed } from '$lib/settings/reading-speed';
-  import { figuresFor, readingStats } from '$lib/reading-history/stats-store';
-  import { seriesSpeeds } from '$lib/reading-history/series-speeds';
-  import type { VolumeMetadata, Page } from '$lib/types';
-  import { promptConfirmation, showSnackbar } from '$lib/util';
-  import { promptExtraction } from '$lib/util/modals';
-  import { zipManga } from '$lib/util/zip';
-  import { getCurrentPage, getProgressDisplay, isVolumeComplete } from '$lib/util/volume-helpers';
+  } from '#lib/settings/index.js';
+  import { volumes as catalogVolumes } from '#lib/catalog/index.js';
+  import { hasPrimaryOcrMetadata } from '#lib/catalog/layer-char-counts.js';
+  import { personalizedReadingSpeed } from '#lib/settings/reading-speed.js';
+  import { figuresFor, readingStats } from '#lib/reading-history/stats-store.js';
+  import { seriesSpeeds } from '#lib/reading-history/series-speeds.js';
+  import type { VolumeMetadata, Page } from '#lib/types/index.js';
+  import { promptConfirmation, showSnackbar } from '#lib/util/index.js';
+  import { promptExtraction } from '#lib/util/modals.js';
+  import { zipManga } from '#lib/util/zip.js';
+  import {
+    getCurrentPage,
+    getProgressDisplay,
+    isVolumeFinished
+  } from '#lib/util/volume-helpers.js';
   import { ListgroupItem, Dropdown, DropdownItem, Badge, Button, Spinner } from 'flowbite-svelte';
   import {
     CheckCircleSolid,
@@ -37,48 +42,54 @@
     ImageOutline,
     ExclamationCircleOutline,
     EditOutline,
-    DownloadSolid
+    DownloadSolid,
+    LanguageOutline
   } from 'flowbite-svelte-icons';
-  import { promptVolumeEditor } from '$lib/util/modals';
-  import { db } from '$lib/catalog/db';
-  import { removeVolumeFiles, deleteVolumeCompletely } from '$lib/import';
+  import { browserOcrRuns, toggleBrowserOcr } from '#lib/browser-ocr/run-action.js';
+  import { browserOcrStatus } from '#lib/browser-ocr/state.js';
+  import { promptVolumeEditor } from '#lib/util/modals.js';
+  import { db } from '#lib/catalog/db.js';
+  import { listLayerMetas } from '#lib/catalog/layer-store.js';
+  import { removeVolumeFiles, deleteVolumeCompletely } from '#lib/import/index.js';
   import { liveQuery } from 'dexie';
-  import { nav, routeParams } from '$lib/util/hash-router';
+  import { nav, routeParams } from '#lib/util/hash-router.js';
   import PositionOfferChip from './PositionOfferChip.svelte';
   import BackupButton from './BackupButton.svelte';
-  import { unifiedCloudManager } from '$lib/util/sync/unified-cloud-manager';
-  import { providerManager } from '$lib/util/sync';
-  import { backupQueue } from '$lib/util/backup-queue';
-  import { downloadQueue } from '$lib/util/download-queue';
+  import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+  import { providerManager } from '#lib/util/sync/index.js';
+  import { backupQueue } from '#lib/util/backup-queue.js';
+  import { downloadQueue } from '#lib/util/download-queue.js';
   import {
     getArchiveSize,
     getCloudFileId,
     getCloudModifiedTime,
     getCloudProvider
-  } from '$lib/util/cloud-fields';
-  import type { CloudFileMetadata } from '$lib/util/sync/provider-interface';
-  import { formatArchiveSize } from '$lib/util/format-size';
-  import { progressTrackerStore } from '$lib/util/progress-tracker';
+  } from '#lib/util/cloud-fields.js';
+  import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
+  import { formatArchiveSize } from '#lib/util/format-size.js';
+  import { progressTrackerStore } from '#lib/util/progress-tracker.js';
   import {
     describePendingOcr,
     markVolumeShown,
     pendingOcrClock,
+    pendingStatusFor,
     queueKeyForVolume,
     serverOcrQueueStatus,
+    seriesQueueStore,
     watchedKeyStore
-  } from '$lib/catalog/server-ocr-pending';
-  import { uploadFailures } from '$lib/util/upload-failures';
-  import type { CloudVolumeWithProvider } from '$lib/util/sync/unified-cloud-manager';
-  import { getCharCount } from '$lib/util/count-chars';
+  } from '#lib/catalog/server-ocr-pending.js';
+  import { uploadFailures } from '#lib/util/upload-failures.js';
+  import type { CloudVolumeWithProvider } from '#lib/util/sync/unified-cloud-manager.js';
+  import { getCharCount } from '#lib/util/count-chars.js';
   import PlaceholderThumbnail from './PlaceholderThumbnail.svelte';
-  import { createCoverClaims } from '$lib/catalog/cover-claims.svelte';
+  import { createCoverClaims } from '#lib/catalog/cover-claims.svelte.js';
   import DownloadBadge from './DownloadBadge.svelte';
-  import { needsDownload } from '$lib/catalog/volume-state';
-  import { anyModalOpen, shouldTriggerDelete } from '$lib/util/delete-shortcut';
-  import { canDeleteSeriesOnServer } from '$lib/util/sync/metadata-permissions';
-  import { isTypingTarget } from '$lib/util/series-editor-shortcut';
+  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { anyModalOpen, shouldTriggerDelete } from '#lib/util/delete-shortcut.js';
+  import { canDeleteSeriesOnServer } from '#lib/util/sync/metadata-permissions.js';
+  import { isTypingTarget } from '#lib/util/series-editor-shortcut.js';
   import { onDestroy } from 'svelte';
-  import { displayableCoverBlob } from '$lib/util/raster-image';
+  import { displayableCoverBlob } from '#lib/util/raster-image.js';
   import { get } from 'svelte/store';
 
   interface Props {
@@ -99,33 +110,59 @@
 
   let volume_uuid = $derived(volume.volume_uuid);
   let volumeData = $derived($readingVolumes?.[volume.volume_uuid]);
-  let dbVolume = $state<VolumeMetadata | null>(null);
-  let liveVolume = $derived(dbVolume ?? $catalogVolumes?.[volume.volume_uuid] ?? volume);
-  // Watch this specific row directly so thumbnail updates repaint immediately.
-  $effect(() => {
-    const subscription = liveQuery(() => db.volumes.get(volume.volume_uuid)).subscribe({
-      next: (value) => {
-        // Force a fresh object identity so Svelte reacts even if Dexie
-        // reuses object references while blob fields changed.
-        dbVolume = value ? { ...value } : null;
-      },
-      error: (err) => {
-        console.error('VolumeItem liveQuery error:', err);
-      }
-    });
-
-    return () => subscription.unsubscribe();
-  });
+  let catalogRow = $derived($catalogVolumes?.[volume.volume_uuid]);
+  let liveVolume = $derived(catalogRow ?? volume);
+  let hasCompleteOcrLayer = $state(false);
+  let hasIncompleteOcrLayer = $state(false);
   let currentPage = $derived(getCurrentPage(volume.volume_uuid, $progress));
   let progressDisplay = $derived(getProgressDisplay(currentPage, volume.page_count));
-  // Completion reads the RAW page, not the display default of 1: "page 1 of 1" with no
-  // progress record at all is a volume nobody has opened (see isVolumeComplete).
-  let isComplete = $derived(
-    isVolumeComplete($progress?.[volume.volume_uuid] ?? 0, volume.page_count)
-  );
+  // The app's one completion rule (isVolumeFinished): the stored flag, or the RAW page —
+  // not the display default of 1, since "page 1 of 1" with no progress record at all is a
+  // volume nobody has opened. The flag matters here: a finished volume the reader paged
+  // back in keeps it (#304), and the row must not offer "Mark as read" for it.
+  let isComplete = $derived(isVolumeFinished(volume, volumeData));
 
-  // Check if this is an image-only volume (no mokuro OCR data)
-  let isImageOnly = $derived(volume.mokuro_version === '');
+  let hasPrimaryOcr = $derived(hasPrimaryOcrMetadata(liveVolume));
+  // Only watch OCR layer metadata for volumes without legacy primary OCR so
+  // volumes that already have primary OCR incur zero extra IDB queries.
+  $effect(() => {
+    const uuid = volume.volume_uuid;
+    if (hasPrimaryOcr || (volume.isPlaceholder === true && !catalogRow) || !db.volume_ocr_layers) {
+      hasCompleteOcrLayer = false;
+      hasIncompleteOcrLayer = false;
+      return;
+    }
+    const layerSub = liveQuery(() => listLayerMetas(db, uuid)).subscribe({
+      next: (rows) => {
+        hasCompleteOcrLayer = rows.some(
+          (l) => (l.kind === 'ocr' || l.kind === 'edit') && !l.incomplete
+        );
+        hasIncompleteOcrLayer = rows.some((l) => l.kind === 'ocr' && !!l.incomplete);
+      },
+      error: () => {
+        hasCompleteOcrLayer = false;
+        hasIncompleteOcrLayer = false;
+      }
+    });
+    return () => layerSub.unsubscribe();
+  });
+  let isIncompleteOcr = $derived(!hasPrimaryOcr && !hasCompleteOcrLayer && hasIncompleteOcrLayer);
+  // Image-only when the volume has neither legacy primary OCR nor any OCR/edit layer.
+  let isImageOnly = $derived(!hasPrimaryOcr && !hasCompleteOcrLayer && !hasIncompleteOcrLayer);
+  let browserOcrProgress = $derived($browserOcrStatus.get(volume_uuid) ?? null);
+  let browserOcrBadgeText = $derived.by(() => {
+    const s = browserOcrProgress;
+    if (!s) return '';
+    if (s.phase === 'downloading') {
+      const pct = s.downloadTotal
+        ? Math.min(100, Math.round(((s.downloadLoaded ?? 0) / s.downloadTotal) * 100))
+        : 0;
+      return `OCR model ${pct}%`;
+    }
+    if (s.phase === 'starting') return 'OCR starting…';
+    if (s.phase === 'queued') return 'OCR queued';
+    return `OCR ${s.donePages}/${s.totalPages}`;
+  });
 
   // The pages are not on this device: everything that reads them (open, view
   // text, extract, back up, edit) is replaced by a download. The row is still
@@ -134,23 +171,27 @@
   // the one `volumesWithPlaceholders` decorated with the current listing, while
   // `liveVolume` is the raw stored row.
   let isNotInstalled = $derived(needsDownload(liveVolume));
-  // OCR the server is still making for this volume, from its server's queue
-  // file (`server-ocr-queue.ts`), one line per job. The shared clock re-derives
-  // only this text, about twice a minute.
+  // OCR the server is still making for this volume, one line per job: its
+  // series' slice of the v2 series queue file (`series-queue-loop.ts`), else
+  // the v1 root file (`server-ocr-queue.ts`). The status is its own derived,
+  // so a read that leaves this volume's jobs as they were (the same object)
+  // redraws nothing here; the shared clock re-derives only the text, about
+  // twice a minute.
   let serverOcrKey = $derived(queueKeyForVolume(liveVolume, $watchedKeyStore));
-  let serverOcr = $derived(
-    describePendingOcr($serverOcrQueueStatus[serverOcrKey], $pendingOcrClock)
+  let serverOcrStatus = $derived(
+    pendingStatusFor(serverOcrKey, $seriesQueueStore, $serverOcrQueueStatus)
   );
+  let serverOcr = $derived(describePendingOcr(serverOcrStatus, $pendingOcrClock));
   // A volume the catalog is showing is one the queue poller keeps an eye on.
   $effect(() => markVolumeShown(serverOcrKey));
   // The last cloud upload of this volume failed for good (persisted until one succeeds).
   let uploadFailure = $derived($uploadFailures[volume_uuid]);
   // A cloud-only volume drawn as a full row (see `isIndexedPlaceholder`): it has
-  // no `volumes` row at all, so anything that deletes one is off. `dbVolume` is
+  // no `volumes` row at all, so anything that deletes one is off. `catalogRow` is
   // the live answer to "is there a row now" — the moment a download or a
   // materialization writes one under this uuid, the card stops being a
-  // placeholder even before the catalog re-renders it.
-  let isPlaceholderRow = $derived(volume.isPlaceholder === true && !dbVolume);
+  // placeholder.
+  let isPlaceholderRow = $derived(volume.isPlaceholder === true && !catalogRow);
   let downloadFileId = $derived(getCloudFileId(volume));
   // How big the download is. `getArchiveSize` prefers the connected provider's
   // listing and falls back to the size recorded on the row, so it still answers
@@ -226,17 +267,8 @@
     return () => unsubscribers.forEach((unsub) => unsub());
   });
 
-  // Count total files in the Map for loading check
-  let totalCloudFiles = $derived.by(() => {
-    let count = 0;
-    for (const files of cloudFiles.values()) {
-      count += files.length;
-    }
-    return count;
-  });
-
-  // Check if cloud cache is still loading (fetching with no files yet)
-  let isCloudLoading = $derived(isFetchingCloud && totalCloudFiles === 0);
+  // Check if cloud cache is still loading (fetching with no files yet) — O(1)
+  let isCloudLoading = $derived(isFetchingCloud && cloudFiles.size === 0);
 
   // Is this volume backed up? The ONE selector every backup surface asks
   // (see BackupButton): the same folded resolution the backup queue uploads
@@ -267,11 +299,16 @@
   let totalChars = $derived(metadataTotalChars ?? fallbackTotalChars);
 
   // Fallback for legacy/partial metadata. Never for a volume whose pages are
-  // not here: there is no OCR row to read (and for a placeholder, no row at
-  // all), so it would be one wasted query per card in a cloud-only series.
+  // not here, image-only volumes (no OCR data), or rows that already carry
+  // `page_char_counts`.
   $effect(() => {
     fallbackTotalChars = undefined;
-    if ((metadataTotalChars && metadataTotalChars > 0) || needsDownload(liveVolume)) {
+    if (
+      (metadataTotalChars && metadataTotalChars > 0) ||
+      needsDownload(liveVolume) ||
+      liveVolume.mokuro_version === '' ||
+      liveVolume.page_char_counts !== undefined
+    ) {
       return;
     }
 
@@ -368,44 +405,6 @@
 
   /** Row cover first, resolver cover second — a row that HAS a thumbnail always wins. */
   let displayUrl = $derived(thumbnailUrl ?? coverClaims.cover?.url);
-
-  // Some insert/update paths can miss live notifications for blob fields.
-  // While thumbnail is missing, poll this row until it appears. Not for a
-  // volume that is not installed: nothing is generating one, so it would poll
-  // for the lifetime of the page.
-  $effect(() => {
-    if (needsDownload(liveVolume) || liveVolume.thumbnail) {
-      return;
-    }
-
-    let canceled = false;
-    let timerId: ReturnType<typeof setTimeout> | undefined;
-
-    const pollForThumbnail = async () => {
-      const refreshed = await db.volumes.get(volume.volume_uuid);
-      if (canceled) return;
-
-      if (refreshed?.thumbnail) {
-        dbVolume = { ...refreshed };
-        return;
-      }
-
-      timerId = setTimeout(pollForThumbnail, 1000);
-    };
-
-    timerId = setTimeout(pollForThumbnail, 1000);
-
-    return () => {
-      canceled = true;
-      if (timerId) clearTimeout(timerId);
-    };
-  });
-
-  onDestroy(() => {
-    if (thumbnailUrl) {
-      URL.revokeObjectURL(thumbnailUrl);
-    }
-  });
 
   // Calculate estimated time remaining for incomplete volumes
   let estimatedMinutesLeft = $derived.by(() => {
@@ -597,6 +596,13 @@
     if (seriesId) nav.toVolumeText(seriesId, volume_uuid);
   }
 
+  let browserOcrRunning = $derived($browserOcrRuns.has(volume_uuid));
+
+  function onBrowserOcrClicked(e?: Event) {
+    e?.stopPropagation();
+    toggleBrowserOcr(volume);
+  }
+
   function onEditClicked(e?: Event) {
     e?.stopPropagation();
     promptVolumeEditor(volume_uuid);
@@ -776,11 +782,18 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       use:gate
-      class="divide-y divide-gray-200 rounded-lg border border-gray-200 dark:divide-gray-600 dark:border-gray-700"
+      onclick={onOpenClicked}
+      onkeydown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onOpenClicked();
+        }
+      }}
+      class="cursor-pointer divide-y divide-gray-200 rounded-lg border border-gray-200 dark:divide-gray-600 dark:border-gray-700"
       onmouseenter={() => (isHovered = true)}
       onmouseleave={() => (isHovered = false)}
     >
-      <ListgroupItem onclick={onOpenClicked} class="py-4">
+      <ListgroupItem class="py-4">
         <!-- Wrapper exists only to anchor the badge; the cover keeps its own box. -->
         <div class="relative flex-shrink-0" style="margin-right:10px;">
           {#if displayUrl}
@@ -813,7 +826,17 @@
               >
                 {volName}
               </p>
-              {#if isImageOnly}
+              {#if browserOcrProgress}
+                <Badge color="primary" class="text-xs">
+                  <Spinner size="4" class="me-1 inline h-3 w-3" />
+                  {browserOcrBadgeText}
+                </Badge>
+              {:else if isIncompleteOcr}
+                <Badge color="yellow" class="text-xs">
+                  <LanguageOutline class="me-1 inline h-3 w-3" />
+                  OCR Incomplete
+                </Badge>
+              {:else if isImageOnly}
                 <Badge color="blue" class="text-xs">
                   <ImageOutline class="me-1 inline h-3 w-3" />
                   Image Only
@@ -882,6 +905,17 @@
                 <FileLinesOutline class="z-10 text-blue-400 hover:text-blue-500" />
               </button>
               <button
+                onclick={onBrowserOcrClicked}
+                class="flex items-center justify-center"
+                title={browserOcrRunning ? 'Stop OCR' : 'Run OCR'}
+              >
+                <LanguageOutline
+                  class="z-10 {browserOcrRunning
+                    ? 'animate-pulse text-blue-400'
+                    : 'text-gray-400 hover:text-gray-300'}"
+                />
+              </button>
+              <button
                 onclick={onExtractClicked}
                 class="flex items-center justify-center"
                 title="Extract volume"
@@ -946,6 +980,7 @@
         <DotsVerticalOutline class="h-4 w-4 text-white" />
       </button>
       <Dropdown
+        simple
         triggeredBy="#volume-menu-{volume_uuid}"
         placement="bottom-end"
         bind:isOpen={menuOpen}
@@ -976,6 +1011,13 @@
             <span class="flex-1 text-left">View text</span>
           </DropdownItem>
           <DropdownItem
+            onclick={onBrowserOcrClicked}
+            class="flex w-full items-center text-gray-700 dark:text-gray-200"
+          >
+            <LanguageOutline class="me-2 h-5 w-5 flex-shrink-0" />
+            <span class="flex-1 text-left">{browserOcrRunning ? 'Stop OCR' : 'Run OCR'}</span>
+          </DropdownItem>
+          <DropdownItem
             onclick={onExtractClicked}
             class="flex w-full items-center text-gray-700 dark:text-gray-200"
           >
@@ -986,8 +1028,10 @@
         {#if !isNotInstalled && hasAuthenticatedProvider && !isReadOnlyMode}
           {#if isCloudLoading}
             <DropdownItem class="flex w-full items-center opacity-50" disabled>
-              <span class="me-2 h-5 w-5 flex-shrink-0 animate-spin">⏳</span>
-              <span class="flex-1 text-left text-gray-500">Loading cloud status...</span>
+              <Spinner size="5" class="me-2 flex-shrink-0" />
+              <span class="flex-1 text-left text-gray-500 dark:text-gray-400">
+                Loading cloud status...
+              </span>
             </DropdownItem>
           {:else if isBackedUp}
             <DropdownItem onclick={onBackupClicked} class="flex w-full items-center">
@@ -1099,7 +1143,7 @@
             <span
               data-testid="upload-failed"
               title={`Upload failed: ${uploadFailure.reason}`}
-              class="absolute top-1 left-1 rounded bg-red-600/85 px-1.5 py-0.5 text-xs whitespace-nowrap text-white"
+              class="absolute top-1 left-1 rounded bg-red-600 px-1.5 py-0.5 text-xs whitespace-nowrap text-white"
             >
               Upload failed
             </span>
@@ -1114,7 +1158,17 @@
               <CheckCircleSolid class="h-5 w-5 flex-shrink-0 text-green-400" />
             {/if}
           </div>
-          {#if isImageOnly}
+          {#if browserOcrProgress}
+            <Badge color="primary" class="w-fit text-xs">
+              <Spinner size="4" class="me-1 inline h-3 w-3" />
+              {browserOcrBadgeText}
+            </Badge>
+          {:else if isIncompleteOcr}
+            <Badge color="yellow" class="w-fit text-xs">
+              <LanguageOutline class="me-1 inline h-3 w-3" />
+              OCR Incomplete
+            </Badge>
+          {:else if isImageOnly}
             <Badge color="blue" class="w-fit text-xs">
               <ImageOutline class="me-1 inline h-3 w-3" />
               Image Only

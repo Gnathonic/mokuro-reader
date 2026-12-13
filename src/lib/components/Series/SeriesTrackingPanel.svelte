@@ -1,31 +1,31 @@
 <!-- src/lib/components/Series/SeriesTrackingPanel.svelte -->
 <script lang="ts">
   import { Button, Select } from 'flowbite-svelte';
-  import type { VolumeMetadata } from '$lib/types';
+  import type { VolumeMetadata } from '#lib/types/index.js';
   import {
     seriesMetadataMap,
     updateSeriesMetadata,
     type SeriesMetadataPatchInput
-  } from '$lib/metadata/store';
+  } from '#lib/metadata/store.js';
   import {
     readingStateFor,
     seriesReadingState,
     updateSeriesReadingState
-  } from '$lib/settings/series-data';
-  import { normalizeSeriesKey } from '$lib/metadata/series-key';
-  import { resolveDisplayTitle } from '$lib/metadata/display-title';
-  import { computeLocalPassState, onReadCountChanged } from '$lib/metadata/progress-tracker';
-  import { resolveTrackingUnit } from '$lib/metadata/tracking-unit';
+  } from '#lib/settings/series-data.js';
+  import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
+  import { resolveDisplayTitle } from '#lib/metadata/display-title.js';
+  import { computeLocalPassState, onReadCountChanged } from '#lib/metadata/progress-tracker.js';
+  import { resolveTrackingUnit } from '#lib/metadata/tracking-unit.js';
   import {
     activeMetadataPermissions,
     canEditSeriesMetadata
-  } from '$lib/util/sync/metadata-permissions';
-  import { restartSeries } from '$lib/metadata/reread';
-  import { anilistConnected, anilistUser, getAniListClientId } from '$lib/metadata/anilist-auth';
-  import { volumes as volumesStore } from '$lib/settings/volume-data';
-  import { catalogSettings, preferredTitleLanguage } from '$lib/settings/settings';
-  import { promptConfirmation } from '$lib/util/modals';
-  import { showSnackbar } from '$lib/util/snackbar';
+  } from '#lib/util/sync/metadata-permissions.js';
+  import { restartSeries } from '#lib/metadata/reread.js';
+  import { anilistConnected, anilistUser, getAniListClientId } from '#lib/metadata/anilist-auth.js';
+  import { volumes as volumesStore } from '#lib/settings/volume-data.js';
+  import { catalogSettings, preferredTitleLanguage } from '#lib/settings/settings.js';
+  import { promptConfirmation } from '#lib/util/modals.js';
+  import { showSnackbar } from '#lib/util/snackbar.js';
 
   let { seriesTitle, volumes }: { seriesTitle: string; volumes: VolumeMetadata[] } = $props();
 
@@ -214,26 +214,36 @@
       color="light"
       aria-label="Decrease read count"
       disabled={readCount === 0}
-      onclick={() => setReadCount(-1)}>−</Button
+      onclick={() => setReadCount(-1)}
     >
-    <Button size="xs" color="light" aria-label="Increase read count" onclick={() => setReadCount(1)}
-      >+</Button
+      −
+    </Button>
+    <Button
+      size="xs"
+      color="light"
+      aria-label="Increase read count"
+      onclick={() => setReadCount(1)}
     >
+      +
+    </Button>
     <Button
       size="xs"
       color="light"
       onclick={confirmRestart}
       disabled={localVolumes.length === 0}
-      title="Archive this pass and send every volume back to the start">Restart series…</Button
+      title="Archive this pass and send every volume back to the start"
     >
+      Restart series…
+    </Button>
     {#if state.reread_prompt_suppressed}
       <Button
         size="xs"
         color="light"
         onclick={askAgainAboutRereads}
         title="Offer a restart again when you reopen the first volume"
-        >Ask again about re-reads</Button
       >
+        Ask again about re-reads
+      </Button>
     {/if}
   </div>
 
@@ -246,8 +256,10 @@
           <span
             class="text-xs {connected && !pushAllowed
               ? 'text-amber-600 dark:text-amber-400'
-              : 'text-gray-500 dark:text-gray-400'}">{pushStatus}</span
+              : 'text-gray-500 dark:text-gray-400'}"
           >
+            {pushStatus}
+          </span>
         {/key}
         <Select
           size="sm"
@@ -279,12 +291,13 @@
         </span>
       {/if}
     {:else}
-      <span class="text-xs text-gray-500 dark:text-gray-400">Link to AniList to track progress</span
-      >
+      <span class="text-xs text-gray-500 dark:text-gray-400">
+        Link to AniList to track progress
+      </span>
     {/if}
   {:else if import.meta.env.DEV}
-    <span class="text-xs text-gray-500 dark:text-gray-400"
-      >AniList progress push is hidden: no <code>VITE_ANILIST_CLIENT_ID</code> (see Settings → AniList)</span
-    >
+    <span class="text-xs text-gray-500 dark:text-gray-400">
+      AniList progress push is hidden: no <code>VITE_ANILIST_CLIENT_ID</code> (see Settings → AniList)
+    </span>
   {/if}
 </div>

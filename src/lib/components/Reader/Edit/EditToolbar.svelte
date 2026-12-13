@@ -1,9 +1,9 @@
 <script lang="ts">
   /** The edit-mode toolbar, fixed to the viewport (never scrolls with the
    * page), dockable to any edge so it never sits over what is being edited. */
-  import type { EditSession } from '$lib/reader/edit/edit-session.svelte';
-  import { nextLayerId, prevLayerId, type LayerSummary } from '$lib/reader/edit/layer-list';
-  import type { EditToolbarDock } from '$lib/settings/misc';
+  import type { EditSession } from '#lib/reader/edit/edit-session.svelte.js';
+  import { nextLayerId, prevLayerId, type LayerSummary } from '#lib/reader/edit/layer-list.js';
+  import type { EditToolbarDock } from '#lib/settings/misc.js';
   import {
     ChevronDownOutline,
     ChevronLeftOutline,
@@ -96,7 +96,7 @@
 </script>
 
 <div
-  class={`fixed z-50 flex items-center gap-2 bg-gray-900/90 shadow-lg ${vertical ? 'px-2 py-3' : 'px-3 py-2'} ${DOCK_CLASS[effectiveDock]}`}
+  class={`fixed z-50 flex items-center gap-2 border border-gray-600/60 bg-gray-900/90 shadow-lg ${vertical ? 'px-2 py-3' : 'px-3 py-2'} ${DOCK_CLASS[effectiveDock]}`}
   data-edit-toolbar
   data-dock={effectiveDock}
   role="toolbar"
@@ -192,8 +192,10 @@
     <span
       class={`truncate text-center text-xs text-gray-200 ${vertical ? 'max-w-10' : 'max-w-28'}`}
       title={`OCR layer: ${currentLayerName}`}
-      data-edit-toolbar-layer>{currentLayerName}</span
+      data-edit-toolbar-layer
     >
+      {currentLayerName}
+    </span>
     <button
       class={btn}
       aria-label="Next layer"

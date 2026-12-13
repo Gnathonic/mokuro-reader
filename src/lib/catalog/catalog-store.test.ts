@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { VolumeMetadata } from '$lib/types';
+import type { VolumeMetadata } from '#lib/types/index.js';
 
 /**
  * The `catalog` store re-groups, re-resolves display titles for and re-sorts the whole
@@ -115,7 +115,7 @@ const {
 // is set, the call parks its resolution in `toArrayResolvers` instead of
 // settling immediately, so a test can hold a read open across a coalesce window
 // and settle it later via `resolveNextToArray`.
-vi.mock('$lib/catalog/db', () => ({
+vi.mock('#lib/catalog/db.js', () => ({
   db: {
     volumes: {
       toArray: () => {
@@ -163,23 +163,23 @@ vi.mock('dexie', () => ({
     }
   })
 }));
-vi.mock('$lib/util/sync/unified-cloud-manager', () => ({
+vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
   unifiedCloudManager: { cloudFiles }
 }));
 // Only the cloud scan is stubbed; the path index and the cloud-field lookup a
 // metadata-only row is decorated with are the real ones.
-vi.mock('$lib/catalog/placeholders', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('$lib/catalog/placeholders')>();
+vi.mock('#lib/catalog/placeholders.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/catalog/placeholders.js')>();
   return { ...actual, generatePlaceholders };
 });
-vi.mock('$lib/util/hash-router', () => ({ routeParams }));
-vi.mock('$lib/util/download-volume-repair', () => ({
+vi.mock('#lib/util/hash-router.js', () => ({ routeParams }));
+vi.mock('#lib/util/download-volume-repair.js', () => ({
   getLegacyImageOnlyVolumeUuid: () => undefined
 }));
-vi.mock('$lib/metadata/store', () => ({ seriesMetadataMap }));
-vi.mock('$lib/metadata/series-index', () => ({ seriesIndexMap }));
-vi.mock('$lib/catalog/catalog', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('$lib/catalog/catalog')>();
+vi.mock('#lib/metadata/store.js', () => ({ seriesMetadataMap }));
+vi.mock('#lib/metadata/series-index.js', () => ({ seriesIndexMap }));
+vi.mock('#lib/catalog/catalog.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/catalog/catalog.js')>();
   return { ...actual, deriveSeriesFromVolumes: vi.fn(actual.deriveSeriesFromVolumes) };
 });
 
@@ -190,9 +190,9 @@ import {
   VOLUMES_EMISSION_COALESCE_MS,
   VOLUMES_RETRY_BASE_MS,
   VOLUMES_RETRY_MAX_MS
-} from '$lib/catalog';
-import { deriveSeriesFromVolumes } from '$lib/catalog/catalog';
-import { updateCatalogSetting, updateSetting } from '$lib/settings/settings';
+} from '#lib/catalog/index.js';
+import { deriveSeriesFromVolumes } from '#lib/catalog/catalog.js';
+import { updateCatalogSetting, updateSetting } from '#lib/settings/settings.js';
 
 /**
  * The gate/resolver state below is module-scoped and shared by every test in
@@ -614,7 +614,9 @@ describe('volumes emissions coalesce', () => {
   it('collapses a burst of writes into one subscriber emission', async () => {
     vi.useFakeTimers();
     let emissions = 0;
-    const unsub = volumes.subscribe(() => emissions++);
+    const unsub = trackSubscription(volumes.subscribe(() => emissions++));
+    // Let the leading-edge initial load settle before measuring the write burst.
+    await vi.advanceTimersByTimeAsync(0);
     emissions = 0;
 
     for (let i = 0; i < 20; i++) emitMutationSignal();
@@ -627,8 +629,10 @@ describe('volumes emissions coalesce', () => {
 
   it('runs ONE toArray for a burst of writes, not one per write', async () => {
     vi.useFakeTimers();
+    const unsubscribe = trackSubscription(volumes.subscribe(() => {}));
+    // Let the leading-edge initial load settle before measuring the write burst.
+    await vi.advanceTimersByTimeAsync(0);
     toArrayCalls.length = 0;
-    const unsubscribe = volumes.subscribe(() => {});
 
     // 20 mutations inside one quiet period
     for (let i = 0; i < 20; i++) emitMutationSignal();
@@ -641,8 +645,9 @@ describe('volumes emissions coalesce', () => {
 
   it('re-reads again after a later, separate burst', async () => {
     vi.useFakeTimers();
+    const unsubscribe = trackSubscription(volumes.subscribe(() => {}));
+    await vi.advanceTimersByTimeAsync(0);
     toArrayCalls.length = 0;
-    const unsubscribe = volumes.subscribe(() => {});
 
     emitMutationSignal();
     await vi.advanceTimersByTimeAsync(VOLUMES_EMISSION_COALESCE_MS * 2);

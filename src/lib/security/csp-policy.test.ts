@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CSP_NOOP_REPORT_GROUP, cspDirectives, kitCsp, parseCspMode } from './csp-policy.js';
-import { GOOGLE_SCRIPT_URLS } from '$lib/util/sync/providers/google-drive/google-scripts';
+import { GOOGLE_SCRIPT_URLS } from '#lib/util/sync/providers/google-drive/google-scripts.js';
 
 describe('parseCspMode', () => {
   it('is off when unset or empty', () => {
@@ -116,7 +116,7 @@ describe('the directives', () => {
     // No default: it would refuse the https: media extensions inject (Migaku).
     expect(d['default-src']).toBeUndefined();
     expect(d['media-src']).toBeUndefined();
-    // pica's capability probe and zip.js's codec workers are data: URLs.
+    // pica's resize workers are blob: URLs; zip.js's codec workers are data: URLs.
     expect(d['worker-src']).toEqual(['self', 'blob:', 'data:']);
     expect(d['object-src']).toEqual(['none']);
     expect(d['base-uri']).toEqual(['self']);

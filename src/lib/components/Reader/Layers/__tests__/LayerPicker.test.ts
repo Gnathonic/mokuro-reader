@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
 
-vi.mock('$lib/catalog/db', () => ({ db: {} }));
+vi.mock('#lib/catalog/db.js', () => ({ db: {} }));
 
 import LayerPicker from '../LayerPicker.svelte';
 
@@ -53,6 +53,33 @@ describe('LayerPicker', () => {
     expect(getByLabelText('Export layer Original')).toBeTruthy();
     await fireEvent.click(getByLabelText('New layer'));
     expect(onAction).toHaveBeenCalledWith('new', null);
+  });
+
+  it('shows an Incomplete badge for running OCR layers and hides Primary when showPrimary is false', () => {
+    const { getByText, queryByText, queryByLabelText } = render(LayerPicker, {
+      props: {
+        layers: [
+          {
+            layer_id: 'ppocr-manga',
+            name: 'PP-OCR Manga',
+            kind: 'ocr' as const,
+            engine: 'ppocr-manga',
+            incomplete: true as const,
+            updated_at: 'x'
+          }
+        ],
+        current: 'ppocr-manga',
+        primaryName: 'mokuro',
+        showPrimary: false,
+        onSelect: vi.fn(),
+        onAction: vi.fn(),
+        onClose: vi.fn()
+      }
+    });
+    expect(getByText('PP-OCR Manga')).toBeTruthy();
+    expect(getByText('Incomplete')).toBeTruthy();
+    expect(queryByText('mokuro')).toBeNull();
+    expect(queryByLabelText('Promote layer PP-OCR Manga')).toBeNull();
   });
 });
 

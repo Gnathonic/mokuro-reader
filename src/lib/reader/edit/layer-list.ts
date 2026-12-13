@@ -12,16 +12,21 @@
  */
 import { liveQuery } from 'dexie';
 import { readable, type Readable } from 'svelte/store';
-import { db } from '$lib/catalog/db';
-import { listLayerMetas } from '$lib/catalog/layer-store';
-import type { VolumeOcrLayer, VolumeOcrLayerKind } from '$lib/types';
+import { db } from '#lib/catalog/db.js';
+import { listLayerMetas } from '#lib/catalog/layer-store.js';
+import type { VolumeOcrLayer, VolumeOcrLayerKind } from '#lib/types/index.js';
 import { ORIGINAL_LAYER_ID } from './edit-persist';
+import { layerDisplayName } from './ocr-label';
+
+/** The primary's name (`ocr-label.ts`), re-exported for the picker and the settings panel. */
+export { primaryLayerName } from './ocr-label';
 
 export interface LayerSummary {
   layer_id: string;
   name: string;
   kind: VolumeOcrLayerKind;
   engine?: string;
+  incomplete?: true;
   updated_at: string;
   /** The provider the layer was last synced with: a cloud vouches for it (`forksOnEdit`). */
   cloud?: { provider: string };
@@ -34,13 +39,15 @@ export function summarizeLayers(rows: VolumeOcrLayer[]): LayerSummary[] {
       if (b.layer_id === ORIGINAL_LAYER_ID) return 1;
       return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0;
     })
-    .map(({ layer_id, name, kind, engine, updated_at, cloud }) => ({
-      layer_id,
-      name,
-      kind,
-      ...(engine ? { engine } : {}),
-      updated_at,
-      ...(cloud ? { cloud: { provider: cloud.provider } } : {})
+    .map((row) => ({
+      layer_id: row.layer_id,
+      // What the row's file says made it, unless the user renamed it (`ocr-label.ts`).
+      name: layerDisplayName(row),
+      kind: row.kind,
+      ...(row.engine ? { engine: row.engine } : {}),
+      ...(row.incomplete ? { incomplete: true } : {}),
+      updated_at: row.updated_at,
+      ...(row.cloud ? { cloud: { provider: row.cloud.provider } } : {})
     }));
 }
 
@@ -58,34 +65,35 @@ export function layerSummaries(volumeUuid: string): Readable<LayerSummary[]> {
 }
 
 /**
- * What the primary OCR row is called in the layer picker, settings select and
- * switch toasts: the mokuro name with the version that produced it
- * (`mokuro 0.2.2`), so it reads as one engine among the layers rather than a
- * status word. An image-only volume (empty version) is plain `mokuro`.
- */
-export function primaryLayerName(mokuroVersion: string | undefined | null): string {
-  const v = (mokuroVersion ?? '').trim();
-  return v ? `mokuro ${v}` : 'mokuro';
-}
-
-/**
  * The layer the `L` hotkey moves to: Primary (null) → each layer in list
- * order → Primary again. A displayed id that is no longer listed (deleted
- * under us) restarts the cycle; with no layers at all it stays on Primary.
+ * order → Primary again. When `includePrimary` is false (an image-only volume
+ * with no primary OCR), cycles strictly through `layers`. A displayed id that
+ * is no longer listed (deleted under us) restarts the cycle; with no layers at
+ * all it stays on Primary.
  */
-export function nextLayerId(current: string | null, layers: LayerSummary[]): string | null {
+export function nextLayerId(
+  current: string | null,
+  layers: LayerSummary[],
+  includePrimary = true
+): string | null {
   if (layers.length === 0) return null;
   if (current === null) return layers[0].layer_id;
   const i = layers.findIndex((l) => l.layer_id === current);
   if (i === -1) return layers[0].layer_id;
-  return i + 1 < layers.length ? layers[i + 1].layer_id : null;
+  if (i + 1 < layers.length) return layers[i + 1].layer_id;
+  return includePrimary ? null : layers[0].layer_id;
 }
 
 /** The reverse of {@link nextLayerId}: Primary ← each layer ← Primary. */
-export function prevLayerId(current: string | null, layers: LayerSummary[]): string | null {
+export function prevLayerId(
+  current: string | null,
+  layers: LayerSummary[],
+  includePrimary = true
+): string | null {
   if (layers.length === 0) return null;
   if (current === null) return layers[layers.length - 1].layer_id;
   const i = layers.findIndex((l) => l.layer_id === current);
   if (i === -1) return layers[layers.length - 1].layer_id;
-  return i > 0 ? layers[i - 1].layer_id : null;
+  if (i > 0) return layers[i - 1].layer_id;
+  return includePrimary ? null : layers[layers.length - 1].layer_id;
 }

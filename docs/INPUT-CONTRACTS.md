@@ -33,13 +33,14 @@ keyboard shortcuts and supplies intent callbacks (`onPageFlip`,
 
 ## The shared machinery
 
-| Module               | Owns                                                                                                                                                 |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pointer-tracker.ts` | THE pointer state machine: pan threshold, pinch upgrade/downgrade/re-baseline, capture policy, leak-proof window-level release, `wasDrag`/`wasPinch` |
-| `gesture-target.ts`  | Element-role classification (`textbox` / `interactive` / `page`) and the keyboard-ignore guard                                                       |
-| `tap.ts`             | Tap vs double-tap timing (300 ms), deferred vs immediate commit, text-box dismissal swallowing                                                       |
-| `swipe.ts`           | Pure swipe-to-flip classification (edge gating #186, pinch suppression, thresholds)                                                                  |
-| `motion-gate.ts`     | The interrupt contract: what must stop before new motion starts (`beforeZoom` / `beforeManualPan` / `beforeAnimatedScroll` / `beforeNav`)            |
+| Module                  | Owns                                                                                                                                                 |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pointer-tracker.ts`    | THE pointer state machine: pan threshold, pinch upgrade/downgrade/re-baseline, capture policy, leak-proof window-level release, `wasDrag`/`wasPinch` |
+| `gesture-target.ts`     | Element-role classification (`textbox` / `interactive` / `page`) and the keyboard-ignore guard                                                       |
+| `tap.ts`                | Tap vs double-tap timing (300 ms), deferred vs immediate commit, text-box dismissal swallowing                                                       |
+| `swipe.ts`              | Pure swipe-to-flip classification (edge gating #186, pinch suppression, thresholds)                                                                  |
+| `motion-gate.ts`        | The interrupt contract: what must stop before new motion starts (`beforeZoom` / `beforeManualPan` / `beforeAnimatedScroll` / `beforeNav`)            |
+| `deferred-placement.ts` | A next-frame view placement (the continuous strips' opening position) that every gate intent flushes first, so it never lands on top of input        |
 
 Surfaces hold only **policy** (config objects) and **actuation** (scroll
 writes, camera moves); classification and lifecycle live in the shared
@@ -106,6 +107,16 @@ Every handler that starts motion opens with the gate call matching its
 intent. Never call `finishNow`/`stop`/`stopPan` combinations inline — add
 to the gate if a new intent appears.
 
+A view placement deferred past mount (the continuous strips place their
+opening page one frame later) is a motion owner too: it goes through
+`DeferredPlacement`, and every gate intent `flush()`es it before anything
+else. Otherwise a key pressed before that frame — Page Down right after
+switching into continuous mode — scrolls, and the frame then snaps the view
+back to the opening page, losing the press. A handler that MEASURES the
+view before its gate call (the vertical strip's arrow and setting-off page
+keys read the page nearest the centre first) flushes it itself, at its top:
+measured unplaced, the strip is still at its top and the turn heads there.
+
 ### Wheel granularity decides the zoom's shape (#259)
 
 A wheel stream is classified as **fine** (trackpad, precision wheel,
@@ -133,6 +144,28 @@ the zoom so the stateful classifier is never asked twice.
 Wheel zoom has no release event, so a fine stream settles on an idle
 timeout (`WHEEL_ZOOM_SETTLE_MS`) — that settle is what clamps the paged
 camera into bounds and reports reading progress.
+
+### Page keys scroll a tall page before turning (#283)
+
+With the `pageKeysScrollFirst` profile setting on (the default), Page Down /
+Space / Page Up scroll content taller than the screen a screenful at a time
+(12.5% overlap) and turn only once its far edge is in view; a backward turn
+opens the previous page at its end. The horizontal strip applies it on both
+axes, in reading order: down a spread taller than the screen (original size,
+or a user zoom), then along one wider than the screen — back at its top for
+each new column — then the spread step; a turn onto an oversized spread opens
+it at its reading start and top (backward: end and bottom), never centred.
+Off reproduces the old always-turn paths exactly. Arrow keys, taps, swipes,
+edge zones and the wheel are untouched. The decision is the pure
+`pageKeyStep` (`src/lib/reader/page-key-step.ts`); every surface feeds it the
+view **at its scroll target** (`PagedCamera.verticalExtent`,
+`ScrollAnimator.restingTarget`), never the animated position — a held key's
+auto-repeat must chain from where the last step will land, or it re-scrolls
+a half-finished glide and stalls at the page's end. In the continuous
+vertical strip the key acts on the first page with content hidden in its
+direction (`stripPageKeyTarget`), never the page nearest the view centre:
+beside a short page that is the wrong page — a tall page's top filling the
+screen never scrolled, and a short page after a tall one was turned past.
 
 ### Swipe-to-flip is edge-gated (#186)
 

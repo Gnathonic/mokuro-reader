@@ -29,7 +29,14 @@ export type AuthErrorCode =
 
 export type RouteName = 'session' | 'refresh' | 'logout';
 
-const NO_STORE = { 'Cache-Control': 'no-store' } as const;
+// Matches vercel.json's /api/(.*) header rule: adapter-vercel serverless
+// responses can bypass vercel.json's filesystem headers, so stamp them here too.
+const API_SECURITY_HEADERS = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'"
+} as const;
 
 /**
  * A JSON answer that no cache keeps. Every route answers through this (or
@@ -41,7 +48,7 @@ export function reply(
   body: Record<string, unknown>,
   extra?: HeadersInit
 ): Response {
-  const headers = new Headers(NO_STORE);
+  const headers = new Headers(API_SECURITY_HEADERS);
   if (extra) new Headers(extra).forEach((value, name) => headers.set(name, value));
   return json(body, { status, headers });
 }
@@ -117,8 +124,7 @@ async function readCapped(request: Request, limit: number): Promise<Uint8Array> 
 }
 
 export type Validated =
-  | { ok: true; body: Record<string, unknown> }
-  | { ok: false; response: Response; event: string };
+  { ok: true; body: Record<string, unknown> } | { ok: false; response: Response; event: string };
 
 /**
  * The checks every route runs before any crypto or Google call: JSON only,

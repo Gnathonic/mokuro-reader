@@ -5,14 +5,14 @@
 
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { devices } from '$lib/reading-history/device-stats';
-  import { offerDeviceName, type PositionOffer } from '$lib/reading-history/position-offer';
+  import { devices } from '#lib/reading-history/device-stats.js';
+  import { offerDeviceName, type PositionOffer } from '#lib/reading-history/position-offer.js';
   import {
     answerPosition,
     markPrompted,
     positionPlan,
     shouldPrompt
-  } from '$lib/reading-history/position-store';
+  } from '#lib/reading-history/position-store.js';
 
   /**
    * "You also read to page N on Pixel 8" (phase 2c; the device is named since
@@ -93,8 +93,7 @@
 
 {#if offer}
   <div
-    class="fixed top-16 left-1/2 z-20 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-lg px-4 py-2 text-sm text-white shadow-lg"
-    style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.9);"
+    class="fixed top-16 left-1/2 z-20 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-lg border border-gray-600/60 bg-gray-900/90 px-4 py-2 text-sm text-white shadow-lg backdrop-blur-sm"
     role="status"
     data-testid="position-offer"
   >
@@ -105,13 +104,19 @@
     <span class="relative z-10 flex gap-2">
       <button
         class="rounded bg-primary-700 px-2 py-1 font-medium hover:bg-primary-600"
-        onclick={() => answer('jump')}>Go to page {offer.page}</button
+        onclick={() => answer('jump')}
       >
-      <button class="rounded bg-gray-700 px-2 py-1 hover:bg-gray-600" onclick={() => answer('stay')}
-        >Stay on page {currentPage}</button
+        Go to page {offer.page}
+      </button>
+      <button
+        class="rounded bg-gray-700 px-2 py-1 hover:bg-gray-600"
+        onclick={() => answer('stay')}
       >
-      <button class="rounded px-2 py-1 text-gray-400 hover:text-white" onclick={later}>Later</button
-      >
+        Stay on page {currentPage}
+      </button>
+      <button class="rounded px-2 py-1 text-gray-400 hover:text-white" onclick={later}>
+        Later
+      </button>
     </span>
   </div>
 {/if}

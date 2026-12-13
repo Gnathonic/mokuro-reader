@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProviderError } from '../../provider-interface';
 import { fetchServerIdentity } from './identity';
 import { WebdavUploadError } from './webdav-upload';
-import { ingestMarkerRead, resetCloudBunkoMarkersForTest } from '$lib/catalog/cloud-bunko-marker';
+import {
+  ingestMarkerRead,
+  resetCloudBunkoMarkersForTest
+} from '#lib/catalog/cloud-bunko-marker.js';
 
 const { mockClient, mockCore, createClientMock } = vi.hoisted(() => {
   const mockClient = {
@@ -25,7 +28,7 @@ const { mockClient, mockCore, createClientMock } = vi.hoisted(() => {
   return { mockClient, mockCore, createClientMock };
 });
 
-vi.mock('$app/environment', () => ({ browser: true }));
+vi.mock('$app/env', () => ({ browser: true }));
 vi.mock('webdav', () => ({
   createClient: createClientMock,
   AuthType: { Auto: 'auto', Digest: 'digest', None: 'none', Password: 'password', Token: 'token' }
@@ -1208,7 +1211,8 @@ describe('WebDAVProvider.readControlFile()', () => {
       })
     );
     const byDate = (await provider.readControlFile(MARKER)) as any;
-    expect(byDate.nodes[0].etag).toBe('Mon, 12 Oct 2026 09:00:00 GMT');
+    expect(byDate.nodes[0].etag).toMatch(/^Mon, 12 Oct 2026 09:00:00 GMT len2-[0-9a-f]+$/);
+    expect(byDate.nodes[0].modified).toBe('2026-10-12T09:00:00.000Z');
 
     fetchMock.mockResolvedValueOnce(new Response('{"a":1}', { status: 200 }));
     const byBody = (await provider.readControlFile(MARKER)) as any;
@@ -1216,10 +1220,150 @@ describe('WebDAVProvider.readControlFile()', () => {
     expect(byBody.nodes[0].modified).toBeUndefined();
   });
 
+  describe('a server that hides ETag from the page', () => {
+    const SAME_SECOND = 'Mon, 12 Oct 2026 09:00:00 GMT';
+    const hidden = (body: string) =>
+      new Response(body, { status: 200, headers: { 'Last-Modified': SAME_SECOND } });
+
+    it('reads a second body written in the same second of Last-Modified', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"released"}'));
+      const second = (await provider.readControlFile(MARKER, { ifNoneMatch: first.etag })) as any;
+
+      expect(second).not.toBe('not-modified');
+      expect(await second.nodes[0].blob.text()).toBe('{"state":"released"}');
+      expect(second.etag).not.toBe(first.etag);
+    });
+
+    it('still says not-modified for the same body and Last-Modified', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      expect(await provider.readControlFile(MARKER, { ifNoneMatch: first.etag })).toBe(
+        'not-modified'
+      );
+    });
+
+    it('never sends a derived version back as If-None-Match', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+
+      fetchMock.mockResolvedValueOnce(hidden('{"state":"active"}'));
+      await provider.readControlFile(MARKER, { ifNoneMatch: first.etag });
+      expect((lastGet().init.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+    });
+
+    it('a marker released within the second of its heartbeat reads as released', async () => {
+      const provider = await plainConnected();
+      const active = JSON.parse(freshMarkerBody());
+      fetchMock.mockResolvedValueOnce(hidden(JSON.stringify(active)));
+      const first = await provider.readControlFile(MARKER);
+      await ingestMarkerRead('webdav', first);
+      expect(provider.getStatus().cloudBunko?.fresh).toBe(true);
+
+      fetchMock.mockResolvedValueOnce(hidden(JSON.stringify({ ...active, state: 'released' })));
+      const second = await provider.readControlFile(MARKER, {
+        ifNoneMatch: (first as any).etag
+      });
+      await ingestMarkerRead('webdav', second);
+      expect(provider.getStatus().cloudBunko?.fresh).toBe(false);
+    });
+
+    it('an exposed ETag still wins over Last-Modified and the body', async () => {
+      const provider = await plainConnected();
+      const withEtag = (body: string) =>
+        new Response(body, {
+          status: 200,
+          headers: { ETag: '"v1"', 'Last-Modified': SAME_SECOND }
+        });
+      fetchMock.mockResolvedValueOnce(withEtag('a'));
+      const first = (await provider.readControlFile(MARKER)) as any;
+      expect(first.nodes[0].etag).toBe('"v1"');
+      fetchMock.mockResolvedValueOnce(withEtag('b'));
+      expect(await provider.readControlFile(MARKER, { ifNoneMatch: first.etag })).toBe(
+        'not-modified'
+      );
+      expect((lastGet().init.headers as Record<string, string>)['If-None-Match']).toBe('"v1"');
+    });
+  });
+
   it('returns null for 404', async () => {
     const provider = await plainConnected();
     fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
     expect(await provider.readControlFile(MARKER)).toBeNull();
+  });
+
+  describe('in a series folder ({ folder })', () => {
+    const SERIES_QUEUE = '.mokuro-series-queue.json';
+
+    it('GETs <base>/mokuro-reader/<folder>/<name>, each segment encoded on its own', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(
+        new Response('{"v":2}', { status: 200, headers: { ETag: '"s1"' } })
+      );
+
+      const result = (await provider.readControlFile(SERIES_QUEUE, {
+        folder: 'Example Saga #2: 50% ?'
+      })) as any;
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const { url, init } = lastGet();
+      // `#`, `?`, `%` and `:` inside the folder name are its own characters,
+      // never a fragment, a query, an escape or a scheme — and the `/` between
+      // folder and file is the only separator.
+      expect(url).toBe(
+        'https://host/mokuro-reader/Example%20Saga%20%232%3A%2050%25%20%3F/.mokuro-series-queue.json'
+      );
+      expect(init.cache).toBe('no-store');
+      expect(result.nodes).toHaveLength(1);
+      expect(result.nodes[0]).toMatchObject({ id: url, etag: '"s1"' });
+    });
+
+    it('keeps versions per folder: one folder’s ETag is never sent for another', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(
+        new Response('{"v":2}', { status: 200, headers: { ETag: '"a1"' } })
+      );
+      const a = (await provider.readControlFile(SERIES_QUEUE, { folder: 'Saga A' })) as any;
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('{"v":2}', { status: 200, headers: { ETag: '"b1"' } })
+      );
+      const b = (await provider.readControlFile(SERIES_QUEUE, {
+        folder: 'Saga B',
+        ifNoneMatch: a.etag
+      })) as any;
+      expect((lastGet().init.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+      expect(b.nodes[0].etag).toBe('"b1"');
+
+      // Folder A still revalidates with its own tag.
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+      expect(
+        await provider.readControlFile(SERIES_QUEUE, { folder: 'Saga A', ifNoneMatch: a.etag })
+      ).toBe('not-modified');
+      expect(lastGet().url).toBe('https://host/mokuro-reader/Saga%20A/.mokuro-series-queue.json');
+      expect((lastGet().init.headers as Record<string, string>)['If-None-Match']).toBe('"a1"');
+    });
+
+    it('maps 404 to null (no such series, or a Bunko that serves no series files)', async () => {
+      const provider = await plainConnected();
+      fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
+      expect(await provider.readControlFile(SERIES_QUEUE, { folder: 'Saga A' })).toBeNull();
+    });
+
+    it('answers null without a request for a folder that is no one series folder', async () => {
+      const provider = await plainConnected();
+      for (const folder of ['', '.', '..', 'Saga/..', '../mokuro-reader']) {
+        expect(await provider.readControlFile(SERIES_QUEUE, { folder })).toBeNull();
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 
   it('throws an auth ProviderError for 401', async () => {

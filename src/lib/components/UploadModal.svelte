@@ -1,11 +1,12 @@
 <script lang="ts">
   import { Accordion, AccordionItem, Button, Dropzone, Modal, Spinner } from 'flowbite-svelte';
   import { UploadSolid } from 'flowbite-svelte-icons';
-  import { importFiles, isImporting } from '$lib/import';
-  import { scanFiles } from '$lib/upload';
+  import { importFiles, isImporting } from '#lib/import/index.js';
+  import { scanFiles } from '#lib/upload/index.js';
   import { onMount } from 'svelte';
-  import { formatBytes } from '$lib/util/upload';
-  import { toClipboard } from '$lib/util';
+  import { formatBytes } from '#lib/util/upload.js';
+  import { toClipboard } from '#lib/util/index.js';
+  import { warmThumbnailer } from '#lib/catalog/thumbnails.js';
 
   interface Props {
     open?: boolean;
@@ -47,6 +48,11 @@
     files = undefined;
     draggedFiles = undefined;
   }
+
+  // An import is coming: have the cover resizer started by the time it needs it.
+  $effect(() => {
+    if (open) warmThumbnailer();
+  });
 
   let storageSpace = $state('');
 
@@ -120,8 +126,10 @@
             This reader is designed for manga processed with <a
               href="https://github.com/kha-white/mokuro"
               target="_blank"
-              class="text-primary-600 hover:underline dark:text-primary-500">mokuro</a
-            >, which extracts Japanese text from manga pages for use with popup dictionaries like
+              class="text-primary-600 hover:underline dark:text-primary-500"
+            >
+              mokuro
+            </a>, which extracts Japanese text from manga pages for use with popup dictionaries like
             Yomitan.
           </p>
           <p>
@@ -147,8 +155,10 @@
             <a
               href="https://github.com/kha-white/mokuro"
               target="_blank"
-              class="text-primary-600 hover:underline dark:text-primary-500">Mokuro</a
+              class="text-primary-600 hover:underline dark:text-primary-500"
             >
+              Mokuro
+            </a>
             is an OCR tool that analyzes manga pages and extracts Japanese text. It generates a
             <code>.mokuro</code> file for each volume, which this reader uses to display selectable text
             overlays on top of your manga images.
@@ -165,8 +175,10 @@
             See the <a
               href="https://github.com/kha-white/mokuro"
               target="_blank"
-              class="text-primary-600 hover:underline dark:text-primary-500">mokuro documentation</a
-            > for detailed usage and options.
+              class="text-primary-600 hover:underline dark:text-primary-500"
+            >
+              mokuro documentation
+            </a> for detailed usage and options.
           </p>
         </div>
       </AccordionItem>

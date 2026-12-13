@@ -4,8 +4,8 @@ import {
   ensureFoldersExist,
   uploadFileWithClient,
   uploadWithRetry
-} from '$lib/util/sync/providers/webdav/webdav-upload';
-import type { UploadFileResult } from '$lib/util/sync/provider-interface';
+} from '#lib/util/sync/providers/webdav/webdav-upload.js';
+import type { UploadFileResult } from '#lib/util/sync/provider-interface.js';
 import type {
   CloudCoreAuthRefresher,
   CloudCoreCredentials,
@@ -14,13 +14,13 @@ import type {
 import { requireCredentialString } from '../cloud-provider-core-types';
 import { webdavAuthOptions } from './webdav-auth';
 import { authFromCredentials, bearerOf, webdavAuthHeaders } from './webdav-authorization';
-import { isTransientAuthRefreshError } from '$lib/util/worker-auth-refresh';
+import { isTransientAuthRefreshError } from '#lib/util/worker-auth-refresh.js';
 import {
   RETRY_AFTER_MAX_RETRIES,
   retryAfterDelayMs,
   withRetryAfter,
   wrapWebdavClient
-} from '$lib/util/sync/providers/webdav/webdav-retry-after';
+} from '#lib/util/sync/providers/webdav/webdav-retry-after.js';
 
 /** Did this failure carry an HTTP 401 (webdav lib errors and `WebdavUploadError` both set `status`)? */
 function isUnauthorized(error: unknown): boolean {
@@ -54,7 +54,8 @@ export const webdavCore: CloudProviderCore = {
     credentials,
     onProgress,
     refreshAuth,
-    expectedSize
+    expectedSize,
+    sink
   }): Promise<ArrayBuffer> {
     const url = requireCredentialString(credentials, 'webdavUrl', 'WebDAV URL');
 
@@ -215,7 +216,10 @@ export const webdavCore: CloudProviderCore = {
           if (done) break;
           if (!value) continue;
 
-          chunks.push(value);
+          // To the caller's sink at its offset, when there is one: a resumed or
+          // restarted transfer lands on the right bytes, and nothing is held here.
+          if (sink) sink.write(value, receivedLength);
+          else chunks.push(value);
           receivedLength += value.length;
 
           // Connection is making forward progress; clear retry pressure periodically.
@@ -227,7 +231,7 @@ export const webdavCore: CloudProviderCore = {
 
           const now = Date.now();
           if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS) {
-            onProgress(receivedLength, expectedTotal || receivedLength);
+            onProgress?.(receivedLength, expectedTotal || receivedLength);
             lastProgressUpdate = now;
           }
         }
@@ -275,7 +279,8 @@ export const webdavCore: CloudProviderCore = {
       throw lastError || new Error('WebDAV download incomplete after retries');
     }
 
-    onProgress(receivedLength, expectedTotal || receivedLength);
+    onProgress?.(receivedLength, expectedTotal || receivedLength);
+    if (sink) return new ArrayBuffer(0);
 
     const blob = new Blob(chunks as BlobPart[]);
     const buffer = await blob.arrayBuffer();

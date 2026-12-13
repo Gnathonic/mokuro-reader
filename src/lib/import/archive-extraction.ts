@@ -95,6 +95,42 @@ function isThumbnailSidecarPath(path: string, pathPrefix: string): boolean {
 }
 
 /**
+ * Which entries of an archive are the pages of which volume.
+ *
+ * Names only: the entries themselves become Files without passing through
+ * memory (`archive-reader.ts`). A page is an image under the volume's prefix
+ * that is not a system file and not the volume's own thumbnail sidecar.
+ *
+ * @param filenames - Every entry path of the archive
+ * @param volumes - Volume definitions with path prefixes
+ * @returns volumeId → (entry path → path inside the volume)
+ */
+export function planVolumeEntries(
+  filenames: Iterable<string>,
+  volumes: VolumeExtractDef[]
+): Map<string, Map<string, string>> {
+  const plan = new Map<string, Map<string, string>>();
+  const prefixOf = new Map<string, string>();
+  const volumePrefixes = new Map<string, string>();
+  for (const volume of volumes) {
+    plan.set(volume.id, new Map());
+    prefixOf.set(volume.id, volume.pathPrefix);
+    volumePrefixes.set(volume.pathPrefix, volume.id);
+  }
+  for (const filename of filenames) {
+    if (isSystemFile(filename)) continue;
+    const volumeId = matchFileToVolume(filename, volumePrefixes);
+    if (!volumeId) continue;
+    const ext = filename.split('.').pop()?.toLowerCase() || '';
+    if (!isImageExtension(ext)) continue;
+    const prefix = prefixOf.get(volumeId) ?? '';
+    if (isThumbnailSidecarPath(filename, prefix)) continue;
+    plan.get(volumeId)!.set(filename, getRelativePath(filename, prefix));
+  }
+  return plan;
+}
+
+/**
  * Calculate relative path for a file within a volume
  *
  * @param filename - Full filename from archive

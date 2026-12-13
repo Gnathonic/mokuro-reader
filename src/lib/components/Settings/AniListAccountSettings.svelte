@@ -8,10 +8,10 @@
     disconnectAniList,
     getAniListClientId,
     startAniListLogin
-  } from '$lib/metadata/anilist-auth';
-  import { syncAllSeriesNow, type SyncAllTally } from '$lib/metadata/progress-tracker';
-  import { catalogSettings, updateCatalogSetting } from '$lib/settings/settings';
-  import { showSnackbar } from '$lib/util/snackbar';
+  } from '#lib/metadata/anilist-auth.js';
+  import { syncAllSeriesNow, type SyncAllTally } from '#lib/metadata/progress-tracker.js';
+  import { catalogSettings, updateCatalogSetting } from '#lib/settings/settings.js';
+  import { showSnackbar } from '#lib/util/snackbar.js';
 
   // Env-derived and constant for the life of the tab; the script body runs
   // once per component instance, so this needs no reactivity.
@@ -67,9 +67,9 @@
     <div class="flex flex-wrap items-center gap-3">
       {#if connected}
         {#key $anilistUser?.name}
-          <span class="text-sm text-gray-700 dark:text-gray-300"
-            >Connected{$anilistUser ? ` as ${$anilistUser.name}` : ''}</span
-          >
+          <span class="text-sm text-gray-700 dark:text-gray-300">
+            Connected{$anilistUser ? ` as ${$anilistUser.name}` : ''}
+          </span>
         {/key}
         <Button size="xs" color="alternative" onclick={disconnect}>Disconnect</Button>
       {:else}
@@ -90,8 +90,10 @@
           class="text-primary-600 underline dark:text-primary-400"
           href={ANILIST_APPS_SETTINGS_URL}
           target="_blank"
-          rel="noopener noreferrer">anilist.co/settings/apps</a
-        >.
+          rel="noopener noreferrer"
+        >
+          anilist.co/settings/apps
+        </a>.
       </p>
     {/if}
     <Toggle

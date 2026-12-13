@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { toggleFullScreen } from '$lib/util/fullscreen';
-  import { pagedZoom } from '$lib/reader/paged-zoom';
-  import { settings, volumes, updateSetting } from '$lib/settings';
+  import { toggleFullScreen } from '#lib/util/fullscreen.js';
+  import { pagedZoom } from '#lib/reader/paged-zoom.js';
+  import { settings, volumes, updateSetting } from '#lib/settings/index.js';
   import {
     ArrowLeftOutline,
     ArrowRightOutline,
@@ -13,13 +13,13 @@
     PlusOutline
   } from 'flowbite-svelte-icons';
   import LayerPicker from './Layers/LayerPicker.svelte';
-  import type { LayerSummary } from '$lib/reader/edit/layer-list';
+  import type { LayerSummary } from '#lib/reader/edit/layer-list.js';
   import type { LayerAction } from './Layers/layer-actions';
-  import type { VolumeMetadata } from '$lib/anki-connect';
+  import type { VolumeMetadata } from '#lib/anki-connect/index.js';
   import { showTextBoxPicker } from './text-box-picker';
-  import type { Page } from '$lib/types';
+  import type { Page } from '#lib/types/index.js';
   import { onDestroy } from 'svelte';
-  import { displayableImageBlob } from '$lib/util/raster-image';
+  import { displayableImageBlob } from '#lib/util/raster-image.js';
 
   interface Props {
     left: (_e: any, ingoreTimeOut?: boolean) => void;
@@ -42,6 +42,7 @@
     layers?: LayerSummary[];
     currentLayer?: string | null;
     primaryLayerName?: string;
+    showPrimaryLayer?: boolean;
     /** Passed to the picker: may the account publish this volume's shared corrections? */
     canPublishLayers?: boolean;
     /** Passed to the picker: the connected provider's status (`forksOnEdit`). */
@@ -74,6 +75,7 @@
     layers = [],
     currentLayer = null,
     primaryLayerName = 'Primary',
+    showPrimaryLayer = true,
     canPublishLayers = false,
     layerStatus = null,
     onSelectLayer,
@@ -183,8 +185,9 @@
             {#if src2}
               <span
                 class="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-primary-600 text-xs text-white"
-                >1</span
               >
+                1
+              </span>
             {/if}
           </button>
         {/if}
@@ -197,8 +200,9 @@
             <ImageOutline size="xl" />
             <span
               class="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-primary-600 text-xs text-white"
-              >2</span
             >
+              2
+            </span>
           </button>
         {/if}
         <button
@@ -240,6 +244,7 @@
         {layers}
         current={currentLayer}
         primaryName={primaryLayerName}
+        showPrimary={showPrimaryLayer}
         canPublish={canPublishLayers}
         status={layerStatus}
         onSelect={(id) => {

@@ -5,21 +5,22 @@
    * tracking. Mounted once globally (src/routes/+layout.svelte) and driven by
    * `seriesEditorModalStore`, exactly like VolumeEditorModal.
    */
+  import { get } from 'svelte/store';
   import { Button, Modal } from 'flowbite-svelte';
   import {
     seriesEditorModalStore,
     closeSeriesEditor,
     confirmationPopupStore
-  } from '$lib/util/modals';
-  import { catalog } from '$lib/catalog';
-  import { seriesMetadataMap } from '$lib/metadata/store';
-  import { normalizeSeriesKey } from '$lib/metadata/series-key';
-  import { hasAnyAltTitle, resolveDisplayTitle } from '$lib/metadata/display-title';
-  import { preferredTitleLanguage } from '$lib/settings/settings';
-  import { nav, currentView } from '$lib/util/hash-router';
-  import { showSnackbar } from '$lib/util';
-  import type { Series } from '$lib/catalog/catalog';
-  import type { DisplayTitleLanguage, SeriesMetadata } from '$lib/metadata/types';
+  } from '#lib/util/modals.js';
+  import { catalog } from '#lib/catalog/index.js';
+  import { seriesMetadataMap } from '#lib/metadata/store.js';
+  import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
+  import { hasAnyAltTitle, resolveDisplayTitle } from '#lib/metadata/display-title.js';
+  import { preferredTitleLanguage } from '#lib/settings/settings.js';
+  import { nav, currentView } from '#lib/util/hash-router.js';
+  import { showSnackbar } from '#lib/util/index.js';
+  import type { Series } from '#lib/catalog/catalog.js';
+  import type { DisplayTitleLanguage, SeriesMetadata } from '#lib/metadata/types.js';
   import SeriesRenameField from './SeriesRenameField.svelte';
   import SeriesLinkControls from './SeriesLinkControls.svelte';
   import SeriesTitlesEditor from './SeriesTitlesEditor.svelte';
@@ -133,26 +134,38 @@
     }
   }
 
+  let closing = false;
+
   function handleClose() {
-    open = false;
-    linkOpen = false;
-    const value = $seriesEditorModalStore;
-    if (!value) return; // already closed (the dialog's own onclose can fire after ours)
-    // Flush a focused field's draft while `seriesTitle` is still valid. Blurring here
-    // (before the store is cleared below) makes the field's own onblur handler save
-    // normally; otherwise the field loses focus later — dialog teardown, unmount — after
-    // the store has already gone blank, and the guarded save just drops the edit instead
-    // (see SeriesTitlesEditor.svelte / SeriesLinkControls.svelte's `ownerSeriesTitle`
-    // check).
-    //
-    // Two guards: this runs BELOW the re-entry check (the dialog's own onclose calls us a
-    // second time, by which point focus has already returned to whatever opened the
-    // editor), and only for focus still inside the dialog — otherwise that second pass
-    // would blur the trigger and leave the page with nothing focused.
-    const active = document.activeElement as HTMLElement | null;
-    if (active?.closest?.('dialog')) active.blur?.();
-    closeSeriesEditor();
-    value.onClose?.();
+    if (closing) return;
+    const value = get(seriesEditorModalStore);
+    if (!value) {
+      open = false;
+      linkOpen = false;
+      return; // already closed (the dialog's own onclose can fire after ours)
+    }
+    closing = true;
+    try {
+      // Flush a focused field's draft while `seriesTitle` is still valid. Blurring here
+      // (before the store is cleared below) makes the field's own onblur handler save
+      // normally; otherwise the field loses focus later — dialog teardown, unmount — after
+      // the store has already gone blank, and the guarded save just drops the edit instead
+      // (see SeriesTitlesEditor.svelte / SeriesLinkControls.svelte's `ownerSeriesTitle`
+      // check).
+      //
+      // Two guards: this runs BELOW the re-entry check (the dialog's own onclose calls us a
+      // second time, by which point focus has already returned to whatever opened the
+      // editor), and only for focus still inside the dialog — otherwise that second pass
+      // would blur the trigger and leave the page with nothing focused.
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.closest?.('dialog')) active.blur?.();
+      closeSeriesEditor();
+      open = false;
+      linkOpen = false;
+      value.onClose?.();
+    } finally {
+      closing = false;
+    }
   }
 
   // Capture Escape so it doesn't propagate to the series page's back-navigation handler.

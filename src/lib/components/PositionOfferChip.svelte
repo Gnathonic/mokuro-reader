@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { devices } from '$lib/reading-history/device-stats';
-  import { offerDeviceName } from '$lib/reading-history/position-offer';
-  import { answerPosition, positionPlan, showsChip } from '$lib/reading-history/position-store';
+  import { devices } from '#lib/reading-history/device-stats.js';
+  import { offerDeviceName } from '#lib/reading-history/position-offer.js';
+  import { answerPosition, positionPlan, showsChip } from '#lib/reading-history/position-store.js';
 
   /**
    * The volume card's reminder of an unanswered cross-device position offer,
@@ -41,19 +41,23 @@
 {#if offer}
   <span
     data-testid="position-offer-chip"
-    class="inline-flex items-center gap-1 rounded bg-indigo-100 px-1.5 py-0.5 text-xs text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200"
+    class="inline-flex items-center gap-1 rounded bg-primary-100 px-1.5 py-0.5 text-xs text-primary-800 dark:bg-primary-900 dark:text-primary-200"
     title="Read on {where}"
   >
     Also read to p.{offer.page}
     <button
-      class="rounded px-1 font-medium hover:bg-indigo-200 dark:hover:bg-indigo-800"
+      class="rounded px-1 font-medium hover:bg-primary-200 dark:hover:bg-primary-500/20"
       aria-label="Go to page {offer.page}"
-      onclick={(e) => answer(e, 'jump')}>Go</button
+      onclick={(e) => answer(e, 'jump')}
     >
+      Go
+    </button>
     <button
-      class="rounded px-1 hover:bg-indigo-200 dark:hover:bg-indigo-800"
+      class="rounded px-1 hover:bg-primary-200 dark:hover:bg-primary-500/20"
       aria-label="Stay where you are"
-      onclick={(e) => answer(e, 'stay')}>Stay</button
+      onclick={(e) => answer(e, 'stay')}
     >
+      Stay
+    </button>
   </span>
 {/if}

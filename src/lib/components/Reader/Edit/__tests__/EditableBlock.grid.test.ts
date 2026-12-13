@@ -2,23 +2,24 @@ import { describe, expect, it, vi, afterEach, beforeEach } from 'vitest';
 import { render, cleanup, fireEvent } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import type { Writable } from 'svelte/store';
-import type { Block, Page } from '$lib/types';
+import type { Block, Page } from '#lib/types/index.js';
 
-vi.mock('$lib/settings', async () => {
+vi.mock('#lib/settings/index.js', async () => {
   const { writable } = await import('svelte/store');
   return { settings: writable({ fontSize: 'auto', boldFont: false }) };
 });
 
 import EditableBlock from '../EditableBlock.svelte';
-import { settings } from '$lib/settings';
-import { EditSession } from '$lib/reader/edit/edit-session.svelte';
+import { settings } from '#lib/settings/index.js';
+import { EditSession } from '#lib/reader/edit/edit-session.svelte.js';
 import {
   blockLineGeometries,
   lineGeometry,
   lineGrid,
   lineHandlePoints
-} from '$lib/reader/edit/block-geometry';
-import { lineFrame } from '$lib/reader/line-grid';
+} from '#lib/reader/edit/block-geometry.js';
+import { lineFrame } from '#lib/reader/line-grid.js';
+import { expectCssNumber } from '../../__tests__/css-number';
 
 // The editor draws a line the way the viewer does (line-grid.ts): ONE text
 // node on the block's fixed-pitch grid, turned when the quad is tilted. Cells are
@@ -303,10 +304,10 @@ describe('EditableBlock — a tilted quad shows the line turned', () => {
     const at = lineHandlePoints(lineGeometry(block.lines_coords![2]));
     const end = root.querySelector<HTMLElement>('[data-line-handle="end"]')!;
     const side = root.querySelector<HTMLElement>('[data-line-handle="side"]')!;
-    expect(px(end.style.left)).toBeCloseTo(at.end.x - 100 - 5, 6);
-    expect(px(end.style.top)).toBeCloseTo(at.end.y - 100 - 5, 6);
-    expect(px(side.style.left)).toBeCloseTo(at.side.x - 100 - 5, 6);
-    expect(px(side.style.top)).toBeCloseTo(at.side.y - 100 - 5, 6);
+    expectCssNumber(end.style.left, at.end.x - 100 - 5);
+    expectCssNumber(end.style.top, at.end.y - 100 - 5);
+    expectCssNumber(side.style.left, at.side.x - 100 - 5);
+    expectCssNumber(side.style.top, at.side.y - 100 - 5);
 
     end.setPointerCapture = vi.fn();
     end.releasePointerCapture = vi.fn();

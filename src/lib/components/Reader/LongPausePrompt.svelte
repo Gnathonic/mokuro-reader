@@ -4,8 +4,8 @@
 </script>
 
 <script lang="ts">
-  import { AWAY_AFTER_MS, livePause, type LivePause } from '$lib/reading-history/pause-watch';
-  import type { PauseAnswer } from '$lib/reading-history/pause-answer';
+  import { AWAY_AFTER_MS, livePause, type LivePause } from '#lib/reading-history/pause-watch.js';
+  import type { PauseAnswer } from '#lib/reading-history/pause-answer.js';
 
   /**
    * The open page reached its cutoff, so the timer stopped (phase 3b). It is
@@ -56,8 +56,7 @@
 
 {#if pause}
   <div
-    class="fixed bottom-16 left-1/2 z-20 flex w-[min(34rem,calc(100vw-2rem))] -translate-x-1/2 flex-col gap-2 rounded-lg px-4 py-3 text-sm text-white shadow-lg"
-    style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.9);"
+    class="fixed bottom-16 left-1/2 z-20 flex w-[min(34rem,calc(100vw-2rem))] -translate-x-1/2 flex-col gap-2 rounded-lg border border-gray-600/60 bg-gray-900/90 px-4 py-3 text-sm text-white shadow-lg backdrop-blur-sm"
     role="status"
     data-testid="long-pause"
   >
@@ -74,38 +73,50 @@
         class="relative z-10 -mt-1 -mr-2 shrink-0 rounded px-2 py-1 text-gray-400 hover:text-white"
         aria-label="Close"
         title="Keep {counted}"
-        onclick={() => answer('keep')}>✕</button
+        onclick={() => answer('keep')}
       >
+        ✕
+      </button>
     </div>
     <div class="relative z-10 flex flex-wrap items-center gap-2">
       {#if away}
         <button
           type="button"
           class="rounded bg-primary-700 px-3 py-1 font-medium hover:bg-primary-600"
-          onclick={() => answer('keep')}>Keep {counted}</button
+          onclick={() => answer('keep')}
         >
+          Keep {counted}
+        </button>
         <button
           type="button"
           class="rounded bg-gray-700 px-3 py-1 hover:bg-gray-600"
-          onclick={() => answer('all')}>Count all {elapsed}</button
+          onclick={() => answer('all')}
         >
+          Count all {elapsed}
+        </button>
         <button
           type="button"
           class="rounded bg-gray-700 px-3 py-1 hover:bg-gray-600"
-          onclick={() => answer('none')}>Count none</button
+          onclick={() => answer('none')}
         >
+          Count none
+        </button>
       {:else}
         <button
           type="button"
           class="rounded bg-primary-700 px-3 py-1 font-medium hover:bg-primary-600"
-          onclick={() => answer('still-reading')}>Still reading</button
+          onclick={() => answer('still-reading')}
         >
+          Still reading
+        </button>
       {/if}
       <button
         type="button"
         class="ml-auto rounded px-2 py-1 text-xs text-gray-400 hover:text-white hover:underline"
-        onclick={() => answer('stop-asking')}>Don’t ask again</button
+        onclick={() => answer('stop-asking')}
       >
+        Don’t ask again
+      </button>
     </div>
   </div>
 {/if}

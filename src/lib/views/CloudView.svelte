@@ -1,33 +1,33 @@
 <script lang="ts">
-  import { miscSettings, updateMiscSetting } from '$lib/settings/misc';
+  import { miscSettings, updateMiscSetting } from '#lib/settings/misc.js';
 
-  import { promptConfirmation, showSnackbar, showWebDAVError } from '$lib/util';
-  import { unifiedCloudManager } from '$lib/util/sync/unified-cloud-manager';
-  import { isVolumeInstalled } from '$lib/catalog/volume-state';
+  import { promptConfirmation, showSnackbar, showWebDAVError } from '#lib/util/index.js';
+  import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+  import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
   import {
     ProviderError,
     type ProviderType,
     type StorageQuota
-  } from '$lib/util/sync/provider-interface';
-  import { backupQueue } from '$lib/util/backup-queue';
+  } from '#lib/util/sync/provider-interface.js';
+  import { backupQueue } from '#lib/util/backup-queue.js';
   import { Alert, Badge, Button, Modal, Radio, Toggle, Spinner } from 'flowbite-svelte';
   import { onMount } from 'svelte';
   import { GoogleSolid, InfoCircleSolid } from 'flowbite-svelte-icons';
-  import { catalog } from '$lib/catalog';
-  import type { VolumeMetadata } from '$lib/types';
+  import { catalog } from '#lib/catalog/index.js';
+  import type { VolumeMetadata } from '#lib/types/index.js';
 
   // Import multi-provider sync
   // Note: Provider instances are lazy-loaded via providerManager.getOrLoadProvider()
-  import { providerManager } from '$lib/util/sync';
-  import { queueVolumesFromCloudFiles } from '$lib/util/download-queue';
-  import { cacheManager } from '$lib/util/sync/cache-manager';
-  import { isFilesystemProviderSupported } from '$lib/util/sync/providers/filesystem/feature-detect';
-  import { PROVIDER_LABELS } from '$lib/util/sync/provider-display';
-  import { isLoginCancelled } from '$lib/util/sync/provider-interface';
-  import { reconcileMissingMetadataFiles } from '$lib/metadata/series-file-sync';
-  import { backendAuthEnabled } from '$lib/util/sync/providers/google-drive/auth-backend';
-  import { parseCloudLinkPrefill, type CloudLinkPrefill } from '$lib/util/link-safety';
-  import { preloadGoogleScripts } from '$lib/util/sync/providers/google-drive/google-scripts';
+  import { providerManager } from '#lib/util/sync/index.js';
+  import { queueVolumesFromCloudFiles } from '#lib/util/download-queue.js';
+  import { cacheManager } from '#lib/util/sync/cache-manager.js';
+  import { isFilesystemProviderSupported } from '#lib/util/sync/providers/filesystem/feature-detect.js';
+  import { PROVIDER_LABELS } from '#lib/util/sync/provider-display.js';
+  import { isLoginCancelled } from '#lib/util/sync/provider-interface.js';
+  import { reconcileMissingMetadataFiles } from '#lib/metadata/series-file-sync.js';
+  import { backendAuthEnabled } from '#lib/util/sync/providers/google-drive/auth-backend.js';
+  import { parseCloudLinkPrefill, type CloudLinkPrefill } from '#lib/util/link-safety.js';
+  import { preloadGoogleScripts } from '#lib/util/sync/providers/google-drive/google-scripts.js';
 
   const CLOUD_ROOT_FOLDER = 'mokuro-reader';
 
@@ -328,9 +328,10 @@
     // activation — but still brings up the Drive client, gapi, first.)
     preloadGoogleScripts();
     filesystemSupported = isFilesystemProviderSupported();
-    // Clear service worker cache for Google Drive downloads
-    // This is cloud-page-specific and not part of global init
-    clearServiceWorkerCache();
+    // Clear service worker cache for Google Drive downloads only when Google Drive is active
+    if (providerManager.getActiveProvider()?.type === 'google-drive') {
+      clearServiceWorkerCache();
+    }
     // Storage quota is fetched reactively via $effect when auth state changes
 
     // Deep-link prefill (#/cloud?server=...&username=...). It only FILLS the
@@ -343,31 +344,41 @@
     if (linkPrefill?.username) webdavUsername = linkPrefill.username;
     if (linkPrefill?.server || linkPrefill?.refused) webdavFormOpen = true;
 
-    // Pre-fill WebDAV form fields from last session (if not already set by deep link)
-    if (!webdavUrl || !webdavUsername) {
-      try {
-        const webdavProviderInstance = await providerManager.getOrLoadProvider('webdav');
-        const lastUrl = webdavProviderInstance.getLastServerUrl?.();
-        const lastUsername = webdavProviderInstance.getLastUsername?.();
-        if (!webdavUrl && lastUrl) webdavUrl = lastUrl;
-        if (!webdavUsername && lastUsername) webdavUsername = lastUsername;
-      } catch {
-        // Provider not loadable, ignore
-      }
+    // Pre-fill WebDAV form fields from localStorage directly instead of eagerly
+    // loading the entire WebDAV provider bundle on every CloudView mount.
+    if (!webdavUrl) {
+      const lastUrl = localStorage.getItem('webdav_server_url');
+      if (lastUrl) webdavUrl = lastUrl;
+    }
+    if (!webdavUsername) {
+      const lastUsername = localStorage.getItem('webdav_username');
+      if (lastUsername) webdavUsername = lastUsername;
     }
 
-    // Pre-fill MEGA email + reconnect banner from last session (needs-attention)
-    try {
-      const megaProviderInstance = await providerManager.getOrLoadProvider('mega');
-      const lastEmail = megaProviderInstance.getLastUsername?.();
+    // Pre-fill MEGA email from localStorage (or already-loaded provider) without
+    // eagerly importing `megajs` when MEGA isn't active.
+    const activeProvider = providerManager.getActiveProvider();
+    const loadedMega = activeProvider?.type === 'mega' ? activeProvider : null;
+    if (loadedMega) {
+      const lastEmail = loadedMega.getLastUsername?.();
       if (!megaEmail && lastEmail) megaEmail = lastEmail;
-      if (megaProviderInstance.getStatus().needsAttention) {
+      if (loadedMega.getStatus().needsAttention) {
         megaNeedsReLogin = true;
         const megaForm = document.getElementById('mega-login-form');
         if (megaForm) megaForm.classList.remove('hidden');
       }
-    } catch {
-      // Provider not loadable, ignore
+    } else if (!megaEmail) {
+      let lastEmail: string | null = null;
+      const sessionRaw = localStorage.getItem('mega_session');
+      if (sessionRaw) {
+        try {
+          lastEmail = JSON.parse(sessionRaw)?.options?.email ?? null;
+        } catch {
+          /* ignore */
+        }
+      }
+      lastEmail = lastEmail ?? localStorage.getItem('mega_email');
+      if (lastEmail) megaEmail = lastEmail;
     }
   });
 
@@ -806,7 +817,7 @@
           <!-- OneDrive Option (hidden unless VITE_ONEDRIVE_CLIENT_ID is configured) -->
           {#if onedriveConfigured}
             <button
-              class="border-opacity-50 w-full rounded-lg border border-slate-600 p-6 transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              class="border-opacity-50 w-full rounded-lg border border-gray-700 p-6 transition-colors hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
               onclick={handleOneDriveLogin}
               disabled={onedriveLoading}
             >
@@ -844,10 +855,10 @@
                 role="status"
               >
                 This server address was filled in from a link:
-                <span class="font-mono font-semibold break-words text-white"
-                  >{linkPrefilledHost}</span
-                >. Only sign in if you know and trust this server — the password you enter is sent
-                to it.
+                <span class="font-mono font-semibold break-words text-white">
+                  {linkPrefilledHost}
+                </span>. Only sign in if you know and trust this server — the password you enter is
+                sent to it.
               </div>
             {:else if linkPrefill?.refused}
               <div
@@ -906,7 +917,7 @@
           <!-- Local Folder Option (Chromium-only) -->
           {#if filesystemSupported}
             <button
-              class="border-opacity-50 w-full rounded-lg border border-slate-600 p-6 transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              class="border-opacity-50 w-full rounded-lg border border-gray-700 p-6 transition-colors hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
               onclick={handleFilesystemLogin}
               disabled={filesystemLoading}
             >
@@ -964,8 +975,8 @@
               {/snippet}
               <div class="flex flex-col gap-2">
                 <span>
-                  <span class="font-medium">Permission needed:</span> Reconnect to grant the browser
-                  access to the folder you chose previously.
+                  <span class="font-medium">Permission needed:</span> Reconnect to grant the browser access
+                  to the folder you chose previously.
                 </span>
                 <Button
                   size="xs"
@@ -986,8 +997,8 @@
               {/snippet}
               <div class="flex flex-col gap-2">
                 <span>
-                  <span class="font-medium">Session expired:</span> Silent refresh failed. Reconnect
-                  to continue syncing.
+                  <span class="font-medium">Session expired:</span> Silent refresh failed. Reconnect to
+                  continue syncing.
                 </span>
                 <Button
                   size="xs"
@@ -1020,8 +1031,10 @@
               </p>
               <p class="text-center text-sm text-gray-500">
                 Or use the picker to download ZIP/CBZ files you've added to the <span
-                  class="text-primary-600">{CLOUD_ROOT_FOLDER}</span
-                > folder in Drive.
+                  class="text-primary-600"
+                >
+                  {CLOUD_ROOT_FOLDER}
+                </span> folder in Drive.
               </p>
             {:else}
               <p class="text-center text-gray-300">
@@ -1058,26 +1071,34 @@
                       name="ram-config-{currentProvider}"
                       value={4}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 4)}>4GB</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 4)}
                     >
+                      4GB
+                    </Radio>
                     <Radio
                       name="ram-config-{currentProvider}"
                       value={8}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 8)}>8GB</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 8)}
                     >
+                      8GB
+                    </Radio>
                     <Radio
                       name="ram-config-{currentProvider}"
                       value={16}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 16)}>16GB</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 16)}
                     >
+                      16GB
+                    </Radio>
                     <Radio
                       name="ram-config-{currentProvider}"
                       value={32}
                       bind:group={$miscSettings.deviceRamGB}
-                      onchange={() => updateMiscSetting('deviceRamGB', 32)}>32GB+</Radio
+                      onchange={() => updateMiscSetting('deviceRamGB', 32)}
                     >
+                      32GB+
+                    </Radio>
                   </div>
                   <p class="text-xs text-gray-500">
                     Configure your device's RAM to optimize parallel download performance and
@@ -1162,9 +1183,9 @@
                 <div class="space-y-2">
                   <div class="flex justify-between text-sm">
                     <span class="text-gray-300">{formatBytes(storageQuota.used)} used</span>
-                    <span class="text-gray-300"
-                      >{formatBytes(storageQuota.available ?? 0)} available</span
-                    >
+                    <span class="text-gray-300">
+                      {formatBytes(storageQuota.available ?? 0)} available
+                    </span>
                   </div>
                   <div class="h-2.5 w-full rounded-full bg-gray-700">
                     <div

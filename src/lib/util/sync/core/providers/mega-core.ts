@@ -1,8 +1,7 @@
 import { File as MegaFile, Storage } from 'megajs';
-import type { UploadFileResult } from '$lib/util/sync/provider-interface';
+import type { UploadFileResult } from '#lib/util/sync/provider-interface.js';
 import type { CloudProviderCore } from '../cloud-provider-core-types';
 import { requireCredentialString } from '../cloud-provider-core-types';
-import { CLOUD_TEST_HOOKS } from '../../cloud-test-hooks';
 
 /**
  * The server timestamp of a completed-upload node, as an ISO string — the
@@ -58,7 +57,7 @@ async function getUploadStorage(session: string, gateway?: string): Promise<Stor
       options: {
         ...(parsed.options ?? {}),
         // A test build's simulator gateway, passed in the worker credentials.
-        ...(CLOUD_TEST_HOOKS && gateway ? { gateway } : {}),
+        ...(__MOKURO_TEST_HOOKS__ && gateway ? { gateway } : {}),
         keepalive: false
       }
     }) as any;
@@ -92,7 +91,7 @@ function getDownloadApi(sid: string, gateway?: string): any {
       autoload: false,
       keepalive: false,
       // A test build's simulator gateway, passed in the worker credentials.
-      ...(CLOUD_TEST_HOOKS && gateway ? { gateway } : {})
+      ...(__MOKURO_TEST_HOOKS__ && gateway ? { gateway } : {})
     } as any);
     storage.api.sid = sid;
     api = storage.api;
@@ -226,12 +225,14 @@ async function attachMegaThumbnail(fileNode: any, blob: Blob): Promise<void> {
 }
 
 export const megaCore: CloudProviderCore = {
-  async downloadFile({ credentials, onProgress }): Promise<ArrayBuffer> {
+  async downloadFile({ credentials, onProgress, sink }): Promise<ArrayBuffer> {
     const sid = requireCredentialString(credentials, 'sid', 'MEGA session id');
     const nodeId = requireCredentialString(credentials, 'nodeId', 'MEGA node id');
     const fileKey = requireCredentialString(credentials, 'fileKey', 'MEGA file key');
     const gateway =
-      CLOUD_TEST_HOOKS && typeof credentials.gateway === 'string' ? credentials.gateway : undefined;
+      __MOKURO_TEST_HOOKS__ && typeof credentials.gateway === 'string'
+        ? credentials.gateway
+        : undefined;
     const api = getDownloadApi(sid, gateway);
 
     return await new Promise<ArrayBuffer>((resolve, reject) => {
@@ -243,14 +244,32 @@ export const megaCore: CloudProviderCore = {
 
         const stream = file.download({});
         const chunks: Uint8Array[] = [];
+        // The stream delivers the file in order: with a sink, each piece goes
+        // to its offset and nothing is kept here.
+        let received = 0;
 
         stream.on('data', (chunk: Uint8Array) => {
-          chunks.push(chunk);
+          if (sink) {
+            try {
+              sink.write(chunk, received);
+            } catch (error) {
+              stream.destroy?.();
+              reject(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+          } else {
+            chunks.push(chunk);
+          }
+          received += chunk.byteLength;
         });
         stream.on('progress', (p: { bytesLoaded: number; bytesTotal: number }) => {
-          onProgress(p.bytesLoaded, p.bytesTotal);
+          onProgress?.(p.bytesLoaded, p.bytesTotal);
         });
         stream.on('end', async () => {
+          if (sink) {
+            resolve(new ArrayBuffer(0));
+            return;
+          }
           try {
             const blob = new Blob(chunks as BlobPart[]);
             const buffer = await blob.arrayBuffer();
@@ -283,7 +302,9 @@ export const megaCore: CloudProviderCore = {
   }): Promise<UploadFileResult> {
     const session = requireCredentialString(credentials, 'megaSession', 'MEGA session');
     const gateway =
-      CLOUD_TEST_HOOKS && typeof credentials.gateway === 'string' ? credentials.gateway : undefined;
+      __MOKURO_TEST_HOOKS__ && typeof credentials.gateway === 'string'
+        ? credentials.gateway
+        : undefined;
     const storage = await getUploadStorage(session, gateway);
 
     try {
