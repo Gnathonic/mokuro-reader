@@ -86,8 +86,7 @@
 
 {#if status && visible}
   <div
-    class={`fixed bottom-5 z-20 flex items-center gap-1.5 overflow-hidden rounded-full px-2.5 py-1 text-[11px] leading-tight text-white shadow-md ${rightClass}`}
-    style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.82);"
+    class={`fixed bottom-5 z-20 flex items-center gap-1.5 overflow-hidden rounded-full border border-gray-600/60 bg-gray-900/85 px-2.5 py-1 text-[11px] leading-tight text-white shadow-md backdrop-blur-sm ${rightClass}`}
     role="status"
     aria-live="polite"
     data-testid="browser-ocr-status"

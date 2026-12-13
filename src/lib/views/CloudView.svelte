@@ -817,7 +817,7 @@
           <!-- OneDrive Option (hidden unless VITE_ONEDRIVE_CLIENT_ID is configured) -->
           {#if onedriveConfigured}
             <button
-              class="border-opacity-50 w-full rounded-lg border border-slate-600 p-6 transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              class="border-opacity-50 w-full rounded-lg border border-gray-700 p-6 transition-colors hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
               onclick={handleOneDriveLogin}
               disabled={onedriveLoading}
             >
@@ -917,7 +917,7 @@
           <!-- Local Folder Option (Chromium-only) -->
           {#if filesystemSupported}
             <button
-              class="border-opacity-50 w-full rounded-lg border border-slate-600 p-6 transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              class="border-opacity-50 w-full rounded-lg border border-gray-700 p-6 transition-colors hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
               onclick={handleFilesystemLogin}
               disabled={filesystemLoading}
             >

@@ -68,11 +68,11 @@
   >
     {#if expanded}
       <div
-        class="w-72 max-w-full overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-gray-800"
+        class="w-72 max-w-full overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg dark:border-gray-600 dark:bg-gray-800"
       >
         <button
           type="button"
-          class="flex w-full cursor-pointer items-center justify-between gap-2 bg-primary-100 px-3 py-2 text-left text-xs font-medium dark:bg-primary-900"
+          class="flex w-full cursor-pointer items-center justify-between gap-2 bg-primary-100 px-3 py-2 text-left text-xs font-medium text-gray-900 dark:bg-primary-900 dark:text-white"
           onclick={toggleExpanded}
           aria-expanded="true"
         >
@@ -111,11 +111,8 @@
       <button
         type="button"
         class={isReader
-          ? 'relative flex max-w-[15rem] cursor-pointer items-center gap-1.5 overflow-hidden rounded-full px-2.5 py-1 text-[11px] leading-tight text-white shadow-md hover:brightness-110'
-          : 'relative flex max-w-[16rem] cursor-pointer items-center gap-2 overflow-hidden rounded-full border border-gray-200 bg-white/95 px-3 py-1.5 text-xs text-gray-900 shadow-md backdrop-blur-sm hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800/95 dark:text-gray-100 dark:hover:bg-gray-700/95'}
-        style={isReader
-          ? 'backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.82);'
-          : undefined}
+          ? 'relative flex max-w-[15rem] cursor-pointer items-center gap-1.5 overflow-hidden rounded-full border border-gray-600/60 bg-gray-900/85 px-2.5 py-1 text-[11px] leading-tight text-white shadow-md backdrop-blur-sm hover:bg-gray-800/95'
+          : 'relative flex max-w-[16rem] cursor-pointer items-center gap-2 overflow-hidden rounded-full border border-gray-200 bg-white/95 px-3 py-1.5 text-xs text-gray-900 shadow-md backdrop-blur-sm hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800/95 dark:text-gray-100 dark:hover:bg-gray-700/95'}
         onclick={toggleExpanded}
         aria-expanded="false"
         title="Show background tasks"

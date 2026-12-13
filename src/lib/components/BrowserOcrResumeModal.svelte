@@ -153,7 +153,7 @@
     {/if}
 
     <ul
-      class="mb-4 max-h-60 divide-y divide-gray-200 overflow-y-auto rounded-lg border border-gray-200 bg-gray-50 dark:divide-gray-700 dark:border-gray-700 dark:bg-gray-800/60"
+      class="mb-4 max-h-60 divide-y divide-gray-200 overflow-y-auto rounded-lg border border-gray-200 bg-gray-50 dark:divide-gray-600 dark:border-gray-600 dark:bg-gray-900/50"
     >
       {#each visibleItems as item (item.volume_uuid)}
         {@const checked = selected.has(item.volume_uuid)}
