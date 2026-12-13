@@ -147,7 +147,7 @@
   size="sm"
   bind:open
   outsideclose
-  onclose={onDialogClose}
+  oncancel={onDialogClose}
   class="z-50"
   data-testid="browser-ocr-offer"
 >
