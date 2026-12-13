@@ -4,38 +4,28 @@
 
 ### Added
 
-- **In-browser OCR** — read image-only manga right in your browser with PP-OCR Manga
-  (WebGPU with WASM fallback), live text updates as you read, background queue, startup
-  resume, and Local OCR settings (#153)
-- Page Up, Page Down, and Space scroll tall or wide pages before turning (#283)
-- Edit a finished volume's completion date in the volume editor (#304)
-- Local Folder: see the OCR queue of a mokuro-bunko that manages the folder, and leave
-  series.json and catalog.json to it (mokuro-bunko needs 0.8)
+- **In-browser OCR** — run OCR on image-only manga right in your browser with live text as you read, background queueing, automatic resume after interruptions, and Local OCR settings, GPU-accelerated when available (#153, @brianhvo02)
+- Page Up, Page Down, and Space scroll tall or wide pages before turning (#283, @jakobnator)
+- Edit a finished volume's completion date in the volume editor (#304, @kos-mos-cow-bunkle)
+- Support for upcoming mokuro-bunko 0.8 features across all sync providers (per-series OCR queue updates, clearer queue status labels, and faster series-only refreshes when server OCR finishes)
 
 ### Changed
 
 - Faster library startup, catalog covers, navigation, and cloud library listings
-- OCR layers and maker labels name the engine and version that made them; pending server
-  OCR jobs list soonest first
-- Cover and Anki image crops keep your selection anchored when resized
-- Server OCR status is read per series, and only while its series page is open: far
-  less data, and no more freezes on a long queue (mokuro-bunko needs 0.8)
-- Server OCR says "starting", "soon" and "finishing"
-- Finished server OCR arrives by listing only its series, not the whole library
 - Importing a zip or cbz is several times faster
+- OCR layers show which engine and version created them; pending server OCR jobs list soonest first
+- Volumes with OCR layers show accurate character counts, reading time estimates, and full volume/series text without needing a legacy `.mokuro` file
+- Cover and Anki image crops keep your selection anchored when resized
 
 ### Fixed
 
-- Looking back in a finished volume keeps it finished with its original date (#304)
-- Keys pressed right after opening or switching into continuous scroll act on the right
-  page instead of jumping back
+- Looking back in a finished volume keeps it finished with its original date (#304, @kos-mos-cow-bunkle)
+- Importing a large archive no longer runs out of memory on tablets and phones (including private/incognito Chromium windows)
+- Keys pressed right after opening or switching into continuous scroll act on the right page instead of jumping back
 - Cover and Anki crops no longer stall under load on Chromium and Android
-- Volume and series dropdown menus no longer show stray list bullets outside the popover
-- Importing a large archive no longer runs out of memory on tablets and phones
-- A WebDAV server that hides its ETag from the page no longer makes two writes of one
-  control file inside a second read as one: a Bunko's released marker is seen at once
-- Server OCR of an image-only volume installs the same way however it arrives: a
-  later rename keeps its provenance, and the series renames as one
+- Volume and series action menus no longer show stray bullet points
+- Rapid sync updates on WebDAV servers that restrict CORS headers are no longer missed
+- Renaming an image-only volume or series after server OCR arrives keeps its OCR attribution and renames the series cleanly
 
 ## [1.11.0] - 2026-11-07
 
