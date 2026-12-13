@@ -10,7 +10,13 @@ export type BrowserOcrBackend = 'webgpu' | 'wasm';
 export type WorkerErrorCode = 'decode' | 'inference';
 
 export type WorkerRequest =
-  | { type: 'init'; backend: BrowserOcrBackend; prune?: boolean; lowMemory?: boolean }
+  | {
+      type: 'init';
+      backend: BrowserOcrBackend;
+      prune?: boolean;
+      lowMemory?: boolean;
+      unsharedWasm?: boolean;
+    }
   | { type: 'page'; id: number; file: Blob };
 
 export type WorkerReply =

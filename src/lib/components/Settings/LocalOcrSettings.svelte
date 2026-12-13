@@ -13,8 +13,10 @@
     clearModelCache,
     getModelCacheBytes
   } from '#lib/browser-ocr/models.js';
+  import { isAppleMobile } from '#lib/browser-ocr/engine.js';
   import { showSnackbar } from '#lib/util/index.js';
 
+  const appleMobile = isAppleMobile();
   const autoRunItems: { value: BrowserOcrAutoRun; name: string }[] = [
     { value: 'ask', name: 'Ask before running' },
     { value: 'always', name: 'Always run OCR' },
@@ -107,33 +109,39 @@
       />
     </div>
 
-    <div>
-      <Label for="local-ocr-backend" class="mb-1">Engine</Label>
-      <Select
-        id="local-ocr-backend"
-        items={backendItems}
-        value={backend}
-        onchange={(e) =>
-          updateMiscSetting(
-            'browserOcrBackend',
-            (e.currentTarget as HTMLSelectElement).value as BrowserOcrBackendPreference
-          )}
-      />
-    </div>
+    {#if appleMobile}
+      <p class="text-sm text-gray-600 dark:text-gray-400">
+        On iPhone and iPad, local OCR uses one CPU worker to limit memory use.
+      </p>
+    {:else}
+      <div>
+        <Label for="local-ocr-backend" class="mb-1">Engine</Label>
+        <Select
+          id="local-ocr-backend"
+          items={backendItems}
+          value={backend}
+          onchange={(e) =>
+            updateMiscSetting(
+              'browserOcrBackend',
+              (e.currentTarget as HTMLSelectElement).value as BrowserOcrBackendPreference
+            )}
+        />
+      </div>
 
-    <div>
-      <Label for="local-ocr-workers" class="mb-1">Parallel workers</Label>
-      <Select
-        id="local-ocr-workers"
-        items={workerItems}
-        value={workers}
-        onchange={(e) =>
-          updateMiscSetting(
-            'browserOcrWorkers',
-            Number((e.currentTarget as HTMLSelectElement).value) || 0
-          )}
-      />
-    </div>
+      <div>
+        <Label for="local-ocr-workers" class="mb-1">Parallel workers</Label>
+        <Select
+          id="local-ocr-workers"
+          items={workerItems}
+          value={workers}
+          onchange={(e) =>
+            updateMiscSetting(
+              'browserOcrWorkers',
+              Number((e.currentTarget as HTMLSelectElement).value) || 0
+            )}
+        />
+      </div>
+    {/if}
 
     <div class="flex items-center justify-between gap-2 pt-1">
       <div class="text-sm text-gray-600 dark:text-gray-400">

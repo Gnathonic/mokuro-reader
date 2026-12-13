@@ -36,7 +36,7 @@ import { BROWSER_OCR_LAYER_ID, layerNameForId } from '#lib/reader/edit/layer-nam
 import { upsertLayerPages } from '#lib/reader/edit/layers.js';
 import { miscSettings } from '#lib/settings/misc.js';
 import type { Block, Page } from '#lib/types/index.js';
-import { BrowserOcrEngine, isAppleMobile, isMobileOrTablet, type EngineEvents } from './engine';
+import { BrowserOcrEngine, isMobileOrTablet, type EngineEvents } from './engine';
 import type { BrowserOcrBackend } from './protocol';
 import { pickNextPage } from './queue-order';
 import {
@@ -414,6 +414,15 @@ export class BrowserOcrScheduler {
 
     try {
       const flushed = await this.enqueueFlush(job);
+      // Publish partial counts once when a run stops short of its final write.
+      if (
+        flushed &&
+        !job.gone &&
+        job.writtenCount > 0 &&
+        (forcedResult || job.aborted || job.failed)
+      ) {
+        await syncLayerCharCounts(job.volumeUuid);
+      }
       if (forcedResult) {
         if (forcedResult.status === 'stopped') {
           if (job.done === 0 && job.writtenCount === 0) {
@@ -538,9 +547,7 @@ export class BrowserOcrScheduler {
     if (customEngine) return customEngine;
     if (this.defaultEngineFactory) return this.defaultEngineFactory(events);
     const prefs = get(miscSettings);
-    const allowWebGpu =
-      prefs.browserOcrBackend === 'webgpu' ||
-      (prefs.browserOcrBackend === 'auto' && !isAppleMobile());
+    const allowWebGpu = prefs.browserOcrBackend !== 'wasm';
     const concurrency = prefs.browserOcrWorkers > 0 ? prefs.browserOcrWorkers : undefined;
     return new BrowserOcrEngine(
       events,
