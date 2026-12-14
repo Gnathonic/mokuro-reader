@@ -15,5 +15,5 @@ package-lock.json
 yarn.lock
 .superpowers/
 
-# Prebuilt by mokuro-bunko (src/lib/browser-ocr/bunko-web/SOURCE.json): byte-for-byte
+# Published by mokuro-bunko, vendored byte-for-byte by scripts/vendor-bunko-web.mjs
 /src/lib/browser-ocr/bunko-web/
