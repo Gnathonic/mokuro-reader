@@ -158,11 +158,10 @@ jobs:
       # Re-downloads the bunko release the vendored src/lib/browser-ocr/bunko-web/
       # came from and compares it byte for byte (the offline check runs in
       # `npm test`). Public release assets, no token: fork PRs run it too. Node
-      # alone, no npm ci. --allow-hand-built lets the one copy committed before
-      # bunko published the package pass with a warning; drop it with the first
-      # copy vendored from a release (docs/agents/ocr-layers.md).
+      # alone, no npm ci. A copy no release carries (a local tarball) fails it
+      # with exit 3 (docs/agents/ocr-layers.md).
       - name: Compare the vendored bunko-web with its bunko release
-        run: node scripts/vendor-bunko-web.mjs --verify-release --allow-hand-built
+        run: node scripts/vendor-bunko-web.mjs --verify-release
 
   e2e:
     name: E2E (${{ matrix.shard }}/2)

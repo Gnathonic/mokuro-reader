@@ -454,18 +454,31 @@ describe('vendor-bunko-web --check', () => {
 
   it('refuses to verify a local tarball against a release (exit 3)', async () => {
     await vendorGood();
-    const { code, out } = await run('--verify-release', '--allow-hand-built');
+    const { code, out } = await run('--verify-release');
     expect(out).toContain('UNVERIFIED');
     expect(out).toContain('No bunko release carries it');
     expect(code).toBe(3);
   });
 
-  it('accepts no hand-built copy but the one that predates the published package', async () => {
+  it('no longer knows --allow-hand-built (CI requires a release)', async () => {
+    await vendorGood();
+    const { code, out } = await run('--verify-release', '--allow-hand-built');
+    expect(out).toContain('unknown option --allow-hand-built');
+    expect(code).toBe(2);
+  });
+
+  it('accepts no hand-built copy, even the one that predated the published package', async () => {
     await vendorGood();
     const record = provenance();
     writeFileSync(
       join(root, PROVENANCE),
-      JSON.stringify({ ...record, origin: 'hand-built', tarball_sha256: null })
+      JSON.stringify({
+        ...record,
+        origin: 'hand-built',
+        release: null,
+        asset: null,
+        tarball_sha256: null
+      })
     );
     const { code, out } = await run('--check');
     expect(out).toContain('a hand-built copy is no longer accepted');

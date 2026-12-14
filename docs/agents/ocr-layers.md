@@ -446,7 +446,7 @@ five other files).
   ESLint ignore the directory; svelte-check skips its `.js`).
 - What the copy came from is recorded BESIDE it, in
   `src/lib/browser-ocr/bunko-web.provenance.json` (written by the script):
-  `origin` (`release`, `local` or `hand-built`), the release tag and asset, the
+  `origin` (`release` or `local`), the release tag and asset, the
   tarball's sha256 and the sha256 of `SOURCE.json`.
 - **Offline check, in `npm test`** (`browser-ocr/models.test.ts` runs
   `node scripts/vendor-bunko-web.mjs --check`): the directory holds exactly the
@@ -457,8 +457,7 @@ five other files).
   `--verify-release`): re-downloads the release named in the provenance and
   compares the tarball's digest and every file. It needs no token, so fork PRs
   run it; it is not part of `npm test`, so offline runs never need the network.
-  A copy no release carries exits 3 (`UNVERIFIED`), except the one hand-built
-  copy below while CI passes `--allow-hand-built`.
+  A copy no release carries exits 3 (`UNVERIFIED`) and fails the job.
 - The script treats the tarball as untrusted: only the six names under
   `bunko-web/` (and that directory), regular files only, no traversal, absolute
   or duplicate names, no links, size limits on the download and on what it
@@ -467,14 +466,12 @@ five other files).
 - `--file <tarball>` vendors a local build (a bunko CI artifact, a test) with
   `origin: local`. Such a copy fails the release check (exit 3), so CI flags
   it: it is for trying a bunko change before its release, not for merging.
-- **Today's copy is `hand-built`**: built on a developer's machine from an
-  unmerged bunko pull request (bunko commit `7a53edd`), before bunko published
-  the package. The script pins it as the only hand-built copy it accepts
-  (`HAND_BUILT_SOURCE_JSON`), and the release check reports it as `UNVERIFIED`
-  (a warning in CI) rather than passing silently.
+- The copy before the first release (`origin: hand-built`, built on a
+  developer's machine from bunko `7a53edd` before bunko published the package)
+  was replaced by bunko v0.8.0-beta.2, the first release to carry the package.
+  The script no longer accepts a `hand-built` origin.
 
-**Moving to a newer bunko release** (the first one to carry the package is
-v0.8.0-beta.2):
+**Moving to a newer bunko release**:
 
 1. `node scripts/vendor-bunko-web.mjs v<version>`. It downloads `SHA256SUMS`
    and the asset, checks the tarball against it, `SOURCE.json`'s layout and
@@ -484,6 +481,4 @@ v0.8.0-beta.2):
    `identical to bunko release v<version>`), then the gates: the in-browser OCR
    tests, `npm run build`, and the OCR on a real page if the engine changed
    (Chrome and iOS Safari: the WebKit build flags live in `SOURCE.json`).
-3. With the first release-vendored copy, delete `HAND_BUILT_SOURCE_JSON` (and
-   its branch in `check`) from the script and `--allow-hand-built` from `ci.yml`.
-4. Commit the directory and the provenance file together.
+3. Commit the directory and the provenance file together.

@@ -14,9 +14,7 @@
 //
 // Options: --root DIR (the repository to work on; tests point it at a temp tree),
 // --base-url URL (where release assets live, `<base>/<tag>/<asset>`; https, or
-// http on localhost only), --allow-hand-built (with --verify-release: the one
-// hand-built copy that predates the published package passes with a warning
-// instead of exit 3).
+// http on localhost only).
 //
 // Package layout 1, as bunko publishes it: the asset `bunko-web-<version>.tar.gz`
 // on the GitHub release `v<version>` of Gnathonic/mokuro-bunko, listed in the
@@ -40,7 +38,7 @@
 // compares it byte for byte.
 //
 // Exit codes: 0 ok, 1 a check failed, 2 bad usage, 3 --verify-release on a copy
-// no release carries (hand-built or a local tarball).
+// no release carries (a local tarball).
 //
 // No dependencies beyond Node itself.
 
@@ -85,13 +83,6 @@ const LIMITS = {
   sums: 1 * MiB,
   pax: 64 * 1024
 };
-
-// The copy committed before bunko published the package: built by hand from an
-// unmerged bunko pull request. It is the only `hand-built` copy the checks
-// accept, pinned by the digest of its SOURCE.json (which pins the other five).
-// Delete this, and `--allow-hand-built` in .github/workflows/ci.yml, once the
-// directory is vendored from a release.
-const HAND_BUILT_SOURCE_JSON = '59f183ebc31e4a925945c10afe6ee5eacfd5efb885924e1426eb713a3325cc23';
 
 class Failure extends Error {}
 class Usage extends Error {}
@@ -420,13 +411,20 @@ function readVendored(dest) {
 function readProvenance(file) {
   if (!existsSync(file)) throw new Failure(`${PROVENANCE} is missing`);
   const p = parseJson(readFileSync(file), PROVENANCE);
-  if (!['release', 'local', 'hand-built'].includes(p?.origin)) {
-    throw new Failure(`${PROVENANCE}: origin must be release, local or hand-built`);
+  // The copy committed before bunko published the package was `hand-built`; the
+  // first release-vendored copy replaced it, and no other is accepted.
+  if (p?.origin === 'hand-built') {
+    throw new Failure(
+      'a hand-built copy is no longer accepted: vendor a bunko release with this script'
+    );
+  }
+  if (!['release', 'local'].includes(p?.origin)) {
+    throw new Failure(`${PROVENANCE}: origin must be release or local`);
   }
   if (typeof p.source_json_sha256 !== 'string' || !HEX64.test(p.source_json_sha256)) {
     throw new Failure(`${PROVENANCE}: bad source_json_sha256`);
   }
-  if (p.origin !== 'hand-built' && !HEX64.test(p.tarball_sha256 ?? '')) {
+  if (!HEX64.test(p.tarball_sha256 ?? '')) {
     throw new Failure(`${PROVENANCE}: bad tarball_sha256`);
   }
   if (p.origin === 'release') {
@@ -451,21 +449,9 @@ export function check(root) {
       `${DEST}/SOURCE.json (sha256 ${got}) is not the one vendored (${p.source_json_sha256}); re-vendor, never edit by hand`
     );
   }
-  if (p.origin === 'hand-built') {
-    if (got !== HAND_BUILT_SOURCE_JSON) {
-      throw new Failure(
-        'a hand-built copy is no longer accepted: vendor a bunko release with this script'
-      );
-    }
-    const manifest = parseJson(files.get(MANIFEST), 'SOURCE.json');
-    if (manifest.bunko_commit !== p.bunko_commit)
-      throw new Failure(`${PROVENANCE}: bunko_commit differs from SOURCE.json`);
-    checkDigests(manifest, files);
-  } else {
-    const manifest = checkManifest(files, { version: p.bunko_version });
-    if (manifest.bunko_commit !== p.bunko_commit)
-      throw new Failure(`${PROVENANCE}: bunko_commit differs from SOURCE.json`);
-  }
+  const manifest = checkManifest(files, { version: p.bunko_version });
+  if (manifest.bunko_commit !== p.bunko_commit)
+    throw new Failure(`${PROVENANCE}: bunko_commit differs from SOURCE.json`);
   return { provenance: p, files };
 }
 
@@ -473,9 +459,7 @@ function describe(p) {
   const commit = p.bunko_commit.slice(0, 12);
   if (p.origin === 'release')
     return `bunko release ${p.release} (${p.asset}, sha256 ${p.tarball_sha256})`;
-  if (p.origin === 'local')
-    return `a local tarball ${p.asset} (sha256 ${p.tarball_sha256}), bunko ${p.bunko_version} at ${commit}`;
-  return `a hand-built copy of bunko ${commit}, from before bunko published the package`;
+  return `a local tarball ${p.asset} (sha256 ${p.tarball_sha256}), bunko ${p.bunko_version} at ${commit}`;
 }
 
 function install(root, files, provenance) {
@@ -563,7 +547,6 @@ function parseArgs(argv) {
     else if (arg === '--file') opts.file = value();
     else if (arg === '--check') opts.mode = 'check';
     else if (arg === '--verify-release') opts.mode = 'verify';
-    else if (arg === '--allow-hand-built') opts.allowHandBuilt = true;
     else if (arg.startsWith('-')) throw new Usage(`unknown option ${arg}`);
     else rest.push(arg);
   }
@@ -599,7 +582,7 @@ async function main(argv) {
         console.log(`::warning title=bunko-web is not from a release::${message}`);
       }
       console.log(`bunko-web: UNVERIFIED: ${message}`);
-      return p.origin === 'hand-built' && opts.allowHandBuilt ? 0 : 3;
+      return 3;
     }
     const published = await fetchRelease(opts.base, p.release);
     const digest = sha256(published.tarball);
