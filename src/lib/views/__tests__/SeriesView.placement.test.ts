@@ -9,7 +9,7 @@ const {
   routeParams,
   providerStatus,
   queueSeriesVolumes,
-  readingProgress,
+  readingRecords,
   cloudListing,
   existsInCloud
 } = vi.hoisted(() => {
@@ -30,7 +30,9 @@ const {
   }
   return {
     queueSeriesVolumes: vi.fn(),
-    readingProgress: createStore<Record<string, number>>({}),
+    readingRecords: createStore<Record<string, { progress: number; completed?: boolean }>>({
+      'uuid-1': { progress: 1 }
+    }),
     providerStatus: createStore({
       hasAnyAuthenticated: false,
       currentProviderType: null as string | null,
@@ -67,10 +69,12 @@ vi.mock('#lib/settings/settings.js', () => ({
   // though nothing in this suite exercises it.
   settings: emptyStore({})
 }));
-vi.mock('#lib/settings/index.js', () => ({
+vi.mock('#lib/settings/index.js', async () => ({
   deleteVolume: vi.fn(),
-  volumes: emptyStore<Record<string, unknown>>({ 'uuid-1': { progress: 1 } }),
-  progress: readingProgress,
+  volumes: readingRecords,
+  progress: (await import('svelte/store')).derived(readingRecords, (records) =>
+    Object.fromEntries(Object.entries(records).map(([id, record]) => [id, record.progress]))
+  ),
   settings: emptyStore({}),
   markVolumeAsComplete: vi.fn(),
   markVolumeAsUnread: vi.fn()
@@ -454,11 +458,20 @@ describe('SeriesView orders a cloud-only series by volume, not by page count', (
 
   it('still sorts unread before finished for volumes that have progress', () => {
     currentSeries.set([volume('Vol 1', { page_count: 10 }), volume('Vol 2', { page_count: 10 })]);
-    readingProgress.set({ 'uuid-Vol-1': 10 });
+    readingRecords.set({ 'uuid-Vol-1': { progress: 10 } });
     const { container } = render(SeriesView);
 
     expect(pageOrder(container)).toEqual(['Vol 2', 'Vol 1']);
-    readingProgress.set({});
+    readingRecords.set({});
+  });
+
+  it('keeps a finished volume left on an earlier page after the unread ones', () => {
+    currentSeries.set([volume('Vol 1'), volume('Vol 2')]);
+    readingRecords.set({ 'uuid-Vol-1': { progress: 5, completed: true } });
+    const { container } = render(SeriesView);
+
+    expect(pageOrder(container)).toEqual(['Vol 2', 'Vol 1']);
+    readingRecords.set({});
   });
 });
 

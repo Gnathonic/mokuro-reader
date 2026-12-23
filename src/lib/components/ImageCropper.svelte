@@ -308,7 +308,8 @@
     const canvas = document.createElement('canvas');
     canvas.width = plan.width;
     canvas.height = plan.height;
-    const context = canvas.getContext('2d');
+    // Read back by the caller, so not accelerated: see canvas-encode.ts.
+    const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context || !plan.drawParams) return canvas;
     context.imageSmoothingEnabled = true;
     context.imageSmoothingQuality = 'high';
@@ -327,7 +328,7 @@
     const canvas = document.createElement('canvas');
     canvas.width = size.width;
     canvas.height = size.height;
-    const context = canvas.getContext('2d');
+    const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) return null;
     // Whole-pixel offsets only, so the turn moves pixels and resamples none.
     if (turn === 90) context.translate(size.width, 0);

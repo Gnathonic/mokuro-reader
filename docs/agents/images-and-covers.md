@@ -23,6 +23,15 @@ raster-labelled view (`displayableImageBlob`, for pages stored untyped by older
 builds), and `processThumbnails` re-types or drops any stored thumbnail whose
 type is not raster.
 
+### Canvases that are read back
+
+A page canvas an image is drawn on and then read from (`toBlob`, `toDataURL`, `getImageData`,
+or as the source of a resize) asks for `{ willReadFrequently: true }` on its FIRST
+`getContext('2d')`; a later call's options are ignored. Some Firefox-based browsers read an
+accelerated canvas back as zeros, which made every generated cover black (#422; measured with
+`getImageData`, inferred for the encoders). `e2e/cover-readback.spec.ts` runs the import, the
+cover crops and the Anki card under that fault, modelled.
+
 ### Cloud covers
 
 `requestCover(vol)` (`src/lib/catalog/cover-service.ts`) is the only way anything obtains a

@@ -5,8 +5,12 @@
     processVolumeSpeedData,
     calculateReadingSpeedStats,
     getSeriesSpeedInfo,
+    listCompletedVolumes,
+    sortCompletedVolumes,
     formatDuration,
     formatRelativeDate,
+    type CompletedVolumeColumn,
+    type CompletedVolumeRow,
     type FiguresOf,
     type VolumeSpeedData
   } from '#lib/util/reading-speed-history.js';
@@ -17,7 +21,8 @@
     clearOrphanedVolumeData,
     isOrphanedVolumeData
   } from '#lib/settings/volume-data.js';
-  import { volumes as catalogStore } from '#lib/catalog/index.js';
+  import { volumes as catalogStore, volumesWithPlaceholders } from '#lib/catalog/index.js';
+  import { completionsByVolume } from '#lib/goals/goal-counting.js';
   import { enrichAllOrphanedVolumes } from '#lib/settings/index.js';
   import { personalizedReadingSpeed } from '#lib/settings/reading-speed.js';
   import {
@@ -98,12 +103,12 @@
   // Reactive state
   let chartCanvas: HTMLCanvasElement = $state()!;
   let chart: Chart | null = null;
-  let sortBy: 'dateFinished' | 'speed' | 'series' | 'volume' | 'duration' = $state('dateFinished');
+  let sortBy: CompletedVolumeColumn = $state('dateFinished');
   let sortDirection: 'asc' | 'desc' = $state('desc');
 
   // Delete confirmation modal
   let deleteModalOpen = $state(false);
-  let volumeToDelete: VolumeSpeedData | null = $state(null);
+  let volumeToDelete: CompletedVolumeRow | null = $state(null);
 
   // Orphaned data deletion modal. `orphanedBucketSeriesId` is the series ROW
   // whose trash button was pressed — the deletion is scoped to it, never to the
@@ -261,24 +266,43 @@
         figuresFor($readingStats, volumeId, data)
   );
 
+  // Which volumes are completed, and when: the progress tracker's answer.
+  const completions = derived(
+    [volumes, volumesWithPlaceholders],
+    ([$volumes, $volumesWithPlaceholders]) =>
+      completionsByVolume($volumes, $volumesWithPlaceholders)
+  );
+
   const volumeSpeedData = derived(
-    [volumes, catalogStore, figuresOf],
-    ([$volumes, $catalogStore, $figuresOf]) => {
+    [volumes, catalogStore, figuresOf, completions],
+    ([$volumes, $catalogStore, $figuresOf, $completions]) => {
       // Handle loading state (undefined until the first coalesced emission from IndexedDB)
       if ($catalogStore === undefined) return [];
       const catalog = Object.values($catalogStore);
-      return processVolumeSpeedData($volumes, catalog, $figuresOf);
+      return processVolumeSpeedData($volumes, catalog, $figuresOf, $completions);
+    }
+  );
+
+  // Every completed volume, for the table alone: speed figures, the chart and
+  // the orphan bucket stay on `volumeSpeedData`.
+  const completedVolumes = derived(
+    [volumeSpeedData, volumes, catalogStore, figuresOf, completions],
+    ([$volumeSpeedData, $volumes, $catalogStore, $figuresOf, $completions]) => {
+      if ($catalogStore === undefined) return [];
+      const catalog = Object.values($catalogStore);
+      return listCompletedVolumes($volumeSpeedData, $volumes, catalog, $figuresOf, $completions);
     }
   );
 
   const stats = derived(
-    [volumeSpeedData, personalizedReadingSpeed, volumes, figuresOf],
-    ([$volumeSpeedData, $personalizedSpeed, $volumes, $figuresOf]) => {
+    [volumeSpeedData, personalizedReadingSpeed, volumes, figuresOf, completions],
+    ([$volumeSpeedData, $personalizedSpeed, $volumes, $figuresOf, $completions]) => {
       return calculateReadingSpeedStats(
         $volumeSpeedData,
         $personalizedSpeed.charsPerMinute,
         $volumes,
         $figuresOf,
+        $completions.size,
         $personalizedSpeed.confidence !== 'none'
       );
     }
@@ -312,11 +336,6 @@
     });
 
     return colors;
-  });
-
-  // Count all completed volumes (including those without speed tracking)
-  const totalCompletedVolumes = derived(volumes, ($volumes) => {
-    return Object.values($volumes).filter((vol) => vol.completed).length;
   });
 
   // Unified check for any reading activity (page turns or completed volumes)
@@ -368,46 +387,9 @@
   });
 
   // Sorted volume list using $derived for reactivity
-  const sortedVolumes = $derived.by(() => {
-    let sorted = [...$volumeSpeedData];
+  const sortedVolumes = $derived(sortCompletedVolumes($completedVolumes, sortBy, sortDirection));
 
-    switch (sortBy) {
-      case 'dateFinished':
-        sorted.sort((a, b) => {
-          const comparison = b.completionDate.getTime() - a.completionDate.getTime();
-          return sortDirection === 'asc' ? -comparison : comparison;
-        });
-        break;
-      case 'speed':
-        sorted.sort((a, b) => {
-          const comparison = b.charsPerMinute - a.charsPerMinute;
-          return sortDirection === 'asc' ? -comparison : comparison;
-        });
-        break;
-      case 'series':
-        sorted.sort((a, b) => {
-          const comparison = a.seriesTitle.localeCompare(b.seriesTitle);
-          return sortDirection === 'asc' ? comparison : -comparison;
-        });
-        break;
-      case 'volume':
-        sorted.sort((a, b) => {
-          const comparison = a.volumeTitle.localeCompare(b.volumeTitle);
-          return sortDirection === 'asc' ? comparison : -comparison;
-        });
-        break;
-      case 'duration':
-        sorted.sort((a, b) => {
-          const comparison = b.durationMinutes - a.durationMinutes;
-          return sortDirection === 'asc' ? -comparison : comparison;
-        });
-        break;
-    }
-
-    return sorted;
-  });
-
-  function toggleSort(column: 'dateFinished' | 'speed' | 'series' | 'volume' | 'duration') {
+  function toggleSort(column: CompletedVolumeColumn) {
     if (sortBy === column) {
       sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
     } else {
@@ -1009,7 +991,7 @@
     return 'special';
   }
 
-  function confirmDelete(volume: VolumeSpeedData) {
+  function confirmDelete(volume: CompletedVolumeRow) {
     volumeToDelete = volume;
     deleteModalOpen = true;
   }
@@ -1116,7 +1098,7 @@
 <div class="min-h-[90svh] w-full p-4">
   <h1 class="mb-6 text-3xl font-bold">Reading Speed History</h1>
 
-  {#if !hasReadingData && $volumeSpeedData.length === 0}
+  {#if !hasReadingData && $completedVolumes.length === 0}
     <!-- Empty State Message - No reading activity at all -->
     <Card class="mb-6 py-8 text-center">
       <BookSolid size="lg" class="mx-auto mb-3 text-gray-500" />
@@ -1178,7 +1160,7 @@
         <div class="flex items-center justify-between">
           <div>
             <p class="mb-1 text-sm text-gray-400">Volumes Completed</p>
-            <p class="text-2xl font-bold">{$totalCompletedVolumes}</p>
+            <p class="text-2xl font-bold">{$completions.size}</p>
             <p class="text-xs text-gray-500">({$stats.volumesCompleted} tracked)</p>
           </div>
           <BookSolid size="lg" class="text-green-500" />
@@ -1261,7 +1243,7 @@
       {#if $volumeSpeedData.length === 0}
         <p class="mb-4 text-sm text-gray-400 italic">
           Example data shown below. Your actual progress will appear after completing your first
-          volume.
+          volume{$completedVolumes.length > 0 ? ' with a reading speed' : ''}.
         </p>
       {/if}
       <div class="w-full" style="height: 600px;">
@@ -1349,7 +1331,8 @@
     </Card>
 
     <!-- Volume History -->
-    {@const displayVolumes = sortedVolumes.length > 0 ? sortedVolumes : demoVolumeData}
+    {@const displayVolumes: CompletedVolumeRow[] =
+      sortedVolumes.length > 0 ? sortedVolumes : demoVolumeData}
     {@const isVolumeDemo = sortedVolumes.length === 0}
     <Card class="w-full max-w-none p-6">
       <h2 class="mb-4 text-xl font-semibold">Completed Volumes</h2>
@@ -1383,7 +1366,7 @@
                       class="h-3 w-3 flex-shrink-0 rounded-full"
                       style="background-color: {isVolumeDemo
                         ? demoSeriesColors.get(volume.seriesId) || 'rgba(107, 114, 128, 0.5)'
-                        : seriesColors.get(volume.seriesId) || generateSeriesColor(0, 1)};"
+                        : seriesColors.get(volume.seriesId) || 'rgba(107, 114, 128, 0.5)'};"
                     ></div>
                     <span>{volume.seriesTitle}</span>
                   </div>
@@ -1391,26 +1374,45 @@
                 <TableBodyCell>{volume.volumeTitle}</TableBodyCell>
                 <TableBodyCell>
                   <div class="flex flex-col">
-                    <span class="font-semibold">{Math.round(volume.charsPerMinute)} cpm</span>
-                    <span
-                      class="text-xs {isVolumeDemo ? 'text-gray-400' : ''}"
-                      class:text-green-500={!isVolumeDemo && volume.percentVsAverage > 0}
-                      class:text-red-500={!isVolumeDemo && volume.percentVsAverage < 0}
-                    >
-                      {volume.percentVsAverage > 0 ? '+' : ''}{Math.round(volume.percentVsAverage)}%
-                      vs avg
-                    </span>
+                    {#if volume.charsPerMinute !== null}
+                      <span class="font-semibold">{Math.round(volume.charsPerMinute)} cpm</span>
+                    {:else}
+                      <span class="text-gray-500">-</span>
+                    {/if}
+                    {#if volume.percentVsAverage !== null}
+                      <span
+                        class="text-xs {isVolumeDemo ? 'text-gray-400' : ''}"
+                        class:text-green-500={!isVolumeDemo && volume.percentVsAverage > 0}
+                        class:text-red-500={!isVolumeDemo && volume.percentVsAverage < 0}
+                      >
+                        {volume.percentVsAverage > 0 ? '+' : ''}{Math.round(
+                          volume.percentVsAverage
+                        )}% vs avg
+                      </span>
+                    {:else}
+                      <span class="text-xs text-gray-500">{volume.untrackedReason}</span>
+                    {/if}
                   </div>
                 </TableBodyCell>
                 <TableBodyCell>
-                  <div class="text-sm">{formatDuration(volume.durationMinutes)}</div>
-                  <div class="text-xs text-gray-500">{formatNumber(volume.charsRead)} chars</div>
+                  {#if volume.durationMinutes !== null}
+                    <div class="text-sm">{formatDuration(volume.durationMinutes)}</div>
+                  {:else}
+                    <span class="text-gray-500">-</span>
+                  {/if}
+                  {#if volume.charsRead !== null}
+                    <div class="text-xs text-gray-500">{formatNumber(volume.charsRead)} chars</div>
+                  {/if}
                 </TableBodyCell>
                 <TableBodyCell>
-                  <div class="text-sm">{formatRelativeDate(volume.completionDate)}</div>
-                  <div class="text-xs text-gray-500">
-                    {volume.completionDate.toLocaleDateString()}
-                  </div>
+                  {#if volume.completionDate}
+                    <div class="text-sm">{formatRelativeDate(volume.completionDate)}</div>
+                    <div class="text-xs text-gray-500">
+                      {volume.completionDate.toLocaleDateString()}
+                    </div>
+                  {:else}
+                    <span class="text-gray-500">-</span>
+                  {/if}
                 </TableBodyCell>
                 <TableBodyCell>
                   {#if !isVolumeDemo}
