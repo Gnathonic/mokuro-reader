@@ -113,7 +113,7 @@ function parseLegacyStats(value: unknown): LegacyStats | undefined {
  * Where the position stood before "Mark as read" / "Mark as unread" moved it
  * with no reading behind the move: the volume editor's next page edit counts
  * from here (#224). The first of several marks in a row sets it; every other
- * move of the position clears it, except an edit that puts this page back.
+ * move of the position clears it, except an edit that counts nothing.
  */
 export interface BeforeMark {
   progress: number;

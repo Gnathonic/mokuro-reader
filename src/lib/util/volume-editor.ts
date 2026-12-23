@@ -266,19 +266,26 @@ export function updateVolumeStats(
     const page = updates.progress === updates.loadedProgress ? undefined : updates.progress;
     // A mark moved the position without reading: the edit replaces the one
     // before it.
-    const from = currentVolume.beforeMark ?? currentVolume;
-    let baseline = from.chars;
-    if (currentVolume.beforeMark?.unread && updates.charsRead !== undefined) {
-      // Perhaps never read: take back no more than the stats count for this pass.
-      const earlier = currentVolume.archivedReads.reduce((sum, read) => sum + read.chars, 0);
-      baseline = Math.min(baseline, Math.max(0, updates.charsRead - earlier));
-    }
-    // Putting that page back is no edit, and the next one still counts from
-    // there; unless the stats miss characters up to it, which it then adds.
-    const putBack = page === from.progress && baseline === from.chars;
-    const beforeMark = putBack ? currentVolume.beforeMark : undefined;
+    const mark = currentVolume.beforeMark;
+    const from = mark ?? currentVolume;
     const chars = updates.chars ?? from.chars;
-    if (page !== undefined && !putBack) charsDelta = chars - baseline;
+    if (page !== undefined) {
+      // The same page again is no edit, even if its characters now read otherwise.
+      charsDelta = page === from.progress ? 0 : chars - from.chars;
+      if (mark) {
+        // What the stats count for this pass. An edit adds only what they miss;
+        // those of a finished volume may miss all of it (never read, only marked).
+        const earlier = currentVolume.archivedReads.reduce((sum, read) => sum + read.chars, 0);
+        const counted =
+          updates.charsRead === undefined ? from.chars : Math.max(0, updates.charsRead - earlier);
+        if (mark.unread) charsDelta = chars - Math.min(from.chars, counted);
+        if (charsDelta > 0) charsDelta = Math.min(charsDelta, Math.max(0, chars - counted));
+        // Unread, the volume starts over: that takes back nothing really read.
+        else if (!currentVolume.completed) charsDelta = 0;
+      }
+    }
+    // An edit that counted nothing leaves the next one to count from there too.
+    const beforeMark = page === undefined || charsDelta === 0 ? mark : undefined;
     // A stat edit is a user action and must win the next merge like a page
     // turn does; without a fresh stamp the other device's older copy replaced
     // it. Only a real change counts: the modal re-sends every field on save,

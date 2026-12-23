@@ -143,19 +143,47 @@ describe('a page edit right after Mark as read / unread', () => {
     expect(await figures()).toEqual({ read: 10_000, edits: [] });
     // Unfinished now, at page 50: the time left needs the characters up to it.
     expect(record()).toMatchObject({ progress: 50, chars: 5000, completed: false });
-    // The next edit still counts from before the mark, as it would without one.
+    // Nor does another page: all of it was read.
     await setPage(60);
     await setPage(50);
-    expect(await figures()).toEqual({ read: 5000, edits: [-4000, -1000] });
+    expect(await figures()).toEqual({ read: 10_000, edits: [] });
   });
 
   it('Reset All takes back what was read, once', async () => {
     await read(1, 40);
     markRead();
-    markUnread();
     await resetAll();
     await setPage(10);
     expect(await figures()).toEqual({ read: 1000, edits: [-4000, 1000] });
+  });
+
+  it.each([
+    ['Reset All', resetAll],
+    ['a lower page', () => setPage(10)]
+  ])(
+    'once unread, %s leaves what was read, which reading again adds nothing to',
+    async (_n, edit) => {
+      await read(1, 40);
+      markRead();
+      markUnread();
+      await edit();
+      expect(await figures()).toEqual({ read: 4000, edits: [] });
+      await setPage(30);
+      expect(await figures()).toEqual({ read: 4000, edits: [] });
+      await read(1, PAGES);
+      expect(await figures()).toEqual({ read: 10_000, edits: [] });
+    }
+  );
+
+  it('never counts twice what the stats have and the page before the mark did not show', async () => {
+    await read(1, PAGES);
+    await read(50);
+    volumesWithTrash.set({ [VOL]: new VolumeData({ progress: 50, chars: 5000 }) });
+    markRead();
+    await setPage(80);
+    expect(await figures()).toEqual({ read: 10_000, edits: [] });
+    await setPage(90);
+    expect(await figures()).toEqual({ read: 10_000, edits: [] });
   });
 
   it('a save that leaves the page alone keeps the mark', async () => {
@@ -190,7 +218,7 @@ describe('a page edit right after Mark as read / unread', () => {
   });
 });
 
-describe('Mark as unread takes back only characters the stats count', () => {
+describe('Mark as unread takes back nothing, and counts only what the stats miss', () => {
   /** Marked read before `beforeMark` existed, or by an older client. */
   const oldMark = () => volumesWithTrash.set({ [VOL]: new VolumeData(FINISHED) });
   const adoptedMark = () => adoptPosition(VOL, PAGES, PAGES * CHARS, undefined, Date.now() + 1000);
@@ -212,13 +240,14 @@ describe('Mark as unread takes back only characters the stats count', () => {
     await finish();
     markUnread();
     await setPage(40);
-    expect(await figures()).toEqual({ read: 4000, edits: [4000 - counted] });
+    const missing = Math.max(0, 4000 - counted);
+    expect(await figures()).toEqual({ read: counted + missing, edits: missing ? [missing] : [] });
 
     await startOver();
     await finish();
     markUnread();
     await resetAll();
-    expect(await figures()).toEqual({ read: 0, edits: counted ? [-counted] : [] });
+    expect(await figures()).toEqual({ read: counted, edits: [] });
   });
 
   it.each<[string, () => unknown]>([
@@ -231,8 +260,6 @@ describe('Mark as unread takes back only characters the stats count', () => {
     markUnread();
     await setPage(PAGES);
     expect((await figures()).read).toBe(10_000);
-    await setPage(40);
-    expect((await figures()).read).toBe(4000);
   });
 
   it('an old mark, Reset All, then the whole volume read counts all of it', async () => {
@@ -315,32 +342,30 @@ describe('any sequence', () => {
     expect((await figures()).edits).toEqual(expected);
   });
 
-  /** The figures of the steps as they are, and with marks right before each edit. */
-  async function withoutAndWith(seed: number, first: () => void) {
-    const steps = sequence(random(seed));
-    for (const step of steps) await apply(step);
-    const without = await figures();
-
-    await startOver();
+  it.each(seeds)('after marks, an edit adds only what is missing (%i)', async (seed) => {
     const next = random(seed + 1000);
-    for (const step of steps) {
-      if ((step[0] === 'edit' || step[0] === 'reset') && next(4)) {
-        first();
-        for (let marks = next(3); marks > 0; marks--) (next(2) ? markRead : markUnread)();
-      }
+    for (const step of sequence(random(seed))) {
+      const isEdit = step[0] === 'edit' || step[0] === 'reset';
+      // Where the edit counts from: before the first mark still in force.
+      const { progress, chars } = record().beforeMark ?? record();
+      let last = record().completed ? markRead : markUnread;
+      for (let left = isEdit ? next(4) : 0; left > 0; left--)
+        (last = next(2) ? markRead : markUnread)();
+      const mark = record().beforeMark; // none where the marks moved nothing
+      const passes = record().archivedReads.reduce((sum, read) => sum + read.chars, 0);
+      const before = (await figures()).read - passes;
       await apply(step);
+      if (!isEdit || !mark) continue;
+
+      const after = (await figures()).read - passes;
+      const shown = step[1] * CHARS;
+      expect(after).toBeLessThanOrEqual(Math.max(before, shown));
+      const putBack = step[1] === progress;
+      if (last === markUnread || (putBack && mark.unread)) {
+        expect(after).toBeGreaterThanOrEqual(before);
+      } else if (putBack) expect(after).toBe(before);
+      // At 0 the sum may be below it: a page reached by "Jump", then reset.
+      else if (before === chars && before > 0) expect(after).toBe(shown);
     }
-    return [without, await figures()];
-  }
-
-  it.each(seeds)('Mark as read right before an edit changes nothing (%i)', async (seed) => {
-    const [without, marked] = await withoutAndWith(seed, markRead);
-    expect(marked).toEqual(without);
-  });
-
-  // The steps jump about, so a record may name more characters than were ever read.
-  it.each(seeds)('Mark as unread right before one never loses any (%i)', async (seed) => {
-    const [without, marked] = await withoutAndWith(seed, markUnread);
-    expect(marked.read).toBeGreaterThanOrEqual(without.read);
   });
 });

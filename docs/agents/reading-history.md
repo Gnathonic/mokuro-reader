@@ -83,11 +83,12 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
   page number only for a volume without counts. Mark as read / unread move the
   position with no reading behind it, so the record keeps where it stood before
   them (`beforeMark`) and the next page edit counts from there; every other move
-  of the position clears it, except an edit that puts that same page back, which
-  records nothing unless the stats miss characters up to it. A finished volume's characters may themselves come from a
-  mark the record does not know of (made before the field existed, or adopted
-  from another device), so after Mark as unread (`beforeMark.unread`) an edit
-  takes back at most what the stats count for the current pass. The editor also
+  of the position clears it, except an edit that counts nothing. Such an edit
+  adds only what the stats miss up to its page, and once the volume is unread it
+  takes nothing back: Mark as unread starts no pass, so reading those pages again
+  would not count. A finished volume's characters may themselves come from a mark
+  the record does not know of (made before the field existed, or adopted from
+  another device; `beforeMark.unread`), so then the stats decide. The editor also
   sends the page it loaded: a save that leaves it alone changes neither page nor
   characters, even if a sync moved them meanwhile (#224).
 - Recent speed = the newest 8 h of counted reading, by time (no per-volume
