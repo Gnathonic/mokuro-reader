@@ -7,10 +7,12 @@ import type { WebDavStub } from './webdav-stub';
  * holds the page folder `Vol 1`.
  */
 
+type Call = [method: string, ...args: unknown[]];
+
 export interface Operation {
   name: string;
-  /** Run in the page with `manager` and `series`. */
-  run: string;
+  /** A method of the cloud manager and its arguments. */
+  run: (series: string) => Call;
   /** Is there a `Vol 1.cbz` afterwards? */
   archiveAfter: boolean;
   /** What it is refused with; null = it runs. */
@@ -35,43 +37,57 @@ export function operationsOn(provider: 'WebDAV' | 'Local Folder'): Kind[] {
   const onBoth: Operation[] = [
     {
       name: 'delete the volume',
-      run: `manager.deleteManagedVolume(series, 'Vol 1')`,
+      run: (series) => ['deleteManagedVolume', series, 'Vol 1'],
       archiveAfter: false,
       answer: null
     },
     {
       name: 'delete the series',
-      run: `manager.deleteSeriesFolder(series)`,
+      run: (series) => ['deleteSeriesFolder', series],
       archiveAfter: true,
       answer: null
     },
     {
       name: 'rename the volume',
-      run: `manager.renameVolume(series, 'Vol 1', series, 'Vol 9')`,
+      run: (series) => ['renameVolume', series, 'Vol 1', series, 'Vol 9'],
       archiveAfter: true,
       answer: noVolumeRename
     },
     {
       name: 'rename the volume, replacing',
-      run: `manager.renameVolume(series, 'Vol 1', series, 'Vol 9', undefined, { overwrite: true })`,
+      run: (series) => [
+        'renameVolume',
+        series,
+        'Vol 1',
+        series,
+        'Vol 9',
+        undefined,
+        { overwrite: true }
+      ],
       archiveAfter: true,
       answer: noVolumeRename
     },
     {
       name: 'move the volume into another series',
-      run: `manager.renameVolume(series, 'Vol 1', 'Elsewhere', 'Vol 1')`,
+      run: (series) => ['renameVolume', series, 'Vol 1', 'Elsewhere', 'Vol 1'],
       archiveAfter: true,
       answer: noVolumeRename
     },
     {
       name: 'rename the series',
-      run: `manager.renameSeries(series, series + ' new')`,
+      run: (series) => ['renameSeries', series, series + ' new'],
       archiveAfter: true,
       answer: noSeriesRename
     },
     {
       name: 'rename the series volume by volume',
-      run: `manager.renameSeries(series, series + ' new', [{ volumeUuid: 'x', volumeTitle: 'Vol 1' }], { overwrite: true })`,
+      run: (series) => [
+        'renameSeries',
+        series,
+        series + ' new',
+        [{ volumeUuid: 'x', volumeTitle: 'Vol 1' }],
+        { overwrite: true }
+      ],
       archiveAfter: true,
       answer: noSeriesRename
     }
@@ -85,25 +101,47 @@ export function operationsOn(provider: 'WebDAV' | 'Local Folder'): Kind[] {
   const ontoFolder: Operation[] = [
     {
       name: 'rename another volume to its name',
-      run: `manager.renameVolume(series, 'Vol 2', series, 'Vol 1')`,
+      run: (series) => ['renameVolume', series, 'Vol 2', series, 'Vol 1'],
       archiveAfter: false,
       answer: taken
     },
     {
       name: 'rename another volume to its name, replacing',
-      run: `manager.renameVolume(series, 'Vol 2', series, 'Vol 1', undefined, { overwrite: true })`,
+      run: (series) => [
+        'renameVolume',
+        series,
+        'Vol 2',
+        series,
+        'Vol 1',
+        undefined,
+        { overwrite: true }
+      ],
       archiveAfter: false,
       answer: taken
     },
     {
       name: 'rename another volume to one its text would be a layer of',
-      run: `manager.renameVolume(series, 'Vol 2', series, 'Vol 1.hayai', undefined, { overwrite: true })`,
+      run: (series) => [
+        'renameVolume',
+        series,
+        'Vol 2',
+        series,
+        'Vol 1.hayai',
+        undefined,
+        { overwrite: true }
+      ],
       archiveAfter: false,
       answer: new RegExp(`'Vol 1\\.hayai' is already a page folder in ${provider}`)
     },
     {
       name: 'rename another series onto this one',
-      run: `manager.renameSeries('Source of ' + series, series, undefined, { overwrite: true })`,
+      run: (series) => [
+        'renameSeries',
+        'Source of ' + series,
+        series,
+        undefined,
+        { overwrite: true }
+      ],
       archiveAfter: false,
       answer: new RegExp(`page folder in ${provider}`)
     }
@@ -117,19 +155,24 @@ export function operationsOn(provider: 'WebDAV' | 'Local Folder'): Kind[] {
 }
 
 /** The message it was refused with, or null. */
-export function runOperation(page: Page, run: string, series: string): Promise<string | null> {
-  return page.evaluate(
-    async ({ run, series }) => {
-      const { unifiedCloudManager } = await import('/src/lib/util/sync/unified-cloud-manager.ts');
-      try {
-        await new Function('manager', 'series', `return ${run}`)(unifiedCloudManager, series);
-        return null;
-      } catch (error) {
-        return (error as Error).message;
-      }
-    },
-    { run, series }
-  );
+export function runOperation(
+  page: Page,
+  run: Operation['run'],
+  series: string
+): Promise<string | null> {
+  return page.evaluate(async ([method, ...args]) => {
+    const { unifiedCloudManager } = await import('/src/lib/util/sync/unified-cloud-manager.ts');
+    try {
+      const manager = unifiedCloudManager as unknown as Record<
+        string,
+        (...args: unknown[]) => Promise<unknown>
+      >;
+      await manager[method](...args);
+      return null;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }, run(series));
 }
 
 /** How many files {@link fill} gives the page folder `Vol 1`: four images and three beside it. */

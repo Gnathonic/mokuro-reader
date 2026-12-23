@@ -39,8 +39,9 @@ VITE_ANILIST_CLIENT_ID=your_anilist_client_id
   asset is no mirror for a browser: it sends no CORS headers.)
 - MEGA, WebDAV, and Local Folder require no env vars.
 - `CSP_MODE` (build time, NOT a `VITE_` var — read by `vite.config.ts`):
-  `off` (default) | `report-only` | `enforce`. See "Security headers and CSP".
-  Any other value fails the build.
+  `off` (default) | `report-only` | `enforce`. It phases styles, fonts, images,
+  connections and frames; what may run as code is enforced in every mode, `off`
+  included. See "Security headers and CSP". Any other value fails the build.
 
 ### Security headers and CSP
 
@@ -60,8 +61,28 @@ SAMEORIGIN`, `Cross-Origin-Opener-Policy: same-origin-allow-popups` (never
   not inherit the page's. That one is NOT phased by `CSP_MODE` — it is enforced
   from the first deploy. No global `Referrer-Policy` (the Drive API key's
   referrer restriction needs the origin).
+- **The script floor is always on.** `cspFloor()` (`src/lib/security/csp-policy.js`) is
+  enforced on the shell in every build, whatever `CSP_MODE` says: `script-src` (exact
+  list below), `worker-src 'self' blob: data:`, `object-src 'none'`, `base-uri 'none'`,
+  `form-action 'none'`. The app renders text from files it did not write beside stored
+  cloud credentials, so markup that gets past a sanitiser must not run. Rules:
+  - No setting, mode or environment turns it off, and nothing in it is loosened to
+    make a feature work: change the feature.
+  - `worker-src` stays in it. Without it workers fall back to `script-src`, which
+    refuses zip.js's `data:` and pica's `blob:` workers, and imports hang.
+  - No inline script or inline event handler anywhere, no `eval`/`new Function`, no
+    `javascript:` URL, no `<base>`, and no form that navigates: handle `submit` in
+    script and `preventDefault()`.
+  - It stops code, not requests: `img-src` and `connect-src` are outside it and allow
+    any host even under enforce. Keeping remote URLs out of untrusted content is the
+    sanitiser's job, and the floor never excuses a sanitiser bug.
+  - `vite dev` alone also allows Vercel Analytics' debug script
+    (`DEV_ANALYTICS_SCRIPT`); no build does.
 - **The shell's CSP** is SvelteKit's `csp` option (`src/lib/security/csp-policy.js`, mode
-  `hash` — never nonces on a CDN-cached shell), phased by `CSP_MODE`. Every
+  `hash` — never nonces on a CDN-cached shell): the floor, plus everything else phased
+  by `CSP_MODE`. `off` sends the floor alone; `report-only` enforces the floor and
+  reports the whole policy (so a floor violation is recorded twice, `enforce` and
+  `report`); `enforce` enforces it all. Every
   source in it is justified there; add a third-party host only with the same
   evidence, and NEVER bare `accounts.google.com` / `www.gstatic.com` in
   `script-src` (JSONP/AngularJS bypass gadgets — exact paths only). Report-only
@@ -71,13 +92,15 @@ SAMEORIGIN`, `Cross-Origin-Opener-Policy: same-origin-allow-popups` (never
   `default-src` (it would only refuse the https: media extensions inject).
   `frame-src` carries `login.live.com` beside `login.microsoftonline.com`: MSAL's
   silent-renewal iframe sends a personal account through it. Safari below 16
-  (`'wasm-unsafe-eval'`, `style-src-attr`) is knowingly unsupported under
-  enforce.
+  is knowingly unsupported: it does not know `'wasm-unsafe-eval'`, so the floor
+  refuses it WebAssembly in every mode (and enforce, below 15.4, inline styles).
 - **Vercel Toolbar**: injected into preview deployments (beta), refused by the
-  policy. Turn it off for previews in the Vercel project settings rather than
+  floor in every mode. Turn it off for previews in the Vercel project settings rather than
   widening the policy — beta must enforce exactly what production does.
 - **Violations** are kept in an in-page ring buffer (`csp-violations.ts`,
   installed by `src/hooks.client.ts`): `__mokuroCspViolations()` in the console.
+  It holds 100; past that the oldest of the most repeated directive and origin goes,
+  so a flood of blocked fonts cannot hide one refused script.
   A violation inside a worker fires on the worker, so every app worker calls
   `forwardWorkerCspViolations()` first thing (BroadcastChannel
   `mokuro-csp-violations`, entries `context: 'worker <path>'`); a new app worker
@@ -85,7 +108,7 @@ SAMEORIGIN`, `Cross-Origin-Opener-Policy: same-origin-allow-popups` (never
   covered. `isAppViolation` is for the automated spec only: checking a device
   by hand, ANY entry recorded while Yomitan or Migaku is active — extension-
   attributed ones included — blocks enforcement until it is allowed or shown
-  harmless (Chrome exempts an extension's own loads, so what does fire is its
+  harmless, and a `script-src*` or `worker-src` one is broken today, in every mode (Chrome exempts an extension's own loads, so what does fire is its
   main-world injection, exactly what enforce would break).
 - **The Google scripts** (gapi, GIS) load on demand (`google-scripts.ts`): when
   Drive is the active provider at boot, and when the cloud page mounts —
@@ -98,4 +121,8 @@ SAMEORIGIN`, `Cross-Origin-Opener-Policy: same-origin-allow-popups` (never
   no Google script and nothing beyond the shell policy.
 - `e2e/csp.spec.ts` builds each mode (own `MOKURO_E2E_KIT_OUT_DIR`), re-applies
   `vercel.json`'s headers, and requires zero app violations through boot,
-  import, reader, OCR text, settings, night mode and the cloud page.
+  import, reader, OCR text, settings, night mode and the cloud page. In every mode,
+  `off` included, it also injects hostile markup (inline script, event handlers,
+  `javascript:`, srcdoc and blob documents, `<object>`, `<base>`, a form post) and
+  requires that none of it runs; a control with the policy bypassed proves the same
+  markup is live.

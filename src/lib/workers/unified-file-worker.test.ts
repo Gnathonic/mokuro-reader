@@ -5,8 +5,10 @@
  * is told were sent — is pinned here, not only in `volume-upload-order.ts`.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { deflatedZeros, zipBytes, type RawEntry } from '#lib/import/__tests__/helpers/raw-zip.js';
 
 const uploadFile = vi.fn();
+const downloadFile = vi.fn();
 const generateVolumeSidecarsFromDb = vi.fn();
 
 vi.mock('#lib/util/compress-volume.js', () => ({
@@ -16,7 +18,7 @@ vi.mock('#lib/util/compress-volume.js', () => ({
 }));
 
 vi.mock('./cloud-providers', () => ({
-  getWorkerCloudProvider: () => ({ uploadFile, downloadFile: vi.fn() })
+  getWorkerCloudProvider: () => ({ uploadFile, downloadFile })
 }));
 
 const layer = (layerId: string) => ({
@@ -142,5 +144,154 @@ describe('unified-file-worker compress-from-db backup', () => {
       { layerId: 'edit', updatedAt: 't-edit', size: layer('edit').blob.size }
     ]);
     vi.mocked(console.debug).mockRestore();
+  });
+});
+
+/**
+ * The download lanes that unpack in memory: Local Folder, and every provider
+ * where the browser gives no scratch file (Safari and iOS).
+ */
+describe('unified-file-worker unpacking a download in memory', { timeout: 30_000 }, () => {
+  const MiB = 2 ** 20;
+  const GiB = 2 ** 30;
+  let deflateRawSync: (data: Uint8Array, options?: object) => Uint8Array<ArrayBuffer>;
+  let run: Uint8Array;
+
+  beforeAll(async () => {
+    const module = 'node:zlib';
+    const zlib = await import(/* @vite-ignore */ module);
+    deflateRawSync = (data, options) => new Uint8Array(zlib.deflateRawSync(data, options));
+    run = deflateRawSync(new Uint8Array(16 * MiB), {
+      finishFlush: zlib.constants.Z_FULL_FLUSH
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    downloadFile.mockReset();
+  });
+
+  type Done = {
+    type: string;
+    error?: string;
+    archiveSize?: number;
+    entries: { filename: string; data: ArrayBuffer }[];
+  };
+
+  async function send(data: Record<string, unknown>): Promise<Done> {
+    posted.length = 0;
+    self.dispatchEvent(new MessageEvent('message', { data }));
+    const end = () => posted.find((m) => m.type === 'complete' || m.type === 'error');
+    await vi.waitFor(() => expect(end()).toBeDefined(), { timeout: 20_000 });
+    return end() as unknown as Done;
+  }
+
+  const LANES: [string, (bytes: Uint8Array<ArrayBuffer>) => Promise<Done>][] = [
+    [
+      'decompress-only',
+      (bytes) =>
+        send({ mode: 'decompress-only', fileId: 'f', fileName: 'x.cbz', blob: new Blob([bytes]) })
+    ],
+    [
+      'download-and-decompress',
+      (bytes) => {
+        downloadFile.mockResolvedValue(bytes.buffer);
+        return send({
+          mode: 'download-and-decompress',
+          provider: 'webdav',
+          fileId: 'f',
+          fileName: 'x.cbz',
+          credentials: {}
+        });
+      }
+    ]
+  ];
+
+  const text = (value: string) => new TextEncoder().encode(value) as Uint8Array<ArrayBuffer>;
+  const good: RawEntry[] = [
+    { name: 'a/001.png', data: text('stored page') },
+    {
+      name: 'a/002.png',
+      get data() {
+        return deflateRawSync(text('packed page'));
+      },
+      method: 8,
+      declared: 'packed page'.length
+    }
+  ];
+
+  it.each(LANES)('%s: hands over what the archive holds', async (_, unpack) => {
+    const bytes = zipBytes([...good, { name: '__MACOSX/a/._001.png', data: text('x') }]);
+    const done = await unpack(bytes);
+    expect(done.type).toBe('complete');
+    expect(done.archiveSize).toBe(bytes.byteLength);
+    expect(done.entries.map((e) => [e.filename, new TextDecoder().decode(e.data)])).toEqual([
+      ['a/001.png', 'stored page'],
+      ['a/002.png', 'packed page']
+    ]);
+  });
+
+  it.each(LANES)('%s: refuses what a disk has room for and memory has not', async (_, unpack) => {
+    // Within what an import may unpack to scratch space: this lane keeps it all in memory.
+    const pages = Array.from({ length: 4 }, (_, i) => ({
+      name: `${i}.png`,
+      data: deflatedZeros(128 * MiB, run),
+      method: 8,
+      declared: 128 * MiB
+    }));
+    const inflater = vi.fn();
+    vi.stubGlobal('DecompressionStream', inflater);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const done = await unpack(zipBytes(pages));
+    expect(done.type).toBe('error');
+    expect(done.error).toContain('x.cbz');
+    expect(inflater).not.toHaveBeenCalled();
+  });
+
+  it.each(LANES)('%s: refuses 3 GiB of zeros, by name and unread', async (_, unpack) => {
+    const bytes = zipBytes([
+      { name: '1.png', data: deflatedZeros(3 * GiB, run), method: 8, declared: 3 * GiB }
+    ]);
+    const inflater = vi.fn();
+    vi.stubGlobal('DecompressionStream', inflater);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const done = await unpack(bytes);
+    expect(done.type).toBe('error');
+    expect(done.error).toMatch(/^Unpacks to far too much: "x\.cbz"/);
+    expect(inflater).not.toHaveBeenCalled();
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it.each(LANES)('%s: leaves out a page that lies about its size', async (_, unpack) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const data = deflatedZeros(2 * GiB, run);
+    let given = 0;
+    const Native = DecompressionStream;
+    vi.stubGlobal(
+      'DecompressionStream',
+      class {
+        readable: ReadableStream;
+        writable: WritableStream;
+        constructor(format: CompressionFormat) {
+          const input = new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+              given += chunk.byteLength;
+              controller.enqueue(chunk);
+            }
+          });
+          this.writable = input.writable;
+          this.readable = input.readable.pipeThrough(
+            new Native(format) as unknown as TransformStream<Uint8Array, Uint8Array>
+          );
+        }
+      }
+    );
+    const done = await unpack(
+      zipBytes([...good, { name: 'a/003.png', data, method: 8, declared: 1000 }])
+    );
+    expect(done.entries.map((e) => e.filename)).toEqual(['a/001.png', 'a/002.png']);
+    // A few pieces of the 2 MB settle it; the rest is never unpacked.
+    expect(given).toBeGreaterThan(0);
+    expect(given).toBeLessThan(data.byteLength / 4);
+    vi.mocked(console.error).mockRestore();
   });
 });
