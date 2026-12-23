@@ -50,10 +50,10 @@
   // Editable templates - what the user is editing (starts as fieldTemplates, user can modify)
   let editableTemplates = $state<Record<string, string>>({});
 
-  // Tags template - the saved template from config
+  // Tags template - what the window opened with
   let tagsTemplate = $state('');
 
-  // Editable tags - starts from store value, user can modify
+  // Editable tags - starts as tagsTemplate, user can modify
   let editableTags = $state('');
 
   // Track whether crop image is enabled
@@ -359,18 +359,12 @@
       customDeckName = '';
     }
 
-    // Load tags from config or store
-    // Use || instead of ?? so empty string also falls back to default
+    // The note type's own tags come first. store.tags is the old global setting,
+    // which has no input any more: only for a note type that never had tags saved
+    // (saved as '' means the user cleared them). || so empty falls back to default.
     const defaultTags = configMode === 'update' ? '{existing}' : '';
-    if (mode === 'configure') {
-      // Configure mode: load saved tags template, default to {existing} for update mode
-      tagsTemplate = config?.tags || defaultTags;
-      editableTags = tagsTemplate;
-    } else {
-      // Create/Update mode: use store tags or config tags
-      tagsTemplate = config?.tags || defaultTags;
-      editableTags = store.tags || tagsTemplate;
-    }
+    tagsTemplate = (config?.tags ?? store.tags) || defaultTags;
+    editableTags = tagsTemplate;
 
     // Reset state
     fieldTemplates = {};
@@ -500,7 +494,7 @@
       modelName: selectedModel,
       deckName: config?.deckName || 'Default',
       fieldMappings: config?.fieldMappings || [],
-      tags: config?.tags,
+      tags: editableTags, // as shown: quick capture does not read the old global tags
       quickCapture
     };
 
@@ -542,7 +536,7 @@
       modelName: selectedModel,
       deckName: effectiveDeck || 'Default',
       fieldMappings,
-      tags: editableTags || undefined,
+      tags: editableTags,
       quickCapture: config?.quickCapture
     };
 
@@ -575,7 +569,8 @@
         deckName: finalDeckName || 'Default',
         fieldMappings,
         quickCapture,
-        tags: editableTags || undefined
+        // Empty and untouched is not the same as cleared: the old global tags still apply
+        tags: editableTags || (isTagsModified() ? '' : currentConfig?.tags)
       };
 
       // Update the config for this model
