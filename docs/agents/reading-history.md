@@ -74,17 +74,22 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
   first (`estimatePace`, `recentSpeed`) — never sort the whole library there.
 - `timeReadInMinutes` is frozen: parsed, never written. The volume editor
   edits the derived time and records the difference as an `adjust` event (no
-  record stamp). Its page field is a POSITION: `record.chars` counts up to the
-  page, and Mark as read / unread rewrite it without any reading, so its change
-  alone is never a `chars_delta` (`pageEditCharsDelta`, #224). Raising the page
-  credits only what the read-through's history has not seen (`currentPassChars`:
-  read or skimmed); lowering it brings the characters read down to at most the
-  new page's count; a
-  finished volume, or page 0 with reading behind it (un-read), records no
-  characters. "Reset All" (`resetChars`) takes back exactly what the
-  read-through counted. The reader timer is that figure plus the open view
-  counted by the same rule (`countedDwell`: up to its cap); clicking it ends
-  the view until the next page.
+  record stamp). The reader timer is that figure plus the open view counted by
+  the same rule (`countedDwell`: up to its cap); clicking it ends the view
+  until the next page.
+- The volume editor's page field records `chars_delta` = the characters up to
+  the new page minus `record.chars`, so an edit and its correction cancel. The
+  characters up to a page come from `page_char_counts`, in proportion to the
+  page number only for a volume without counts. Mark as read / unread move the
+  position with no reading behind it, so the record keeps where it stood before
+  them (`beforeMark`) and the next page edit counts from there; every other move
+  of the position clears it, except an edit that puts that same page back, which
+  records nothing unless the stats miss characters up to it. A finished volume's characters may themselves come from a
+  mark the record does not know of (made before the field existed, or adopted
+  from another device), so after Mark as unread (`beforeMark.unread`) an edit
+  takes back at most what the stats count for the current pass. The editor also
+  sends the page it loaded: a save that leaves it alone changes neither page nor
+  characters, even if a sync moved them meanwhile (#224).
 - Recent speed = the newest 8 h of counted reading, by time (no per-volume
   window); under 30 min, completed volumes' BASELINES fill in. A series' own
   speed (≥ 60 min of its reading) drives its time left (`series-speeds.ts`,

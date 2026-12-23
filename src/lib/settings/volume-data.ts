@@ -109,6 +109,30 @@ function parseLegacyStats(value: unknown): LegacyStats | undefined {
   return ok(time_ms) && ok(chars) && ok(before) ? { time_ms, chars, before } : undefined;
 }
 
+/**
+ * Where the position stood before "Mark as read" / "Mark as unread" moved it
+ * with no reading behind the move: the volume editor's next page edit counts
+ * from here (#224). The first of several marks in a row sets it; every other
+ * move of the position clears it, except an edit that puts this page back.
+ */
+export interface BeforeMark {
+  progress: number;
+  chars: number;
+  /**
+   * "Mark as unread" set it, so the volume was finished. Its characters may
+   * then come from a mark this record does not know of (older than this field,
+   * or adopted from another device) instead of from reading.
+   */
+  unread?: boolean;
+}
+
+function parseBeforeMark(value: unknown): BeforeMark | undefined {
+  const { progress, chars, unread } = (value ?? {}) as Record<string, unknown>;
+  return typeof progress === 'number' && typeof chars === 'number'
+    ? { progress, chars, ...(unread === true && { unread }) }
+    : undefined;
+}
+
 type Progress = Record<string, number> | undefined;
 type VolumeDataJSON = {
   progress?: number;
@@ -135,6 +159,7 @@ type VolumeDataJSON = {
   /** When this volume's stats were last forgotten (see the class field). */
   forgotAt?: string;
   legacyStats?: LegacyStats;
+  beforeMark?: BeforeMark;
 };
 
 export class VolumeData implements VolumeDataJSON {
@@ -174,6 +199,7 @@ export class VolumeData implements VolumeDataJSON {
    */
   forgotAt?: string;
   legacyStats?: LegacyStats;
+  beforeMark?: BeforeMark;
 
   constructor(data: Partial<VolumeDataJSON> = {}) {
     this.progress = typeof data.progress === 'number' ? data.progress : 0;
@@ -210,6 +236,7 @@ export class VolumeData implements VolumeDataJSON {
         ? data.forgotAt
         : undefined;
     this.legacyStats = parseLegacyStats(data.legacyStats);
+    this.beforeMark = parseBeforeMark(data.beforeMark);
 
     // Only store explicitly set values, leave others undefined to fall back to global defaults
     this.settings = {};
@@ -293,6 +320,7 @@ export class VolumeData implements VolumeDataJSON {
 
     // Kept even when zero: it records that the freeze happened.
     if (this.legacyStats) result.legacyStats = this.legacyStats;
+    if (this.beforeMark) result.beforeMark = this.beforeMark;
 
     // Include volume metadata if present (for self-describing sync data)
     if (this.series_uuid) {
@@ -840,13 +868,16 @@ function finishSettled(completedAt: string | undefined, now: number): boolean {
  * end reached by a slip of the slider, or by a look-up visit that may still be
  * restored (its held completion is then never announced). It keeps its date
  * either way, and only a fresh pass re-dates it.
+ *
+ * `mark`: the move is "Mark as read" / "Mark as unread" (`BeforeMark`).
  */
 export function updateProgress(
   volume: string,
   progress: number,
   chars?: number,
   completed = false,
-  pageCount?: number
+  pageCount?: number,
+  mark = false
 ) {
   let becameCompleted = false;
   let moved = false;
@@ -966,6 +997,9 @@ export function updateProgress(
          * into the current goal period. A first finish is a new completion.
          */
         completedAt: newCompletion ? nowIso : currentVolume.completedAt,
+        beforeMark: mark
+          ? (currentVolume.beforeMark ?? { ...currentVolume, unread: !completed })
+          : undefined,
         lastProgressUpdate: nowIso
       })
     };
@@ -983,7 +1017,7 @@ export function updateProgress(
  */
 export function restoreVolumePosition(
   volume: string,
-  snapshot: { progress: number; chars: number; completed: boolean; completedAt?: string },
+  snapshot: Pick<VolumeData, 'progress' | 'chars' | 'completed' | 'completedAt' | 'beforeMark'>,
   stamp: number,
   options: { announce: boolean }
 ): boolean {
@@ -1000,6 +1034,7 @@ export function restoreVolumePosition(
         chars: snapshot.chars,
         completed: snapshot.completed,
         completedAt: snapshot.completedAt,
+        beforeMark: snapshot.beforeMark,
         lastProgressUpdate: new Date(stamp).toISOString()
       })
     };
@@ -1037,6 +1072,7 @@ export function jumpToPosition(
         completedAt: completed
           ? (current.completedAt ?? new Date(readAt).toISOString())
           : current.completedAt,
+        beforeMark: undefined,
         lastProgressUpdate: nowIso
       })
     };
@@ -1078,6 +1114,7 @@ export function adoptPosition(
           completed === true
             ? (current.completedAt ?? new Date(setAt).toISOString())
             : current.completedAt,
+        beforeMark: undefined,
         lastProgressUpdate: new Date(setAt).toISOString()
       })
     };
@@ -1133,6 +1170,7 @@ export function applyMissedRestart(volume: string, readThrough: number) {
         chars: 0,
         completed: false,
         completedAt: undefined,
+        beforeMark: undefined,
         lastProgressUpdate: new Date(now).toISOString()
       })
     };
@@ -1151,7 +1189,7 @@ function settlePositionOffers(volume: string, page: number): void {
 }
 
 export function markVolumeAsComplete(volumeUuid: string, pageCount: number, totalChars?: number) {
-  updateProgress(volumeUuid, pageCount, totalChars, true);
+  updateProgress(volumeUuid, pageCount, totalChars, true, undefined, true);
   settlePositionOffers(volumeUuid, pageCount);
 }
 
@@ -1160,7 +1198,7 @@ export function markVolumeAsUnread(volumeUuid: string) {
   // the comment there). This is the explicit un-read, so it clears the date —
   // and rides the fresh `lastProgressUpdate` that call just wrote, so the
   // clear wins the next merge.
-  updateProgress(volumeUuid, 0, 0, false);
+  updateProgress(volumeUuid, 0, 0, false, undefined, true);
   settlePositionOffers(volumeUuid, 0);
   _volumesInternal.update((prev) => {
     const current = prev[volumeUuid];
@@ -1187,7 +1225,14 @@ export function archiveAndResetVolumes(volumeUuids: string[]) {
     for (const uuid of volumeUuids) {
       const existing = updated[uuid];
       if (!existing || existing.deletedOn) continue;
-      if (existing.progress <= 0 && !existing.completed) continue;
+      if (existing.progress <= 0 && !existing.completed) {
+        // Marked unread: no pass to archive, but the next edit starts a new
+        // one. The position does not move, so it keeps its stamp.
+        if (existing.beforeMark) {
+          updated[uuid] = new VolumeData({ ...existing, beforeMark: undefined });
+        }
+        continue;
+      }
       archived.push(uuid);
       updated[uuid] = new VolumeData({
         ...existing,
@@ -1207,6 +1252,7 @@ export function archiveAndResetVolumes(volumeUuids: string[]) {
         chars: 0,
         completed: false,
         completedAt: undefined,
+        beforeMark: undefined,
         lastProgressUpdate: nowIso
       });
     }

@@ -37,7 +37,8 @@ import {
   registerPositionListener,
   releaseHeldCompletion,
   restoreVolumePosition,
-  volumesWithTrash
+  volumesWithTrash,
+  type BeforeMark
 } from '#lib/settings/volume-data.js';
 import { stampMs } from '#lib/util/volume-helpers.js';
 import { newestUploaded, unwatchEscapes, watchEscapes } from './escapes';
@@ -50,6 +51,7 @@ interface Snapshot {
   chars: number;
   completed: boolean;
   completedAt?: string;
+  beforeMark?: BeforeMark;
   stamp: number;
 }
 
@@ -82,6 +84,7 @@ function snapshotOf(volume: string): Snapshot | null {
     chars: record.chars,
     completed: record.completed,
     completedAt: record.completedAt,
+    beforeMark: record.beforeMark,
     stamp: stampMs(record.lastProgressUpdate)
   };
 }

@@ -11,6 +11,7 @@ import {
   adoptPosition,
   clearVolumes,
   initializeVolume,
+  markVolumeAsComplete,
   registerCompletionListener,
   registerPositionListener,
   updateProgress,
@@ -208,6 +209,18 @@ describe('look-up visits (live)', () => {
     expect(record().chars).toBe(0);
     expect(record().lastProgressUpdate).toBe(new Date(0).toISOString());
     expect(ownChangedEntries(DEVICE)).toEqual({});
+  });
+
+  it('a look-up in a volume just marked read keeps the page from before the mark', async () => {
+    setRecord(40);
+    markVolumeAsComplete('v', LAST_PAGE, LAST_PAGE * 300);
+    const marked = record();
+    startVisit('v', clock);
+    await show(LAST_PAGE);
+    await show(90, READ);
+    await show(LAST_PAGE, QUICK);
+    expect(record()).toEqual(marked);
+    expect(record().beforeMark).toEqual({ progress: 40, chars: 12_000 });
   });
 
   it('a peek whose stamp was uploaded restores with newestUploaded + 1', async () => {

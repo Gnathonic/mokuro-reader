@@ -9,7 +9,6 @@ import { isImageExtension } from '#lib/import/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
 import { recordEvent } from '#lib/reading-history/record.js';
-import { currentPassChars, readingStats } from '#lib/reading-history/stats-store.js';
 import { get } from 'svelte/store';
 import { convertToWebP, generateThumbnail } from '#lib/catalog/thumbnails.js';
 import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
@@ -220,39 +219,23 @@ export async function renameVolumeInCloud(
 }
 
 /**
- * What a page edit does to the characters READ (`record.chars` is only the
- * position's count, which Mark as read / unread rewrite without any reading):
- * raising the page credits what history has not seen up to it, lowering it
- * takes back what history counted past it. A finished volume's page is a look
- * back, and page 0 with reading behind it was un-read: the page is only put
- * somewhere, so neither moves the characters (#224).
- */
-function pageEditCharsDelta(
-  volumeUuid: string,
-  record: VolumeData,
-  progress: number,
-  chars: number
-): number {
-  if (progress === record.progress || record.completed) return 0;
-  const stats = get(readingStats);
-  if (!stats.ready) return chars - record.chars;
-  const { read, skimmed } = currentPassChars(stats, volumeUuid, record);
-  if (progress < record.progress) return Math.min(0, chars - Math.min(record.chars, read));
-  if (record.progress === 0 && read > 0) return 0;
-  return Math.max(0, chars - Math.max(record.chars, read + skimmed));
-}
-
-/**
  * Update volume stats in localStorage
  */
 export function updateVolumeStats(
   volumeUuid: string,
   updates: {
     progress?: number;
-    /** The characters up to `progress`: a position, not reading (`pageEditCharsDelta`). */
+    /** The characters up to `progress`. */
     chars?: number;
-    /** "Reset All": what this read-through counted becomes `chars`. */
-    resetChars?: boolean;
+    /**
+     * The page the editor showed when it opened. When `progress` is still that
+     * page the user did not edit it: page and characters stay as they are,
+     * even if a sync has moved them since. Absent: `progress` is an edit
+     * ("Reset All" is one on page 0 too).
+     */
+    loadedProgress?: number;
+    /** The characters read the stats showed when the editor opened, every pass. */
+    charsRead?: number;
     /**
      * Time read, in minutes: `from` is what the stats showed when the editor
      * opened (history + baseline), `to` what the user entered. The difference
@@ -280,19 +263,28 @@ export function updateVolumeStats(
     if (updates.timeRead) {
       timeDeltaMs = (updates.timeRead.to - updates.timeRead.from) * 60000;
     }
-    // The modal re-sends `chars` on every save; only a real progress edit (or
-    // Reset All) makes it a user edit.
-    if (updates.chars !== undefined && updates.progress !== undefined) {
-      charsDelta = updates.resetChars
-        ? updates.chars - currentPassChars(get(readingStats), volumeUuid, currentVolume).read
-        : pageEditCharsDelta(volumeUuid, currentVolume, updates.progress, updates.chars);
+    const page = updates.progress === updates.loadedProgress ? undefined : updates.progress;
+    // A mark moved the position without reading: the edit replaces the one
+    // before it.
+    const from = currentVolume.beforeMark ?? currentVolume;
+    let baseline = from.chars;
+    if (currentVolume.beforeMark?.unread && updates.charsRead !== undefined) {
+      // Perhaps never read: take back no more than the stats count for this pass.
+      const earlier = currentVolume.archivedReads.reduce((sum, read) => sum + read.chars, 0);
+      baseline = Math.min(baseline, Math.max(0, updates.charsRead - earlier));
     }
+    // Putting that page back is no edit, and the next one still counts from
+    // there; unless the stats miss characters up to it, which it then adds.
+    const putBack = page === from.progress && baseline === from.chars;
+    const beforeMark = putBack ? currentVolume.beforeMark : undefined;
+    const chars = updates.chars ?? from.chars;
+    if (page !== undefined && !putBack) charsDelta = chars - baseline;
     // A stat edit is a user action and must win the next merge like a page
     // turn does; without a fresh stamp the other device's older copy replaced
-    // it. Only a real change counts: the modal re-sends every field on save
-    // (chars as the position's count), and a rename on a device that missed a
-    // sync must not outrank reading done elsewhere. A time edit is history
-    // (an `adjust` event), not record state, so it needs no stamp.
+    // it. Only a real change counts: the modal re-sends every field on save,
+    // and a rename on a device that missed a sync must not outrank reading done
+    // elsewhere. A time edit is history (an `adjust` event), not record state,
+    // so it needs no stamp.
     const datable = currentVolume.completed || !!currentVolume.completedAt;
     const completedAtEdit =
       updates.completedAt !== undefined &&
@@ -302,7 +294,8 @@ export function updateVolumeStats(
         ? updates.completedAt
         : undefined;
     const statChanged =
-      (updates.progress !== undefined && updates.progress !== currentVolume.progress) ||
+      (page !== undefined &&
+        (page !== currentVolume.progress || beforeMark !== currentVolume.beforeMark)) ||
       (updates.completed !== undefined && updates.completed !== currentVolume.completed) ||
       completedAtEdit !== undefined;
 
@@ -311,8 +304,7 @@ export function updateVolumeStats(
       [volumeUuid]: new VolumeData({
         ...currentVolume,
         ...(statChanged && { lastProgressUpdate: new Date().toISOString() }),
-        ...(updates.progress !== undefined && { progress: updates.progress }),
-        ...(updates.chars !== undefined && { chars: updates.chars }),
+        ...(page !== undefined && { progress: page, chars, beforeMark }),
         ...(updates.completed !== undefined && { completed: updates.completed }),
         /*
          * Unlike `updateProgress`, a `false` here is an EXPLICIT user edit in

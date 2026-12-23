@@ -2,11 +2,11 @@ import { test, expect, type Page } from '@playwright/test';
 import { gotoApp } from './helpers/app';
 
 /**
- * #224: the volume editor's page field after "Mark as read" / "Mark as unread".
- * Marking moves the position, never what was read, so putting the page back
- * must not count reading twice, nor wipe it — while a page edited straight
- * after reading, and "Reset All", still correct the characters read. All
- * through the real reader, series page buttons and volume editor.
+ * #224: a page set in the volume editor moves the characters read by the text
+ * between it and the page it replaces. "Mark as read" / "Mark as unread" move
+ * the position without any reading, so an edit after them counts from the page
+ * before the mark. All through the real reader, series page buttons and volume
+ * editor.
  */
 
 const SERIES_UUID = 'e2e-page-edit-series';
@@ -138,13 +138,13 @@ test('read, Mark as read, Mark as unread, old page set again: nothing counts twi
   });
 });
 
-test('Mark as read, then a lower page: what was read stays', async ({ page }) => {
+test('Mark as read, then the old page: what was read stays', async ({ page }) => {
   await readTwoPages(page);
   await mark(page, 'read');
   await setPage(page, 2);
   expect(await state(page)).toMatchObject({ charsRead: READ, progress: 2, edits: [] });
-  await setPage(page, 1);
-  expect(await state(page)).toMatchObject({ charsRead: READ, progress: 1, edits: [] });
+  await setPage(page, 1, 30);
+  expect(await state(page)).toMatchObject({ charsRead: 30, progress: 1, edits: [-30] });
 });
 
 test('a page corrected straight after reading, and Reset All, still move the characters', async ({

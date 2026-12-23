@@ -186,7 +186,7 @@ export type BaselineSource = {
   timeReadInMinutes?: number;
   chars?: number;
   completed?: boolean;
-  archivedReads?: Array<{ at: number; chars: number }>;
+  archivedReads?: Array<{ chars: number }>;
 };
 
 /**
@@ -265,38 +265,6 @@ export function figuresFor(
     lastReadAt: totals?.lastReadAt ?? null,
     baseline
   };
-}
-
-/**
- * The characters counted in the current read-through (since the last "Restart
- * series"), and those of its pages only skimmed. Raw: an old negative edit may
- * hold `read` below zero. A read-through begun before the pre-history snapshot
- * takes the snapshot's share that neither the archived ones nor history explain.
- */
-export function currentPassChars(
-  stats: ReadingStatsState,
-  volume: string,
-  record?: BaselineSource
-): { read: number; skimmed: number } {
-  const totals = stats.byVolume.get(volume);
-  const at = (t: number) =>
-    totals ? totalsBefore(totals, t) : { timeMs: 0, readChars: 0, skippedChars: 0 };
-  const archived = record?.archivedReads ?? [];
-  const start = archived.reduce((latest, r) => Math.max(latest, r.at), -Infinity);
-  const before = at(start);
-  const pass = {
-    read: (totals?.readChars ?? 0) - before.readChars,
-    skimmed: (totals?.skippedChars ?? 0) - before.skippedChars
-  };
-  const snapshot = snapshotOf(record, !baselinesFrozen);
-  if (snapshot && start < snapshot.before) {
-    const frozen = at(snapshot.before);
-    const explained =
-      frozen.readChars - before.readChars + (frozen.skippedChars - before.skippedChars);
-    const held = snapshot.chars - archived.reduce((n, r) => n + r.chars, 0) - explained;
-    pass.read += Math.min(unexplained(snapshot, totals).chars, Math.max(0, held));
-  }
-  return pass;
 }
 
 /** A series' own speed, once it has an hour of reading; else `null`. */
