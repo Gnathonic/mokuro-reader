@@ -11,6 +11,7 @@ through the real upload dialog in a real on-disk browser profile:
 | Is each engine on the lane meant for it?             | `integrity.spec.ts` ("the lane an import takes") | every engine                           |
 | Are header-read page sizes what the browser decodes? | `image-size.spec.ts`                             | every engine; needs ImageMagick        |
 | Does memory stay flat as archives grow?              | `memory.spec.ts`                                 | every engine (Linux); Android          |
+| Is a hostile or broken archive refused, cleanly?     | `limits.spec.ts`                                 | every engine                           |
 | How long does it take, against other builds?         | `speed.spec.ts`                                  | any engine; opt-in                     |
 | All of it, on a device nothing can drive (iPad)?     | `device.spec.ts` + `device/runner.js`            | any browser on the LAN; hands-on       |
 
@@ -78,6 +79,16 @@ onto them are the ones that pass (`storesBlobsFaithfully` in
 `src/lib/import/archive-reader.ts`). Three of them are marked as known to fail
 on WebKit, with the reason; the day one of those "fails to fail", WebKit changed
 and the list can too. Run this spec first on any new browser or device.
+
+**Limits.** `limits.spec.ts` drops archive bombs on the reader (10 GB of zeros,
+headers that lie about size, overlapping entries, a million empty entries, more
+OCR text than fits in memory) and
+archives it cannot read (encrypted, an unknown method, cut off). Each must end
+in an error naming the file, with nothing saved, no scratch files left and
+memory growth under 1 GiB. The rules and their numbers are in
+`src/lib/import/archive-limits.ts`; its unit test also holds the big honest
+shapes that must keep importing. An archive is limited by how much it GROWS when
+unpacked and by its number of files, never by its size.
 
 **Lanes.** Every lane stores the right bytes, so a wrong lane is invisible to
 the integrity tests — an engine quietly demoted to the copy-everything lane

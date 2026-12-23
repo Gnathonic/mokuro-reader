@@ -70,6 +70,47 @@ describe('ViolationRing', () => {
     expect(ring.list().map((x) => x.line)).toEqual([3, 4, 5]);
   });
 
+  describe('under a flood', () => {
+    const blocked = (directive: string, blockedURI: string, n = 0) =>
+      toViolation(event({ effectiveDirective: directive, blockedURI }), n);
+
+    it('keeps the one refused script behind any number of blocked fonts', () => {
+      const ring = new ViolationRing();
+      ring.push(blocked('script-src-elem', 'inline'));
+      for (let n = 0; n < 1000; n++) {
+        ring.push(blocked('font-src', `https://fonts.example/${n}.woff2`, n));
+      }
+      expect(ring.list()).toHaveLength(CSP_VIOLATION_CAPACITY);
+      expect(ring.list()[0].directive).toBe('script-src-elem');
+      expect(ring.list().at(-1)!.blockedURI).toBe('https://fonts.example/999.woff2');
+    });
+
+    it('keeps it behind fonts from any number of hosts', () => {
+      const ring = new ViolationRing();
+      ring.push(blocked('worker-src', 'blob'));
+      for (let n = 0; n < 1000; n++) ring.push(blocked('font-src', `https://h${n}.example/a`));
+      expect(ring.list().filter((v) => v.directive === 'worker-src')).toHaveLength(1);
+    });
+
+    it('keeps the other host of the same directive', () => {
+      const ring = new ViolationRing();
+      ring.push(blocked('font-src', 'https://rare.example/a.woff2'));
+      for (let n = 0; n < 1000; n++) {
+        ring.push(blocked('font-src', `https://fonts.example/${n}.woff2`));
+      }
+      expect(ring.list()[0].blockedURI).toBe('https://rare.example/a.woff2');
+    });
+
+    it('keeps an enforced one behind the same directive merely reported', () => {
+      const ring = new ViolationRing();
+      ring.push(toViolation(event({ blockedURI: 'inline' })));
+      for (let n = 0; n < 1000; n++) {
+        ring.push(toViolation(event({ blockedURI: 'inline', disposition: 'report' })));
+      }
+      expect(ring.list()[0].disposition).toBe('enforce');
+    });
+  });
+
   it('hands out copies: a reader cannot rewrite the record', () => {
     const ring = new ViolationRing();
     ring.push(v(1));

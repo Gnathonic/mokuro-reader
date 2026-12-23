@@ -19,6 +19,7 @@ import {
   incrementPoolUsers,
   decrementPoolUsers
 } from './file-processing-pool';
+import { gunzip } from './bounded-inflate';
 import { normalizeFilename } from './misc';
 import { requestPersistentStorage } from './upload';
 import {
@@ -105,8 +106,7 @@ async function parseMokuroGzEntry(
     return null;
   }
 
-  const stream = new Blob([entry.data]).stream().pipeThrough(new DecompressionStream('gzip'));
-  const decompressedBlob = await new Response(stream).blob();
+  const decompressedBlob = await gunzip(new Blob([entry.data]));
   const mokuroName = normalizedFilename.replace(/\.gz$/i, '');
   return new File([decompressedBlob], mokuroName, { type: 'application/json' });
 }
@@ -333,7 +333,7 @@ const SCRATCH_ARCHIVE = 'archive';
  * The entries of a downloaded archive that was left on disk, in the shape the
  * worker used to return them: pages as Files that point into the archive (or
  * into scratch space of their own — `archive-reader.ts`), the small files a
- * volume is made from besides (OCR, layers, archives inside it) as bytes.
+ * volume is made from besides (OCR, layers) as bytes.
  * `release` lets go of what the page Files point at: after the volume is saved.
  */
 async function entriesOfArchiveOnDisk(
@@ -346,12 +346,9 @@ async function entriesOfArchiveOnDisk(
     if (isSystemFile(filename)) continue;
     const extension = filename.toLowerCase().split('.').pop() || '';
     if (isImageExtension(extension)) pages.push(filename);
-    else if (
-      /\.mokuro(\.gz)?$/i.test(filename) ||
-      ['zip', 'cbz', 'cbr', 'rar', '7z'].includes(extension)
-    ) {
-      small.push(filename);
-    }
+    // Not the archives inside it: a download installs one volume and never
+    // opens those, and they are no small files to hold in memory.
+    else if (/\.mokuro(\.gz)?$/i.test(filename)) small.push(filename);
   }
   const extracted = await reader.files(pages);
   const entries: DecompressedEntry[] = [];

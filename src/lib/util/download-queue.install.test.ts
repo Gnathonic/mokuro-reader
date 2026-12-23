@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { OCR_FILE_BYTES } from './bounded-inflate';
 
 /**
  * The install step of a download: what lands on the row once the archive is
@@ -374,6 +375,20 @@ describe('the primary sidecar an install records its hash against', () => {
     const p = processed();
     return { ...p, metadata: { ...p.metadata, mokuroSha256: 'a'.repeat(64) } };
   }
+
+  it('a sidecar that unpacks to more than any OCR file fails the install, saving nothing', async () => {
+    const module = 'node:zlib';
+    const { gzipSync } = await import(/* @vite-ignore */ module);
+    const data = new Uint8Array(gzipSync(new Uint8Array(OCR_FILE_BYTES + 1), { level: 1 })).buffer;
+    await expect(
+      processVolumeData(
+        [{ filename: 'Vol 1.mokuro.gz', data, cloudSidecar: sidecarAt }] as never,
+        placeholder(),
+        10
+      )
+    ).rejects.toThrow(/unpacks to more than/i);
+    expect(saveVolume).not.toHaveBeenCalled();
+  }, 30_000);
 
   it('the listed sidecar beats the archive’s embedded copy, and the save learns where it is stored', async () => {
     vi.mocked(processVolume).mockResolvedValue(withHash());

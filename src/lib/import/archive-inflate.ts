@@ -11,8 +11,15 @@
  * Free of worker globals (messages leave through `post`), so the same code
  * runs under test.
  */
-import { BlobReader, Uint8ArrayWriter, ZipReader, type FileEntry } from '@zip.js/zip.js';
+import { ZipReader, type FileEntry } from '@zip.js/zip.js';
+import {
+  ArchiveBlobReader,
+  EntryBytes,
+  isSizePossible,
+  readEntryWithZipJs
+} from './archive-limits';
 import { createScratchWriter, type ScratchWriter } from './archive-scratch';
+import { inflaterInput } from '#lib/util/bounded-inflate.js';
 
 export interface InflateRequest {
   fileId: string;
@@ -271,8 +278,9 @@ export async function inflateNatively(
         const { done, value } = await source.read();
         if (done) break;
         try {
-          // Resolved once the inflater has taken the chunk in: it is ours to free.
-          await sink.write(value);
+          // Resolved once the inflater has taken the piece in, and room was made
+          // for what came out of the one before: after the last, the chunk is ours to free.
+          for (const piece of inflaterInput(value)) await sink.write(piece);
         } finally {
           discard(value);
         }
@@ -402,8 +410,9 @@ async function toScratch(
 /**
  * Produce one entry's uncompressed bytes in a single ArrayBuffer without
  * spawning zip.js codec workers or allocating an extra concatenation copy.
+ * Never more of them than the entry declares.
  */
-async function inflateToBuffer(archive: Blob, entry: FileEntry): Promise<ArrayBuffer> {
+export async function inflateToBuffer(archive: Blob, entry: FileEntry): Promise<ArrayBuffer> {
   if (
     entry.compressionMethod === METHOD_STORE &&
     !entry.encrypted &&
@@ -421,42 +430,16 @@ async function inflateToBuffer(archive: Blob, entry: FileEntry): Promise<ArrayBu
     }
   }
 
-  if (
-    entry.compressionMethod === METHOD_DEFLATE &&
-    !entry.encrypted &&
-    Number.isSafeInteger(entry.uncompressedSize) &&
-    entry.uncompressedSize >= 0
-  ) {
-    const target: { out: Uint8Array | null } = { out: null };
-    let at = 0;
-    try {
-      const ok = await inflateNatively(archive, entry, (chunk) => {
-        target.out ??= new Uint8Array(entry.uncompressedSize);
-        if (at + chunk.byteLength > target.out.byteLength) {
-          throw new Error('entry is larger than its header says');
-        }
-        target.out.set(chunk, at);
-        at += chunk.byteLength;
-      });
-      if (ok) {
-        if (at !== entry.uncompressedSize) {
-          throw new Error('entry is smaller than its header says');
-        }
-        return target.out ? (target.out.buffer as ArrayBuffer) : new ArrayBuffer(0);
-      }
-    } catch (error) {
-      if (target.out) releaseBuffer(target.out.buffer as ArrayBuffer);
-      throw error;
-    }
+  const bytes = new EntryBytes(entry);
+  try {
+    if (await inflateNatively(archive, entry, bytes.write)) return bytes.finish();
+  } catch (error) {
+    if (bytes.partial) releaseBuffer(bytes.partial);
+    throw error;
   }
 
-  // Fallback (other compression method, encryption, untrusted local header, no DecompressionStream).
-  // Keep it on this thread: codec workers multiply isolate heaps.
-  const bytes = await entry.getData(new Uint8ArrayWriter(), { useWebWorkers: false });
-  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
-    return bytes.buffer as ArrayBuffer;
-  }
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  // Another compression method, encryption, an untrusted local header, no DecompressionStream.
+  return readEntryWithZipJs(entry);
 }
 
 export async function inflateEntries(
@@ -465,7 +448,7 @@ export async function inflateEntries(
   gate: InflateGate
 ): Promise<void> {
   const { fileId, blob } = request;
-  const zip = new ZipReader(new BlobReader(blob));
+  const zip = new ZipReader(new ArchiveBlobReader(blob));
   try {
     const byPlace = new Map<string, FileEntry>();
     for (const entry of await zip.getEntries()) {
@@ -475,7 +458,9 @@ export async function inflateEntries(
     const wanted: FileEntry[] = [];
     for (const { filename, offset } of request.entries) {
       const entry = byPlace.get(`${offset}:${filename}`);
-      if (entry) wanted.push(entry);
+      // One that cannot be the size it claims is left out here, before room is
+      // reserved for that size.
+      if (entry && isSizePossible(entry)) wanted.push(entry);
       else missing.push(filename);
     }
 

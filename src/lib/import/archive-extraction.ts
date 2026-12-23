@@ -5,7 +5,8 @@
  * This module contains pure logic without Worker-specific code.
  */
 
-import { BlobReader, ZipReader, Uint8ArrayWriter, configure } from '@zip.js/zip.js';
+import { BlobReader, ZipReader, configure, type FileEntry } from '@zip.js/zip.js';
+import { readEntryWithZipJs } from './archive-limits';
 import { isSystemFile, isImageExtension, isMokuroExtension } from './types';
 
 // Configure zip.js to not use web workers in Node.js environments
@@ -211,11 +212,10 @@ export async function extractArchiveByVolumes(
     const results = await Promise.all(
       batch.map(async ({ entry, volumeId }) => {
         try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
+          const data = await readEntryWithZipJs(entry as FileEntry);
           return {
             filename: entry.filename,
-            data: uint8Array.buffer as ArrayBuffer,
+            data,
             volumeId
           };
         } catch (err) {
@@ -353,17 +353,15 @@ export async function decompressArchive(
             // List all files, but only extract content for filtered ones
             const shouldExtract = shouldExtractContent(entry.filename);
             if (shouldExtract) {
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
-              return { filename: entry.filename, data: uint8Array.buffer as ArrayBuffer };
+              const data = await readEntryWithZipJs(entry as FileEntry);
+              return { filename: entry.filename, data };
             } else {
               // Return entry with empty data (just for listing)
               return { filename: entry.filename, data: new ArrayBuffer(0) };
             }
           } else if (shouldExtractContent(entry.filename)) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
-            return { filename: entry.filename, data: uint8Array.buffer as ArrayBuffer };
+            const data = await readEntryWithZipJs(entry as FileEntry);
+            return { filename: entry.filename, data };
           } else if (listOnly) {
             return { filename: entry.filename, data: new ArrayBuffer(0) };
           }
