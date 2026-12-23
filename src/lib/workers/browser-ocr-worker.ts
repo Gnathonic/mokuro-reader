@@ -13,8 +13,9 @@ import type * as Ort from 'onnxruntime-web/webgpu';
 // ORT 1.18 packages the single-threaded binary without a subpath export.
 import singleWasmUrl from '../../../node_modules/onnxruntime-web-single/dist/ort-wasm-simd.wasm?url';
 import initBunkoWeb, { PageReader } from '#lib/browser-ocr/bunko-web/bunko_web.js';
-import ctcStepsUrl from '#lib/browser-ocr/bunko-web/ctc-steps.onnx?url';
+import { CTC_STEPS, unpackCtcSteps, withCtcSteps } from '#lib/browser-ocr/ctc-fragment.js';
 import { PPOCR_FILES, loadModelFile, opfsModelStore } from '#lib/browser-ocr/models.js';
+import { pageWork } from '#lib/browser-ocr/tuning.js';
 import type {
   BrowserOcrBackend,
   WorkerErrorCode,
@@ -27,6 +28,9 @@ forwardWorkerCspViolations();
 
 let reader: PageReader | null = null;
 let lowMemoryMode = false;
+// How hard the current page is (`pageWork`); a worker reads one page at a time.
+let recognizerWidth = 0;
+let detectorPixels = 0;
 
 // Reused OffscreenCanvas handle. In low-memory mode (iOS/iPadOS/mobile) its
 // dimensions are collapsed to 1×1 right after `getImageData` so the IOSurface
@@ -45,22 +49,24 @@ async function session(
   ort: Pick<typeof Ort, 'InferenceSession'>,
   bytes: Uint8Array,
   backend: BrowserOcrBackend,
-  lowMemory: boolean,
-  extra: Ort.InferenceSession.SessionOptions = {}
+  lowMemory: boolean
 ): Promise<Ort.InferenceSession> {
   return ort.InferenceSession.create(bytes, {
-    executionProviders: [backend],
+    // The default GPU buffer cache keeps every buffer of every input shape: about
+    // 550 MB of video memory per worker instead of 300, and no faster.
+    executionProviders: [
+      backend === 'webgpu' ? { name: 'webgpu', storageBufferCacheMode: 'lazyRelease' } : backend
+    ],
     graphOptimizationLevel: 'all',
     // Node placement notes ("some nodes were not assigned…") are not errors.
     logSeverityLevel: 3,
     // On iOS/iPadOS and tight-RAM mobile devices, unbounded memory arenas across
     // variable-width manga text batches can push Safari past its Jetsam cap.
-    ...(lowMemory ? { enableCpuMemArena: false, enableMemPattern: false } : {}),
-    ...extra
+    ...(lowMemory ? { enableCpuMemArena: false, enableMemPattern: false } : {})
   });
 }
 
-async function loadRuntime(unsharedWasm: boolean) {
+async function loadRuntime(backend: BrowserOcrBackend, unsharedWasm: boolean) {
   if (unsharedWasm) {
     // numThreads=1 still reserves up to 4 GiB of shared memory in the
     // threaded build. iOS WebKit can reject this or terminate the page.
@@ -70,7 +76,9 @@ async function loadRuntime(unsharedWasm: boolean) {
     };
     return ort;
   }
-  return import('onnxruntime-web/webgpu');
+  // The WebGPU build is twice the size (asyncify plus the GPU code). A CPU
+  // worker on it starts 3-4 times slower and takes far more memory.
+  return backend === 'webgpu' ? import('onnxruntime-web/webgpu') : import('onnxruntime-web/wasm');
 }
 
 async function init({
@@ -93,66 +101,44 @@ async function init({
       throw new Error('WebGPU only offers a software adapter here');
     }
   }
-  const ort = await loadRuntime(unsharedWasm);
+  const ort = await loadRuntime(backend, unsharedWasm);
   // The app is not cross-origin isolated (Drive's sign-in popup), so WASM runs
   // one thread per worker; asking for more only warns. Multi-core throughput
   // comes from the engine's worker pool.
   ort.env.wasm.numThreads = 1;
   ort.env.logLevel = 'error';
-  const ctcRes = await fetch(ctcStepsUrl);
-  if (!ctcRes.ok) {
-    throw new Error(`Couldn't load ctc-steps.onnx (HTTP ${ctcRes.status})`);
-  }
-  const ctcBytes = new Uint8Array(await ctcRes.arrayBuffer());
-
-  // Initialize the runtime with the tiny CTC graph before loading either
-  // large model so their download buffers don't overlap WASM compilation.
-  const steps = await session(ort, ctcBytes, backend, lowMemory);
   await initBunkoWeb();
   const store = await opfsModelStore();
   const total = PPOCR_FILES.reduce((sum, f) => sum + f.size, 0);
   const loaded = new Map<string, number>();
-  const bytes = new Map<string, Uint8Array>();
-  await Promise.all(
-    PPOCR_FILES.map(async (file) => {
-      bytes.set(
-        file.role,
-        await loadModelFile(file, store, fetch, (n) => {
-          loaded.set(file.role, n);
-          post({
-            type: 'download',
-            loaded: [...loaded.values()].reduce((a, b) => a + b, 0),
-            total
-          });
-        })
-      );
-    })
-  );
+  const load = (role: (typeof PPOCR_FILES)[number]['role']) =>
+    loadModelFile(
+      PPOCR_FILES.find((f) => f.role === role)!,
+      store,
+      fetch,
+      (n) => {
+        loaded.set(role, n);
+        post({
+          type: 'download',
+          loaded: [...loaded.values()].reduce((a, b) => a + b, 0),
+          total
+        });
+      }
+    );
+  const dictionary = new TextDecoder().decode(await load('dictionary'));
+  // The small detector comes first: creating its session compiles the runtime,
+  // whose memory peak must not overlap the 21 MB recognizer (iOS). Neither
+  // file is kept beside its initialized session.
+  const det = await session(ort, await load('detector'), backend, lowMemory);
+  // The recognizer reduces its own `[n, T, classes]` probabilities, so neither
+  // backend ever copies them out.
+  const rec = await session(ort, withCtcSteps(await load('recognizer')), backend, lowMemory);
   if (prune && store?.prune) {
     await store.prune(new Set(PPOCR_FILES.map((f) => f.sha256))).catch(() => {});
   }
-  // Release each raw model buffer right after its session is created so the
-  // ~23 MB download buffers do not sit beside the initialized ONNX sessions.
-  const detBytes = bytes.get('detector')!;
-  bytes.delete('detector');
-  const det = await session(ort, detBytes, backend, lowMemory);
-
-  const recBytes = bytes.get('recognizer')!;
-  bytes.delete('recognizer');
-  // Under WebGPU the recognizer's [n, T, classes] probabilities stay on the
-  // GPU and only the reduced steps come back (`ctc-steps.onnx`).
-  const rec = await session(
-    ort,
-    recBytes,
-    backend,
-    lowMemory,
-    backend === 'webgpu' ? { preferredOutputLocation: 'gpu-buffer' } : {}
-  );
-
-  const dictionary = new TextDecoder().decode(bytes.get('dictionary')!);
-  bytes.clear();
 
   const runDetector = async (dims: number[], data: Float32Array) => {
+    detectorPixels += dims[2] * dims[3];
     const input = new ort.Tensor('float32', data, dims);
     let out: Ort.InferenceSession.OnnxValueMapType;
     try {
@@ -168,28 +154,21 @@ async function init({
     }
   };
   const runRecognizer = async (dims: number[], data: Float32Array) => {
+    recognizerWidth += dims[0] * dims[3];
     const input = new ort.Tensor('float32', data, dims);
     let out: Ort.InferenceSession.OnnxValueMapType;
     try {
-      out = await rec.run({ [rec.inputNames[0]]: input });
+      out = await rec.run({ [rec.inputNames[0]]: input }, [CTC_STEPS]);
     } finally {
       input.dispose();
     }
-    const probs = out[rec.outputNames[0]];
-    let reduced: Ort.InferenceSession.OnnxValueMapType;
+    const steps = out[CTC_STEPS];
     try {
-      reduced = await steps.run({ probs });
+      const [n, t] = steps.dims;
+      const reduced = unpackCtcSteps((await steps.getData()) as Float32Array);
+      return { dims: [n, t, reader!.classes], ...reduced };
     } finally {
-      probs.dispose();
-    }
-    try {
-      const [cls, conf, blank] = await Promise.all(
-        ['cls', 'conf', 'blank'].map((name) => reduced[name].getData())
-      );
-      const [n, t] = reduced.cls.dims;
-      return { dims: [n, t, reader!.classes], cls, conf, blank };
-    } finally {
-      for (const name of ['cls', 'conf', 'blank']) reduced[name].dispose();
+      steps.dispose();
     }
   };
   reader = new PageReader(runDetector, runRecognizer, dictionary);
@@ -273,10 +252,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       post({ type: 'ready', backend: msg.backend });
     } else if (msg.type === 'page') {
       if (!reader) throw new Error('The engine is not loaded');
+      recognizerWidth = 0;
+      detectorPixels = 0;
+      const started = performance.now();
       const json = JSON.parse(await readPageFile(reader, msg.file)) as {
         page: Record<string, unknown>;
       };
-      post({ type: 'page', id: msg.id, page: json.page });
+      post({
+        type: 'page',
+        id: msg.id,
+        page: json.page,
+        ms: performance.now() - started,
+        work: pageWork(recognizerWidth, detectorPixels)
+      });
     }
   } catch (error) {
     const code: WorkerErrorCode | undefined =

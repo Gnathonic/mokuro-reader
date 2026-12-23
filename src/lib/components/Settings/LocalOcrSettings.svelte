@@ -14,6 +14,7 @@
     getModelCacheBytes
   } from '#lib/browser-ocr/models.js';
   import { isAppleMobile } from '#lib/browser-ocr/engine.js';
+  import { clearSpeedTable, describeSpeedTable } from '#lib/browser-ocr/tuning.js';
   import { showSnackbar } from '#lib/util/index.js';
 
   const appleMobile = isAppleMobile();
@@ -54,6 +55,27 @@
 
   async function refreshCacheSize() {
     cacheBytes = await getModelCacheBytes();
+  }
+
+  let cleared = $state(0);
+  let measured = $derived.by(() => {
+    void cleared;
+    return describeSpeedTable({
+      only: backend === 'auto' ? undefined : backend,
+      fixedWorkers: workers || undefined
+    });
+  });
+  let autoLabel = $derived.by(() => {
+    if (!measured) return 'Auto tests your device while it reads the first pages.';
+    const { backend, workers } = measured;
+    const engine = backend === 'webgpu' ? 'WebGPU' : 'CPU';
+    return `Fastest on this device so far: ${engine}, ${workers} ${workers === 1 ? 'worker' : 'workers'}`;
+  });
+
+  function onMeasureAgain() {
+    clearSpeedTable();
+    cleared++;
+    showSnackbar('OCR will test your device again');
   }
 
   onMount(() => {
@@ -141,6 +163,15 @@
             )}
         />
       </div>
+
+      {#if backend === 'auto' || workers === 0}
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-sm text-gray-600 dark:text-gray-400">{autoLabel}</span>
+          <Button size="xs" color="alternative" disabled={!measured} onclick={onMeasureAgain}>
+            Test again
+          </Button>
+        </div>
+      {/if}
     {/if}
 
     <div class="flex items-center justify-between gap-2 pt-1">
