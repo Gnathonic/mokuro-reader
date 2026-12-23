@@ -334,6 +334,23 @@ describe('OCR layers riding a downloaded archive', () => {
     expect(decompressed.layerFiles).toBeUndefined();
   });
 
+  it('does not hold any number of packed layers in memory', async () => {
+    vi.mocked(processVolume).mockClear();
+    const packed = await new Response(
+      new Blob([new Uint8Array(OCR_FILE_BYTES * 0.8)])
+        .stream()
+        .pipeThrough(new CompressionStream('gzip'))
+    ).arrayBuffer();
+    const layers = ['gcv', 'tr-en', 'tr-de'].map((id) => ({
+      filename: `Vol 1.${id}.mokuro.gz`,
+      data: packed
+    }));
+    await expect(processVolumeData(layers as never, placeholder(), 10)).rejects.toThrow(
+      /unpacks to more than/
+    );
+    expect(processVolume).not.toHaveBeenCalled();
+  }, 60_000);
+
   it('hands the primary to the import, attaches the embedded layers after the save, then pulls the listed ones', async () => {
     vi.mocked(processVolume).mockResolvedValue(processed());
     attachLayerToVolume.mockClear();

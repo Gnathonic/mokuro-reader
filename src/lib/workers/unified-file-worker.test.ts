@@ -230,6 +230,23 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     ]);
   });
 
+  it.each(LANES)('%s: refuses what a disk has room for and memory has not', async (_, unpack) => {
+    // Within what an import may unpack to scratch space: this lane keeps it all in memory.
+    const pages = Array.from({ length: 4 }, (_, i) => ({
+      name: `${i}.png`,
+      data: deflatedZeros(128 * MiB, run),
+      method: 8,
+      declared: 128 * MiB
+    }));
+    const inflater = vi.fn();
+    vi.stubGlobal('DecompressionStream', inflater);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const done = await unpack(zipBytes(pages));
+    expect(done.type).toBe('error');
+    expect(done.error).toContain('x.cbz');
+    expect(inflater).not.toHaveBeenCalled();
+  });
+
   it.each(LANES)('%s: refuses 3 GiB of zeros, by name and unread', async (_, unpack) => {
     const bytes = zipBytes([
       { name: '1.png', data: deflatedZeros(3 * GiB, run), method: 8, declared: 3 * GiB }

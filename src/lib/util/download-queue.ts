@@ -19,7 +19,7 @@ import {
   incrementPoolUsers,
   decrementPoolUsers
 } from './file-processing-pool';
-import { gunzip } from './bounded-inflate';
+import { OCR_FILE_BYTES, gunzip } from './bounded-inflate';
 import { normalizeFilename } from './misc';
 import { requestPersistentStorage } from './upload';
 import {
@@ -103,15 +103,19 @@ function isThumbnailSidecar(filename: string, basePath: string): boolean {
   return normalized === `${stem}.webp`;
 }
 
+/** All packed OCR files of one volume, unpacked: its primary and the layers are held at once. */
+const VOLUME_OCR_BYTES = 2 * OCR_FILE_BYTES;
+
 async function parseMokuroGzEntry(
   entry: DecompressedEntry,
-  normalizedFilename: string
+  normalizedFilename: string,
+  limit: number
 ): Promise<File | null> {
   if (typeof DecompressionStream === 'undefined') {
     return null;
   }
 
-  const decompressedBlob = await gunzip(new Blob([entry.data]));
+  const decompressedBlob = await gunzip(new Blob([entry.data]), Math.min(limit, OCR_FILE_BYTES));
   const mokuroName = normalizedFilename.replace(/\.gz$/i, '');
   return new File([decompressedBlob], mokuroName, { type: 'application/json' });
 }
@@ -378,6 +382,7 @@ async function entriesToDecompressedVolume(
   const imageFiles = new Map<string, File>();
   const nestedArchives: File[] = [];
   const layerFiles: Array<{ layerId: string; file: File }> = [];
+  let ocrBytesLeft = VOLUME_OCR_BYTES;
 
   for (const entry of entries) {
     // Skip system files (macOS metadata, etc.)
@@ -398,9 +403,10 @@ async function entriesToDecompressedVolume(
       const layer = classifyArchiveMokuroEntry(normalizedFilename, getBaseStem(basePath));
       if (layer && 'orphan' in layer) continue;
       const decoded = normalizedFilename.endsWith('.gz')
-        ? await parseMokuroGzEntry(entry, normalizedFilename)
+        ? await parseMokuroGzEntry(entry, normalizedFilename, ocrBytesLeft)
         : new File([entry.data], normalizedFilename, { type: 'application/json' });
       if (!decoded) continue;
+      if (normalizedFilename.endsWith('.gz')) ocrBytesLeft -= decoded.size;
       if (layer) {
         layerFiles.push({ layerId: layer.layerId, file: decoded });
       } else {

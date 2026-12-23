@@ -101,6 +101,15 @@ export function smallFilesLimit(archiveSize: number): number {
   return Math.min(Math.max(256 * 2 ** 20, archiveSize * 20), 2 ** 30);
 }
 
+/**
+ * The most bytes an archive may unpack to where ALL of it is held in memory: a
+ * download without scratch space. `ArchiveBudget` is about what goes to disk.
+ * Pages barely grow, so what is added to the archive's own size is for the OCR.
+ */
+export function inMemoryLimit(archiveSize: number): number {
+  return archiveSize + smallFilesLimit(archiveSize);
+}
+
 type SizedEntry = Pick<
   Entry,
   'compressionMethod' | 'encrypted' | 'compressedSize' | 'uncompressedSize'

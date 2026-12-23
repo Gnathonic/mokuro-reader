@@ -15,7 +15,14 @@ import {
   inflateToBuffer,
   type InflateRequest
 } from '#lib/import/archive-inflate.js';
-import { ArchiveBlobReader, ArchiveBudget, listWithinLimits } from '#lib/import/archive-limits.js';
+import {
+  ArchiveBlobReader,
+  ArchiveBudget,
+  ArchiveRefusedError,
+  entryByteLimit,
+  inMemoryLimit,
+  listWithinLimits
+} from '#lib/import/archive-limits.js';
 import {
   createScratchWriter,
   type ScratchFileWriter,
@@ -429,8 +436,9 @@ const isArchivePath = (path: string) => /\.(zip|cbz|cbr|rar|7z)$/i.test(path);
 
 /**
  * A download unpacked in memory, under the limits every import has
- * (`import/archive-limits.ts`): one that grows too much is refused, by `name`,
- * before any of it is unpacked; a damaged or lying entry is left out.
+ * (`import/archive-limits.ts`) and the tighter one of `inMemoryLimit`: one that
+ * grows too much is refused, by `name`, before any of it is unpacked; a damaged
+ * or lying entry is left out.
  */
 async function decompressCbz(
   name: string,
@@ -470,6 +478,13 @@ async function decompressCbz(
     } else {
       toExtract.push({ entry, filename: entry.filename });
     }
+  }
+
+  const total = toExtract.reduce((sum, { entry }) => sum + entryByteLimit(entry, blob.size), 0);
+  if (total > inMemoryLimit(blob.size)) {
+    throw new ArchiveRefusedError(
+      `Unpacks to far too much: "${name}" would not fit in this browser's memory.`
+    );
   }
 
   const decompressedEntries: DecompressedEntry[] = [];
