@@ -85,6 +85,15 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
   `volume-data.json` (`tracking-data.ts`), per key newest-wins with the
   series section's clamp + forfeit-on-bogus and raw upload comparison.
 
+**Completed volumes in the stats.** The reading-speed page (card, table,
+volume-count achievements) and Settings → Stats count `completionsByVolume`
+(`goals/goal-counting.ts`), never `record.completed`: finished as it stands, or
+any finish the record still holds (a `completedAt` under a dropped flag, an
+archived pass), so they cover everything the progress tracker counts. It only
+reads records. The table lists all of them; one without a usable speed shows a
+dash and why (`listCompletedVolumes`) and enters no average, badge, chart,
+series speed, trend or orphan bucket — those stay on `processVolumeSpeedData`.
+
 **Long pauses (phase 3b).** A view that reaches its cap stops the timer and
 counts the cap unless the user says otherwise. `pause-watch.ts` arms one timer
 at `since + cap` (re-armed when the pace, `k` or the override moves) and, while
