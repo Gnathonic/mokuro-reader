@@ -227,9 +227,20 @@ test.describe('OCR layers', () => {
     expect(new URL(page.url()).hash).toBe(hash);
 
     await openPicker();
+    // The dialog component takes the browser's late "opened" report (`toggle`)
+    // as an order to open: a close that lands before it is undone.
+    await page.evaluate(() => {
+      const reported = new Promise((resolve) =>
+        document.addEventListener('toggle', resolve, { capture: true, once: true })
+      );
+      Object.assign(window, { __dialogReported: () => reported.then(() => true) });
+    });
     await picker.getByLabel('New layer').click();
     const name = page.getByLabel('Layer name', { exact: true });
     await expect(name).toBeVisible();
+    await page.evaluate(() =>
+      (window as unknown as { __dialogReported(): Promise<true> }).__dialogReported()
+    );
     await page.getByRole('radio', { name: 'Empty' }).focus();
     await page.keyboard.press('Escape');
     await expect(name).toHaveCount(0);
