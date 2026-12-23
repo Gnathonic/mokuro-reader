@@ -1,10 +1,11 @@
 name: PR Target Guard
 
+# The quick answer on the pull request itself: a red check. Closing it, with a
+# comment, is pr-target-close.yml's job, which follows every run of this one.
 # Plain `pull_request`, never `pull_request_target`: GitHub blocks the latter on
 # public repositories by default, and every run then dies at startup, checking
-# nothing. The price: a fork's PR gets a read-only token, so the guard explains
-# itself in its failed check instead of commenting on or closing the PR.
-# `edited` covers a change of base branch, so retargeting to develop clears it.
+# nothing. A fork's pull request gets a read-only token here, hence the split.
+# `edited` covers a change of base branch.
 on:
   pull_request:
     types: [opened, reopened, synchronize, edited]
@@ -19,6 +20,7 @@ jobs:
   # but its SECURITY updates always target the default branch — target-branch
   # does not apply to them — so the guard would only fail PRs nobody can
   # retarget. Whether to merge one into main is left to the reviewer.
+  # pr-target-close.yml applies the same rule: change both together.
   require-develop-to-main:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -26,7 +28,7 @@ jobs:
     steps:
       - name: Block non-develop PRs to main
         run: |
-          message="Thanks for helping make this project better! Pull requests go to the develop branch, not main: please change this one's base branch to develop (Edit, next to the title)."
+          message="Thanks for helping make this project better! Pull requests go to the develop branch, not main, so this one is closed automatically. Please open a new one from the same branch with develop as its base."
           echo "$message" >> "$GITHUB_STEP_SUMMARY"
           echo "::error title=Please target develop::$message"
           exit 1

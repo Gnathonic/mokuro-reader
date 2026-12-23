@@ -85,19 +85,37 @@ describe('GitHub workflows', () => {
   it('pr-target-guard.yml lets Dependabot security updates (always to main) through', () => {
     const guard = workflows.find((w) => w.name === 'pr-target-guard.yml')!.text;
     const job = jobBlocks(guard).find((j) => j.id === 'require-develop-to-main')!;
-    const condition = job.lines.find((line) => /^ {4}if: /.test(line))!;
-    expect(condition).toContain("github.event.pull_request.base.ref == 'main'");
-    expect(condition).toContain("github.event.pull_request.head.ref == 'develop'");
-    expect(condition).toContain(
-      'github.event.pull_request.head.repo.full_name == github.repository'
+    // The whole line: a lost `!` would fail only the right pull requests.
+    expect(job.lines.find((line) => /^ {4}if: /.test(line))).toBe(
+      "    if: github.event.pull_request.base.ref == 'main' && !(github.event.pull_request.head.ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository) && github.event.pull_request.user.login != 'dependabot[bot]'"
     );
-    expect(condition).toContain("github.event.pull_request.user.login != 'dependabot[bot]'");
+    expect(guard).toContain('types: [opened, reopened, synchronize, edited]');
+    expect(runScriptLines(guard).some((line) => line.trim() === 'exit 1')).toBe(true);
+  });
+
+  it('pr-target-close.yml writes, so it takes nothing from the pull request that woke it', () => {
+    const { text } = workflows.find((w) => w.name === 'pr-target-close.yml')!;
+    expect(text).not.toMatch(/^\s*(?:- )?uses:/m);
+    // `repository.fork` is this repository's own, not the pull request's.
+    const events = text.match(/github\.(?:event\.[\w.]+|head_ref|base_ref|ref\w*)/g);
+    expect(events).toEqual(['github.event.repository.fork']);
+    const [job] = jobBlocks(text);
+    expect(job.lines.filter((line) => /^ {6}[a-z-]+: (?:read|write)$/.test(line))).toEqual([
+      '      pull-requests: write'
+    ]);
+    expect(job.lines).toContain('    if: ${{ !github.event.repository.fork }}');
+    expect(text).toMatch(/^concurrency:\n {2}group: \$\{\{ github\.workflow \}\}$/m);
+    expect(text).toMatch(/^ {2}schedule:\n {4}- cron: '[\d,]+ \* \* \* \*'$/m);
+    // It follows the guard by NAME.
+    const guard = workflows.find((w) => w.name === 'pr-target-guard.yml')!.text;
+    expect(text).toContain(`workflows: [${/^name: (.+)$/m.exec(guard)![1]}]`);
   });
 
   it.each(workflows)('$name never uses pull_request_target', ({ text }) => {
     // GitHub blocks it on public repositories by default: every run is a
     // startup failure, so a workflow on it silently checks nothing.
-    expect(text).not.toMatch(/^\s+pull_request_target:/m);
+    const code = text.split('\n').map((line) => line.replace(/(^|\s)#.*$/, ''));
+    expect(code.join('\n')).not.toContain('pull_request_target');
   });
 
   it.each(workflows)('$name defaults its token to read-only contents', ({ text }) => {
@@ -121,7 +139,7 @@ describe('GitHub workflows', () => {
     for (const line of runScriptLines(text)) expect(line).not.toContain('${{');
   });
 
-  it('grants write access only to the release job', () => {
+  it('grants write access only where a job needs it', () => {
     const writers = workflows.flatMap(({ name, text }) =>
       jobBlocks(text)
         .filter((job) => job.lines.some((line) => /^ {6}[a-z-]+: write$/.test(line)))
@@ -130,6 +148,7 @@ describe('GitHub workflows', () => {
     expect(writers.sort()).toEqual([
       // id-token: write is the action's OIDC exchange, not repository access.
       'claude.yml:claude',
+      'pr-target-close.yml:close-wrong-target',
       'release.yml:release'
     ]);
   });
