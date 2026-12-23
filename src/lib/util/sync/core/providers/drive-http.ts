@@ -157,7 +157,7 @@ export class DriveHttpError extends Error implements DriveFailure {
 /** The storage-full error the UI shows as is (the code and wording MEGA uses). */
 export function driveStorageFullError(): ProviderError {
   return new ProviderError(
-    'Google Drive storage is full — free up space or upgrade your plan',
+    'Google Drive storage is full — free up space (empty its trash too) or upgrade your plan',
     'google-drive',
     'QUOTA_EXCEEDED'
   );

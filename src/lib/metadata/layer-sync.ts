@@ -702,12 +702,16 @@ function ownArchiveOfRow(volumeTitle: string, archiveStems: Iterable<string>): s
   return best;
 }
 
-/** A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every spelling. */
+/**
+ * A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every
+ * spelling. One level deep, as `collectLayerFiles`: an archive in a subfolder
+ * is no volume of the series.
+ */
 function archiveSpellingsOf(files: CloudFileMetadata[]): string[] {
   const out: string[] = [];
   for (const file of files) {
-    const name = basename(file.path);
-    if (isCbzFile(name)) out.push(name.slice(0, -4));
+    const parts = normalizeCloudPath(file.path).split('/');
+    if (parts.length === 2 && isCbzFile(parts[1])) out.push(parts[1].slice(0, -4));
   }
   return out;
 }

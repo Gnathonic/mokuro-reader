@@ -64,13 +64,14 @@ describe('isStorageFullFailure', () => {
 describe('storageFullMessage', () => {
   it("matches the providers' own QUOTA_EXCEEDED wording", () => {
     expect(storageFullMessage('google-drive')).toBe(
-      'Google Drive storage is full — free up space or upgrade your plan'
+      'Google Drive storage is full — free up space (empty its trash too) or upgrade your plan'
     );
+    expect(driveStorageFullError().message).toBe(storageFullMessage('google-drive'));
     expect(storageFullMessage('onedrive')).toBe(
       'OneDrive storage is full — free up space or upgrade your plan'
     );
     expect(storageFullMessage('mega')).toBe(
-      'MEGA storage is full — free up space or upgrade your plan'
+      'MEGA storage is full — free up space (empty its Rubbish Bin too) or upgrade your plan'
     );
     expect(storageFullMessage('whatever')).toMatch(/^Cloud storage is full/);
   });

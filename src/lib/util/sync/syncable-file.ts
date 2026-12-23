@@ -58,6 +58,19 @@ function basenameOf(path: string): string {
   return path.split('/').filter(Boolean).pop() ?? '';
 }
 
+/**
+ * Is `path` a file DIRECTLY in `folder`? A volume's archive and sidecars sit
+ * beside each other in the series folder; anything deeper (a page image in
+ * `<Series>/<Volume>/`) is no volume's file, whatever its name. Asked against
+ * the folder rather than by counting segments: a Google Drive folder name may
+ * itself hold a `/`.
+ */
+export function isDirectlyInFolder(path: string, folder: string): boolean {
+  const trimmed = path.replace(/^\/+|\/+$/g, '');
+  const prefix = `${folder.replace(/^\/+|\/+$/g, '')}/`;
+  return trimmed.startsWith(prefix) && !trimmed.slice(prefix.length).includes('/');
+}
+
 export function isCbzFile(basename: string): boolean {
   return basename.toLowerCase().endsWith('.cbz');
 }
