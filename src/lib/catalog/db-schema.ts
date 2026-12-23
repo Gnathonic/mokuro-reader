@@ -66,6 +66,35 @@ async function moveLayerPagesToOwnTable(tx: Transaction): Promise<void> {
   }
 }
 
+/**
+ * Streaming volumes (`docs/agents/streaming.md`): additive, no upgrade. If
+ * another branch ships this number first, only {@link STREAMING_VERSION} and
+ * the stores its entry spreads change.
+ *
+ * Three tables because their readers differ: a listing reads every verdict and
+ * must not deserialize the page lists, and storing a page must not rewrite the
+ * locations. Page bytes are in none of them.
+ */
+const STREAMING_VERSION = 5;
+const STREAMING_STORES = {
+  page_folders: '[account_scope+path]',
+  page_locations: '[account_scope+path]',
+  page_cache: '[account_scope+path], last_opened_at'
+};
+
+/** Every store of v4, unchanged since. */
+const V4_STORES = {
+  volumes: 'volume_uuid, series_uuid, series_title, ocr_edited_at',
+  volume_ocr: 'volume_uuid',
+  volume_files: 'volume_uuid',
+  series_metadata: 'series_key, folded_key',
+  series_index: 'series_key',
+  catalog_index: 'id',
+  cloud_covers: '[account_scope+path], cached_at',
+  volume_ocr_layers: '[volume_uuid+layer_id], volume_uuid',
+  volume_ocr_layer_pages: '[volume_uuid+layer_id], volume_uuid'
+};
+
 export const MOKURO_DB_SCHEMA: readonly MokuroSchemaVersion[] = [
   // v1: the shipped schema — three tables, thumbnails inlined in volumes.
   // This is the only version any released build has written, so it must stay
@@ -158,19 +187,10 @@ export const MOKURO_DB_SCHEMA: readonly MokuroSchemaVersion[] = [
   // runs the upgrade that moves their pages.
   {
     version: 4,
-    stores: {
-      volumes: 'volume_uuid, series_uuid, series_title, ocr_edited_at',
-      volume_ocr: 'volume_uuid',
-      volume_files: 'volume_uuid',
-      series_metadata: 'series_key, folded_key',
-      series_index: 'series_key',
-      catalog_index: 'id',
-      cloud_covers: '[account_scope+path], cached_at',
-      volume_ocr_layers: '[volume_uuid+layer_id], volume_uuid',
-      volume_ocr_layer_pages: '[volume_uuid+layer_id], volume_uuid'
-    },
+    stores: V4_STORES,
     upgrade: moveLayerPagesToOwnTable
-  }
+  },
+  { version: STREAMING_VERSION, stores: { ...V4_STORES, ...STREAMING_STORES } }
 ];
 
 /**

@@ -9,7 +9,7 @@ The application uses a V3 database (`mokuro_v3`) with Dexie, declared once as
 data in `db-schema.ts` (`MOKURO_DB_SCHEMA`) and applied identically by every
 connection (main thread `db-v3.ts`, the export Worker, test fixtures) — see
 that file for why a hand-written second `.version(n).stores({...})` ladder is
-a data-loss hazard. It is currently at Dexie schema **version 4**: version 1
+a data-loss hazard. It is currently at Dexie schema **version 5**: version 1
 is the shipped three-table schema; version 2 added `series_metadata`,
 `series_index`, `catalog_index` and `cloud_covers` in one step (collapsed from
 several dev-only versions that no released build ever wrote); version 3 added
@@ -17,7 +17,10 @@ several dev-only versions that no released build ever wrote); version 3 added
 editor; version 4 added `volume_ocr_layer_pages` and is the ladder's only DATA
 migration — its `upgrade()` (declared in `MOKURO_DB_SCHEMA` beside the stores,
 so the Worker carries it too) moves `pages` out of every existing
-`volume_ocr_layers` row, one row at a time. Versions 1–3 are additive. A schema
+`volume_ocr_layers` row, one row at a time; version 5 added `page_folders`,
+`page_locations` and `page_cache` for volumes read from the cloud (`STREAMING_VERSION`
+and `STREAMING_STORES`: the number is written once, so a branch that takes it first
+costs one changed line). Every version but 4 is additive. A schema
 change to a version that real databases already sit at is a NEW version, never
 an in-place edit. Volume data is split across three tables for performance,
 alongside the two layer tables and per-series metadata, index and cover-cache
@@ -34,6 +37,9 @@ tables:
 | `series_index`           | `series_key`             | —                                              | Cached `series.json` sidecar + cloud file stamp (download cache, unauthoritative)                                                  |
 | `catalog_index`          | `id`                     | —                                              | Cached root `catalog.json` (one row, key `'catalog'`; download cache)                                                              |
 | `cloud_covers`           | `[account_scope+path]`   | `cached_at`                                    | Thumbnail cache for cloud volumes not installed locally                                                                            |
+| `page_folders`           | `[account_scope+path]`   | —                                              | What a folder was recognised as (`pages`/`nested`), with the stamp that verdict holds for                                          |
+| `page_locations`         | `[account_scope+path]`   | —                                              | The last listing of one page folder: its pages with their provider ids                                                             |
+| `page_cache`             | `[account_scope+path]`   | `last_opened_at`                               | Which streamed pages are kept on this device, and their size                                                                       |
 
 **Key Types:**
 
@@ -125,6 +131,12 @@ Thumbnails are generated automatically on app load via `startThumbnailProcessing
 | installed     | yes  | yes                           | —                     |
 | metadata only | yes  | no                            | `metadata_only: true` |
 | placeholder   | no   | no                            | `isPlaceholder: true` |
+
+A metadata-only volume or a placeholder can also be STREAMABLE: its cloud copy is a
+page folder (`cloudPageFolder`, set by the join, never stored) or the row carries a
+`stream` marker. `isStreamable(v)` and `canOpen(v)` ask that; both states above keep
+their meaning, so a streamed volume is not installed even while its `volume_ocr` row
+exists. Rules: `streaming.md`.
 
 "Remove from device" (`removeVolumeFiles`) deletes only the OCR and image rows
 and flags the `volumes` row `metadata_only`. The row keeps the thumbnail and,

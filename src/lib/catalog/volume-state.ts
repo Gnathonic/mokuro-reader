@@ -14,7 +14,8 @@ import type { VolumeMetadata } from '#lib/types/index.js';
  *   cloud (`isPlaceholder`, synthesised per listing by `placeholders.ts`).
  *
  * The last two both mean "the pages are not here, offer a download"; only the
- * first means "the pages are here". Test them through these two helpers instead
+ * first means "the pages are here". Either of the two may still be readable
+ * from a page folder ({@link isStreamable}), which changes neither answer. Test them through these two helpers instead
  * of the raw flags, so a site is never accidentally written for one of the two
  * absent states and not the other.
  */
@@ -27,6 +28,20 @@ export function isVolumeInstalled(volume: VolumeMetadata): boolean {
 /** Does this volume need downloading before it can be read? */
 export function needsDownload(volume: VolumeMetadata): boolean {
   return !!(volume.isPlaceholder || volume.metadata_only);
+}
+
+/**
+ * Can it be read without being installed, from its page folder in the cloud?
+ * A stored marker counts only while `streamOf` (`stream-scope.ts`) says so: the
+ * catalog join drops a dead one, and whoever reads raw rows asks it first.
+ */
+export function isStreamable(volume: VolumeMetadata): boolean {
+  return needsDownload(volume) && !!(volume.cloudPageFolder || volume.stream);
+}
+
+/** May picking this volume open the reader at once? */
+export function canOpen(volume: VolumeMetadata): boolean {
+  return isVolumeInstalled(volume) || isStreamable(volume);
 }
 
 /**

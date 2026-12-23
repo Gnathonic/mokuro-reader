@@ -3,10 +3,16 @@ import { driveApiClient, escapeNameForDriveQuery, isDriveAuthFailure } from './a
 import { GOOGLE_DRIVE_CONFIG } from './constants';
 import type { CacheAddMetadata, ChangeFeedResult, CloudCache } from '../../cloud-cache-interface';
 import { CoalescedCacheStore } from '../../coalesced-cache-store';
-import { replaceFolderInStore } from '../../listing-mutations';
-import type { DriveFileMetadata } from '../../provider-interface';
+import { replaceFolderInStore, type FolderEntries } from '../../listing-mutations';
+import { groupPageFolders, samePageFolders } from '../../page-folders';
+import type { DriveFileMetadata, ListLibraryOptions, PageFolder } from '../../provider-interface';
 import { foldFolderName, isRootConfigFile, isSidecarFile } from '../../syncable-file';
-import { compareByAge } from '../../folder-deduplicator';
+import {
+  compareByAge,
+  holdsPagesApart,
+  type FolderInfo,
+  type FolderItem
+} from '../../folder-deduplicator';
 import type { DriveChange, DriveFile } from './constants';
 import { HISTORY_FOLDER, isHistoryFileName } from '#lib/reading-history/paths.js';
 import { driveHistoryPath } from './drive-history-path';
@@ -308,6 +314,44 @@ function applyFeed(
 }
 
 /**
+ * Does the listing hold duplicate folders the dedup would merge? Judged from
+ * the items already in hand, so that a library without any never pays for the
+ * dedup's own query of all folders. Page folders of one name are no duplicates:
+ * known by `pageFolderIds`, since the items need not include their images.
+ */
+async function hasMergeableFolders(
+  foldersByKey: Map<string, DriveFile[]>,
+  items: DriveFile[],
+  pageFolderIds: ReadonlySet<string>
+): Promise<boolean> {
+  const groups = [...foldersByKey.values()].filter((group) => group.length > 1);
+  if (groups.length === 0) return false;
+  const folders: FolderInfo[] = [];
+  const contents = new Map<string, FolderItem[]>();
+  for (const item of items) {
+    const isFolder = item.mimeType === FOLDER_MIME;
+    const parentId = item.parents?.[0] ?? null;
+    if (isFolder) folders.push({ id: item.id, name: item.name, parentId });
+    if (!parentId) continue;
+    const held = contents.get(parentId) ?? [];
+    held.push({ id: item.id, name: item.name, isFolder });
+    contents.set(parentId, held);
+  }
+  for (const group of groups) {
+    const ids = group.map((folder) => folder.id);
+    const apart = await holdsPagesApart(
+      ids,
+      folders,
+      READER_FOLDER,
+      (id) => contents.get(id) ?? [],
+      pageFolderIds
+    );
+    if (!apart) return true;
+  }
+  return false;
+}
+
+/**
  * The write root among several `mokuro-reader` folders, and whether Drive
  * could be asked which of them are top-level. An unconfirmed pick is the
  * best guess for this listing; dedup must not promote a root on it.
@@ -388,18 +432,14 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   private notTopLevel = new Map<string, string>();
   private topLevelPromise: Promise<TopLevelTest | null> | null = null;
   private fetchPromise: Promise<void> | null = null;
+  /** Does the fetch in flight ignore stored verdicts (`ListLibraryOptions.lookAgain`)? */
+  private fetchLooksAgain = false;
   /**
    * How many times IN A ROW a dedup-triggered refetch has re-entered
    * `fetchAllFiles`. Reset by any fetch that is not itself dedup-triggered.
    * See {@link MAX_DEDUP_REFETCHES}.
    */
   private dedupRefetchDepth = 0;
-  /**
-   * Mutations applied to the live cache WHILE a whole-account fetch is in
-   * flight, so the fetch can replay them onto its own result instead of
-   * throwing them away. `null` when no fetch is running — see {@link mutate}.
-   */
-  private mutationsDuringFetch: CacheMutation[] | null = null;
   /**
    * Bumped by anything that invalidates the cache outright (`clearCache`,
    * which logout and account switching go through). A fetch that started
@@ -436,6 +476,15 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     return this.cache;
   }
 
+  /** The same listing, page folders included. */
+  get listing() {
+    return this.cache;
+  }
+
+  listedAccountId(): string | null {
+    return this.cache.hasListing() ? this.readerFolderId : null;
+  }
+
   get isFetchingState() {
     return this.isFetchingStore;
   }
@@ -465,12 +514,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * re-entry counter, so an ordinary refresh is never charged for an earlier
    * dedup storm.
    */
-  async fetchAllFiles(options?: { dedupRefetch?: boolean }): Promise<void> {
+  async fetchAllFiles(options?: ListLibraryOptions & { dedupRefetch?: boolean }): Promise<void> {
     if (this.fetchingFlag) {
       console.log('Drive files cache fetch already in progress');
       // Return existing promise to allow callers to wait
       if (this.fetchPromise) {
-        return this.fetchPromise;
+        if (!options?.lookAgain || this.fetchLooksAgain) return this.fetchPromise;
+        // That one trusts stored verdicts: list again after it, unless the
+        // account went away meanwhile.
+        const generation = this.cacheGeneration;
+        await this.fetchPromise;
+        return this.cacheGeneration === generation ? this.fetchAllFiles(options) : undefined;
       }
       return;
     }
@@ -478,12 +532,13 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     if (!options?.dedupRefetch) this.dedupRefetchDepth = 0;
 
     this.fetchingFlag = true;
+    this.fetchLooksAgain = !!options?.lookAgain;
     this.fetchEpoch += 1;
     this.isFetchingStore.set(true);
     // From here until the swap below, every mutation is recorded as well as
     // applied, so the snapshot this fetch is about to take cannot erase the
     // uploads that land while it pages. See `mutate`.
-    this.mutationsDuringFetch = [];
+    const listing = this.cache.beginListing();
     const startedAtGeneration = this.cacheGeneration;
 
     // Create promise for this fetch operation
@@ -515,8 +570,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         const folders: FolderMap = new Map();
         const foundFolderNames: string[] = [];
         const readerFolders: DriveFile[] = [];
-        const seenFolderKeys = new Set<string>();
-        let hasDuplicateFolders = false;
+        const foldersByKey = new Map<string, DriveFile[]>();
 
         for (const item of allItems) {
           const ext =
@@ -529,16 +583,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
             folders.set(item.id, { name: item.name, parent: item.parents?.[0] });
             foundFolderNames.push(item.name);
 
-            // Detect duplicate folders in-memory from the listing we already
-            // fetched so `runDeduplication()` can skip its extra full-Drive
-            // `listFolders()` query whenever zero duplicates exist.
-            const parentKey = item.parents?.[0] ?? '';
-            const folderKey = `${parentKey}\u0000${item.name}`;
-            if (seenFolderKeys.has(folderKey)) {
-              hasDuplicateFolders = true;
-            } else {
-              seenFolderKeys.add(folderKey);
-            }
+            const folderKey = `${item.parents?.[0] ?? ''}\u0000${item.name}`;
+            foldersByKey.set(folderKey, [...(foldersByKey.get(folderKey) ?? []), item]);
 
             if (item.name === READER_FOLDER) {
               readerFolders.push(item);
@@ -629,17 +675,19 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         this.folders = folders;
         this.changesToken = startToken;
         this.changesTokenGeneration = startedAtGeneration;
-        const replayed = (this.mutationsDuringFetch ?? []).reduce(
-          (map, fn) => fn(map),
-          cacheMap as Map<string, DriveFileMetadata[]>
-        );
-        this.mutationsDuringFetch = null;
+        // Every page folder this listing recognised, two of one path included.
+        // None yet: WP2a fills it (`docs/agents/streaming.md`).
+        const pageFolders: PageFolder[] = [];
+        const next = listing.preview(cacheMap, groupPageFolders(pageFolders));
         // Compared against the STATE (which already holds the replayed
         // mutations), not the published side: when they agree, the listing
         // brought nothing the state didn't know.
-        const previous = this.cache.read();
-        if (!sameCacheMap(previous, replayed)) {
-          this.cache.set(replayed);
+        if (
+          !this.cache.hasListing() ||
+          !sameCacheMap(this.cache.read(), next.files) ||
+          !samePageFolders(this.cache.readPageFolders(), next.pageFolders)
+        ) {
+          this.cache.set(next.files, next.pageFolders);
         } else {
           // The listing changed nothing — but mutations may still be riding
           // the coalescing timer, and "a fetch completed" is the moment
@@ -649,7 +697,10 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         }
         this.lastFetchTime = Date.now();
         this.cacheLoadedStore.set(true);
-        shouldDeduplicate = hasDuplicateFolders || readerFolders.length > 1;
+        const pageFolderIds = new Set(pageFolders.map((folder) => folder.folderId));
+        shouldDeduplicate =
+          readerFolders.length > 1 ||
+          (await hasMergeableFolders(foldersByKey, allItems, pageFolderIds));
       } catch (error) {
         console.error('Failed to fetch Drive files cache:', error);
         console.error('Error details:', error);
@@ -659,7 +710,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         }
         // Don't clear cache on error, keep stale data
       } finally {
-        this.mutationsDuringFetch = null;
+        listing.abandon();
         this.fetchingFlag = false;
         this.isFetchingStore.set(false);
         this.fetchPromise = null;
@@ -1218,14 +1269,14 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * the next fetch erases it again. The user sees a listing that never
    * converges and a status badge that never settles.
    *
-   * So every mutation is also RECORDED while a fetch is in flight, and the
-   * fetch replays them onto its own map before publishing. Replay order is
+   * So every mutation is also RECORDED while a fetch is in flight
+   * (`CoalescedCacheStore.beginListing`), and the fetch replays them onto its
+   * own map before publishing. Replay order is
    * arrival order, and the functions are the same ones the live store ran, so
    * the replayed result is what the live cache would have held had the fetch
    * landed first.
    */
   private mutate(fn: CacheMutation): void {
-    if (this.mutationsDuringFetch) this.mutationsDuringFetch.push(fn);
     this.cache.update(fn);
   }
 
@@ -1319,7 +1370,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    */
   clearCache(): void {
     this.cacheGeneration += 1;
-    this.cache.set(new Map());
+    this.cache.clear();
     this.cacheLoadedStore.set(false);
     this.lastFetchTime = null;
     this.readerFolderId = null;
@@ -1414,8 +1465,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   /**
    * Fetch fresh data from Google Drive and populate cache
    */
-  async fetch(): Promise<void> {
-    await this.fetchAllFiles();
+  async fetch(options?: ListLibraryOptions): Promise<void> {
+    await this.fetchAllFiles(options);
   }
 
   /**
@@ -1490,8 +1541,11 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * whole-account fetch in flight replays it. Only for when the change feed
    * cannot answer ({@link changeFeedUsable}): the feed is the cheaper way.
    */
-  replaceFolderEntries(folder: string, list: () => Promise<DriveFileMetadata[]>): Promise<boolean> {
-    return replaceFolderInStore(this.cache, this.isLoaded(), folder, list, (fn) => this.mutate(fn));
+  replaceFolderEntries(
+    folder: string,
+    list: () => Promise<FolderEntries<DriveFileMetadata>>
+  ): Promise<boolean> {
+    return replaceFolderInStore(this.cache, this.isLoaded(), folder, list);
   }
 
   /**

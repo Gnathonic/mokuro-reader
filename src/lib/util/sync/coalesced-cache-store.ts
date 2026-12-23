@@ -1,10 +1,41 @@
 import {
+  derived,
   writable,
   type Readable,
   type Subscriber,
   type Unsubscriber,
   type Writable
 } from 'svelte/store';
+import type { ListingStore } from './cloud-cache-interface';
+import {
+  addPageFolder,
+  findPageFolder,
+  removePageFolder,
+  type PageFolderMap
+} from './page-folders';
+import type { PageFolder } from './provider-interface';
+
+/** One state of a listing cache: its files and its page folders, never apart. */
+export interface CacheLibrary<V> {
+  readonly files: Map<string, V>;
+  readonly pageFolders: PageFolderMap;
+}
+
+type FilesMutation<V> = (map: Map<string, V>) => Map<string, V>;
+export type LibraryMutation<V> = (library: CacheLibrary<V>) => CacheLibrary<V>;
+
+const NO_PAGE_FOLDERS: PageFolderMap = new Map();
+
+function onFiles<V>(fn: FilesMutation<V>): LibraryMutation<V> {
+  return (library) => ({ ...library, files: fn(library.files) });
+}
+
+function onPageFolders<V>(fn: (map: PageFolderMap) => PageFolderMap): LibraryMutation<V> {
+  return (library) => {
+    const pageFolders = fn(library.pageFolders);
+    return pageFolders === library.pageFolders ? library : { ...library, pageFolders };
+  };
+}
 
 /**
  * How long a burst of incremental cache mutations may settle before
@@ -54,20 +85,81 @@ export const CACHE_MUTATION_COALESCE_MS = 300;
  *
  * The flush publishes the CURRENT state, never a snapshot: mutations landing
  * while the timer runs are all in the published Map.
+ *
+ * The state is files AND page folders, published by ONE `set` ({@link library}):
+ * two stores set one after the other would run the whole catalog twice, the
+ * first time with new folders joined to old files. {@link subscribe} is the
+ * files half alone, silent while only page folders change.
  */
-export class CoalescedCacheStore<V> {
-  private state: Map<string, V>;
-  private published: Writable<Map<string, V>>;
+export class CoalescedCacheStore<V> implements ListingStore<V> {
+  private state: CacheLibrary<V>;
+  private published: Writable<CacheLibrary<V>>;
+  private filesView: Readable<Map<string, V>>;
+  private listed = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private revisionToken: object = {};
   /** The listing a fetch has open, and the updates made since it began. */
-  private listing: { updates: ((map: Map<string, V>) => Map<string, V>)[] } | null = null;
+  private listing: { updates: LibraryMutation<V>[] } | null = null;
   /** The scoped listings open ({@link beginPartialListing}), each with its updates since. */
-  private partials = new Set<{ updates: ((map: Map<string, V>) => Map<string, V>)[] }>();
+  private partials = new Set<{ updates: LibraryMutation<V>[] }>();
 
   constructor(initial: Map<string, V> = new Map()) {
-    this.state = initial;
-    this.published = writable(initial);
+    this.state = { files: initial, pageFolders: NO_PAGE_FOLDERS };
+    this.published = writable(this.state);
+    let last: CacheLibrary<V> | undefined;
+    this.filesView = derived(
+      this.published,
+      (library, set: (files: Map<string, V>) => void) => {
+        const onlyFolders =
+          last?.files === library.files && last.pageFolders !== library.pageFolders;
+        last = library;
+        if (!onlyFolders) set(library.files);
+      },
+      initial
+    );
+  }
+
+  /** Files and page folders together, in one emission. */
+  get library(): Readable<CacheLibrary<V>> {
+    return this.published;
+  }
+
+  /**
+   * Has a whole-library listing been installed since the last {@link clear}?
+   * True already while that listing's own emission runs, unlike a cache's
+   * `isLoaded()`, which turns true just after it.
+   */
+  hasListing(): boolean {
+    return this.listed;
+  }
+
+  /** The page folders half of {@link read}. */
+  readPageFolders(): PageFolderMap {
+    return this.state.pageFolders;
+  }
+
+  getPageFolder(path: string): PageFolder | null {
+    return findPageFolder(this.state.pageFolders, path);
+  }
+
+  getPageFolders(series?: string): PageFolder[] {
+    const { pageFolders } = this.state;
+    return series === undefined
+      ? [...pageFolders.values()].flat()
+      : (pageFolders.get(series) ?? []);
+  }
+
+  /** A folder a change feed told about. A listing that also saw it knows it better. */
+  addPageFolder(folder: PageFolder): void {
+    this.updateLibrary(
+      onPageFolders((map) => addPageFolder(map, folder)),
+      onPageFolders((map) => (findPageFolder(map, folder.path) ? map : addPageFolder(map, folder)))
+    );
+  }
+
+  /** The folder is gone, or turned out to be `nested`. */
+  removePageFolder(path: string): void {
+    this.updateLibrary(onPageFolders((map) => removePageFolder(map, path)));
   }
 
   /**
@@ -77,7 +169,7 @@ export class CoalescedCacheStore<V> {
    * idiom) would hand them state up to a window old.
    */
   read(): Map<string, V> {
-    return this.state;
+    return this.state.files;
   }
 
   /**
@@ -91,14 +183,14 @@ export class CoalescedCacheStore<V> {
   }
 
   /**
-   * Svelte store contract over the PUBLISHED side. An arrow property (not a
+   * Svelte store contract over the PUBLISHED files. An arrow property (not a
    * method) so the store can be handed around detached, as `Readable`
    * consumers do.
    */
   subscribe: Readable<Map<string, V>>['subscribe'] = (
     run: Subscriber<Map<string, V>>,
     invalidate?: () => void
-  ): Unsubscriber => this.published.subscribe(run, invalidate);
+  ): Unsubscriber => this.filesView.subscribe(run, invalidate);
 
   /**
    * An INCREMENTAL mutation (post-upload add, delete, description update):
@@ -109,13 +201,22 @@ export class CoalescedCacheStore<V> {
    * {@link beginListing}); it defaults to `fn`. A cache passes its own when the
    * listing may already hold a newer revision than this mutation knew.
    */
-  update(
-    fn: (map: Map<string, V>) => Map<string, V>,
-    replay: (map: Map<string, V>) => Map<string, V> = fn
-  ): void {
+  update(fn: FilesMutation<V>, replay: FilesMutation<V> = fn): void {
+    this.updateLibrary(onFiles(fn), onFiles(replay));
+  }
+
+  /**
+   * {@link update} over files and page folders at once. A mutation that answers
+   * the very library it was given changed nothing: nothing is published and the
+   * revision stands, so that a refresh that found nothing new costs no pass
+   * over the catalog.
+   */
+  updateLibrary(fn: LibraryMutation<V>, replay: LibraryMutation<V> = fn): void {
     this.listing?.updates.push(replay);
     for (const partial of this.partials) partial.updates.push(replay);
-    this.state = fn(this.state);
+    const next = fn(this.state);
+    if (next === this.state) return;
+    this.state = next;
     this.revisionToken = {};
     if (this.timer === null) {
       this.timer = setTimeout(() => {
@@ -135,13 +236,24 @@ export class CoalescedCacheStore<V> {
    * pre-logout map must not fire after `clear()` and hand consumers a dead
    * account's files.
    */
-  set(map: Map<string, V>): void {
+  set(map: Map<string, V>, pageFolders: PageFolderMap = NO_PAGE_FOLDERS): void {
+    this.listed = true;
+    this.replace({ files: map, pageFolders });
+  }
+
+  /** Forget everything, the fact that there was a listing included (sign-out, switch). */
+  clear(): void {
+    this.listed = false;
+    this.replace({ files: new Map(), pageFolders: NO_PAGE_FOLDERS });
+  }
+
+  private replace(library: CacheLibrary<V>): void {
     this.listing = null;
     this.partials.clear();
     this.cancelPending();
-    this.state = map;
+    this.state = library;
     this.revisionToken = {};
-    this.published.set(map);
+    this.published.set(library);
   }
 
   /**
@@ -157,14 +269,24 @@ export class CoalescedCacheStore<V> {
    * A `set` meanwhile (a `clear()` at sign-out) or a newer listing supersedes
    * this one: `install` then installs nothing and answers false. `abandon`
    * closes a listing that failed; it is a no-op once superseded or installed.
+   * `preview` is what `install` would publish, for a cache that skips an
+   * install which changes nothing (Drive).
    */
-  beginListing(): { install(map: Map<string, V>): boolean; abandon(): void } {
-    const listing = { updates: [] as ((map: Map<string, V>) => Map<string, V>)[] };
+  beginListing(): {
+    install(map: Map<string, V>, pageFolders?: PageFolderMap): boolean;
+    preview(map: Map<string, V>, pageFolders?: PageFolderMap): CacheLibrary<V>;
+    abandon(): void;
+  } {
+    const listing = { updates: [] as LibraryMutation<V>[] };
     this.listing = listing;
+    const preview = (files: Map<string, V>, pageFolders: PageFolderMap = NO_PAGE_FOLDERS) =>
+      listing.updates.reduce<CacheLibrary<V>>((acc, fn) => fn(acc), { files, pageFolders });
     return {
-      install: (map) => {
+      preview,
+      install: (map, pageFolders) => {
         if (this.listing !== listing) return false;
-        this.set(listing.updates.reduce((acc, fn) => fn(acc), map));
+        const library = preview(map, pageFolders);
+        this.set(library.files, library.pageFolders);
         return true;
       },
       abandon: () => {
@@ -180,24 +302,22 @@ export class CoalescedCacheStore<V> {
    * makes while the folder is listed may be missing from what the listing
    * saw, so every {@link update} meanwhile is recorded, and `finish` hands
    * back the replacement with them replayed on top — for the caller to apply
-   * as an ordinary update (the Drive cache through its own `mutate`).
+   * through {@link updateLibrary}.
    *
    * A {@link set} meanwhile (a whole-account install, a `clear()` at sign-out)
    * supersedes it: `finish` then answers null and nothing is applied.
    */
   beginPartialListing(): {
-    finish(
-      fn: (map: Map<string, V>) => Map<string, V>
-    ): ((map: Map<string, V>) => Map<string, V>) | null;
+    finish(fn: LibraryMutation<V>): LibraryMutation<V> | null;
     abandon(): void;
   } {
-    const partial = { updates: [] as ((map: Map<string, V>) => Map<string, V>)[] };
+    const partial = { updates: [] as LibraryMutation<V>[] };
     this.partials.add(partial);
     return {
       finish: (fn) => {
         if (!this.partials.delete(partial)) return null;
         const since = partial.updates;
-        return (map) => since.reduce((acc, u) => u(acc), fn(map));
+        return (library) => since.reduce((acc, u) => u(acc), fn(library));
       },
       abandon: () => {
         this.partials.delete(partial);

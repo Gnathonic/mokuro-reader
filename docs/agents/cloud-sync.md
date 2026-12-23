@@ -21,6 +21,10 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
 - **provider-manager.ts**: Manages provider instances and state
 - **unified-sync-service.ts**: Provider-agnostic sync logic
 - **providers/**: Provider-specific implementations
+- **coalesced-cache-store.ts**: the store behind every provider's cache. It holds a listing's
+  files AND its page folders and publishes both in one emission
+- **library-access.ts**: `libraryOf(provider)`, the one way to call a provider's page-folder
+  methods (`listLibrary`, `listSeriesFolder`, `listRoot`, `pages`); see `streaming.md`
 
 **Google Drive specifics** (`providers/google-drive/`):
 
@@ -188,6 +192,12 @@ fails the rig as the user would miss it.
 - **Groups** are an exact name under one parent, within the library only
   (`listFolders` keeps `mokuro-reader` folders and their descendants). The
   kept folder is the oldest, then the smaller id (`compareByAge`).
+- **Page folders are never merged** (`holdsPagesApart`). When a folder of a same-name group,
+  below the series level, holds pages and none holds an archive (nor a `.pdf`, `.cbr`, … without the
+  volume's `.mokuro` beside it), the group is left alone: two scans
+  mixed page by page cannot be taken apart again. Series folders merge as ever, and each page
+  folder moves whole. A group that cannot be looked into is left for the next run. Two page
+  folders of one name do not start a dedup run after a Drive listing either.
 - **Same name on merge.** Folders, or a file beside a folder, move in and keep
   the name twice; so do `dedupKeepsEveryCopy` files (volume-data.json,
   goals.json, positions.json, and bunko's control files `.mokuro-bunko.json` /

@@ -3,6 +3,7 @@
 
   import { promptConfirmation, showSnackbar, showWebDAVError } from '#lib/util/index.js';
   import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+  import { forgetStreamScope } from '#lib/catalog/stream-scope.js';
   import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
   import {
     ProviderError,
@@ -388,6 +389,8 @@
     try {
       // Lazy-load Google Drive provider and login (handles OAuth popup + waiting + key setting)
       const googleDriveProvider = await providerManager.getOrLoadProvider('google-drive');
+      // It may be another account, which only the listing will tell.
+      forgetStreamScope();
       await googleDriveProvider.login();
 
       // Set as current provider (auto-logs out any other provider)

@@ -9,6 +9,16 @@ export type CompletedVolumesViewMode = 'volumes' | 'series';
 export type BrowserOcrAutoRun = 'ask' | 'always' | 'never';
 export type BrowserOcrBackendPreference = 'auto' | 'webgpu' | 'wasm';
 
+/** Picking a volume that has a page folder: read it at once, or download it first. */
+export const STREAM_OPEN_MODES = ['open', 'download'] as const;
+export type StreamOpenMode = (typeof STREAM_OPEN_MODES)[number];
+/** Pages loaded ahead of the reader; `auto` = 10, or 3 on mobile data. */
+export const STREAM_AHEAD_CHOICES = ['auto', 3, 25] as const;
+export type StreamAhead = (typeof STREAM_AHEAD_CHOICES)[number];
+/** Space for streamed pages in MB; `auto` = up to 2 GB, `off` = keep none. */
+export const STREAM_CACHE_CHOICES = ['auto', 500, 1024, 5120, 10240, 'off'] as const;
+export type StreamCacheMB = (typeof STREAM_CACHE_CHOICES)[number];
+
 export type MiscSettings = {
   galleryLayout: 'grid' | 'list';
   gallerySorting: 'ASC' | 'DESC' | 'SMART';
@@ -39,6 +49,9 @@ export type MiscSettings = {
   browserOcrBackend: BrowserOcrBackendPreference;
   /** Worker pool size override for in-browser OCR (`0` = automatic). */
   browserOcrWorkers: number;
+  streamOpenMode: StreamOpenMode;
+  streamAhead: StreamAhead;
+  streamCacheMB: StreamCacheMB;
 };
 
 export type EditToolbarDock = 'top' | 'left';
@@ -76,7 +89,10 @@ const defaultSettings: MiscSettings = {
   browserOcrAutoResume: 'ask',
   browserOcrOnImport: false,
   browserOcrBackend: 'auto',
-  browserOcrWorkers: 0
+  browserOcrWorkers: 0,
+  streamOpenMode: 'open',
+  streamAhead: 'auto',
+  streamCacheMB: 'auto'
 };
 
 /**
@@ -132,11 +148,19 @@ function loadMiscSettings(): MiscSettings {
     ) {
       merged.browserOcrBackend = 'auto';
     }
+    merged.streamOpenMode = oneOf(STREAM_OPEN_MODES, merged.streamOpenMode);
+    merged.streamAhead = oneOf(STREAM_AHEAD_CHOICES, merged.streamAhead);
+    merged.streamCacheMB = oneOf(STREAM_CACHE_CHOICES, merged.streamCacheMB);
 
     return merged;
   } catch {
     return defaultSettings;
   }
+}
+
+/** `value` when it is one of `choices`, else the first (the default). */
+function oneOf<T>(choices: readonly T[], value: unknown): T {
+  return choices.find((choice) => choice === value) ?? choices[0];
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {

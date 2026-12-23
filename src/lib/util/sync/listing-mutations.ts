@@ -1,5 +1,6 @@
-import type { CoalescedCacheStore } from './coalesced-cache-store';
-import type { CloudFileMetadata } from './provider-interface';
+import type { CacheLibrary, CoalescedCacheStore, LibraryMutation } from './coalesced-cache-store';
+import { groupPageFolders, samePageFolders, type PageFolderMap } from './page-folders';
+import type { CloudFileMetadata, PageFolder, RootListing } from './provider-interface';
 
 /** A listing cache's map: files grouped by the first segment of their path. */
 type SeriesMap = Map<string, CloudFileMetadata[]>;
@@ -59,7 +60,8 @@ export function removeMutations(fileId: string): [live: Mutation, replay: Mutati
  * Replace every entry under `folder/` (exactly as spelled: a listing's first
  * segment) with `entries`, a scoped listing of that folder; every other
  * folder is left as it is. Never a whole-listing install: a series' scoped
- * pull must not touch what other folders hold.
+ * pull must not touch what other folders hold. The SAME map when the folder
+ * already holds these entries: its identity makes the catalog run again.
  */
 export function replaceFolderMutation<T extends CloudFileMetadata>(
   folder: string,
@@ -70,37 +72,141 @@ export function replaceFolderMutation<T extends CloudFileMetadata>(
   return (map) => {
     const next = new Map(map);
     next.delete(folder);
+    let changed = !sameEntries(map.get(folder) ?? [], own);
     // A path under the folder filed elsewhere (never by the caches' own
     // grouping, which is by first segment) goes too.
     for (const [key, files] of next) {
       const kept = files.filter((f) => !f.path.startsWith(prefix));
+      if (kept.length === files.length) continue;
+      changed = true;
       if (kept.length === 0) next.delete(key);
-      else if (kept.length !== files.length) next.set(key, kept);
+      else next.set(key, kept);
     }
     if (own.length > 0) next.set(folder, own);
-    return next;
+    return changed ? next : map;
+  };
+}
+
+/** The same records, whatever their order: every field of each, by file id. */
+function sameEntries<T extends CloudFileMetadata>(held: T[], listed: T[]): boolean {
+  if (held.length !== listed.length) return false;
+  const byId = new Map(held.map((file) => [file.fileId, file]));
+  return (
+    byId.size === held.length && listed.every((file) => sameRecord(byId.get(file.fileId), file))
+  );
+}
+
+function sameRecord(a: object | undefined, b: object): boolean {
+  if (!a) return false;
+  const [left, right] = [a, b] as Record<string, unknown>[];
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].every(
+    (key) => left[key] === right[key]
+  );
+}
+
+/** `library` itself when neither half changed. */
+function withHalves<T>(
+  library: CacheLibrary<T[]>,
+  files: Map<string, T[]>,
+  pageFolders: PageFolderMap
+): CacheLibrary<T[]> {
+  const folders = samePageFolders(library.pageFolders, pageFolders)
+    ? library.pageFolders
+    : pageFolders;
+  if (files === library.files && folders === library.pageFolders) return library;
+  return { files, pageFolders: folders };
+}
+
+/**
+ * What a scoped listing of one folder found: its files alone (`listFolder`,
+ * which cannot see page folders: the cached ones stay), or both halves
+ * (`listSeriesFolder`).
+ */
+export type FolderEntries<T> = T[] | { files: T[]; pageFolders: PageFolder[] };
+
+/** {@link replaceFolderMutation} for a listing that may tell about page folders too. */
+function replaceSeriesMutation<T extends CloudFileMetadata>(
+  folder: string,
+  entries: FolderEntries<T>
+): LibraryMutation<T[]> {
+  if (Array.isArray(entries)) {
+    const files = replaceFolderMutation(folder, entries);
+    return (library) => withHalves(library, files(library.files), library.pageFolders);
+  }
+  const files = replaceFolderMutation(folder, entries.files);
+  const own = groupPageFolders(entries.pageFolders).get(folder);
+  return (library) => {
+    const pageFolders = new Map(library.pageFolders);
+    if (own) pageFolders.set(folder, own);
+    else pageFolders.delete(folder);
+    return withHalves(library, files(library.files), pageFolders);
+  };
+}
+
+/**
+ * The listing brought in line with the root's direct children: the root files
+ * as listed, and every folder the root no longer shows gone. What the folders
+ * hold stays as cached, and so does the Map when nothing changed.
+ */
+export function replaceRootMutation<T extends CloudFileMetadata>(
+  root: RootListing & { files: T[] }
+): LibraryMutation<T[]> {
+  const folders = new Set(root.folders);
+  return (library) => {
+    const files = new Map<string, T[]>();
+    const heldRootFiles: T[] = [];
+    let folderGone = false;
+    for (const [key, held] of library.files) {
+      const kept = held.filter((f) => f.path.includes('/') && folders.has(f.path.split('/')[0]));
+      if (kept.length > 0) files.set(key, kept.length === held.length ? held : kept);
+      if (kept.length === held.length) continue;
+      const inRoot = held.filter((f) => !f.path.includes('/'));
+      heldRootFiles.push(...inRoot);
+      folderGone ||= kept.length + inRoot.length < held.length;
+    }
+    for (const file of root.files) {
+      files.set(file.path, [...(files.get(file.path) ?? []), file]);
+    }
+    const pageFolders = new Map([...library.pageFolders].filter(([series]) => folders.has(series)));
+    const same = !folderGone && sameEntries(heldRootFiles, root.files);
+    return withHalves(library, same ? library.files : files, pageFolders);
   };
 }
 
 /**
  * `CloudCache.replaceFolderEntries` over a cache's store: list `folder`, then
  * apply the replacement with the writes made meanwhile replayed on top.
- * `apply` is how the cache mutates (default: the store's own `update`).
  */
-export async function replaceFolderInStore<T extends CloudFileMetadata>(
+export function replaceFolderInStore<T extends CloudFileMetadata>(
   store: CoalescedCacheStore<T[]>,
   loaded: boolean,
   folder: string,
-  list: () => Promise<T[]>,
-  apply: (fn: (map: Map<string, T[]>) => Map<string, T[]>) => void = (fn) => store.update(fn)
+  list: () => Promise<FolderEntries<T>>
 ): Promise<boolean> {
-  if (!loaded || !folder) return false;
+  if (!folder) return Promise.resolve(false);
+  return replaceInStore(store, loaded, async () => replaceSeriesMutation(folder, await list()));
+}
+
+/** `CloudCache.replaceRootEntries` over a cache's store, by the same rule. */
+export function replaceRootInStore<T extends CloudFileMetadata>(
+  store: CoalescedCacheStore<T[]>,
+  loaded: boolean,
+  list: () => Promise<RootListing & { files: T[] }>
+): Promise<boolean> {
+  return replaceInStore(store, loaded, async () => replaceRootMutation(await list()));
+}
+
+async function replaceInStore<T>(
+  store: CoalescedCacheStore<T[]>,
+  loaded: boolean,
+  list: () => Promise<LibraryMutation<T[]>>
+): Promise<boolean> {
+  if (!loaded) return false;
   const partial = store.beginPartialListing();
   try {
-    const entries = await list();
-    const replace = partial.finish(replaceFolderMutation(folder, entries));
+    const replace = partial.finish(await list());
     if (!replace) return false;
-    apply(replace);
+    store.updateLibrary(replace);
     return true;
   } finally {
     partial.abandon();

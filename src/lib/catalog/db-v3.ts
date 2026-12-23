@@ -1,4 +1,7 @@
 import type {
+  PageCacheRow,
+  PageFolderRow,
+  PageLocationsRow,
   VolumeMetadata,
   VolumeOCR,
   VolumeFiles,
@@ -30,6 +33,10 @@ export class CatalogDexieV3 extends Dexie {
   // `layer-store.ts`, never the tables directly.
   volume_ocr_layers!: Table<VolumeOcrLayer>;
   volume_ocr_layer_pages!: Table<VolumeOcrLayerPages>;
+  // Streaming volumes, all three keyed `[account_scope+path]`.
+  page_folders!: Table<PageFolderRow, [string, string]>;
+  page_locations!: Table<PageLocationsRow, [string, string]>;
+  page_cache!: Table<PageCacheRow, [string, string]>;
 
   constructor(dbName: string = MOKURO_DB_NAME) {
     super(dbName);

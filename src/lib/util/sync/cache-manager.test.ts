@@ -1,7 +1,8 @@
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cacheManager } from './cache-manager';
 import type { CloudCache } from './cloud-cache-interface';
+import { CoalescedCacheStore } from './coalesced-cache-store';
 import type { CloudFileMetadata, ProviderType } from './provider-interface';
 import { clearRootFileMemo, noteRootFileUpload, rootFileMemoSize } from './root-file-memo';
 import type { SyncProvider } from './provider-interface';
@@ -129,5 +130,42 @@ describe('cacheManager and the per-session sync state', () => {
 
     cacheManager.setActiveProvider('filesystem');
     expect(cloudPositionStamp(folder, 'v')).toBeUndefined();
+  });
+});
+
+describe('cacheManager.library', () => {
+  const folder = { provider: 'webdav' as const, folderId: 'S/V', path: 'S/V' };
+
+  it('is the active cache listing, one emission per listing', () => {
+    const store = new CoalescedCacheStore<CloudFileMetadata[]>();
+    const cache = { ...fakeCache(), store, listing: store };
+    cacheManager.clearAll();
+    cacheManager.registerCache('webdav', cache);
+    cacheManager.setActiveProvider('webdav');
+    const seen = vi.fn();
+    const stop = cacheManager.library.subscribe(seen);
+    expect(cacheManager.hasListing()).toBe(false);
+
+    const files = new Map([['S', [{ path: 'S/V.mokuro' } as CloudFileMetadata]]]);
+    store.set(files, new Map([['S', [folder]]]));
+    expect(seen).toHaveBeenCalledTimes(2);
+    expect(seen.mock.lastCall![0].files).toBe(files);
+    expect(seen.mock.lastCall![0].pageFolders.get('S')).toEqual([folder]);
+    expect(cacheManager.hasListing()).toBe(true);
+    expect(cacheManager.getPageFolder('S/V')).toEqual(folder);
+    expect(cacheManager.getPageFolders('Other')).toEqual([]);
+
+    cacheManager.clearAll();
+    expect(seen.mock.lastCall![0].pageFolders.size).toBe(0);
+    expect(cacheManager.getPageFolder('S/V')).toBeNull();
+    stop();
+  });
+
+  it('takes a cache without page folders as one that has none', () => {
+    cacheManager.registerCache('webdav', fakeCache());
+    cacheManager.setActiveProvider('webdav');
+    expect(get(cacheManager.library).pageFolders.size).toBe(0);
+    expect(cacheManager.hasListing()).toBe(true);
+    cacheManager.clearAll();
   });
 });
