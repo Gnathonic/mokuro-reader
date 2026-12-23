@@ -32,6 +32,9 @@ import { uploadCacheEntry } from './cloud-cache-interface';
 import { noteRootFileUpload, readRootFile } from './root-file-memo';
 import { isHistoryFilePath } from '#lib/reading-history/paths.js';
 import { noteUploaded, watchedEscapes } from '#lib/positions/escapes.js';
+import { keepReadElsewhere } from '#lib/positions/read-elsewhere.js';
+import { askingForOpen } from '#lib/positions/reader-open.js';
+import { stampMs } from '#lib/util/volume-helpers.js';
 import { historySyncAllowed } from '#lib/reading-history/history-capability.js';
 import { noteMergedRemoteReads } from '#lib/reading-history/remote-reads.js';
 import { FUTURE_TOLERANCE_MS, normalizeUpdatedAt } from '#lib/metadata/sanitize.js';
@@ -757,6 +760,12 @@ class UnifiedSyncService {
     volumesWithTrash.set(purgedVolumes);
     setSeriesReadingStates(mergedSeries);
     setTrackingStates(mergedTracking);
+    // What the file holds of a reading elsewhere has its flag with it.
+    keepReadElsewhere(
+      (volume, { stamp, readAt }) =>
+        stampMs(purgedVolumes[volume]?.lastProgressUpdate) === stamp &&
+        stampMs(cloud?.volumes[volume]?.lastProgressUpdate) !== readAt
+    );
 
     return { mergedSeries, mergedTracking };
   }
@@ -770,22 +779,38 @@ class UnifiedSyncService {
    */
   async quickMergeVolumeData(provider: SyncProvider): Promise<boolean> {
     if (!provider.readRootFileCopies) return false;
-    const blobs = await provider.readRootFileCopies('volume-data.json');
-    const copies: CloudVolumeDataFile[] = [];
-    for (const blob of blobs) {
-      try {
-        copies.push(this.parseVolumeDataCopy(await this.blobToJson(blob)));
-      } catch {
-        // an unparseable copy says nothing; the full sync deals with it
+    const answered = askingForOpen('progress');
+    try {
+      const blobs = await provider.readRootFileCopies('volume-data.json');
+      const copies: CloudVolumeDataFile[] = [];
+      for (const blob of blobs) {
+        try {
+          copies.push(this.parseVolumeDataCopy(await this.blobToJson(blob)));
+        } catch {
+          // an unparseable copy says nothing; the full sync deals with it
+        }
       }
+      if (copies.length === 0) return false;
+      const cloud: CloudVolumeDataFile =
+        copies.length === 1
+          ? copies[0]
+          : { ...this.foldVolumeDataCopies(copies), survivorVolumes: {} };
+      this.applyCloudVolumeData(provider, cloud);
+      return true;
+    } finally {
+      answered();
     }
-    if (copies.length === 0) return false;
-    const cloud: CloudVolumeDataFile =
-      copies.length === 1
-        ? copies[0]
-        : { ...this.foldVolumeDataCopies(copies), survivorVolumes: {} };
-    this.applyCloudVolumeData(provider, cloud);
-    return true;
+  }
+
+  /** The full sync's read and merge; with that, or its failure, the open reader has its answer. */
+  private async mergeVolumeDataFile(provider: SyncProvider) {
+    const answered = askingForOpen('progress');
+    try {
+      const cloud = await this.downloadVolumeDataFile(provider);
+      return { cloud, ...this.applyCloudVolumeData(provider, cloud) };
+    } finally {
+      answered();
+    }
   }
 
   /**
@@ -793,10 +818,8 @@ class UnifiedSyncService {
    */
   private async syncVolumeData(provider: SyncProvider): Promise<void> {
     // Step 1: Download cloud data (volumes + the series section)
-    const cloud = await this.downloadVolumeDataFile(provider);
-
-    // Steps 2–5: merge into local state (`applyCloudVolumeData`).
-    const { mergedSeries, mergedTracking } = this.applyCloudVolumeData(provider, cloud);
+    // and merge it into local state (steps 2–5, `applyCloudVolumeData`).
+    const { cloud, mergedSeries, mergedTracking } = await this.mergeVolumeDataFile(provider);
 
     // Step 5b: page turns the merge brought back (an older client, a device
     // that has not converted yet) become reading-history events and leave the
@@ -1307,12 +1330,18 @@ class UnifiedSyncService {
     } else if (bothLive) {
       // A tie between live records must not depend on which side is local, or
       // two devices each keep their own copy and re-upload it on every sync.
-      // The earlier-added record wins (a legacy one without `addedOn` first),
+      // It is one reading: a device that adopted its place (`positions.json`)
+      // may not know that it finished the volume, so the finished one wins. Then
+      // the earlier-added record does (a legacy one without `addedOn` first),
       // then the content decides.
       const addedA = new Date(a.addedOn || 0).getTime();
       const addedB = new Date(b.addedOn || 0).getTime();
       const bFirst =
-        addedA !== addedB ? addedB < addedA : stableStringify(plain(b)) < stableStringify(plain(a));
+        !!a.completed !== !!b.completed
+          ? !!b.completed
+          : addedA !== addedB
+            ? addedB < addedA
+            : stableStringify(plain(b)) < stableStringify(plain(a));
       [winner, loser] = bFirst ? [b, a] : [a, b];
     } else {
       // Both deleted - arbitrary choice: a

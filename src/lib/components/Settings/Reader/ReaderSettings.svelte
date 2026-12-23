@@ -158,7 +158,7 @@
     if (key === 'hasCover') {
       updateVolumeSetting(volumeId, key, !value);
       const pageClamped = Math.max($volumes[volumeId].progress - 1, 1);
-      updateProgress(volumeId, pageClamped);
+      updateProgress(volumeId, pageClamped, undefined, false, undefined, { onlyMoves: true });
     } else {
       updateVolumeSetting(volumeId, key, !value);
     }

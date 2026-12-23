@@ -443,6 +443,8 @@ export interface PageFolder {
   folderId: string;
   /** `<Series>/<Volume>`, spelled as the provider spells it. */
   path: string;
+  /** The folder it lies in, where that one's name does not tell which it is (Drive). */
+  parentId?: string;
   modifiedTime?: string;
   /** Opaque; moves when a direct child was added or removed, where the provider tells. */
   stamp?: string;
@@ -481,6 +483,20 @@ export interface SeriesListing extends LibraryListing {
    * folders seen to be empty are not in here.
    */
   otherFolders: string[];
+  /**
+   * The folder is not this series' alone: never delete it whole. It is the library's
+   * own, or volumes lie deeper in it that the user sees as another series. Told by a
+   * provider that names a series after the folder its files lie in, however deep
+   * (Drive); everywhere else what lies in a series folder is that series'.
+   */
+  shared?: true;
+  /**
+   * The series does not lie where this device had it listed: a folder of it was
+   * renamed or moved since, or another one of its name has come. What the user
+   * was shown is not what is here now, so nothing may be deleted by this listing.
+   * Told by a provider that knows a series by the ids of its folders (Drive).
+   */
+  moved?: true;
 }
 
 /** The direct children of `mokuro-reader` (`listRoot`). */
@@ -816,6 +832,14 @@ export interface SyncProvider extends Partial<LibraryProvider> {
    * Returns refreshed metadata for affected files so caches can be updated safely.
    */
   renameFolder(oldPath: string, newPath: string): Promise<CloudFileMetadata[]>;
+
+  /**
+   * Do these two paths name one file or folder, that at `path`? For a provider
+   * whose rename is a copy and a delete, and whose disk may take `vol 1` and
+   * `Vol 1` for one name (Local Folder on Windows and macOS): there the delete
+   * takes the only copy. Asked before the first write of a rename.
+   */
+  isSameFile?(path: string, other: string): Promise<boolean>;
 
   /**
    * Optional provider-optimized deletion of an entire series folder.

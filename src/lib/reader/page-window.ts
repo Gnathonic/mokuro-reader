@@ -1,3 +1,5 @@
+import type { PageSource } from './pages/types';
+
 /**
  * Which pages of a continuous strip are near the viewport.
  *
@@ -47,11 +49,59 @@ export function nearestFirst(near: Iterable<number>, center: number): number[] {
   return [...near].sort((a, b) => Math.abs(a - center) - Math.abs(b - center) || a - b);
 }
 
+/** How often a strip that glides is looked at again, until it rests. */
+const GLIDE_CHECK_MS = 150;
+
 /**
- * Run `change`, which gives pages of a strip another length, and scroll by what
- * that moved `page` (its reading-start `edge`), so the page being read stays
- * where it is. The strips set `overflow-anchor: none`: the browser will not do it.
- * `change` has to update the DOM before it returns.
+ * What a strip has its page source load: the pages near it, the one it is
+ * heading for first. In a jump that is this page alone, until the strip rests:
+ * the pages it passes would be loaded before the one the reader waits for.
+ */
+export class PageDemand {
+  private asked: number[] = [];
+  private before = 0;
+  private direction: 1 | -1 = 1;
+  private again: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(
+    private readonly strip: {
+      near(): Iterable<number>;
+      /** The page the strip is at once it rests. */
+      heading(): number;
+      /** An animation is scrolling it. */
+      isGliding(): boolean;
+    }
+  ) {}
+
+  ask(source: Pick<PageSource, 'setView'>): void {
+    this.stop();
+    const gliding = this.strip.isGliding();
+    if (gliding) this.again = setTimeout(() => this.ask(source), GLIDE_CHECK_MS);
+    const heading = this.strip.heading();
+    if (gliding && this.asked.includes(heading)) return;
+    if (heading !== this.before) this.direction = heading < this.before ? -1 : 1;
+    this.before = heading;
+    this.asked = gliding ? [heading] : nearestFirst(this.strip.near(), heading);
+    source.setView({ visible: this.asked, direction: this.direction });
+  }
+
+  stop(): void {
+    clearTimeout(this.again);
+  }
+}
+
+/** How far off its place a page is, in pixels. */
+export interface Offset {
+  x: number;
+  y: number;
+}
+
+/**
+ * Run `change`, which gives pages of a strip another size, and scroll by what
+ * that moved `page` (its top, and the side it is read from), so the page being
+ * read stays where it is. Both ways: a wider page makes a vertical strip wider,
+ * and every page in its middle moves. The strips set `overflow-anchor: none`:
+ * the browser will not do it. `change` has to update the DOM before it returns.
  *
  * Returns how far off the page still is: WebKit scrolls to whole pixels only.
  * Hand it to the next call as `off`, or the rests of many changes add up.
@@ -59,20 +109,27 @@ export function nearestFirst(near: Iterable<number>, center: number): number[] {
 export function keepInPlace(
   container: HTMLElement,
   page: Element | null | undefined,
-  edge: 'top' | 'left' | 'right',
+  start: 'left' | 'right',
   change: () => void,
-  off = 0
-): number {
-  const at = () => page!.getBoundingClientRect()[edge];
-  const wanted = page ? at() - off : 0;
+  off: Offset = { x: 0, y: 0 }
+): Offset {
+  const at = (): Offset => {
+    const rect = page!.getBoundingClientRect();
+    return { x: rect[start], y: rect.top };
+  };
+  const before = page ? at() : off;
   change();
-  if (!page) return 0;
-  const moved = at() - wanted;
-  if (moved === 0) return 0;
-  if (edge === 'top') container.scrollTop += moved;
-  else container.scrollLeft += moved;
-  return at() - wanted;
+  if (!page) return { x: 0, y: 0 };
+  const wanted = { x: before.x - off.x, y: before.y - off.y };
+  const after = at();
+  if (after.x !== wanted.x) container.scrollLeft += after.x - wanted.x;
+  if (after.y !== wanted.y) container.scrollTop += after.y - wanted.y;
+  const now = at();
+  return { x: rest(now.x - wanted.x), y: rest(now.y - wanted.y) };
 }
+
+/** A pixel or more is no rounding: the strip cannot scroll there, and is not to try later. */
+const rest = (off: number) => (Math.abs(off) < 1 ? off : 0);
 
 export class PageWindow {
   private observer: IntersectionObserver | null = null;

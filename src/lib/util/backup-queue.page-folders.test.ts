@@ -144,6 +144,19 @@ describe('"Backup to cloud" beside a page folder', () => {
     expect(cloud.writes()).toEqual(['upload S/Vol 1.mokuro']);
   });
 
+  it('sends it to the account it began in, or not at all', async () => {
+    const cloud = new MemoryCloud(['S/Vol 1/001.jpg']);
+    cloud.status.accountScope = 'webdav:one';
+    await connect(cloud);
+    const { uploadFile } = active.provider!;
+    active.provider!.uploadFile = (path, blob) => {
+      cloud.status.accountScope = 'webdav:two';
+      return uploadFile(path, blob);
+    };
+    await expect(workerMessage('Vol 1')).rejects.toThrow('no longer signed in');
+    expect(cloud.writes()).toEqual(['upload S/Vol 1.webp']);
+  });
+
   it('sees a page folder that came after the last listing', async () => {
     const cloud = new MemoryCloud(['S/Vol 9/001.jpg']);
     await connect(cloud);
@@ -183,10 +196,13 @@ describe('"Backup to cloud" beside a page folder', () => {
     await expect(workerMessage('Vol 1')).rejects.toThrow('Nothing was uploaded');
   });
 
-  it('leaves the other volumes of the series to the worker', async () => {
+  it('leaves the other volumes of the series to the worker, and lists it once', async () => {
     const cloud = new MemoryCloud([...FOLDER, 'S/Vol 2.mokuro']);
     await connect(cloud);
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now + 31_000);
     expect((await workerMessage('Vol 2')).includeSidecars).toBe(true);
+    expect(cloud.calls).toEqual(['listRoot', 'listSeriesFolder S']);
   });
 
   describe('in a library listed without page folders', () => {

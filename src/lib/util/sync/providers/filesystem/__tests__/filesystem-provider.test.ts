@@ -152,6 +152,83 @@ function notAllowed(): Error {
   return e;
 }
 
+/** Windows, macOS: a name is found in any case, and keeps the one it was made in. */
+class FoldingDirHandle extends FakeDirHandle {
+  constructor(name: string) {
+    super(name);
+    this.children = new (class extends Map<string, FakeDirHandle | FakeFileHandle> {
+      private spelled(name: string) {
+        return [...this.keys()].find((k) => k.toLowerCase() === name.toLowerCase()) ?? name;
+      }
+      get = (name: string) => super.get(this.spelled(name));
+      has = (name: string) => super.has(this.spelled(name));
+      delete = (name: string) => super.delete(this.spelled(name));
+    })();
+  }
+  async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
+    if (opts?.create && !this.children.has(name)) {
+      this.children.set(name, new FoldingDirHandle(name));
+    }
+    return super.getDirectoryHandle(name, opts);
+  }
+}
+
+describe('a rename that changes only upper and lower case', () => {
+  const refused = {
+    code: 'SAME_NAME',
+    message: expect.stringMatching(/one name.*Nothing was renamed/)
+  };
+  const contents = async (provider: FilesystemProvider) =>
+    Object.fromEntries(
+      await Promise.all(
+        (await provider.listCloudVolumes()).map(
+          async (file) => [file.path, await (await provider.downloadFile(file)).text()] as const
+        )
+      )
+    );
+
+  it('is refused where the disk takes both names for one, and every file stays', async () => {
+    const root = new FoldingDirHandle('');
+    await seedFile(root, 'old/vol 1.cbz', 'CBZ');
+    await seedFile(root, 'old/vol 1.mokuro', 'TEXT');
+    const provider = makeProvider(root);
+    const before = await contents(provider);
+    const file = (await provider.listCloudVolumes()).find((f) => f.path === 'old/vol 1.cbz')!;
+
+    await expect(provider.renameFile(file, 'old/Vol 1.cbz')).rejects.toMatchObject(refused);
+    await expect(provider.renameFile(file, 'Old/vol 1.cbz')).rejects.toMatchObject(refused);
+    await expect(provider.renameFolder('old', 'Old')).rejects.toMatchObject(refused);
+    expect(await contents(provider)).toEqual(before);
+
+    expect(await provider.isSameFile('old/vol 1.cbz', 'old/Vol 1.cbz')).toBe(true);
+    expect(await provider.isSameFile('old', 'Old')).toBe(true);
+    expect(await provider.isSameFile('old/vol 1.cbz', 'old/Vol 2.cbz')).toBe(false);
+
+    await provider.renameFile(file, 'Old/Vol 2.cbz');
+    expect(Object.keys(await contents(provider)).sort()).toEqual([
+      'old/Vol 2.cbz',
+      'old/vol 1.mokuro'
+    ]);
+  });
+
+  it('is a rename like any other where it tells them apart', async () => {
+    const root = new FakeDirHandle('');
+    await seedFile(root, 'old/vol 1.cbz', 'CBZ');
+    await seedFile(root, 'old/vol 2.cbz', 'ONE');
+    await seedFile(root, 'old/Vol 2.cbz', 'ANOTHER');
+    const provider = makeProvider(root);
+    expect(await provider.isSameFile('old/vol 2.cbz', 'old/Vol 2.cbz')).toBe(false);
+    const file = (await provider.listCloudVolumes()).find((f) => f.path === 'old/vol 1.cbz')!;
+    await provider.renameFile(file, 'old/Vol 1.cbz');
+    await provider.renameFolder('old', 'Old');
+    expect(await contents(provider)).toEqual({
+      'Old/Vol 1.cbz': 'CBZ',
+      'Old/vol 2.cbz': 'ONE',
+      'Old/Vol 2.cbz': 'ANOTHER'
+    });
+  });
+});
+
 describe('error classification', () => {
   it('converts NotFoundError to a typed NOT_FOUND ProviderError with a sniffable message', async () => {
     const root = new FakeDirHandle('');

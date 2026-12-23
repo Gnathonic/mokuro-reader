@@ -36,13 +36,20 @@ afterEach(() => vi.useRealTimers());
 
 describe('goal maintenance waits for reading history', () => {
   it('does not back-date completions from a half-loaded projection', async () => {
-    catalog.value = {};
+    const page_count = 200;
+    const stream = { account_scope: 'webdav:a', provider: 'webdav', path: 'S/V' };
+    catalog.value = {
+      installed: { page_count },
+      streamed: { page_count, metadata_only: true, stream }
+    };
     const stop = initGoalsLifecycle();
     await Promise.resolve();
     expect(backfill).not.toHaveBeenCalled();
     readyGate.resolve();
     await new Promise((r) => setTimeout(r, 0));
     expect(backfill).toHaveBeenCalled();
+    // The page of a streamed volume does not say that it was finished: no date for it.
+    expect(backfill.mock.calls[0][0]).toEqual({ installed: page_count, streamed: 0 });
     stop();
   });
 });

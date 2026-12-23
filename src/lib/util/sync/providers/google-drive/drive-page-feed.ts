@@ -19,7 +19,7 @@ import {
   type BookMap,
   type FolderMap,
   type LibraryTree,
-  type PagePlacement,
+  type PageFolderIds,
   type PagesInside,
   type TreeFile
 } from './drive-tree';
@@ -114,28 +114,26 @@ export function evidenceAfter(
  * know: a listing would show those as files now, and the feed does not name them.
  */
 export function showsItsImages(
-  held: PagePlacement,
-  now: PagePlacement,
+  held: PageFolderIds,
+  now: PageFolderIds,
   folders: FolderMap,
   pagesInside: PagesInside
 ): boolean {
-  return [...held.ids].some(
-    (id) => folders.has(id) && !now.ids.has(id) && pagesInside.get(id) !== false
-  );
+  return [...held].some((id) => folders.has(id) && !now.has(id) && pagesInside.get(id) !== false);
 }
 
 /** Two folders of one name that the dedup leaves apart, as {@link holdsPagesApart} has it. */
 export function arePagesApart(
   ids: [string, string],
   tree: LibraryTree,
-  pages: PagePlacement,
+  pages: PageFolderIds,
   kinds: ReadonlyMap<string, FolderRecognition>
 ): boolean {
   const found = ids.map((id) => kinds.get(id));
   if (found.includes('pages') && !found.includes('nested')) return true;
   return ids.every((id) => {
     const place = tree.place(id);
-    return !!place && place.ids.length > 2 && pages.ids.has(place.ids[1]);
+    return !!place && place.ids.length > 2 && pages.has(place.ids[1]);
   });
 }
 

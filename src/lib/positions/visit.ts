@@ -16,9 +16,15 @@
  * - A view that just ended is judged only once its event has landed: the turn
  *   home moves the record at once, the history write follows (`pending`).
  *
+ * A STREAMED volume that is finished on the page the visit began at stays so: the
+ * record is put back as that finish left it, for its last page can come after the
+ * volume was opened there. An installed one is finished by turns alone, which a
+ * look-up gives back.
+ *
  * Completions of the open volume are held (`registerCompletionHold`) until the
  * visit ends — the reader closes, moves on, or the tab is hidden or unloaded
- * (`pagehide`) — and a restore drops them.
+ * (`pagehide`) — and a restore drops them. A finish that stays is announced as
+ * soon as that is known.
  */
 
 import { get } from 'svelte/store';
@@ -50,6 +56,7 @@ interface Snapshot {
   chars: number;
   completed: boolean;
   completedAt?: string;
+  finishedPages?: number;
   stamp: number;
 }
 
@@ -68,6 +75,8 @@ interface Visit {
   /** The stamp of the last restore: nothing to do again until the record moves. */
   restoredAt: number | null;
   open: boolean;
+  /** Its pages come one by one from its page folder. */
+  streamed: boolean;
 }
 
 let device: string | null = null;
@@ -82,8 +91,24 @@ function snapshotOf(volume: string): Snapshot | null {
     chars: record.chars,
     completed: record.completed,
     completedAt: record.completedAt,
+    finishedPages: record.finishedPages,
     stamp: stampMs(record.lastProgressUpdate)
   };
+}
+
+const stampOf = (volume: string) => stampMs(get(volumesWithTrash)[volume]?.lastProgressUpdate);
+
+/** A streamed volume's record is finished where the visit began. */
+function keepFinishAtHome(v: Visit): void {
+  if (!v.streamed) return;
+  const now = snapshotOf(v.volume);
+  if (!now?.completed || !v.snapshot || v.snapshot.completed) return;
+  if ((now.progress || 1) !== (v.snapshot.progress || 1)) return;
+  // The stamp the visit began with was no other device's.
+  v.own.add(v.snapshot.stamp);
+  v.snapshot = now;
+  // It may have been held on another page: no restore may drop it now.
+  releaseHeldCompletion(v.volume);
 }
 
 function ownViews(volume: string, since: number): PageEvent[] {
@@ -126,6 +151,8 @@ function couldBeLookup(volume: string): boolean {
   if (!v?.open || v.volume !== volume || !v.snapshot || spoiled({ ...v, snapshot: v.snapshot })) {
     return false;
   }
+  // As it is now is how a restore would leave it: there is nothing to take back.
+  if (stampOf(volume) === v.snapshot.stamp) return false;
   // The view on screen counts with its time so far: the record moves before
   // the view tracker hears of the turn.
   const current = liveViewOf(volume, Date.now());
@@ -181,7 +208,8 @@ export function initVisitTracking(ownDevice: string): () => void {
   const stopPositions = registerPositionListener((volume) => {
     const v = visit;
     if (restoring || !v?.open || v.volume !== volume) return;
-    v.own.add(stampMs(get(volumesWithTrash)[volume]?.lastProgressUpdate));
+    v.own.add(stampOf(volume));
+    keepFinishAtHome(v);
     // After the other listeners: the push marks the turn's stamp, and the
     // restore then leaves that mark stale instead of marking the old stamp.
     queueMicrotask(() => check(volume));
@@ -191,7 +219,12 @@ export function initVisitTracking(ownDevice: string): () => void {
     const v = visit;
     if (!v) return;
     const record = records[v.volume];
-    if (record) v.seen.add(stampMs(record.lastProgressUpdate));
+    if (!record) return;
+    const stamp = stampMs(record.lastProgressUpdate);
+    v.seen.add(stamp);
+    // A finish that comes with the stamp the visit began with is another device's: no
+    // position moves with it.
+    if (stamp === v.snapshot?.stamp) keepFinishAtHome(v);
   });
   // A view of the visit that ends (the next view opened, or none) is owed an event.
   let shown = get(liveView);
@@ -248,12 +281,17 @@ export function initVisitTracking(ownDevice: string): () => void {
  * of this volume when its own last view ended at most `VISIT_GAP_MS` ago, as
  * history would draw it; otherwise a new visit snapshots the record now.
  */
-export function startVisit(volume: string, now: number = Date.now()): void {
+export function startVisit(
+  volume: string,
+  now: number = Date.now(),
+  { streamed = false } = {}
+): void {
   if (visit && visit.volume === volume && !visit.open) {
     const views = ownViews(volume, visit.since);
     const end = views.reduce((max, e) => Math.max(max, e.t + (e.dwell_ms ?? 0)), -Infinity);
     if (views.length > 0 && now - end <= VISIT_GAP_MS) {
       visit.open = true;
+      visit.streamed = streamed;
       return;
     }
   }
@@ -267,7 +305,8 @@ export function startVisit(volume: string, now: number = Date.now()): void {
     seen: new Set(snapshot ? [snapshot.stamp] : []),
     pending: new Map(),
     restoredAt: null,
-    open: true
+    open: true,
+    streamed
   };
   watchEscapes(volume);
 }

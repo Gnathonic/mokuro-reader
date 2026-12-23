@@ -43,9 +43,10 @@ export type CacheAddMetadata<T> = T & { modifiedTimeProvisional: boolean };
 
 /**
  * What one change-feed refresh did ({@link CloudCache.refreshFromChanges}):
- * nothing to apply, changes applied, or a full listing instead.
+ * nothing to apply, changes applied, a full listing instead, or neither: the feed
+ * could not answer, and the listing did not arrive. Then the cache is as old as it was.
  */
-export type ChangeFeedResult = 'unchanged' | 'applied' | 'reset';
+export type ChangeFeedResult = 'unchanged' | 'applied' | 'reset' | 'failed';
 
 /**
  * The cache entry ONE successful upload earns — the single rule for
@@ -111,6 +112,11 @@ export interface ListingStore<V> {
   listingsArrived(): number;
   /** When the last whole listing that arrived was asked for; 0 = there is none. */
   listedAt(): number;
+  /**
+   * A token replaced by every sign-out and account switch (`clear`). Local Folder
+   * has the same account scope for two folders of one name; this differs.
+   */
+  session(): object;
   /** By its exact path; never lags the state, like `get()`. */
   getPageFolder(path: string): PageFolder | null;
   /** Every page folder, or those of one series folder. */
@@ -196,7 +202,8 @@ export interface CloudCache<T = any> {
   /**
    * Bring the cache up to date from the provider's change feed — the changes
    * since the last listing, not the listing again; falls back to a full
-   * {@link fetch} whenever the feed cannot answer (`'reset'`). Never toggles
+   * {@link fetch} whenever the feed cannot answer (`'reset'`, or `'failed'`, which
+   * no caller may take for an answer). Never toggles
    * the fetching/loaded state, and leaves the cache untouched (same identity)
    * when nothing changed. OPTIONAL: Google Drive's cache is the one with a
    * feed today (`changes.list`).

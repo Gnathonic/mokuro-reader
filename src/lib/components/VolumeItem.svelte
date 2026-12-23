@@ -28,7 +28,8 @@
   import {
     getCurrentPage,
     getProgressDisplay,
-    isVolumeFinished
+    isVolumeFinished,
+    pageCountToFinish
   } from '#lib/util/volume-helpers.js';
   import { ListgroupItem, Dropdown, DropdownItem, Badge, Button, Spinner } from 'flowbite-svelte';
   import {
@@ -133,7 +134,9 @@
   let hasCompleteOcrLayer = $state(false);
   let hasIncompleteOcrLayer = $state(false);
   let currentPage = $derived(getCurrentPage(volume.volume_uuid, $progress));
-  let progressDisplay = $derived(getProgressDisplay(currentPage, volume.page_count));
+  let progressDisplay = $derived(
+    getProgressDisplay(currentPage, volume.page_count, 1, pageCountToFinish(volume))
+  );
   // The app's one completion rule (isVolumeFinished): the stored flag, or the RAW page —
   // not the display default of 1, since "page 1 of 1" with no progress record at all is a
   // volume nobody has opened. The flag matters here: a finished volume the reader paged
@@ -894,7 +897,7 @@
               Cover
             </div>
           {/if}
-          {#if isNotInstalled}
+          {#if isNotInstalled && !opensOnPick}
             <DownloadBadge size="sm" class="right-0.5 bottom-0.5" />
           {/if}
         </div>
@@ -903,7 +906,7 @@
           class="flex w-full flex-row items-center justify-between gap-5"
         >
           <div class="min-w-0">
-            <div class="mb-1 flex items-center gap-2">
+            <div class="mb-1 flex flex-wrap items-center gap-x-2">
               <p
                 class="font-semibold"
                 class:text-gray-900={!isComplete}
@@ -936,7 +939,7 @@
               {#if isNotInstalled}
                 <Badge color="gray" class="text-xs">{absentBadge}</Badge>
               {/if}
-              <PositionOfferChip volumeId={volume_uuid} pageCount={liveVolume.page_count} />
+              <PositionOfferChip volumeId={volume_uuid} pageCount={pageCountToFinish(liveVolume)} />
             </div>
             <div class="flex flex-wrap items-center gap-x-3">
               <p>{progressDisplay}</p>
@@ -1235,7 +1238,7 @@
                   : 'Generating thumbnail...'}
             />
           {/if}
-          {#if isNotInstalled}
+          {#if isNotInstalled && !opensOnPick}
             <DownloadBadge class="right-1 bottom-1" />
           {/if}
           {#if serverOcr}

@@ -82,7 +82,7 @@ const HOUR = 3_600_000;
 const server = {
   files: [] as PageFile[],
   listing: null as Error | null,
-  /** Per page name, or '*'. */
+  /** Per page id, page name, or '*'. */
   answers: new Map<string, Blob | Error | 'silent'>(),
   reads: [] as string[],
   ids: [] as string[],
@@ -99,7 +99,9 @@ const opened: PageSource[] = [];
 const readPage: PageAccess['readPage'] = async (_folder, page, opts) => {
   server.reads.push(page.name);
   server.ids.push(page.id);
-  const answer = server.answers.get(page.name) ?? server.answers.get('*') ?? jpeg(page.size || 100);
+  const { answers } = server;
+  const answer =
+    answers.get(page.id) ?? answers.get(page.name) ?? answers.get('*') ?? jpeg(page.size || 100);
   if (answer === 'silent') {
     return new Promise((_, reject) =>
       opts?.signal?.addEventListener('abort', () => reject(opts.signal!.reason))
@@ -578,11 +580,21 @@ describe('an image-only folder', () => {
 });
 
 describe('when the server does not answer', () => {
+  /** To nothing: neither a page nor the folder. */
+  const away = () => {
+    server.answers.set('*', refusal('no-answer'));
+    server.listing = refusal('no-answer');
+  };
+  const back = () => {
+    server.answers.clear();
+    server.listing = null;
+  };
+
   it('waits as a whole after four tries, shows kept pages, and comes back by itself', async () => {
     const { source, changes } = await open(pageFiles(40));
     view(source, 0);
     await idle();
-    server.answers.set('*', refusal('no-answer'));
+    away();
     view(source, 14);
     await idle();
     expect(source.state(14).kind).toBe('loading');
@@ -603,10 +615,173 @@ describe('when the server does not answer', () => {
     server.reads = [];
     await after(30_000);
     expect(server.reads).toEqual([nameOf(21)]);
-    server.answers.clear();
+    back();
     await after(30_000);
     expect(source.state(20).kind).toBe('ready');
     expect(source.state(28).kind).toBe('ready');
+  });
+
+  it.each([
+    ['others are still to come', 40],
+    ['every other page is here', 4]
+  ])('one page whose answer always breaks off stops no other: %s', async (_, count) => {
+    const { source } = await open(pageFiles(count));
+    server.answers.set(nameOf(2), refusal('no-answer'));
+    view(source, 0);
+    await idle();
+    await after(8500);
+    expect(kinds(source)).not.toContain('waiting');
+    view(source, 1);
+    await idle();
+    await after(8500);
+    expect(source.state(1)).toEqual({ kind: 'failed', reason: 'server' });
+    expect(kinds(source)).not.toContain('waiting');
+    if (count > 4) {
+      expect(source.state(39).kind).toBe('loading');
+      view(source, 30);
+      await idle();
+      expect(source.state(30).kind).toBe('ready');
+    }
+    // Coming back to it asks again, and then it is there.
+    server.answers.clear();
+    view(source, 0);
+    view(source, 1);
+    source.retry(1);
+    await idle();
+    expect(source.state(1).kind).toBe('ready');
+  });
+
+  /** Every page is here but the second, which never gets an answer. */
+  const onlyOneLacking = async () => {
+    const opened = await open(pageFiles(4));
+    server.answers.set(nameOf(2), refusal('no-answer'));
+    view(opened.source, 1);
+    await idle();
+    return opened;
+  };
+
+  it('with no other page to ask for, the folder tells whether the server is there', async () => {
+    const { source } = await onlyOneLacking();
+    server.listing = refusal('no-answer');
+    await after(8500);
+    expect(server.lists).toBe(1);
+    expect(source.state(1)).toEqual({ kind: 'waiting', reason: 'unreachable' });
+
+    // It is back, and the page as broken as before: the page is asked for, then the folder.
+    server.listing = null;
+    server.reads = [];
+    await after(30_000);
+    expect(server.reads).toEqual([nameOf(2)]);
+    expect(source.state(1).kind).toBe('waiting');
+    await after(30_000);
+    expect(source.state(1).kind).toBe('loading');
+    await after(8500);
+    expect(source.state(1)).toEqual({ kind: 'failed', reason: 'server' });
+    // And the source rests.
+    server.lists = 0;
+    server.reads = [];
+    await after(120_000);
+    expect([server.lists, server.reads]).toEqual([0, []]);
+  });
+
+  it.each(['server', 'refused', 'rate-limit'] as const)(
+    'a folder that answers "%s" is an answer too',
+    async (reason) => {
+      const { source } = await onlyOneLacking();
+      server.listing = refusal(reason);
+      await after(8500);
+      expect(source.state(1)).toEqual({ kind: 'failed', reason: 'server' });
+    }
+  );
+
+  it.each([
+    ['gone', { kind: 'missing' }],
+    ['sign-in', { kind: 'waiting', reason: 'sign-in' }]
+  ] as const)('a folder that answers "%s" says so of the page', async (reason, state) => {
+    const { source } = await onlyOneLacking();
+    server.listing = refusal(reason);
+    await after(8500);
+    expect(source.state(1)).toEqual(state);
+    server.reads = [];
+    await after(120_000);
+    expect(server.reads).toEqual([]);
+  });
+
+  it('asks for the page anew when the folder has another one by now', async () => {
+    const { source } = await onlyOneLacking();
+    server.answers.set(server.files[1].id, refusal('no-answer'));
+    server.answers.delete(nameOf(2));
+    server.files = server.files.map((file, i) =>
+      i === 1 ? { ...file, id: 'new', size: 77 } : file
+    );
+    await after(8500);
+    expect(source.state(1).kind).toBe('ready');
+    expect(server.ids.at(-1)).toBe('new');
+  });
+
+  it('two such pages, one after the other, neither', async () => {
+    const { source } = await open(pageFiles(40));
+    for (const n of [2, 3]) server.answers.set(nameOf(n), refusal('no-answer'));
+    view(source, 1, 2);
+    await idle();
+    await after(8500);
+    expect([1, 2, 3].map((i) => source.state(i).kind)).toEqual(['failed', 'failed', 'ready']);
+  });
+
+  it('two such pages far apart, with every other page here: each fails when it is on screen', async () => {
+    const { source } = await open(pageFiles(40));
+    for (const n of [4, 39]) server.answers.set(nameOf(n), refusal('no-answer'));
+    for (let at = 0; at < 40; at += 4) {
+      if (at === 4 || at === 36) continue;
+      view(source, at, at + 1, at + 2, at + 3);
+      await idle();
+    }
+    // The last of them wants the page beside it too, so by now that one had its tries.
+    await after(8500);
+    server.lists = 0;
+    view(source, 3);
+    await idle();
+    await after(8500);
+    expect(source.state(3)).toEqual({ kind: 'failed', reason: 'server' });
+    expect(kinds(source)).not.toContain('waiting');
+    view(source, 38);
+    await idle();
+    await after(8500);
+    expect(source.state(38)).toEqual({ kind: 'failed', reason: 'server' });
+    expect(kinds(source)).not.toContain('waiting');
+    // And the source rests.
+    server.reads = [];
+    server.lists = 0;
+    await after(120_000);
+    expect([server.lists, server.reads]).toEqual([0, []]);
+  });
+
+  it('a server that is away is known after one page more, and its folder', async () => {
+    const { source } = await open(pageFiles(40));
+    away();
+    view(source, 20);
+    await idle();
+    await after(8500);
+    expect(source.state(20)).toEqual({ kind: 'waiting', reason: 'unreachable' });
+    expect(server.lists).toBe(1);
+    const asked = new Map<string, number>();
+    for (const name of server.reads) asked.set(name, (asked.get(name) ?? 0) + 1);
+    expect([...asked.values()].filter((times) => times === 1)).toHaveLength(1);
+  });
+
+  it('comes back although the first page it asks for is such a page', async () => {
+    const { source } = await open(pageFiles(40));
+    away();
+    view(source, 0);
+    await idle();
+    await after(8500);
+    expect(source.state(0).kind).toBe('waiting');
+    back();
+    server.answers.set(nameOf(1), refusal('no-answer'));
+    await after(60_000);
+    expect(source.state(1).kind).toBe('ready');
+    await after(8500);
+    expect(source.state(0)).toEqual({ kind: 'failed', reason: 'server' });
   });
 
   it('says that it waits when a kept page turns out to be gone', async () => {
@@ -634,6 +809,7 @@ describe('when the server does not answer', () => {
 
   it('asks at once when the browser is online again, the tab shows, or the user asks', async () => {
     server.answers.set('*', refusal('no-answer'));
+    server.listing = refusal('no-answer');
     const { source } = await open(pageFiles(3));
     view(source, 0);
     await idle();
@@ -662,10 +838,12 @@ describe('when the server does not answer', () => {
 
   it('does not ask while the tab is hidden', async () => {
     server.answers.set('*', refusal('no-answer'));
+    server.listing = refusal('no-answer');
     const { source } = await open(pageFiles(3));
     view(source, 0);
     await idle();
     await after(8500);
+    expect(source.state(0).kind).toBe('waiting');
     server.reads = [];
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     await after(120_000);

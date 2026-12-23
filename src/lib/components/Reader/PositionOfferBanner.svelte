@@ -30,7 +30,12 @@
     volumeId,
     pageCount,
     currentPage
-  }: { volumeId: string; pageCount: number; currentPage: number } = $props();
+  }: {
+    volumeId: string;
+    /** What a page is judged finished by: 0 while the volume is streamed. */
+    pageCount: number;
+    currentPage: number;
+  } = $props();
 
   let plan = $derived(positionPlan(volumeId));
   /** The offer (by its `at`) this banner is showing; null when hidden. */

@@ -24,6 +24,12 @@ vi.mock('#lib/util/sync/provider-manager.js', async () => {
 vi.mock('#lib/util/sync/providers/webdav/webdav-provider.js', () => ({
   webdavProvider: new Proxy({}, { get: (_target, key) => Reflect.get(active.provider ?? {}, key) })
 }));
+vi.mock('#lib/util/sync/providers/filesystem/filesystem-provider.js', () => ({
+  filesystemProvider: new Proxy(
+    {},
+    { get: (_target, key) => Reflect.get(active.provider ?? {}, key) }
+  )
+}));
 vi.mock('#lib/util/sync/unified-sync-service.js', () => ({
   unifiedSyncService: { isSyncing: { subscribe: vi.fn() }, syncProvider: vi.fn() }
 }));
@@ -43,6 +49,8 @@ import { getSeriesIndex, putSeriesIndex } from '#lib/metadata/series-index.js';
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
 import { buildSeriesFile, stringifySeriesFile } from '#lib/metadata/series-file.js';
 import { cacheManager } from './cache-manager';
+import { ProviderError } from './provider-interface';
+import { filesystemCache } from './providers/filesystem/filesystem-cache';
 import { webdavCache } from './providers/webdav/webdav-cache';
 import { unifiedCloudManager as manager } from './unified-cloud-manager';
 import { noteUpload } from './unfinished-uploads';
@@ -141,6 +149,21 @@ async function install(series: string, volume: string, uuid = UUID) {
     volume_uuid: uuid,
     pages: [{ version: '0.2.0', img_width: 1, img_height: 1, blocks: [], img_path: '001.jpg' }]
   });
+}
+
+/** A synced layer row that vouches for the listed file at `path`. */
+async function vouchFor(path: string, layer_id: string, uuid = UUID) {
+  const { size } = manager.getAllCloudVolumes().find((file) => file.path === path)!;
+  const at = '2026-01-01T00:00:00.000Z';
+  await db.volume_ocr_layers.put({
+    volume_uuid: uuid,
+    layer_id,
+    name: layer_id,
+    kind: 'engine',
+    created_at: at,
+    updated_at: at,
+    cloud: { provider: 'webdav', size, synced_at: at }
+  } as never);
 }
 
 beforeEach(() => {
@@ -327,6 +350,311 @@ describe('deleting a volume from the cloud', () => {
   });
 });
 
+describe('a delete or rename beside a name that only folds alike', () => {
+  /** What the user named, and what another device made. A backend can hold both. */
+  const TWINS = [
+    ['case', 'Vol 1', 'vol 1'],
+    ['spaces', 'Vol 1', 'Vol  1'],
+    ['unicode form', '\u30ac 1', '\u30ab\u3099 1'],
+    ['unicode form, the other way', '\u30ab\u3099 1', '\u30ac 1']
+  ];
+  const EXTENSIONS = ['.cbz', '.mokuro', '.webp', '.gcv.mokuro'];
+  const filesOf = (base: string) => EXTENSIONS.map((extension) => base + extension);
+
+  describe.each(TWINS)('%s', (_what, named, twin) => {
+    it('never takes the volume of the other folder, when the named one is gone', async () => {
+      const mine = filesOf(`${named}/V`);
+      const theirs = [...filesOf(`${twin}/V`), `${twin}/series.json`];
+      const cloud = await connect(new MemoryCloud([...mine, ...theirs]));
+      await install(named, 'V');
+      await vouchFor(`${named}/V.gcv.mokuro`, 'gcv');
+      mine.forEach((path) => cloud.remove(path));
+      await cloud.keeps(theirs, () => manager.deleteManagedVolume(named, 'V', UUID));
+      expect(cloud.writes()).toEqual([]);
+    });
+
+    it('never takes the other volume of its folder, when the named one is gone', async () => {
+      const mine = filesOf(`S/${named}`);
+      const theirs = [...filesOf(`S/${twin}`), 'S/series.json'];
+      const cloud = await connect(new MemoryCloud([...mine, ...theirs]));
+      await install('S', named);
+      await vouchFor(`S/${named}.gcv.mokuro`, 'gcv');
+      mine.forEach((path) => cloud.remove(path));
+      await cloud.keeps(theirs, () => manager.deleteManagedVolume('S', named, UUID));
+      expect(cloud.writes()).toEqual([]);
+    });
+
+    it('takes what is left of the named volume, and no layer of the other', async () => {
+      const theirs = [...filesOf(`S/${twin}`), 'S/series.json'];
+      const cloud = await connect(new MemoryCloud([...filesOf(`S/${named}`), ...theirs]));
+      await install('S', named);
+      await vouchFor(`S/${named}.gcv.mokuro`, 'gcv');
+      cloud.remove(`S/${named}.cbz`);
+      cloud.remove(`S/${named}.gcv.mokuro`);
+      await cloud.keeps(theirs, () => manager.deleteManagedVolume('S', named, UUID));
+      expect(cloud.writes()).toEqual([`delete S/${named}.mokuro`, `delete S/${named}.webp`]);
+    });
+
+    it('never takes the series.json of the other folder with the last volume of its own', async () => {
+      const cloud = await connect(new MemoryCloud([`${named}/V.cbz`, `${twin}/series.json`]));
+      await cloud.keeps([`${twin}/series.json`], () => manager.deleteManagedVolume(named, 'V'));
+      expect(cloud.writes()).toEqual([`delete ${named}/V.cbz`]);
+    });
+
+    it('nor when a rename moved the last one', async () => {
+      const cloud = await connect(new MemoryCloud([`${named}/V.cbz`, `${twin}/series.json`]));
+      await install(named, 'V');
+      await cloud.keeps([`${twin}/series.json`], () =>
+        manager.renameSeries(named, 'New', [{ volumeUuid: UUID, volumeTitle: 'V' }])
+      );
+      expect(cloud.writes()).toContain(`rename ${named}/V.cbz -> New/V.cbz`);
+    });
+
+    it('a rename never takes the volume of the other folder, when the named one is gone', async () => {
+      const mine = filesOf(`${named}/V`);
+      const theirs = [...filesOf(`${twin}/V`), `${twin}/series.json`];
+      const cloud = await connect(new MemoryCloud([...mine, ...theirs]));
+      await install(named, 'V');
+      mine.forEach((path) => cloud.remove(path));
+      await cloud.keeps(theirs, async () => {
+        expect(await manager.renameVolume(named, 'V', 'New', 'V', UUID)).toBe(0);
+      });
+      expect(cloud.writes()).toEqual([]);
+    });
+
+    it('nor the other volume of its folder', async () => {
+      const mine = filesOf(`S/${named}`);
+      const theirs = [...filesOf(`S/${twin}`), 'S/series.json'];
+      const cloud = await connect(new MemoryCloud([...mine, ...theirs]));
+      await install('S', named);
+      mine.forEach((path) => cloud.remove(path));
+      await cloud.keeps(theirs, async () => {
+        expect(await manager.renameVolume('S', named, 'S', 'New', UUID)).toBe(0);
+      });
+      expect(cloud.writes()).toEqual([]);
+    });
+
+    it('nor does one of the series, once the named folder is empty', async () => {
+      const theirs = filesOf(`${twin}/W`);
+      const cloud = await connect(new MemoryCloud([`${named}/V.cbz`, ...theirs]));
+      const second = UUID.replace(/1$/, '2');
+      await install(named, 'V');
+      await install(named, 'W', second);
+      await cloud.keeps(theirs, async () => {
+        const volumes = [
+          { volumeUuid: UUID, volumeTitle: 'V' },
+          { volumeUuid: second, volumeTitle: 'W' }
+        ];
+        const result = await manager.renameSeries(named, 'New', volumes);
+        expect(result.renamedVolumeUuids).toEqual([UUID, second]);
+      });
+      expect(cloud.writes().filter((call) => call.startsWith('rename '))).toEqual([
+        `rename ${named}/V.cbz -> New/V.cbz`
+      ]);
+    });
+  });
+
+  it('means one spelling, also where the title on this device is a third one', async () => {
+    const cloud = await connect(
+      new MemoryCloud(['One Piece/V.cbz', 'ONE PIECE/V.cbz', 'S/Vol 1.cbz', 'S/VOL 1.cbz'])
+    );
+    const meant = [manager.getCloudFile('one piece', 'V'), manager.getCloudFile('S', 'vol 1')];
+    meant.forEach((file) => cloud.remove(file!.path));
+    await cloud.keeps(cloud.paths(), async () => {
+      await manager.deleteManagedVolume('one piece', 'V');
+      await manager.deleteManagedVolume('S', 'vol 1');
+    });
+    expect(cloud.writes()).toEqual([]);
+  });
+
+  it('a rename means the spelling the user was shown', async () => {
+    const cloud = await connect(new MemoryCloud(['One Piece/V.cbz', 'ONE PIECE/V.cbz']));
+    cloud.remove(manager.getCloudFile('one piece', 'V')!.path);
+    await cloud.keeps(cloud.paths(), () => manager.renameVolume('one piece', 'V', 'New', 'V'));
+    expect(cloud.writes()).toEqual([]);
+  });
+
+  it('still finds a volume that only this device spells otherwise', async () => {
+    const cloud = await connect(new MemoryCloud([...filesOf('S/Vol 1'), 'S/series.json']));
+    await install('s', 'vol  1');
+    await vouchFor('S/Vol 1.gcv.mokuro', 'gcv');
+    await manager.deleteManagedVolume('s', 'vol  1', UUID);
+    expect(cloud.paths()).toEqual([]);
+  });
+});
+
+describe('a delete or rename, and another account by the time the list has come', () => {
+  const OLD = ['Old/Vol 1.cbz', 'Old/Vol 1.mokuro', 'Old/Vol 2.cbz'];
+  /** The other library has the same names, and with WebDAV and Local Folder they are the ids. */
+  const other = () => new MemoryCloud(OLD, 'filesystem', 'Local Folder');
+  const refused = {
+    code: 'LISTING_FAILED',
+    message: 'Could not check the folder in WebDAV. Nothing was deleted.'
+  };
+  const DELETES = {
+    'the series': () => manager.deleteSeriesFolder('Old'),
+    'a volume': () => manager.deleteManagedVolume('Old', 'Vol 1'),
+    'the file of a placeholder': () => manager.deleteFile(manager.getCloudFile('Old', 'Vol 1')!)
+  };
+  type Switch = (cloud: MemoryCloud, theirs: MemoryCloud) => Promise<unknown> | void;
+  const SWITCHES: Record<string, Switch> = {
+    'another provider': (_cloud, theirs) => {
+      // Its cache: a listing store of its own, as every provider has.
+      active.provider = theirs.provider();
+      cacheManager.registerCache('filesystem', filesystemCache);
+      cacheManager.setActiveProvider('filesystem');
+      return cacheManager.fetchAll();
+    },
+    'the same provider, another server': (cloud) => {
+      cloud.status = { ...cloud.status, accountScope: 'webdav:https://two.example.com' };
+    },
+    'signed out, and in again to a place of the same name': async () => {
+      webdavCache.clear();
+      await webdavCache.fetch();
+    },
+    'signed out': () => {
+      active.provider = null;
+    }
+  };
+
+  /** `run`, with `meanwhile` while the request `member` of the provider is under way. */
+  async function during(
+    member:
+      | 'listLibrary'
+      | 'listSeriesFolder'
+      | 'deleteFile'
+      | 'deleteSeriesFolder'
+      | 'renameFile'
+      | 'renameFolder',
+    cloud: MemoryCloud,
+    meanwhile: () => unknown
+  ) {
+    const provider = cloud.provider();
+    await connect(cloud, provider);
+    const ask = (provider[member] as (...args: unknown[]) => Promise<unknown>).bind(provider);
+    let switched = false;
+    Object.assign(provider, {
+      [member]: async (...args: unknown[]) => {
+        const answer = await ask(...args);
+        if (!switched) {
+          switched = true;
+          await meanwhile();
+        }
+        return answer;
+      }
+    });
+  }
+
+  for (const [what, run] of Object.entries(DELETES)) {
+    it.each(Object.entries(SWITCHES))(`${what}: %s: nothing goes`, async (_how, change) => {
+      const cloud = new MemoryCloud(OLD);
+      const theirs = other();
+      // Bunko: the one server on which a single file is preceded by a listing.
+      cloud.status = {
+        accountScope: 'webdav:https://one.example.com',
+        serverCompilesMetadata: true
+      };
+      await during('listSeriesFolder', cloud, () => change(cloud, theirs));
+      await cloud.keeps(OLD, () => expect(run()).rejects.toMatchObject(refused));
+      expect([...cloud.writes(), ...theirs.writes()]).toEqual([]);
+    });
+  }
+
+  it('stops between two files', async () => {
+    for (const beside of [[], ['Old/Pages/1.jpg']]) {
+      for (const run of [DELETES['the series'], DELETES['a volume']]) {
+        const cloud = new MemoryCloud([...OLD, ...beside]);
+        cloud.status = { accountScope: 'webdav:https://one.example.com' };
+        await during('deleteFile', cloud, () =>
+          SWITCHES['the same provider, another server'](cloud, cloud)
+        );
+        // A server that refuses the folder has its files deleted one by one.
+        active.provider!.deleteSeriesFolder = async () => {
+          throw new ProviderError('no', 'webdav', 'FOLDER_DELETE_REFUSED');
+        };
+        await run().then(
+          (result) => expect(result).toMatchObject({ succeeded: expect.any(Number) }),
+          (error) => expect(String(error)).toMatch(/no longer signed in/)
+        );
+        expect(cloud.writes()).toHaveLength(1);
+      }
+    }
+  });
+
+  it.each([
+    ['the library', 'listLibrary', []],
+    ['the series', 'listSeriesFolder', ['Z/Pages/1.jpg']]
+  ] as const)('a rename, after listing %s: nothing moves', async (_what, member, held) => {
+    const cloud = new MemoryCloud([...OLD, ...held]);
+    cloud.status = { accountScope: 'webdav:https://one.example.com' };
+    await during(member, cloud, () => SWITCHES['the same provider, another server'](cloud, cloud));
+    await install('Old', 'Vol 1');
+    await expect(manager.renameVolume('Old', 'Vol 1', 'Old', 'New', UUID)).rejects.toMatchObject({
+      code: 'LISTING_FAILED',
+      message: 'Could not check the folder in WebDAV. Nothing was renamed.'
+    });
+    expect(cloud.writes()).toEqual([]);
+  });
+
+  it('a rename stops between two files, and deletes nothing', async () => {
+    const cloud = new MemoryCloud([...OLD, 'Old/Vol 1.webp']);
+    cloud.status = { accountScope: 'webdav:https://one.example.com' };
+    await during('renameFile', cloud, () =>
+      SWITCHES['the same provider, another server'](cloud, cloud)
+    );
+    await install('Old', 'Vol 1');
+    await expect(manager.renameVolume('Old', 'Vol 1', 'Old', 'New', UUID)).rejects.toThrow(
+      /no longer signed in/
+    );
+    expect(cloud.writes()).toEqual([
+      'upload Old/New.mokuro',
+      'rename Old/Vol 1.webp -> Old/New.webp'
+    ]);
+  });
+
+  it.each([
+    ['a volume', 'deleteFile', DELETES['a volume']],
+    ['the series', 'deleteSeriesFolder', DELETES['the series']],
+    [
+      'a rename of a volume',
+      'renameFile',
+      () => manager.renameVolume('Old', 'Vol 2', 'Old', 'New')
+    ],
+    ['a rename of the series', 'renameFolder', () => manager.renameSeries('Old', 'New')]
+  ] as const)('%s: what went is not taken off the list of the other', async (_w, member, run) => {
+    const cloud = new MemoryCloud(OLD);
+    await during(member, cloud, async () => {
+      active.provider = new MemoryCloud(OLD).provider();
+      webdavCache.clear();
+      await webdavCache.fetch();
+    });
+    await Promise.resolve(run()).catch(() => {});
+    expect(cloud.writes().length).toBeGreaterThan(0);
+    expect(
+      manager
+        .getAllCloudVolumes()
+        .map((file) => file.path)
+        .sort()
+    ).toEqual(OLD);
+  });
+
+  it('an upload of a sidecar: nothing is sent', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const cloud = new MemoryCloud(OLD);
+    cloud.status = { accountScope: 'webdav:https://one.example.com' };
+    await during('listSeriesFolder', cloud, () =>
+      SWITCHES['the same provider, another server'](cloud, cloud)
+    );
+    vi.advanceTimersByTime(31_000);
+    await expect(manager.uploadFile('Old/Vol 1.webp', new Blob(['new']))).rejects.toMatchObject({
+      code: 'LISTING_FAILED',
+      message: 'Could not check the folder in WebDAV. Nothing was uploaded.'
+    });
+    vi.useRealTimers();
+    expect(cloud.writes()).toEqual([]);
+  });
+});
+
 describe('deleting one file', () => {
   const file = (path: string): CloudFileMetadata => ({
     provider: 'webdav',
@@ -426,6 +754,36 @@ describe('an archive beside a page folder that lacks pages', () => {
     cloud = await connect(imageOnly('x'.repeat(30)));
     await refusesBoth(cloud, refused);
     cloud = await connect(imageOnly('x'.repeat(21)));
+    await manager.deleteManagedVolume('S', 'Vol 2');
+    expect(cloud.writes()).toEqual(['delete S/Vol 2.cbz']);
+  });
+
+  it('stays when a page is empty or the folder is too small, text or not', async () => {
+    const text = textOf('001.jpg', '002.jpg');
+    const both = (archive: string, second: string) =>
+      new MemoryCloud({
+        'S/Vol 2.cbz': archive,
+        'S/Vol 2.mokuro': text,
+        'S/Vol 2/001.jpg': 'x'.repeat(100),
+        'S/Vol 2/002.jpg': second
+      });
+    let cloud = await connect(both('x'.repeat(100), 'x'));
+    const { pages } = active.provider!;
+    const listPages = pages!.listPages;
+    pages!.listPages = async (folder) =>
+      (await listPages(folder)).map((page) => ({ ...page, size: page.size === 1 ? 0 : page.size }));
+    // A write to the disk that was cut off leaves the file it had made.
+    await refusesBoth(cloud, refused);
+
+    cloud = await connect(both('x'.repeat(200), 'x'.repeat(10)));
+    const archive = manager.getCloudFile('S', 'Vol 2')!;
+    await refusesBoth(cloud, refused);
+    // By the size that is listed, not by the caller's.
+    await cloud.keeps(['S/Vol 2.cbz'], () =>
+      expect(manager.deleteFile({ ...archive, size: 0 })).rejects.toMatchObject(refused)
+    );
+
+    cloud = await connect(both('x'.repeat(200), 'x'.repeat(100)));
     await manager.deleteManagedVolume('S', 'Vol 2');
     expect(cloud.writes()).toEqual(['delete S/Vol 2.cbz']);
   });
@@ -597,7 +955,7 @@ describe('renaming a volume', () => {
     expect(await manager.renameVolume('S', 'Vol 9', 'S', 'New')).toBe(0);
   });
 
-  it.each(['unchanged', 'reset'] as const)(
+  it.each(['unchanged', 'reset', 'failed'] as const)(
     'on Google Drive the feed counts, but not a full listing in its place that failed (%s)',
     async (answer) => {
       const cloud = new MemoryCloud(
@@ -616,7 +974,7 @@ describe('renaming a volume', () => {
       );
       await install('S', 'Vol 1');
       const rename = manager.renameVolume('S', 'Vol 1', 'S', 'New', UUID);
-      if (answer === 'reset') {
+      if (answer === 'failed') {
         await expect(rename).rejects.toMatchObject({ code: 'LISTING_FAILED' });
         expect(cloud.writes()).toEqual(['feed']);
       } else {
@@ -780,6 +1138,56 @@ describe('renaming a series', () => {
   });
 });
 
+describe('renaming a volume to a name that only folds differently', () => {
+  const FILES = { 'S/vol 1.cbz': 'CBZ', 'S/vol 1.mokuro': 'OLD', 'S/vol 1.webp': 'COVER' };
+  const rename = (from: string, to: string, options = {}) =>
+    manager.renameVolume('S', from, 'S', to, UUID, options);
+
+  it('is refused before the first write where the provider holds both for one', async () => {
+    const cloud = new MemoryCloud(FILES);
+    const isSameFile = vi.fn(async () => true);
+    await connect(cloud, { ...cloud.provider(), isSameFile });
+    await install('S', 'vol 1');
+    await expect(rename('vol 1', 'Vol 1')).rejects.toMatchObject({ code: 'SAME_NAME' });
+    expect(isSameFile).toHaveBeenCalledWith('S/vol 1.cbz', 'S/Vol 1.cbz');
+    expect(cloud.writes()).toEqual([]);
+  });
+
+  it('keeps the new text where it went into the file of the old', async () => {
+    const cloud = new MemoryCloud(FILES);
+    const provider = cloud.provider();
+    // OneDrive: a path is found in any case, and the item keeps its id and its name.
+    provider.uploadFile = async (path, blob) => {
+      const held = cloud.paths().find((p) => p.toLowerCase() === path.toLowerCase()) ?? path;
+      const { id: fileId, modifiedTime } = cloud.put(held, await (blob as Blob).text());
+      return { fileId, modifiedTime, size: 1 };
+    };
+    await connect(cloud, provider);
+    await install('S', 'vol 1');
+    await rename('vol 1', 'Vol 1');
+    expect(cloud.paths()).toEqual(['S/Vol 1.cbz', 'S/Vol 1.mokuro', 'S/Vol 1.webp']);
+    expect(cloud.files.get('S/Vol 1.mokuro')!.body).toContain('"volume":"Vol 1"');
+    expect(
+      manager
+        .getCloudVolumesBySeries('S')
+        .map((file) => file.path)
+        .sort()
+    ).toEqual(cloud.paths());
+  });
+
+  it.each([{ overwrite: false }, { overwrite: true }])(
+    'is nothing to do where the cloud spells it so already (%o)',
+    async (options) => {
+      const cloud = await connect(new MemoryCloud(FILES));
+      await install('S', 'VOL 1');
+      await cloud.keeps(Object.keys(FILES), async () => {
+        expect(await rename('VOL 1', 'vol 1', options)).toBe(0);
+      });
+      expect(cloud.writes()).toEqual([]);
+    }
+  );
+});
+
 describe('uploading beside a page folder', () => {
   const blob = new Blob(['new']);
 
@@ -807,7 +1215,7 @@ describe('uploading beside a page folder', () => {
   });
 });
 
-describe('uploading a sidecar where no page folder is known', () => {
+describe('uploading a sidecar where no page folder of its volume is known', () => {
   const blob = new Blob(['new']);
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date'] });
@@ -816,8 +1224,11 @@ describe('uploading a sidecar where no page folder is known', () => {
     vi.useRealTimers();
   });
 
-  it('looks at the series first, so the first page folder of a library keeps its text', async () => {
-    const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 1.webp']));
+  it.each([
+    ['the first page folder of a library', []],
+    ['a page folder beside another one', ['S/Vol 7/001.jpg', 'Z/Vol 9/001.jpg']]
+  ])('looks at the series first, so %s keeps its text', async (_, held) => {
+    const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 1.webp', ...held]));
     vi.advanceTimersByTime(31_000);
     const theirs = ['S/Vol 1/001.jpg', 'S/Vol 1.mokuro'];
     for (const path of theirs) cloud.put(path, 'theirs');
@@ -829,8 +1240,11 @@ describe('uploading a sidecar where no page folder is known', () => {
     expect(cloud.calls).toEqual(['listSeriesFolder S']);
   });
 
-  it('asks once per series and 30 seconds, and not for what is no sidecar', async () => {
-    const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'T/Vol 1.cbz']));
+  it.each([
+    ['without page folders', []],
+    ['with one', ['Z/Vol 9/001.jpg']]
+  ])('asks once per series and 30 seconds, for a sidecar only: a library %s', async (_, held) => {
+    const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'T/Vol 1.cbz', ...held]));
     await manager.uploadFile('S/Vol 1.mokuro', blob);
     expect(cloud.listings()).toEqual([]);
     vi.advanceTimersByTime(31_000);

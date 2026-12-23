@@ -66,6 +66,8 @@ const PAGES_AT_ONCE = 3;
 const RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 const DONE_TRAY_MS = 3_000;
 const FAILED_TRAY_MS = 15_000;
+/** A sign-out waits this long for the requests under way. */
+const SIGN_OUT_WAIT_MS = 10_000;
 
 /** Trying again would change nothing. The message is for the user. */
 class PageFolderRefused extends Error {}
@@ -160,8 +162,15 @@ export function queuePageFolderBackup(volumes: VolumeMetadata[]): void {
 }
 
 registerUploadCanceller(
-  (type) => {
-    for (const job of get(jobs)) if (job.provider.type === type) job.stop.abort();
+  async (type) => {
+    const theirs = get(jobs).filter((job) => job.provider.type === type);
+    if (theirs.length === 0) return;
+    for (const job of theirs) job.stop.abort();
+    const settled = new AbortController();
+    await Promise.race([
+      pageFolderBackupSettled().then(() => settled.abort()),
+      pause(SIGN_OUT_WAIT_MS, settled.signal)
+    ]);
   },
   { atEverySignOut: true }
 );
@@ -207,7 +216,10 @@ async function run(): Promise<void> {
     for (let job = get(jobs)[0]; job; job = get(jobs)[0]) {
       const current = job;
       const sent = await runJob(current);
-      if (sent) changed.set(job.provider, (changed.get(job.provider) ?? new Set()).add(job.series));
+      // Signing out: nobody will look at that listing.
+      if (current.stop.signal.aborted) changed.delete(job.provider);
+      else if (sent)
+        changed.set(job.provider, (changed.get(job.provider) ?? new Set()).add(job.series));
       jobs.update((held) => held.filter((other) => other !== current));
     }
     for (const [provider, series] of changed) {
@@ -261,16 +273,12 @@ async function runJob(job: Job): Promise<boolean> {
   return upload.sent.size > 0;
 }
 
-/** Still signed in to the account the volume was queued for? */
-function isSignedIn(job: Job): boolean {
-  const { provider } = job;
-  if (unifiedCloudManager.getActiveProvider() !== provider || !provider.isAuthenticated()) {
-    return false;
+/** Throws unless `provider` is still signed in to the account of `scope`. */
+export function assertSignedInAs(provider: SyncProvider, scope: string | null): void {
+  const isActive = unifiedCloudManager.getActiveProvider() === provider;
+  if (!isActive || !provider.isAuthenticated() || streamScopeOf(provider) !== scope) {
+    throw new PageFolderRefused(`This device is no longer signed in to ${provider.name}`);
   }
-  // A sign-out stops the job, so the first account seen here is still its own. One
-  // that is not known any more may be anybody's.
-  job.scope ??= streamScopeOf(provider);
-  return job.scope === streamScopeOf(provider);
 }
 
 /** Google Drive's account is not known before the first listing. */
@@ -363,18 +371,19 @@ class PageFolderUpload {
     const { hasText } = await uploadMissingSidecars(
       provider,
       { volumeUuid: row.volume_uuid, series, stem },
-      { files: place.files, pageFolders: [...place.pageFolders, own] }
+      { files: place.files, pageFolders: [...place.pageFolders, own] },
+      () => this.stopIfUnwanted()
     );
     return hasText || !row.mokuro_version || hasMokuroBeside(stem, series, place.files);
   }
 
   private stopIfUnwanted(): void {
-    throwIfAborted(this.job.stop.signal);
-    if (!isSignedIn(this.job)) {
-      throw new PageFolderRefused(
-        `This device is no longer signed in to ${this.job.provider.name}`
-      );
-    }
+    const { job } = this;
+    throwIfAborted(job.stop.signal);
+    // A sign-out stops the job, so the first account seen here is still its own. One
+    // that is not known any more may be anybody's.
+    job.scope ??= streamScopeOf(job.provider);
+    assertSignedInAs(job.provider, job.scope);
   }
 
   private async findPlace(): Promise<Place> {
@@ -613,12 +622,14 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
  * Send a volume's cover and `.mokuro` beside a page folder, each only when none
  * of its kind is listed: a `.webp` hides a `.jpg`, and this device's text may be
  * older than the one there. No OCR layers: an archive's are layer sync's, and a
- * page folder has none. `hasText`: this device had a `.mokuro` to offer.
+ * page folder has none. `stopIfUnwanted` throws once the account is another one
+ * or the user stopped it. `hasText`: this device had a `.mokuro` to offer.
  */
 export async function uploadMissingSidecars(
   provider: SyncProvider,
   volume: { volumeUuid: string; series: string; stem: string },
-  listing: { files: CloudFileMetadata[]; pageFolders: PageFolder[] }
+  listing: { files: CloudFileMetadata[]; pageFolders: PageFolder[] },
+  stopIfUnwanted: () => void
 ): Promise<{ hasText: boolean }> {
   const { volumeUuid, series, stem } = volume;
   await migrateLegacyBrowserOcr();
@@ -627,7 +638,10 @@ export async function uploadMissingSidecars(
   });
   const send = async (path: string, blob: Blob) => {
     if (wouldReplace(path, listing)) return null;
+    stopIfUnwanted();
     const sent = await provider.uploadFile(path, blob);
+    // The cache may be the next account's by now.
+    stopIfUnwanted();
     const cache = cacheManager.getCache(provider.type);
     cache?.add?.(path, uploadCacheEntry(provider.type, path, blob.size, sent));
     return sent;

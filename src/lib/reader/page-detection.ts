@@ -46,6 +46,25 @@ export function horizontalVisibilityRatio(rect: RectLike, containerRect: RectLik
   return Math.max(0, visibleRight - visibleLeft) / rect.width;
 }
 
+/** How many pages stand whole (>95%) on screen along `axis`, and the last of them (1-based, 0 = none). */
+export function wholePages(
+  containerRect: RectLike,
+  rects: readonly (RectLike | undefined)[],
+  axis: 'x' | 'y'
+): { count: number; last: number } {
+  const along = (rect: RectLike): RectLike =>
+    axis === 'x' ? rect : { left: rect.top, top: 0, width: rect.height, height: 0 };
+  const view = along(containerRect);
+  let count = 0;
+  let last = 0;
+  rects.forEach((rect, i) => {
+    if (!rect || horizontalVisibilityRatio(along(rect), view) <= 0.95) return;
+    count++;
+    last = i + 1;
+  });
+  return { count, last };
+}
+
 /**
  * Horizontal-reader detection: among pages >95% visible, the one whose center
  * is closest to the viewport center; otherwise any page whose center lies in

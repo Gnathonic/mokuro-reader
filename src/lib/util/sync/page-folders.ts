@@ -408,6 +408,7 @@ export function samePageFolders(a: PageFolderMap, b: PageFolderMap): boolean {
 function sameFolder(a: PageFolder, b: PageFolder): boolean {
   return (
     a.folderId === b.folderId &&
+    a.parentId === b.parentId &&
     a.modifiedTime === b.modifiedTime &&
     a.stamp === b.stamp &&
     !!a.empty === !!b.empty

@@ -55,11 +55,8 @@
 
   let providerName = $derived(shownProvider ? PROVIDER_SHORT_LABELS[shownProvider] : 'Cloud');
   let badgeColor = $derived(shownProvider ? PROVIDER_BADGE_COLORS[shownProvider] : 'gray');
-  let badgeText = $derived(
-    streams && $miscSettings.streamOpenMode === 'open'
-      ? `Streams from ${providerName}`
-      : providerName
-  );
+  let opensOnPick = $derived(streams && $miscSettings.streamOpenMode === 'open');
+  let badgeText = $derived(opensOnPick ? `Streams from ${providerName}` : providerName);
   let readerLink = $derived(
     viewToHash({
       type: 'reader',
@@ -159,7 +156,7 @@
         {:else}
           <DownloadSolid class="h-[70px] w-[50px] text-blue-400" />
         {/if}
-        {#if !isDownloading}
+        {#if !isDownloading && !opensOnPick}
           <DownloadBadge size="sm" class="right-0.5 bottom-0.5" />
         {/if}
       </div>
@@ -237,7 +234,9 @@
            release, and the cover arrives when it likes: the link takes the press. -->
       <div class="pointer-events-none relative">
         <PlaceholderThumbnail {volume} message={volName} />
-        <DownloadBadge class="right-1 bottom-1" />
+        {#if !opensOnPick}
+          <DownloadBadge class="right-1 bottom-1" />
+        {/if}
       </div>
       <p class="line-clamp-2 font-semibold sm:w-[250px]">{volName}</p>
       <div

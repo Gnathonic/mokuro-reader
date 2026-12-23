@@ -31,7 +31,7 @@
   // A volume whose pages are not here is opened from its page folder first, and
   // that can change its uuid. Nothing is started or stored under the routed one
   // before: `volumeId` is empty until the uuid is final.
-  let ready = $state.raw<{ id: string; opened: boolean } | null>(null);
+  let ready = $state.raw<{ id: string; opened: boolean; streamed?: boolean } | null>(null);
   let attempt = $state(0);
   $effect(() => {
     const id = routedId;
@@ -45,16 +45,32 @@
       return;
     }
     const control = new AbortController();
-    ensureStreamOpen(id, control.signal).then(
+    const notHere = () => (ready = { id, opened: false });
+    ensureStreamOpen(id, control.signal, notHere).then(
       (opened) => {
         if (control.signal.aborted) return;
-        ready =
-          opened === 'not-streamable' ? { id, opened: false } : { id: opened.uuid, opened: true };
+        if (opened === 'not-streamable') notHere();
+        else ready = { id: opened.uuid, opened: true, streamed: !opened.installed };
       },
-      // Left, or `streamOpening` says what went wrong.
-      () => {}
+      () => {
+        // Left, or `streamOpening` says what went wrong.
+        if (!control.signal.aborted) ready = null;
+      }
     );
     return () => control.abort();
+  });
+  // The catalog can lag behind a removal: what it called installed is opened
+  // like any other once it says otherwise.
+  let installedId = '';
+  $effect(() => {
+    const id = ready && !ready.opened ? ready.id : '';
+    const row = $catalog?.[id];
+    if (row && isVolumeInstalled(row)) installedId = id;
+    else if ($catalog && id && id === installedId) {
+      installedId = '';
+      ready = null;
+      attempt++;
+    }
   });
   let volumeId = $derived(ready?.id === routedId ? routedId : '');
 
@@ -143,7 +159,7 @@
     let live = true;
     void checkPositionsOnOpen(id).finally(() => {
       if (!live) return;
-      startVisit(id);
+      startVisit(id, Date.now(), { streamed: !!ready?.streamed });
       positionsChecked = true;
     });
     return () => {

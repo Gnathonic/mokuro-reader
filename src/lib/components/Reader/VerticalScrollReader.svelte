@@ -9,7 +9,7 @@
   import { ScrollAnimator } from '#lib/reader/scroll-animator.js';
   import { ContinuousZoomController, type SettleReason } from '#lib/reader/zoom-controller.js';
   import { applyVerticalZoomLayout } from '#lib/reader/zoom-layout.js';
-  import { closestPageToCenter, visiblePageRange } from '#lib/reader/page-detection.js';
+  import { closestPageToCenter, visiblePageRange, wholePages } from '#lib/reader/page-detection.js';
   import {
     GAP_WHEEL_STEP_SIZE,
     MAX_PAGE_GAP,
@@ -33,10 +33,11 @@
   import type { MotionGate } from '#lib/reader/input/motion-gate.js';
   import { DeferredPlacement } from '#lib/reader/input/deferred-placement.js';
   import {
+    PageDemand,
     PageWindow,
     keepInPlace,
-    nearestFirst,
-    seedPageWindow
+    seedPageWindow,
+    type Offset
   } from '#lib/reader/page-window.js';
   import { flushSync, onMount, onDestroy, tick } from 'svelte';
 
@@ -52,6 +53,8 @@
     onOverlayToggle?: () => void;
     /** The gap-adjust wheel chord changed the divider gap to this value (px). */
     onGapChange?: (px: number) => void;
+    /** How many pages are wholly on screen, and the last of them (1-based, 0 = none). */
+    onVisibleCountChange?: (count: number, last: number) => void;
     onContextMenu?: (data: any) => void;
     /** Pages with any part on screen, 1-based inclusive (reading history). */
     onVisibleRangeChange?: (first: number, last: number) => void;
@@ -68,6 +71,7 @@
     onVolumeNav,
     onOverlayToggle,
     onGapChange,
+    onVisibleCountChange,
     onContextMenu,
     onVisibleRangeChange
   }: Props = $props();
@@ -265,7 +269,7 @@
   /** Where {@link place} scrolled the strip to: the event of that is no reading. */
   let keptAt: { x: number; y: number } | null = null;
   /** How far off the page is that {@link place} keeps: less than a pixel. */
-  let off = 0;
+  let off: Offset = { x: 0, y: 0 };
   let pageElements: HTMLDivElement[] = [];
 
   /**
@@ -294,10 +298,19 @@
       onPageChange(pageNum, charCount, pageNum >= pages.length);
     }
 
-    reportRange();
+    reportOnScreen();
   }
 
-  function reportRange() {
+  function reportOnScreen() {
+    if (onVisibleCountChange && scrollContainer) {
+      const { count, last } = wholePages(
+        scrollContainer.getBoundingClientRect(),
+        pageElements.map((el) => el?.getBoundingClientRect()),
+        'y'
+      );
+      onVisibleCountChange(Math.max(count, 1), last);
+    }
+
     if (onVisibleRangeChange && scrollContainer) {
       const range = visiblePageRange(
         scrollContainer.getBoundingClientRect(),
@@ -318,7 +331,7 @@
     const kept = keptAt?.x === x && keptAt.y === y;
     keptAt = null;
     if (kept) return;
-    off = 0;
+    off = { x: 0, y: 0 };
     scroller?.onScroll();
     activityTracker.recordActivity();
 
@@ -336,16 +349,12 @@
   // Pages of a streamed volume
   // ============================================================
 
-  // What is near is what the source loads.
-  let readBefore = 0;
-  let direction: 1 | -1 = 1;
-  $effect(() => {
-    if (!source.streamed) return;
-    const current = currentPage - 1;
-    if (current !== readBefore) direction = current < readBefore ? -1 : 1;
-    readBefore = current;
-    source.source.setView({ visible: nearestFirst(nearPages, current), direction });
-  });
+  /** An animation is scrolling the strip. */
+  function isGliding(): boolean {
+    if (!scrollContainer || !scroller) return false;
+    const rest = scroller.restingTarget();
+    return rest.x !== scrollContainer.scrollLeft || rest.y !== scrollContainer.scrollTop;
+  }
 
   /**
    * A page's size can arrive after the page was laid out with a likely one: the
@@ -358,8 +367,7 @@
       if (opening.pending || settling || zoomController.isActive || tracker.pointerCount > 0) {
         return true;
       }
-      const rest = scroller.restingTarget();
-      return rest.x !== scrollContainer.scrollLeft || rest.y !== scrollContainer.scrollTop;
+      return isGliding();
     },
     keep(change) {
       if (!scrollContainer) return change();
@@ -368,7 +376,7 @@
       off = keepInPlace(
         scrollContainer,
         pageElements[lastReportedPage - 1],
-        'top',
+        'left',
         () => {
           change();
           flushSync();
@@ -379,12 +387,12 @@
       if (lastReportedPage !== read) {
         // The change itself moved the reader on: the page read elsewhere is here now.
         reanchorToPage(lastReportedPage - 1);
-        off = 0;
+        off = { x: 0, y: 0 };
       }
       scroller?.sync();
       const { scrollLeft: x, scrollTop: y } = scrollContainer;
       if (x !== scrollLeft || y !== scrollTop) keptAt = { x, y };
-      reportRange();
+      reportOnScreen();
     }
   };
   $effect(() => {
@@ -400,6 +408,26 @@
       scrollToPageVertical(currentPage - 1);
     }
   });
+
+  // What is near is what the source loads. After the effect above: its jump has begun.
+  const demand = new PageDemand({ near: () => nearPages, heading: headingFor, isGliding });
+  $effect(() => {
+    void currentPage;
+    void nearPages;
+    if (source.streamed) demand.ask(source.source);
+  });
+
+  /** The page read, or while the strip scrolls the one it will show. */
+  function headingFor(): number {
+    if (!scrollContainer || !scroller || !(settling || isGliding())) return currentPage - 1;
+    const box = scrollContainer.getBoundingClientRect();
+    const shift = scroller.restingTarget().y - scrollContainer.scrollTop;
+    return closestPageToCenter(
+      new DOMRect(box.x, box.y + shift, box.width, box.height),
+      pageElements.map((el) => el?.getBoundingClientRect()),
+      'y'
+    );
+  }
 
   // ============================================================
   // Keyboard
@@ -717,6 +745,7 @@
     scroller?.destroy();
     zoomController.destroy();
     pageWindow.detach();
+    demand.stop();
     outerDiv?.removeEventListener('wheel', handleWheel);
     tracker.detach();
     taps.cancel();

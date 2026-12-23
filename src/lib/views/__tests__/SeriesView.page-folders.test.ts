@@ -4,13 +4,16 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
-import { get, writable, type Writable } from 'svelte/store';
+import { derived, get, writable, type Writable } from 'svelte/store';
 import { tick } from 'svelte';
 
 type Listing = { files: Map<string, { path: string }[]>; pageFolders: Map<string, unknown[]> };
 const h = vi.hoisted(() => ({
   currentSeries: null as never as Writable<unknown[]>,
   library: null as never as Writable<Listing>,
+  records: null as never as Writable<Record<string, { progress: number; completed?: boolean }>>,
+  /** The titles of the volumes drawn, in their order. */
+  drawn: [] as string[],
   isReadOnly: false,
   queueSeriesVolumes: vi.fn(),
   queueSeriesVolumesForBackup: vi.fn(),
@@ -26,8 +29,10 @@ vi.mock('#lib/catalog/index.js', () => ({
 }));
 vi.mock('#lib/settings/index.js', () => ({
   deleteVolume: vi.fn(),
-  volumes: writable({}),
-  progress: writable({}),
+  volumes: (h.records = writable({})),
+  progress: derived(h.records, (all) =>
+    Object.fromEntries(Object.entries(all).map(([id, { progress }]) => [id, progress]))
+  ),
   settings: writable({})
 }));
 vi.mock('#lib/settings/reading-speed.js', () => ({
@@ -111,7 +116,12 @@ vi.mock('#lib/metadata/series-file-sync.js', () => ({ reconcileMissingMetadataFi
 vi.mock('#lib/metadata/series-open.js', () => ({ openSeries: vi.fn(async () => {}) }));
 vi.mock('#lib/catalog/server-ocr-queue.js', () => ({ followSeriesQueue: async () => () => {} }));
 vi.mock('#lib/components/Series/SeriesMetadataBar.svelte', () => ({ default: () => ({}) }));
-vi.mock('#lib/components/VolumeItem.svelte', () => ({ default: () => ({}) }));
+vi.mock('#lib/components/VolumeItem.svelte', () => ({
+  default: (_anchor: unknown, { volume }: { volume: { volume_title: string } }) => {
+    h.drawn.push(volume.volume_title);
+    return {};
+  }
+}));
 vi.mock('#lib/components/PlaceholderVolumeItem.svelte', () => ({ default: () => ({}) }));
 
 import SeriesView from '../SeriesView.svelte';
@@ -195,6 +205,24 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe('unread first', () => {
+  it('counts a streamed volume as read by its flag alone', async () => {
+    const at = (progress: number, completed = false) => ({ progress, completed });
+    h.records.set({
+      'uuid-1': at(9),
+      'uuid-2': at(10),
+      'uuid-3': at(3, true),
+      'uuid-4': at(9),
+      'uuid-5': at(1)
+    });
+    h.drawn = [];
+    await show([streamed('1'), streamed('2'), streamed('3'), volume('4'), volume('5')]);
+    h.records.set({});
+    // Those not installed are drawn below the others, each group in the series' order.
+    expect(h.drawn.slice(0, 5)).toEqual(['5', '4', '1', '2', '3']);
+  });
 });
 
 describe('Download all', () => {

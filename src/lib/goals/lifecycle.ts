@@ -11,6 +11,7 @@ import { finalizeGoalSnapshot } from './snapshots';
 import { _goalSnapshots, buildGoalSnapshotKey } from './snapshots-store';
 import type { GoalSelection } from './types';
 import { historyTurnsReady } from '#lib/reading-history/turns-store.js';
+import { pageCountToFinish } from '#lib/util/volume-helpers.js';
 
 function isVolumeView(view: View) {
   return view.type === 'reader' || view.type === 'volume-text';
@@ -32,11 +33,12 @@ function catalogLoaded(): boolean {
   return get(catalogVolumes) !== undefined;
 }
 
+/** By which a page dates a completion: a date is permanent, a streamed volume's page no proof. */
 function pageCounts(): Record<string, number> {
   const catalog = get(catalogVolumes) ?? {};
   const counts: Record<string, number> = {};
   for (const [volumeId, metadata] of Object.entries(catalog)) {
-    if (typeof metadata?.page_count === 'number') counts[volumeId] = metadata.page_count;
+    if (typeof metadata?.page_count === 'number') counts[volumeId] = pageCountToFinish(metadata);
   }
   return counts;
 }

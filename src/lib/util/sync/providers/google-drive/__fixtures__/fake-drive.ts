@@ -32,6 +32,10 @@ export class FakeDrive {
   refuses: (q: string) => boolean = () => false;
   /** Runs before a `files.list` answer. */
   beforeList: (q: string) => void | Promise<void> = () => {};
+  /** Runs before a `files.get` answer. */
+  beforeGet: (id: string) => void | Promise<void> = () => {};
+  /** Runs before a `changes.list` answer. */
+  beforeFeed: () => void | Promise<void> = () => {};
   private log: DriveChange[] = [];
   private ids = 0;
 
@@ -142,6 +146,7 @@ export class FakeDrive {
       getStartPageToken: async () => ({ result: { startPageToken: String(this.log.length) } }),
       list: async ({ pageToken, pageSize }: { pageToken: string; pageSize: number }) => {
         this.feedReads += 1;
+        await this.beforeFeed();
         const from = Number(pageToken);
         const to = from + pageSize;
         return {
@@ -160,6 +165,7 @@ export class FakeDrive {
       }),
       get: async ({ fileId }: { fileId: string }) => {
         this.lookups.push(fileId);
+        await this.beforeGet(fileId);
         const node = this.nodes.get(fileId);
         if (!node) throw refusal(404, 'notFound');
         return { result: { ownedByMe: true, trashed: false, ...node } };

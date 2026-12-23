@@ -2,7 +2,7 @@ import { decodeMokuroSidecar } from '#lib/catalog/cloud-ocr-upgrade.js';
 import { db } from '#lib/catalog/db.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { parseMokuroFile } from '#lib/import/processing.js';
-import { groupSeriesSidecarFiles } from '#lib/metadata/cloud-sidecar-stamps.js';
+import { sidecarsOfVolume } from '#lib/metadata/cloud-sidecar-stamps.js';
 import { getSeriesIndex } from '#lib/metadata/series-index.js';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { matchPages } from '#lib/reader/pages/match-pages.js';
@@ -31,8 +31,8 @@ const LEAST_SHARE = 0.9;
  *
  * Another device, or a sign-in ago this one, may have stopped in the middle of
  * the upload, and no listing shows that. What the archive holds is only told by
- * the volume's text, else by its installed copy; a volume without text also by
- * its entry in `series.json` and by its size.
+ * the volume's text, else by its installed copy or its entry in `series.json`.
+ * A page that is empty, or a folder that is too small for the archive, was cut off.
  */
 export async function holdsEveryPage(
   provider: SyncProvider,
@@ -45,9 +45,13 @@ export async function holdsEveryPage(
   const pages = await withStallTimer(provider.type, undefined, LISTING_MS, (signal) =>
     libraryOf(provider).pages.listPages(folder, { signal })
   );
-  if (pages.length === 0) return 'no';
+  if (pages.length === 0 || pages.some((page) => page.size === 0)) return 'no';
+  const bytes = pages.reduce((sum, page) => sum + page.size, 0);
+  if (bytes < archive.size * LEAST_SHARE) return 'no';
 
-  const text = await readText(provider, folder, listing);
+  // Beside the archive: what that one holds is asked.
+  const { parentId } = archive as { parentId?: string };
+  const text = await readText(provider, { path: folder.path, parentId }, listing);
   const local = await installedPages(volumeUuid);
   // A page the installed copy lacks is still a page of the volume.
   for (const known of [text, local]) {
@@ -61,22 +65,16 @@ export async function holdsEveryPage(
     (volume) => normalizeVolumeTitleKey(volume.volume_title) === key
   );
   if (entry && entry.page_count > pages.length) return 'no';
-  const bytes = pages.reduce((sum, page) => sum + page.size, 0);
-  if (bytes < archive.size * LEAST_SHARE) return 'no';
   return local || entry?.page_count ? 'yes' : 'unknown';
 }
 
-/** The pages the `.mokuro` beside the folder names; null without one. */
+/** The pages the volume's `.mokuro` names; null without one. */
 async function readText(
   provider: SyncProvider,
-  folder: PageFolder,
+  volume: { path: string; parentId?: string },
   { files, pageFolders }: { files: CloudFileMetadata[]; pageFolders: PageFolder[] }
 ): Promise<NamedPage[] | null> {
-  const [series] = folder.path.split('/');
-  const { mokuro } =
-    groupSeriesSidecarFiles(files, series, pageFolders).get(
-      normalizeVolumeTitleKey(pageFolderTitle(folder))
-    ) ?? {};
+  const { mokuro } = sidecarsOfVolume(volume, files, pageFolders);
   if (!mokuro) return null;
   const blob = await withStallTimer(provider.type, undefined, SIDECAR_MS, (_, onBytes) =>
     provider.downloadFile(mokuro, onBytes)

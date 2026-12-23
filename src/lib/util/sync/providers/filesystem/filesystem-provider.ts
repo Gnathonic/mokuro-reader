@@ -35,6 +35,7 @@ import {
   isPathSafeFolderName,
   readControlNodes
 } from '../../control-file-read';
+import { pageFolderRefusal } from '../../page-folder-guard';
 import { foldFolderName } from '../../syncable-file';
 import { clearCloudBunkoMarkers, withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
 import { folderTestHandle } from '../../cloud-test-hooks';
@@ -769,6 +770,40 @@ export class FilesystemProvider implements SyncProvider {
     }
   }
 
+  /**
+   * By the names the folders list: a name that is found, and that none of them is
+   * spelled like, is another spelling of one that is. `isSameEntry` cannot tell, it
+   * compares the paths the handles were asked for.
+   */
+  async isSameFile(path: string, other: string): Promise<boolean> {
+    if (foldFolderName(path) !== foldFolderName(other)) return false;
+    const held = splitPathSegments(path);
+    const asked = splitPathSegments(other);
+    for (const [i, name] of asked.entries()) {
+      if (name === held[i]) continue;
+      const parent = await this.resolveDirectoryHandle(held.slice(0, i).join('/'), {
+        create: false
+      });
+      for await (const entry of parent.values()) if (entry.name === name) return false;
+      try {
+        await parent.getDirectoryHandle(name, { create: false });
+      } catch (error) {
+        // A file of that name: found all the same.
+        if (error instanceof Error && error.name === 'TypeMismatchError') continue;
+        if (isAbsentEntry(error)) return false;
+        throw error;
+      }
+    }
+    return true;
+  }
+
+  /** The last line of every rename here: it ends with deleting the file it copied. */
+  private async assertOtherName(path: string, newPath: string): Promise<void> {
+    if (await this.isSameFile(path, newPath)) {
+      throw pageFolderRefusal.sameName(this, path, newPath);
+    }
+  }
+
   async renameFile(file: CloudFileMetadata, newPath: string): Promise<CloudFileMetadata> {
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
     try {
@@ -776,6 +811,7 @@ export class FilesystemProvider implements SyncProvider {
       if (file.path === normalizedNewPath) {
         return file;
       }
+      await this.assertOtherName(file.fileId, normalizedNewPath);
 
       // Read source
       let sourceFile: File;
@@ -890,6 +926,8 @@ export class FilesystemProvider implements SyncProvider {
       const all = await this.listCloudVolumes();
       return all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
     }
+
+    await this.assertOtherName(normalizedOld, normalizedNew);
 
     // List all files currently under the old folder and rename each one
     const all = await this.listCloudVolumes();

@@ -42,6 +42,7 @@ import {
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { recordArchiveSize } from '#lib/catalog/archive-size.js';
+import { streamScopeOf } from '#lib/catalog/stream-scope.js';
 import {
   recordUploadedPrimarySidecar,
   recordUploadedPrimarySidecarBlob
@@ -50,7 +51,7 @@ import { clearUploadFailure, recordUploadFailure } from './upload-failures';
 import { isStorageFullFailure, storageFullMessage } from './sync/core/storage-full';
 import { getUploadWorkerCredentials, prepareSeriesUploadTarget } from './upload-worker-credentials';
 import { cacheManager } from './sync/cache-manager';
-import { isBackedUpAsPages, uploadMissingSidecars } from './page-folder-upload';
+import { assertSignedInAs, isBackedUpAsPages, uploadMissingSidecars } from './page-folder-upload';
 import { pageFolderTitle } from './sync/page-folder-guard';
 
 export interface SidecarOptions {
@@ -364,7 +365,7 @@ async function workerSendsSidecars(
   // Before the first listing, or after one that failed, nobody knows of any page folder.
   const listing = cacheManager.getCache(provider.type)?.listing;
   if (!listing) return true;
-  if (listing.hasListing()) {
+  if (listing.hasListing() && pageFoldersOf(provider).length === 0) {
     await unifiedCloudManager.lookForPageFolders(provider, series);
     if (pageFoldersOf(provider).length === 0) return true;
   }
@@ -382,7 +383,10 @@ async function workerSendsSidecars(
   });
   if (!sharesNames) return true;
   const files = unifiedCloudManager.getCloudVolumesBySeries(series);
-  await uploadMissingSidecars(provider, { volumeUuid, series, stem }, { files, pageFolders });
+  const scope = streamScopeOf(provider);
+  await uploadMissingSidecars(provider, { volumeUuid, series, stem }, { files, pageFolders }, () =>
+    assertSignedInAs(provider, scope)
+  );
   return false;
 }
 

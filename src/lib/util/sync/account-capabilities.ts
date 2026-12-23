@@ -17,7 +17,7 @@ import {
   type CuratedVolume,
   type ProviderStatus
 } from './provider-interface';
-import { LISTING_FAILED_CODE, PAGE_FOLDER_CODE } from './page-folder-guard';
+import { LISTING_FAILED_CODE, PAGE_FOLDER_CODE, SAME_NAME_CODE } from './page-folder-guard';
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 
 type Capabilities = Pick<ProviderStatus, 'canAddFiles' | 'canModifyDelete'>;
@@ -172,6 +172,7 @@ export function renameRefusalMessage(error: unknown): string | null {
       return `Couldn't rename: the cloud provider is read-only. Nothing was changed.`;
     case PAGE_FOLDER_CODE:
     case LISTING_FAILED_CODE:
+    case SAME_NAME_CODE:
       return error.message; // written for the user
     default:
       return null;

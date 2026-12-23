@@ -139,7 +139,7 @@ describe('the change feed and page folders', () => {
     );
   });
 
-  it('files the first page folder of a library of archives, and remembers it has some', async () => {
+  it('takes the first page folder of a library of archives, and remembers it has some', async () => {
     cache.clear();
     drive = new FakeDrive();
     vi.stubGlobal('gapi', drive.gapi);
@@ -151,20 +151,25 @@ describe('the change feed and page folders', () => {
     drive.tell(made, drive.fileIn(made, '1.jpg'));
     expect(await read()).toBe('applied');
     expect(pages()).toEqual(['S/Vol 2']);
-    expect(files()).toEqual(['S/Extras/a.cbz', 'S/Vol 1.cbz']);
+    expect(files()).toEqual(['Extras/a.cbz', 'S/Vol 1.cbz']);
     expect(localStorage.getItem('gdrive_page_folders')).toBe('1');
     expect(drive.lists).toEqual([]);
   });
 
-  it('files the rest flat again once the page folder is gone', async () => {
-    drive.file('S/Extras/a.cbz');
+  it('files what lies in a page folder anew when that becomes one, and when it is none', async () => {
+    drive.file('S/Vol 2/series.json');
     await cache.fetch();
-    expect(files()).toContain('S/Extras/a.cbz');
-    drive.trash(volume);
+    const inside = () => files().filter((path) => path.endsWith('series.json'));
+    expect(inside()).toEqual(['Vol 2/series.json']);
+    const text = drive.file('S/Vol 2.mokuro');
+    drive.tell(text);
     expect(await read()).toBe('applied');
-    expect(pages()).toEqual([]);
-    expect(files()).toEqual(['Extras/a.cbz', 'S/Vol 1.mokuro', 'S/Vol 1.webp', 'T/Vol 1.cbz']);
-    expect(drive.lists).toEqual([]);
+    expect(pages()).toEqual(['S/Vol 1', 'S/Vol 2']);
+    expect(inside()).toEqual(['S/Vol 2/series.json']);
+    drive.trash(text);
+    expect(await read()).toBe('applied');
+    expect(pages()).toEqual(['S/Vol 1']);
+    expect(inside()).toEqual(['Vol 2/series.json']);
   });
 
   it('follows a renamed folder and a renamed series', async () => {
@@ -221,7 +226,7 @@ describe('the change feed and page folders', () => {
     drive.tell(cover);
     expect(await read()).toBe('applied');
     expect(pages()).toEqual(['S/Vol 1']);
-    expect(files()).toContain('S/Books/a.jpg');
+    expect(files()).toContain('Books/a.jpg');
   });
 });
 
@@ -250,7 +255,7 @@ describe('folders the feed did not name', () => {
       if (failing && q.includes('in parents')) throw refusal(404, 'notFound');
     };
     drive.fileIn(moved, '1.jpg');
-    expect(await read()).toBe('reset');
+    expect(await read()).toBe('failed');
     expect(pages()).toEqual(['S/Vol 1']);
     failing = false;
     await read();
@@ -281,7 +286,7 @@ describe('a feed read that was overtaken', () => {
     const moved = drive.add({ name: 'Vol 2', mimeType: volume.mimeType, parents: volume.parents });
     drive.tell(moved);
     drive.beforeList = () => cache.clear();
-    expect(await read()).toBe('reset');
+    expect(await read()).toBe('failed');
     expect(pages()).toEqual([]);
     expect(cache.listing.hasListing()).toBe(false);
   });

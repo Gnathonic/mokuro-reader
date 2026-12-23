@@ -2,7 +2,8 @@
   /**
    * "37 of 204 pages on this device", for a volume that streams. The line keeps
    * its height while nothing is kept: pages arrive during a download, and the
-   * row or card must not grow under the pointer.
+   * row or card must not grow under the pointer. Nor in width: it takes what the
+   * others leave (`w-0 min-w-full`), or a narrow row pushes its buttons off the screen.
    */
   import { cachedPages } from '#lib/reader/pages/index.js';
 
@@ -25,6 +26,9 @@
   });
 </script>
 
-<p data-testid="kept-pages" class="h-4 truncate text-xs text-gray-500 dark:text-gray-400">
+<p
+  data-testid="kept-pages"
+  class="h-4 w-0 min-w-full truncate text-xs text-gray-500 dark:text-gray-400"
+>
   {#key text}<span>{text}</span>{/key}
 </p>

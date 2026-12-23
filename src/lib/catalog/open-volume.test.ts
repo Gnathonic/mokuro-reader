@@ -220,6 +220,20 @@ describe('a first open', () => {
     expect(downloadFile.mock.calls.map(([f]) => f.path)).toEqual(['Series/Vol 1.5.mokuro']);
   });
 
+  it('prefers the .mokuro beside it to one in another folder of the same name', async () => {
+    const at = (parentId: string, path: string) => ({
+      ...file(path),
+      fileId: `${parentId}:${path}`,
+      parentId
+    });
+    const own = at('own', 'Series/Vol 1.mokuro.gz');
+    mtime = '2026-02-02T00:00:00Z';
+    const other = at('other', 'Series/Vol 1.mokuro');
+    library([other, own], [folder(PATH, { parentId: 'own' })]);
+    await go(PATH_UUID).catch(() => {});
+    expect(downloadFile.mock.calls.map(([f]) => f.fileId)).toEqual([own.fileId]);
+  });
+
   it('never opens as image-only when the listed .mokuro cannot be read', async () => {
     library([file('Series/Vol 1.mokuro')]);
     downloadFile.mockResolvedValueOnce(new Blob(['<html>']));
@@ -287,6 +301,31 @@ describe('a first open', () => {
     fetching.set(false);
     await failed;
     expect(await archive).toBe('not-streamable');
+  });
+
+  it('says at once that an archive is not here, and opens it all the same if the listing has a folder', async () => {
+    await db.volumes.put(row());
+    fetching.set(true);
+    const notHere = vi.fn();
+    const opened = ensureStreamOpen('held', new AbortController().signal, notHere);
+    await vi.waitFor(() => expect(notHere).toHaveBeenCalledOnce());
+    library([]);
+    expect(await opened).toEqual({ uuid: 'held' });
+    expect(notHere).toHaveBeenCalledOnce();
+  });
+
+  it('says nothing of the kind of a stream, nor of a uuid nobody knows', async () => {
+    const stream = { account_scope: 'webdav:other', provider: 'webdav' as const, path: PATH };
+    await db.volumes.put(row({ stream }));
+    fetching.set(true);
+    const notHere = vi.fn();
+    const opened = ['held', PATH_UUID].map((uuid) =>
+      ensureStreamOpen(uuid, new AbortController().signal, notHere)
+    );
+    await new Promise((done) => setTimeout(done, 20));
+    library([]);
+    await Promise.all(opened);
+    expect(notHere).not.toHaveBeenCalled();
   });
 });
 
@@ -363,7 +402,7 @@ describe('what is not a stream', () => {
       row({ volume_uuid: 'installed', metadata_only: undefined }),
       row({ volume_uuid: 'archive', volume_title: 'Vol 2' })
     ]);
-    expect(await go('installed')).toEqual({ uuid: 'installed' });
+    expect(await go('installed')).toEqual({ uuid: 'installed', installed: true });
     expect(await go('archive')).toBe('not-streamable');
     expect(await go('nobody')).toBe('not-streamable');
     await providerManager.logout();
@@ -532,7 +571,7 @@ describe('an install that lands during the open', () => {
     const installed = row({ volume_uuid: 'installed', metadata_only: undefined });
     await db.volumes.put(installed);
     text.resolve(mokuro('from-mokuro'));
-    expect(await opened).toEqual({ uuid: 'installed' });
+    expect(await opened).toEqual({ uuid: 'installed', installed: true });
     expect(routed()).toBe('installed');
     expect(await db.volumes.toArray()).toEqual([installed]);
     expect(await db.volume_ocr.count()).toBe(0);

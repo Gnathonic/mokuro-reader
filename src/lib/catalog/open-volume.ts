@@ -1,5 +1,6 @@
 import { get, writable, type Readable } from 'svelte/store';
 import { parseMokuroFile } from '#lib/import/processing.js';
+import { isInNamesake } from '#lib/metadata/cloud-sidecar-stamps.js';
 import { listSeriesIndexes } from '#lib/metadata/series-index.js';
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
 import { mainMakerOfFile } from '#lib/reader/edit/ocr-label.js';
@@ -98,11 +99,14 @@ const opening = writable<StreamOpening | null>(null);
  */
 export const streamOpening: Readable<StreamOpening | null> = { subscribe: opening.subscribe };
 
-type Opened = { uuid: string } | 'not-streamable';
+/** `installed`: it is, by now; there is nothing to stream. */
+type Opened = { uuid: string; installed?: true } | 'not-streamable';
 
 interface Run {
   uuid: string;
   callers: number;
+  /** Told that the volume is not here, while the run waits for the listing. */
+  notHere: Set<() => void>;
   control: AbortController;
   result: Promise<Opened>;
 }
@@ -123,18 +127,28 @@ const runs = new Map<string, Run>();
  * pick would have; never `atEdge`, for a link or a reload. And for one whose
  * listing rejects with `nested` (`noteNestedFolder`). Without an archive,
  * 0 pages is an upload that has just begun: it opens, its pages `missing`.
+ *
+ * `notHere` is called when only the first listing can tell, and the row says
+ * nothing of a page folder: an archive, almost always. Show its screen then;
+ * the answer still comes.
  */
-export function ensureStreamOpen(uuid: string, signal: AbortSignal): Promise<Opened> {
+export function ensureStreamOpen(
+  uuid: string,
+  signal: AbortSignal,
+  notHere?: () => void
+): Promise<Opened> {
   if (signal.aborted) return Promise.reject(signal.reason);
   let run = runs.get(uuid);
   if (!run) {
-    run = { uuid, callers: 0, control: new AbortController(), result: undefined as never };
+    const control = new AbortController();
+    run = { uuid, callers: 0, notHere: new Set(), control, result: undefined as never };
     runs.set(uuid, run);
     opening.set({ uuid, state: 'opening' });
     run.result = finish(run);
   } else if (get(opening)?.uuid !== uuid) {
     opening.set({ uuid, state: 'opening' });
   }
+  if (notHere) run.notHere.add(notHere);
   return join(run, signal);
 }
 
@@ -216,7 +230,7 @@ async function open(run: Run): Promise<Opened> {
   const pick = picked?.volume.volume_uuid === uuid ? picked : null;
 
   let row = await db.volumes.get(uuid);
-  if (row && isVolumeInstalled(row)) return { uuid };
+  if (row && isVolumeInstalled(row)) return { uuid, installed: true };
   if (!cacheManager.hasListing()) {
     // A folder of this device can be another one of the same name: list it first.
     if (row && row.stream?.provider !== 'filesystem' && (await keptOf(row))?.located) {
@@ -226,6 +240,7 @@ async function open(run: Run): Promise<Opened> {
     if (isMine(run)) opening.set({ uuid, state: 'connecting' });
     if (!row || row.stream) await signInFirst();
     signal.throwIfAborted();
+    if (row && !row.stream) run.notHere.forEach((tell) => tell());
     const outcome = await firstListing(signal);
     if (outcome !== 'listed') {
       // An archive that is not here, as far as anybody knows: that has its own screen.
@@ -242,7 +257,7 @@ async function open(run: Run): Promise<Opened> {
   if (!folder || !provider || !scope || folder.provider !== provider.type) return 'not-streamable';
 
   const [held] = await rowsOfPageFolder(folder, { asked: row?.volume_uuid });
-  if (held && isVolumeInstalled(held)) return { uuid: held.volume_uuid };
+  if (held && isVolumeInstalled(held)) return { uuid: held.volume_uuid, installed: true };
   const leftover = async (): Promise<Opened> => {
     signal.throwIfAborted();
     if (pick && !pick.atEdge && downloadSourceOf(pick.volume) === 'archive') {
@@ -301,7 +316,7 @@ async function open(run: Run): Promise<Opened> {
     throw openError(provider.type, 'sign-in');
   }
 
-  const { uuid: saved } = await commitStreamOpen({
+  const { uuid: saved, installed } = await commitStreamOpen({
     scope,
     folder,
     pages,
@@ -311,7 +326,7 @@ async function open(run: Run): Promise<Opened> {
   });
   forgetVolumeData(saved);
   await rowShown(saved, signal);
-  return { uuid: saved };
+  return { uuid: saved, ...(installed && { installed }) };
 }
 
 type StreamText = Pick<StreamOpenInput, 'volume' | 'ocr'>;
@@ -454,14 +469,18 @@ function hasArchive(folder: PageFolder): boolean {
   );
 }
 
-/** The folder's own `.mokuro`: the name spelled the same first, then plain before `.gz`, then the newest. */
+/**
+ * The folder's own `.mokuro`: one that lies beside it first, then the name spelled
+ * the same, then plain before `.gz`, then the newest.
+ */
 function mokuroOf(folder: PageFolder): CloudFileMetadata | undefined {
   const { files, series, stem } = beside(folder);
   const stems = volumeStemsOf(files, cacheManager.getPageFolders(series));
   const ranked = files.flatMap((file) => {
     const sidecar = classifyMokuroSidecar(basename(file), stems);
     if (sidecar.kind !== 'primary' || foldStem(sidecar.stem) !== foldStem(stem)) return [];
-    const rank = (sidecar.stem === stem ? 0 : 2) + (sidecar.gz ? 1 : 0);
+    const rank =
+      (isInNamesake(folder, file) ? 4 : 0) + (sidecar.stem === stem ? 0 : 2) + (sidecar.gz ? 1 : 0);
     return [{ file, rank, age: -(Date.parse(file.modifiedTime) || 0) }];
   });
   return ranked.sort((a, b) => a.rank - b.rank || a.age - b.age)[0]?.file;

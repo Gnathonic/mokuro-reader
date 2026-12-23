@@ -7,7 +7,7 @@
  */
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { cacheManager } from './cache-manager';
-import type { CloudCache } from './cloud-cache-interface';
+import type { ChangeFeedResult, CloudCache } from './cloud-cache-interface';
 import { libraryOf } from './library-access';
 import { isPageFolderCandidate } from './page-folders';
 import type { CloudFileMetadata, SeriesListing, SyncProvider } from './provider-interface';
@@ -84,9 +84,8 @@ export class ListingRefresh {
   }
 
   /**
-   * For a library without a page folder as far as anybody here knows: has another
-   * device made its first one in this series since the last listing? A listing, or
-   * a look, asked for less than `maxAgeMs` ago answers. The series is then as new
+   * Has another device made a page folder in this series since the last listing? A
+   * listing, or a look, asked for less than `maxAgeMs` ago answers. The series is then as new
    * in the cache; the answer is its listing, for a cache that took none, or null.
    * Rejects when it cannot be asked.
    */
@@ -105,7 +104,7 @@ export class ListingRefresh {
     const held = this.looks.get(key);
     if (held && Date.now() - held.at < maxAgeMs) return held.listing;
     const listing = feed
-      ? Promise.resolve(feed.refreshFromChanges!()).then(() => null)
+      ? feed.refreshFromChanges!().then(sinceThen)
       : listSeriesNow(provider, folder);
     const look = { at: Date.now(), listing };
     this.looks.set(key, look);
@@ -148,6 +147,12 @@ export class ListingRefresh {
     });
     return answer.folders;
   }
+}
+
+/** What a read of the feed tells {@link ListingRefresh.look}: the cache has it all, or nothing is known. */
+function sinceThen(fed: ChangeFeedResult): null {
+  if (fed === 'failed') throw new Error('The library could not be listed.');
+  return null;
 }
 
 function foldersToList(

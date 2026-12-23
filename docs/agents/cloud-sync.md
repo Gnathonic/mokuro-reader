@@ -104,7 +104,7 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   same-name folder collision starts the dedup. No position (never listed / account switch /
   refused token), a failed feed read, more than `MAX_CHANGE_PAGES` (13) pages, a removed
   reader folder, or a full listing over `CHANGE_FEED_MAX_AGE_MS` (24 h) → `'reset'`: a full
-  fetch. Only a 401 from `changes.*` is auth: rethrown, never followed by a full fetch
+  fetch, or `'failed'` when that brings no listing either. Only a 401 from `changes.*` is auth: rethrown, never followed by a full fetch
   (that would start the re-auth twice). Any other HTTP status — a 403 the general rule
   would call auth, a 5xx or rate limit past its retries — is "feed unavailable"
   (`feedUnavailable`, `handleFeedFailure` in `api-client.ts`): no re-auth, a full fetch, and
@@ -166,7 +166,9 @@ fails the rig as the user would miss it.
   "also delete" and `deleteSeriesFromCloudByTitle` take a folded folder only
   when the catalog would group it with the series (`normalizeSeriesKey` — a
   title differing only in unicode form folds alike but is ANOTHER catalog
-  series) and it lists one of the series' own volumes. Adoption itself skips
+  series) and it lists one of the series' own volumes. A delete resolves both
+  titles once, before it lists the series afresh, and then takes exact ones only
+  (`streaming.md`, "Deletes, renames and uploads beside page folders"). Adoption itself skips
   a series with a volume open in the reader (`isVolumeOpen`, `hash-router.ts`,
   the OCR upgrade's deferral) — the row write would reload the open volume —
   and the next listing retries. The folded lookups read `listingFolderIndex`,
@@ -195,9 +197,8 @@ after the subfolder. Libraries grouped into folders (`Group/Series/Vol 1.cbz`) h
 their cards by that name, so this stays. It means that every folder of one name is
 ONE series by path, wherever it sits: a subfolder named like a series pairs with
 that series' volumes, and same-named subfolders of two series pair with each other,
-so one delete or rename takes the files of both. Around page folders the path is
-built from the whole ancestry instead (`filedUnder`): in a series that holds one,
-and in a subfolder named like such a series.
+so one delete or rename takes the files of both. Only what lies IN a page folder is
+filed by its whole ancestry instead (`filedUnder`): it is no series' file.
 
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 

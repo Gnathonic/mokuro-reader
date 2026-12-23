@@ -23,7 +23,8 @@ import { isDateWithinRange } from './periods';
  * completion is required to use it — a second transcription is how the header
  * and the list came to disagree. A volume whose pages are not on this device
  * has `page_count` 0 here, and the flag is then the only evidence: that is
- * exactly the case the union exists for.
+ * exactly the case the union exists for. `pageCount` is `pageCountToFinish` of
+ * the volume, which is 0 for a streamed one too.
  */
 export function isFinished(volumeId: string, volumeData: VolumeData, pageCount: number): boolean {
   return isVolumeFinished({ volume_uuid: volumeId, page_count: pageCount }, volumeData);

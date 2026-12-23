@@ -434,6 +434,18 @@ describe('listSeriesFolder and listRoot', () => {
     await expect(provider.listSeriesFolder('S')).rejects.toMatchObject({ code: 'LIST_FAILED' });
   });
 
+  it("passes over a system's own folder that is closed to the user, and over no other", async () => {
+    let closed = '/@eaDir';
+    await connect(new DavServer(['S/Vol 1.cbz', 'S/@eaDir/x.jpg', 'S/.hack 02/001.jpg']));
+    server.intercept = ({ path }) =>
+      path.endsWith(closed) ? new Response('', { status: 403 }) : undefined;
+    const { files, otherFolders } = await provider.listSeriesFolder('S');
+    expect(paths(files)).toEqual(['S/.hack 02/001.jpg', 'S/Vol 1.cbz']);
+    expect(otherFolders).toEqual(['.hack 02']);
+    closed = '/.hack 02';
+    await expect(provider.listSeriesFolder('S')).rejects.toMatchObject({ code: 'LIST_FAILED' });
+  });
+
   it('listRoot is one request', async () => {
     await connect(new DavServer(FILES));
     const root = await provider.listRoot();
@@ -513,6 +525,68 @@ describe('a page folder is never changed', () => {
     core.uploadFile.mockResolvedValue({ fileId: '/mokuro-reader/S/Vol 1/002.jpg' });
     await provider.uploadFile('S/Vol 1/002.jpg', new Blob(['new']));
     expect(core.uploadFile).toHaveBeenCalledOnce();
+  });
+
+  it('nor sent into the account that signed in while it was being looked up', async () => {
+    await connect(new DavServer(FILES));
+    await provider.listLibrary();
+    core.uploadFile.mockResolvedValue({ fileId: '/mokuro-reader/S/Vol 1/002.jpg' });
+    server.intercept = ({ path }) => {
+      if (path.endsWith('002.jpg')) localStorage.setItem('webdav_username', 'another');
+      return undefined;
+    };
+    await provider.uploadFile('S/Vol 1/002.jpg', new Blob(['new']));
+    expect(localStorage.getItem('webdav_username')).toBe('another');
+    expect(core.uploadFile.mock.calls[0][0].credentials.webdavUsername).toBe('reader');
+  });
+});
+
+describe('another account that signs in between two requests', () => {
+  const file = (path: string): CloudFileMetadata => ({
+    provider: 'webdav',
+    fileId: `/mokuro-reader/${path}`,
+    path,
+    modifiedTime: '',
+    size: 1
+  });
+  const FILES = ['S/Vol 1.cbz', 'S/Vol 1.mokuro', 'T/Vol 1.cbz'];
+  const refuseFolder = (path: string) => path.endsWith('/S');
+  const operations: [string, () => Promise<unknown>, refusesFolder?: true][] = [
+    ['a delete of a series', () => provider.deleteSeriesFolder('S')],
+    ['a delete of a series file by file', () => provider.deleteSeriesFolder('S'), true],
+    ['a rename of a file', () => provider.renameFile(file('S/Vol 1.cbz'), 'New/Vol 1.cbz')],
+    ['a rename of a folder', () => provider.renameFolder('S', 'New')],
+    ['the end of an empty folder', () => provider.removeDirectoryIfEmpty('Empty')]
+  ];
+
+  it.each(operations)('is never written to by %s', async (_what, run, refusesFolder) => {
+    let reached = true;
+    for (let switchAt = 1; reached; switchAt++) {
+      await connect(new DavServer(FILES, ['Empty']));
+      await provider.listLibrary();
+      server.log = [];
+      const first = server.log.length;
+      let requests = 0;
+      reached = false;
+      server.intercept = async ({ method, path }) => {
+        if (++requests === switchAt) {
+          reached = true;
+          await provider.logout();
+          await provider.login({ serverUrl: SERVER, username: 'second', password: 'theirs' });
+        }
+        return refusesFolder && method === 'DELETE' && refuseFolder(path)
+          ? new Response('', { status: 405 })
+          : undefined;
+      };
+      await run().catch(() => {});
+      const theirs = `Basic ${btoa('second:theirs')}`;
+      const written = server.log
+        .slice(first)
+        .filter(({ method }) => ['DELETE', 'MOVE', 'MKCOL', 'PUT'].includes(method))
+        .filter(({ headers }) => Object.values(headers).includes(theirs));
+      expect(written, `signed in at request ${switchAt}`).toEqual([]);
+      expect(switchAt).toBeLessThan(30);
+    }
   });
 });
 

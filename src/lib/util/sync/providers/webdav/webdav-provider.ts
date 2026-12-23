@@ -49,7 +49,7 @@ import { CANNOT_RENAME_MESSAGE, OWNERSHIP_REFRESH_MAX_AGE_MS } from '../../accou
 import { isBestEffortMetadataPath, isReservedLayerSidecarPath } from '../../syncable-file';
 import { controlReadKey, controlSetEtag, isPathSafeFolderName } from '../../control-file-read';
 import { reconnectProvider } from '../../library-access';
-import { recogniseTree } from '../../page-folders';
+import { isJunkFolder, recogniseTree } from '../../page-folders';
 import { readDeepListing } from './deep-listing';
 import {
   libraryPathOf,
@@ -455,6 +455,8 @@ export class WebDAVProvider implements SyncProvider {
     return wrapWebdavClient(raw, async (sent) => {
       if (!bearerOf(sent)) return false;
       const verdict = await this.reissueVerdict(sent);
+      // Another account may be signed in by now: its header is not this client's.
+      if (this.rawClient !== raw) return false;
       if (verdict === 'transient') throw new TransientAuthRefreshError();
       if (verdict !== 'retry') return false;
       // Retry under the session's header as it is NOW: the token may have
@@ -1267,18 +1269,18 @@ export class WebDAVProvider implements SyncProvider {
    * a listing always asks the server, so a folder deleted there is made again
    * (the latch only spares the upload path a PROPFIND per file).
    */
-  private async ensureMokuroFolder(recheck = false): Promise<void> {
-    if (!this.client) return;
+  private async ensureMokuroFolder(recheck = false, client = this.client): Promise<void> {
+    if (!client) return;
     if (this.mokuroFolderReady && !recheck) return;
 
     try {
-      const exists = await this.client.exists(MOKURO_FOLDER);
+      const exists = await client.exists(MOKURO_FOLDER);
 
       if (!exists) {
-        await this.client.createDirectory(MOKURO_FOLDER);
+        await client.createDirectory(MOKURO_FOLDER);
         console.log('Created mokuro-reader folder in WebDAV');
       }
-      this.mokuroFolderReady = true;
+      if (this.client === client) this.mokuroFolderReady = true;
     } catch (error) {
       throw new ProviderError(
         `Failed to ensure mokuro folder exists: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -1430,8 +1432,16 @@ export class WebDAVProvider implements SyncProvider {
 
   /** `Depth: 1` listings, a few at a time, so that a large library costs no N round trips in a row. */
   private folderLister(client: WebDAVClient): ListFolder {
-    const list: ListFolder = async (folder) =>
-      (await client.getDirectoryContents(folder)) as DavItem[];
+    const list: ListFolder = async (folder) => {
+      try {
+        return (await client.getDirectoryContents(folder)) as DavItem[];
+      } catch (error) {
+        // A NAS closes its own `@eaDir` to users. Nothing in one is a volume's.
+        const isJunk = isJunkFolder(folder.slice(folder.lastIndexOf('/') + 1));
+        if (isJunk && (error as { status?: number } | null)?.status === 403) return [];
+        throw error;
+      }
+    };
     return limited(list, LIST_CONCURRENCY);
   }
 
@@ -1751,6 +1761,8 @@ export class WebDAVProvider implements SyncProvider {
     }
 
     try {
+      // First: another account may be signed in once the requests below are answered.
+      const credentials = await this.getWorkerUploadCredentials();
       await this.ensureMokuroFolder();
 
       const held = await this.heldPage(path);
@@ -1763,7 +1775,6 @@ export class WebDAVProvider implements SyncProvider {
       const filename = pathParts.pop() || path;
       const seriesTitle = pathParts.join('/');
 
-      const credentials = await this.getWorkerUploadCredentials();
       // A volume is hundreds of pages: what `heldPage` and the listing already
       // answered is not asked again for each.
       const isPage = this.isInListedPageFolder(path);
@@ -1835,14 +1846,14 @@ export class WebDAVProvider implements SyncProvider {
   /**
    * Ensure a series folder exists under mokuro-reader
    */
-  private async ensureSeriesFolder(folderPath: string): Promise<void> {
-    if (!this.client) return;
+  private async ensureSeriesFolder(folderPath: string, client = this.client): Promise<void> {
+    if (!client) return;
 
     const fullPath = `${MOKURO_FOLDER}/${folderPath}`;
     try {
-      const exists = await this.client.exists(fullPath);
+      const exists = await client.exists(fullPath);
       if (!exists) {
-        await this.client.createDirectory(fullPath, { recursive: true });
+        await client.createDirectory(fullPath, { recursive: true });
         console.log(`Created series folder: ${folderPath}`);
       }
     } catch (error) {
@@ -2236,6 +2247,17 @@ export class WebDAVProvider implements SyncProvider {
     }
   }
 
+  /**
+   * An operation of several requests keeps to the client it began with: the user may
+   * sign in to another account between two of them. What it does through other methods
+   * asks here first.
+   */
+  private assertStill(client: WebDAVClient): void {
+    if (this.client !== client) {
+      throw new ProviderError('Signed out meanwhile', 'webdav', 'NOT_AUTHENTICATED', true);
+    }
+  }
+
   async deleteFile(file: import('../../provider-interface').CloudFileMetadata): Promise<void> {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
@@ -2287,6 +2309,7 @@ export class WebDAVProvider implements SyncProvider {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
+    const { client } = this;
 
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
     if (file.path === normalizedNewPath) {
@@ -2303,12 +2326,12 @@ export class WebDAVProvider implements SyncProvider {
 
     try {
       if (destinationFolder) {
-        await this.ensureSeriesFolder(destinationFolder);
+        await this.ensureSeriesFolder(destinationFolder, client);
       } else {
-        await this.ensureMokuroFolder();
+        await this.ensureMokuroFolder(false, client);
       }
 
-      if (await this.client.exists(destinationFullPath)) {
+      if (await client.exists(destinationFullPath)) {
         // Idempotent retry: if our source is gone AND the occupant matches the
         // source's recorded size, a prior attempt moved it here — treat as
         // success. Drive/MEGA verify this case by file identity (id/nodeId);
@@ -2316,8 +2339,8 @@ export class WebDAVProvider implements SyncProvider {
         // identity proxy. Anything else — source still present, or an
         // occupant we can't match to the source — is a genuine conflict and
         // throws before any mutation.
-        if (!(await this.client.exists(file.fileId))) {
-          const destStat = await this.client.stat(destinationFullPath);
+        if (!(await client.exists(file.fileId))) {
+          const destStat = await client.stat(destinationFullPath);
           const destSize = (
             'data' in (destStat as object)
               ? (destStat as { data: { size?: number } }).data
@@ -2340,7 +2363,7 @@ export class WebDAVProvider implements SyncProvider {
         );
       }
 
-      await this.client.moveFile(file.fileId, destinationFullPath, { overwrite: false });
+      await client.moveFile(file.fileId, destinationFullPath, { overwrite: false });
       console.log(`✅ Renamed ${file.path} to ${normalizedNewPath} in WebDAV`);
       return this.buildWebDAVFileMetadata(
         file,
@@ -2385,6 +2408,7 @@ export class WebDAVProvider implements SyncProvider {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
+    const { client } = this;
 
     const normalizedOldPath = oldPath.replace(/^\/+|\/+$/g, '');
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
@@ -2406,12 +2430,12 @@ export class WebDAVProvider implements SyncProvider {
       newPathParts.pop();
       const destinationParent = newPathParts.join('/');
       if (destinationParent) {
-        await this.ensureSeriesFolder(destinationParent);
+        await this.ensureSeriesFolder(destinationParent, client);
       } else {
-        await this.ensureMokuroFolder();
+        await this.ensureMokuroFolder(false, client);
       }
 
-      if (await this.client.exists(destinationFullPath)) {
+      if (await client.exists(destinationFullPath)) {
         throw new ProviderError(
           `Target series folder already exists at '${normalizedNewPath}'`,
           'webdav',
@@ -2419,7 +2443,7 @@ export class WebDAVProvider implements SyncProvider {
         );
       }
 
-      await this.client.moveFile(sourceFullPath, destinationFullPath, { overwrite: false });
+      await client.moveFile(sourceFullPath, destinationFullPath, { overwrite: false });
       console.log(
         `✅ Renamed series folder ${normalizedOldPath} to ${normalizedNewPath} in WebDAV`
       );
@@ -2454,6 +2478,7 @@ export class WebDAVProvider implements SyncProvider {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
+    const { client } = this;
 
     const normalizedSeriesTitle = seriesTitle.replace(/^\/+|\/+$/g, '');
     if (!normalizedSeriesTitle) return;
@@ -2463,14 +2488,14 @@ export class WebDAVProvider implements SyncProvider {
     const folderPath = `${MOKURO_FOLDER}/${normalizedSeriesTitle}`;
 
     try {
-      const exists = await this.client.exists(folderPath);
+      const exists = await client.exists(folderPath);
       if (!exists) {
         console.log(`Series folder '${seriesTitle}' not found in WebDAV`);
         return;
       }
 
       // Prefer one collection DELETE request when supported by the server.
-      await this.client.deleteFile(folderPath);
+      await client.deleteFile(folderPath);
       console.log(`✅ Deleted series folder '${seriesTitle}' from WebDAV`);
       return;
     } catch (error) {
@@ -2520,6 +2545,7 @@ export class WebDAVProvider implements SyncProvider {
     // Fallback path for servers that reject collection DELETE:
     // delete each archive first, then its sidecars.
     const seriesFiles = await this.filesBelow(normalizedSeriesTitle);
+    this.assertStill(client);
 
     const getBasePath = (path: string): string => {
       const lower = path.toLowerCase();
@@ -2563,12 +2589,13 @@ export class WebDAVProvider implements SyncProvider {
     }
 
     for (const file of orderedSeriesFiles) {
+      this.assertStill(client);
       await this.deleteFile(file);
     }
 
     // Best-effort cleanup of now-empty series directory.
     try {
-      await this.client.deleteFile(folderPath);
+      await client.deleteFile(folderPath);
     } catch {
       // Some servers auto-remove empty collections, others keep them.
     }
@@ -2584,6 +2611,7 @@ export class WebDAVProvider implements SyncProvider {
    */
   async removeDirectoryIfEmpty(relativePath: string): Promise<void> {
     if (!this.isAuthenticated() || !this.client) return;
+    const { client } = this;
 
     const normalized = relativePath.replace(/^\/+|\/+$/g, '');
     if (!normalized) return;
@@ -2592,12 +2620,12 @@ export class WebDAVProvider implements SyncProvider {
     try {
       this.refusePageFolders(normalized);
       // getDirectoryContents returns the folder's CHILDREN; empty = prunable.
-      const contents = await this.client.getDirectoryContents(folderPath);
+      const contents = await client.getDirectoryContents(folderPath);
       const children = Array.isArray(contents)
         ? contents
         : ((contents as { data?: unknown[] })?.data ?? []);
       if (children.length === 0) {
-        await this.client.deleteFile(folderPath);
+        await client.deleteFile(folderPath);
       }
     } catch {
       // Folder gone already, listing unsupported, or server refused — harmless.

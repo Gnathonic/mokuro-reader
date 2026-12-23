@@ -5,7 +5,8 @@
    * One badge for BOTH absent states (metadata-only rows and cloud-only
    * placeholders — see `$lib/catalog/volume-state`), so the two read
    * identically wherever a volume is drawn: the volume list, the volume grid,
-   * a spine on the shelf, a catalog card whose whole series is absent.
+   * a spine on the shelf, a catalog card whose whole series is absent. Not on a
+   * volume that a pick opens instead (it streams): its own button downloads it.
    *
    * A pure overlay: absolutely positioned in its nearest positioned ancestor
    * and `pointer-events-none`, so it can never take a click from the card it

@@ -2062,6 +2062,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     const deleted: string[] = [];
     const provider = {
       type: 'mega',
+      getStatus: () => ({}),
       deleteFile: vi.fn(async (file: CloudFileMetadata) => {
         deleted.push(file.path);
       })
@@ -2086,6 +2087,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     const deleted: string[] = [];
     const provider = {
       type: 'mega',
+      getStatus: () => ({}),
       deleteFile: vi.fn(async (file: CloudFileMetadata) => {
         deleted.push(file.path);
       })
@@ -2240,6 +2242,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
       const deleted: string[] = [];
       const provider = {
         type: 'mega',
+        getStatus: () => ({}),
         deleteFile: vi.fn(async (f: CloudFileMetadata) => {
           deleted.push(f.path);
         })
@@ -2324,6 +2327,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
       const deleted: string[] = [];
       getActiveProvider.mockReturnValue({
         type: 'mega',
+        getStatus: () => ({}),
         deleteFile: vi.fn(async (f: CloudFileMetadata) => {
           deleted.push(f.path);
         })
@@ -2347,6 +2351,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     const cache = { removeById: vi.fn() };
     const provider = {
       type: 'mega',
+      getStatus: () => ({}),
       deleteFile: vi.fn(async (file: CloudFileMetadata) => {
         if (file.path.endsWith('.mokuro')) throw new Error('boom');
       })
@@ -5145,6 +5150,7 @@ describe('blindUploadFile — the write-and-forget upload', () => {
     const added = loadedCacheWithAdd();
     const provider = {
       type: 'webdav',
+      getStatus: () => ({}),
       uploadFile: vi.fn(async () => ({ fileId: 'plain-1' }))
     };
     getActiveProvider.mockReturnValue(provider);

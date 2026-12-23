@@ -13,7 +13,8 @@ const h = vi.hoisted(() => ({
   opens: [] as {
     uuid: string;
     signal: AbortSignal;
-    resolve: (opened: { uuid: string } | 'not-streamable') => void;
+    notHere: () => void;
+    resolve: (opened: { uuid: string; installed?: true } | 'not-streamable') => void;
     reject: (error: unknown) => void;
   }[],
   checked: vi.fn(async (_uuid: string) => {}),
@@ -33,10 +34,10 @@ vi.mock('#lib/catalog/open-volume.js', () => ({
   get streamOpening() {
     return (h.opening ??= writable(null));
   },
-  ensureStreamOpen: (uuid: string, signal: AbortSignal) => {
+  ensureStreamOpen: (uuid: string, signal: AbortSignal, notHere: () => void) => {
     h.opening.set({ uuid, state: 'opening' });
     return new Promise((resolve, reject) => {
-      h.opens.push({ uuid, signal, resolve, reject });
+      h.opens.push({ uuid, signal, notHere, resolve, reject });
       signal.addEventListener('abort', () => {
         h.opening.set(null);
         reject(signal.reason);
@@ -133,6 +134,27 @@ describe('ReaderView', () => {
     expect(h.opens).toHaveLength(1);
   });
 
+  it('says which visit is one of a streamed volume: not that of one found installed', async () => {
+    const streamed = () => h.started.mock.lastCall![2];
+    await open();
+    h.opens[0].resolve({ uuid: routed });
+    await settle();
+    expect(streamed()).toEqual({ streamed: true });
+
+    cleanup();
+    await open();
+    h.opens[1].resolve({ uuid: routed, installed: true });
+    await settle();
+    expect(h.started).toHaveBeenCalledTimes(2);
+    expect(streamed()).toEqual({ streamed: false });
+
+    cleanup();
+    h.catalog.set(installed(routed));
+    await open();
+    expect(h.started).toHaveBeenCalledTimes(3);
+    expect(streamed()).toEqual({ streamed: false });
+  });
+
   it.each(['before', 'after'] as const)(
     'begins only under the final uuid, when the route moves %s the open ends',
     async (order) => {
@@ -158,6 +180,51 @@ describe('ReaderView', () => {
     await settle();
     expect(reader()?.dataset.opened).toBe('false');
     expect(begun().progress).toEqual([routed]);
+  });
+
+  it('shows the screen of an archive before the listing, and leaves it standing when that has nothing', async () => {
+    await open();
+    h.opens[0].notHere();
+    await settle();
+    const shown = reader();
+    expect(shown?.dataset.opened).toBe('false');
+    h.opens[0].resolve('not-streamable');
+    await settle();
+    expect(reader()).toBe(shown);
+    expect(begun()).toEqual({ progress: [routed], checked: [routed], started: [routed] });
+    expect(h.opens).toHaveLength(1);
+  });
+
+  it('goes on from that screen when the listing has the pages, or says why it cannot', async () => {
+    await open();
+    h.opens[0].notHere();
+    await settle();
+    h.catalog.set(installed(routed));
+    h.opens[0].resolve({ uuid: routed });
+    await settle();
+    expect(reader()?.dataset.opened).toBe('true');
+
+    cleanup();
+    h.catalog.set({});
+    await open();
+    h.opens[1].notHere();
+    await settle();
+    await fail('Cannot reach WebDAV.');
+    expect(screen.getByText('Cannot reach WebDAV.')).toBeTruthy();
+  });
+
+  it('opens again when the catalog said "installed" of what had just been removed', async () => {
+    h.catalog.set(installed(routed));
+    await open();
+    expect(h.opens).toHaveLength(0);
+    h.catalog.set({ [routed]: { volume_uuid: routed, metadata_only: true } as VolumeMetadata });
+    await settle();
+    expect(h.opens.map(({ uuid }) => uuid)).toEqual([routed]);
+    expect(reader()).toBeUndefined();
+    h.opens[0].resolve('not-streamable');
+    await settle();
+    expect(reader()?.dataset.opened).toBe('false');
+    expect(h.opens).toHaveLength(1);
   });
 
   it('says what it opens from, and goes back on Cancel', async () => {

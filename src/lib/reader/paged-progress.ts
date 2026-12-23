@@ -14,15 +14,20 @@ export function recordPagedPageView(
   volumeUuid: string,
   page: number,
   pages: Page[],
-  /** As `updateProgress` takes it: more pages may come to this volume. */
-  { mayGrow = false } = {}
+  /**
+   * `mayGrow` as `updateProgress` takes it: more pages may come to this volume.
+   * `mayFinish` false: whatever page this is, the turn to it does not finish it
+   * (a streamed volume, which the reader finishes once its last page is here).
+   */
+  { mayGrow = false, mayFinish = true } = {}
 ): void {
   const { charCount } = getCharCount(pages, page);
+  const isEnd = page === pages.length || page === pages.length - 1;
   updateProgress(
     volumeUuid,
     page,
     charCount,
-    page === pages.length || page === pages.length - 1,
+    isEnd && mayFinish,
     pages.length,
     ...(mayGrow ? [{ mayGrow }] : [])
   );

@@ -138,6 +138,35 @@ export function groupSeriesSidecarFiles(
   return groups;
 }
 
+/** Only Google Drive tells: there two folders of one name are two folders. */
+type Placed = { path: string; parentId?: string };
+
+/** Lies `file` in another folder than `volume`, though its path does not show it? */
+export function isInNamesake(volume: Placed, file: Placed): boolean {
+  return !!volume.parentId && !!file.parentId && file.parentId !== volume.parentId;
+}
+
+/**
+ * The sidecars of ONE volume, given as its page folder or its archive. Those that
+ * lie beside it go first, each kind for itself: two folders of one name are one
+ * series, and the other one may hold another text under this path.
+ */
+export function sidecarsOfVolume(
+  volume: Placed,
+  files: Iterable<CloudFileMetadata>,
+  pageFolders: Iterable<PageFolder>
+): SeriesSidecarFiles {
+  const slash = volume.path.lastIndexOf('/');
+  const series = volume.path.slice(0, slash);
+  const key = normalizeVolumeTitleKey(volume.path.slice(slash + 1).replace(/\.cbz$/i, ''));
+  const listed = [...files];
+  const beside = listed.filter((file) => !isInNamesake(volume, file));
+  const [all, own] = [listed, beside].map(
+    (from) => groupSeriesSidecarFiles(from, series, pageFolders).get(key) ?? {}
+  );
+  return { ...all, ...own };
+}
+
 /**
  * Derive a `CloudSidecarStamp` from ONE captured `SeriesSidecarFiles` snapshot.
  *

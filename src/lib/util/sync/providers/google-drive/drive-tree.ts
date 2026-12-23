@@ -17,7 +17,7 @@ import {
   type FolderRecognition,
   type VolumeNames
 } from '../../page-folders';
-import { foldFolderName, isRootConfigFile, isSidecarFile } from '../../syncable-file';
+import { isRootConfigFile, isSidecarFile } from '../../syncable-file';
 import { GOOGLE_DRIVE_CONFIG, type DriveFile } from './constants';
 import { driveHistoryPath } from './drive-history-path';
 
@@ -99,30 +99,17 @@ export function treeFileOf(file: DriveFile): TreeFile {
 // Placement
 // ---------------------------------------------------------------------------
 
-/** What the page folders of a library mean for where its files are filed. */
-export interface PagePlacement {
-  /** Every page folder's id, all those of one path included. */
-  readonly ids: ReadonlySet<string>;
-  /** Folded names of the series folders that hold one. */
-  readonly series: ReadonlySet<string>;
+/** Every page folder's id, all those of one path included. */
+export type PageFolderIds = ReadonlySet<string>;
+
+export const NO_PAGES: PageFolderIds = new Set();
+
+export function idsOf(pageFolders: readonly PageFolder[]): PageFolderIds {
+  return new Set(pageFolders.map((folder) => folder.folderId));
 }
 
-export const NO_PAGES: PagePlacement = { ids: new Set(), series: new Set() };
-
-export function placementOf(pageFolders: Iterable<PageFolder>): PagePlacement {
-  const ids = new Set<string>();
-  const series = new Set<string>();
-  for (const folder of pageFolders) {
-    ids.add(folder.folderId);
-    series.add(foldFolderName(folder.path.split('/')[0]));
-  }
-  return { ids, series };
-}
-
-export function samePlacement(a: PagePlacement, b: PagePlacement): boolean {
-  const same = (x: ReadonlySet<string>, y: ReadonlySet<string>) =>
-    x.size === y.size && [...x].every((value) => y.has(value));
-  return same(a.ids, b.ids) && same(a.series, b.series);
+export function sameIds(a: PageFolderIds, b: PageFolderIds): boolean {
+  return a.size === b.size && [...a].every((id) => b.has(id));
 }
 
 /** The cache's file kinds, by name; null = a folder, or nothing the reader syncs. */
@@ -170,33 +157,28 @@ export function driveEntry(file: DriveFile, path: string): DriveFileMetadata {
 }
 
 /** Is this file a page, or any other image, inside a page folder? */
-export function isPageImage(file: TreeFile, tree: LibraryTree, pages: PagePlacement): boolean {
-  if (pages.ids.size === 0 || !isImageName(file.name)) return false;
+export function isPageImage(file: TreeFile, tree: LibraryTree, pages: PageFolderIds): boolean {
+  if (pages.size === 0 || !isImageName(file.name)) return false;
   const at = tree.inVolumeFolder(file);
-  return !!at && pages.ids.has(at.id);
+  return !!at && pages.has(at.id);
 }
 
 /**
- * The folder path a series file is filed under. Normally its immediate parent's
- * name alone, wherever that folder sits: a library grouped into folders
- * (`Group/Series/Vol 1.cbz`) has its cards by that name. Around page folders the
- * whole path counts: in a series that holds one, and in a subfolder that only
- * shares such a series' name. There one name must never stand for two folders,
- * or the files beside a page folder are mixed with those of a stranger.
+ * The folder path a file is filed under: its parent's name alone, wherever that
+ * folder sits. A library grouped into folders (`Group/Series/Vol 1.cbz`) has its
+ * cards by that name, and a card must not depend on the page folders around it.
+ * Only what lies IN a page folder has its whole path: it is no series' file, and
+ * must not become one of a series that is called like the volume.
  */
 function filedUnder(
   parentId: string | undefined,
   tree: LibraryTree,
-  pages: PagePlacement
+  pages: PageFolderIds
 ): readonly string[] | null {
   const parentName = parentId ? tree.folders.get(parentId)?.name : undefined;
   if (!parentName) return null;
-  const names = pages.series.size > 0 ? tree.place(parentId)?.names : undefined;
-  const whole =
-    names &&
-    names.length > 1 &&
-    (pages.series.has(foldFolderName(names[0])) || pages.series.has(foldFolderName(parentName)));
-  return whole ? names : [parentName];
+  const place = pages.size > 0 ? tree.place(parentId) : null;
+  return place && place.ids.length > 1 && pages.has(place.ids[1]) ? place.names : [parentName];
 }
 
 /**
@@ -220,7 +202,7 @@ function filedUnder(
 export function placeFile(
   file: DriveFile,
   tree: LibraryTree,
-  pages: PagePlacement = NO_PAGES
+  pages: PageFolderIds = NO_PAGES
 ): { key: string; entry: DriveFileMetadata } | null {
   const kind = fileKind(file);
   if (!kind) return null;
@@ -349,6 +331,7 @@ export function recogniseFolders(
       provider: 'google-drive',
       folderId: id,
       path,
+      parentId: tree.folders.get(id)?.parent,
       ...(modifiedTime ? { modifiedTime, stamp: modifiedTime } : {}),
       ...(imageInside === false ? { empty: true as const } : {})
     });
@@ -382,12 +365,12 @@ export function pageHoldersOf(candidate: string, tree: LibraryTree): Map<string,
  * out: covers beside archives and page folders, and whatever images folders of
  * archives hold. An image directly in `mokuro-reader` belongs to no series.
  */
-export function coverFoldersOf(tree: LibraryTree, pages: PagePlacement): string[] {
+export function coverFoldersOf(tree: LibraryTree, pages: PageFolderIds): string[] {
   return [...tree.folders]
     .filter(([id, folder]) => {
       const place = tree.place(id);
       if (folder.name === READER_FOLDER || place?.names[0] === HISTORY_FOLDER) return false;
-      return !place || place.ids.length < 2 || !pages.ids.has(place.ids[1]);
+      return !place || place.ids.length < 2 || !pages.has(place.ids[1]);
     })
     .map(([id]) => id);
 }

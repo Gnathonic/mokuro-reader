@@ -116,6 +116,7 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
   private lastAskedAt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private revisionToken: object = {};
+  private sessionToken: object = {};
   private asked = 0;
   /** The whole listing a fetch has open. */
   private listing: OpenListing<V> | null = null;
@@ -160,6 +161,11 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
   /** See {@link ListingStore.listedAt}. */
   listedAt(): number {
     return this.listed ? this.lastAskedAt : 0;
+  }
+
+  /** See {@link ListingStore.session}. */
+  session(): object {
+    return this.sessionToken;
   }
 
   /** The page folders half of {@link read}. */
@@ -278,6 +284,7 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
   /** Forget everything, the fact that there was a listing included (sign-out, switch). */
   clear(): void {
     this.listed = false;
+    this.sessionToken = {};
     this.replace({ files: new Map(), pageFolders: NO_PAGE_FOLDERS });
   }
 

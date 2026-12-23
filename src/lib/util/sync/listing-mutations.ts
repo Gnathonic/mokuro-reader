@@ -62,11 +62,12 @@ export function removeMutations(fileId: string): [live: Mutation, replay: Mutati
 }
 
 /**
- * Replace every entry under `folder/` (exactly as spelled: a listing's first
- * segment) with `entries`, a scoped listing of that folder; every other
- * folder is left as it is. Never a whole-listing install: a series' scoped
- * pull must not touch what other folders hold. The SAME map when the folder
- * already holds these entries: its identity makes the catalog run again.
+ * Replace what is filed under `folder` (exactly as spelled) with `entries`, a
+ * scoped listing of that folder; every other folder is left as it is, one called
+ * `<folder>/more` too: a name in Google Drive may hold a `/`. Never a whole-listing
+ * install: a series' scoped pull must not touch what other folders hold. The SAME
+ * map when the folder already holds these entries: its identity makes the catalog
+ * run again.
  */
 export function replaceFolderMutation<T extends CloudFileMetadata>(
   folder: string,
@@ -75,20 +76,11 @@ export function replaceFolderMutation<T extends CloudFileMetadata>(
   const prefix = `${folder}/`;
   const own = entries.filter((f) => f.path.startsWith(prefix));
   return (map) => {
+    if (sameEntries(map.get(folder) ?? [], own)) return map;
     const next = new Map(map);
-    next.delete(folder);
-    let changed = !sameEntries(map.get(folder) ?? [], own);
-    // A path under the folder filed elsewhere (never by the caches' own
-    // grouping, which is by first segment) goes too.
-    for (const [key, files] of next) {
-      const kept = files.filter((f) => !f.path.startsWith(prefix));
-      if (kept.length === files.length) continue;
-      changed = true;
-      if (kept.length === 0) next.delete(key);
-      else next.set(key, kept);
-    }
     if (own.length > 0) next.set(folder, own);
-    return changed ? next : map;
+    else next.delete(folder);
+    return next;
   };
 }
 

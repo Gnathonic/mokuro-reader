@@ -265,6 +265,8 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
+const downloadMark = (c: HTMLElement) => c.querySelector('[data-testid="download-badge"]');
+
 describe.each(VARIANTS)('VolumeItem, %s: a volume that streams', (variant) => {
   const show = (v: VolumeMetadata) => render(VolumeItem, { props: { volume: v, variant } });
   const pick = (c: HTMLElement) =>
@@ -299,6 +301,11 @@ describe.each(VARIANTS)('VolumeItem, %s: a volume that streams', (variant) => {
     const { container } = show(streamed());
     expect(container.textContent).not.toContain('Streams from');
     expect(container.textContent).toContain('Not on this device');
+    expect(downloadMark(container)).not.toBeNull();
+  });
+
+  it('has no download mark on its cover, for a pick opens it', () => {
+    expect(downloadMark(show(streamed()).container)).toBeNull();
   });
 
   it('counts the pages kept here in a line that is always there', async () => {
@@ -531,6 +538,7 @@ describe.each(VARIANTS)('PlaceholderVolumeItem, %s', (variant) => {
     expect(container.textContent).not.toContain('Unknown size');
     expect(container.textContent).toContain('Streams from Drive');
     expect(container.textContent).not.toContain('Delete');
+    expect(downloadMark(container)).toBeNull();
 
     await fireEvent.click(container.querySelector('[title="Download for offline reading"]')!);
     expect(h.queueVolume).toHaveBeenCalledWith(v);
@@ -548,6 +556,7 @@ describe.each(VARIANTS)('PlaceholderVolumeItem, %s', (variant) => {
     const { container } = show(v);
     expect(container.innerHTML).not.toMatch(/stream|page folder|offline/i);
     expect(container.querySelector('a')).toBeNull();
+    expect(downloadMark(container)).not.toBeNull();
     expect(container.textContent).toContain('184 MB');
     await fireEvent.click(container.querySelector('button')!);
     expect(h.queueVolume).toHaveBeenCalledWith(v);

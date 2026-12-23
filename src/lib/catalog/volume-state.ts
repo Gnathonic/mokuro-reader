@@ -26,7 +26,9 @@ export function isVolumeInstalled(volume: VolumeMetadata): boolean {
 }
 
 /** Does this volume need downloading before it can be read? */
-export function needsDownload(volume: VolumeMetadata): boolean {
+export function needsDownload(
+  volume: Pick<VolumeMetadata, 'isPlaceholder' | 'metadata_only'>
+): boolean {
   return !!(volume.isPlaceholder || volume.metadata_only);
 }
 
@@ -35,7 +37,9 @@ export function needsDownload(volume: VolumeMetadata): boolean {
  * A stored marker counts only while `streamOf` (`stream-scope.ts`) says so: the
  * catalog join drops a dead one, and whoever reads raw rows asks it first.
  */
-export function isStreamable(volume: VolumeMetadata): boolean {
+export function isStreamable(
+  volume: Pick<VolumeMetadata, 'isPlaceholder' | 'metadata_only' | 'cloudPageFolder' | 'stream'>
+): boolean {
   return needsDownload(volume) && !!(volume.cloudPageFolder || volume.stream);
 }
 

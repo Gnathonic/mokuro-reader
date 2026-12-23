@@ -30,6 +30,7 @@ import PositionOfferBanner, { NAME_WAIT_MS } from '../PositionOfferBanner.svelte
 
 const offer = {
   page: 120,
+  last: 120,
   chars: 1210,
   at: Date.UTC(2026, 9, 3, 18, 36),
   device: 'phone',

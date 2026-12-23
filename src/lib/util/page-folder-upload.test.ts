@@ -63,7 +63,10 @@ import { MemoryCloud } from '#lib/util/sync/__fixtures__/memory-cloud.js';
 import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { webdavCache } from '#lib/util/sync/providers/webdav/webdav-cache.js';
 import { PageAccessError, ProviderError } from '#lib/util/sync/provider-interface.js';
-import { cancelProviderUploads } from '#lib/util/sync/upload-cancellation.js';
+import {
+  cancelProviderUploads,
+  cancelUploadsAtSignOut
+} from '#lib/util/sync/upload-cancellation.js';
 import {
   isBackedUpAsPages,
   pageFolderBackups,
@@ -555,6 +558,65 @@ describe('failures', () => {
     expect(get(pageFolderBackups).size).toBe(0);
   });
 
+  it('a sign-out waits for what is under way, and nothing follows that', async () => {
+    const cloud = new MemoryCloud([]);
+    let signedOut: Promise<void> | undefined;
+    let isOut = false;
+    const provider = connectable(cloud, async (path) => {
+      if (!path.endsWith('.webp')) return;
+      signedOut = cancelUploadsAtSignOut('webdav').then(() => {
+        isOut = true;
+        // The next account: the same provider, in the same tab.
+        cloud.status.accountScope = 'webdav:two';
+      });
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      expect(isOut).toBe(false);
+    });
+    cloud.status.accountScope = 'webdav:one';
+    await connect(cloud, provider);
+    await backUpWithTime(await install(THREE));
+    await signedOut;
+    expect(uploads(cloud).slice(3)).toEqual(['S/Vol 1.webp']);
+    expect(record).not.toHaveBeenCalled();
+    expect(cloud.calls).not.toContain('listRoot');
+  });
+
+  it('but not for longer than ten seconds', async () => {
+    const cloud = new MemoryCloud([]);
+    const sending = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    await connect(
+      cloud,
+      connectable(cloud, () => (sending.resolve(), answer.promise))
+    );
+    queuePageFolderBackup([await install(THREE)]);
+    await sending.promise;
+    const out = vi.fn();
+    void cancelUploadsAtSignOut('webdav').then(out);
+    try {
+      await vi.advanceTimersByTimeAsync(9_900);
+      expect(out).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(out).toHaveBeenCalledOnce();
+    } finally {
+      answer.resolve();
+    }
+  });
+
+  it('sends neither cover nor text into another account', async () => {
+    for (const last of ['003.jpg', '.webp']) {
+      const cloud = new MemoryCloud([]);
+      cloud.status.accountScope = 'webdav:one';
+      const provider = connectable(cloud, (path) => {
+        if (path.endsWith(last)) cloud.status.accountScope = 'webdav:two';
+      });
+      await connect(cloud, provider);
+      await backUpWithTime(await install(THREE));
+      expect(uploads(cloud).at(-1), last).toMatch(new RegExp(`${last}$`));
+    }
+    expect(record).not.toHaveBeenCalled();
+  });
+
   it('does not go on in another account', async () => {
     const cloud = new MemoryCloud([]);
     cloud.status.accountScope = 'webdav:one';
@@ -690,7 +752,12 @@ describe('uploadMissingSidecars', () => {
     const provider = await connect(cloud);
     const listing = await provider.listSeriesFolder!('S');
     await cloud.keeps(['S/Vol 1', 'S/Vol 1.mokuro', 'S/Vol 1.gcv.mokuro'], () =>
-      uploadMissingSidecars(provider, { volumeUuid: UUID, series: 'S', stem: 'Vol 1.gcv' }, listing)
+      uploadMissingSidecars(
+        provider,
+        { volumeUuid: UUID, series: 'S', stem: 'Vol 1.gcv' },
+        listing,
+        () => {}
+      )
     );
     expect(uploads(cloud)).toEqual(['S/Vol 1.gcv.webp']);
   });

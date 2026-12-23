@@ -164,6 +164,7 @@ describe('which folders are volumes', () => {
       provider: 'google-drive',
       folderId: full.id,
       path: 'S/Vol 1',
+      parentId: drive.folder('S').id,
       modifiedTime: '2026-11-05T00:00:00.000Z',
       stamp: '2026-11-05T00:00:00.000Z'
     });
@@ -200,7 +201,7 @@ describe('two folders of one path', () => {
     drive.fileIn(drive.twin('S/Vol 1'), 'a.cbz');
     await cache.fetch();
     expect(cache.listing.getPageFolder('S/Vol 1')?.folderId).toBe(full.id);
-    expect(files()).toEqual(['S/Vol 1/a.cbz']);
+    expect(files()).toEqual(['Vol 1/a.cbz']);
   });
 });
 
@@ -497,23 +498,25 @@ describe('where files are filed', () => {
     expect(files()).toEqual(['Series/Vol 1.cbz', 'Series/Vol 1.webp', 'Series/series.json']);
   });
 
-  it('uses the whole path in a series that holds a page folder', async () => {
+  it('keeps it around page folders too, and the whole path only in one', async () => {
     drive.file('S/Vol 1/1.jpg');
+    drive.file('S/Vol 1/series.json');
     drive.file('S/Vol 1.mokuro');
     drive.file('S/Extras/a.cbz');
     drive.file('S/Extras/a.jpg');
-    drive.file('Group/S/Vol 1.mokuro');
+    drive.file('Group/S/Vol 2.cbz');
     drive.file('Group/T/Vol 1.cbz');
+    drive.file('Group/Pictures/1.jpg');
     await cache.fetch();
+    expect(pages()).toEqual(['Group/Pictures', 'S/Vol 1']);
     expect(files()).toEqual([
-      'Group/S/Vol 1.mokuro',
-      'S/Extras/a.cbz',
-      'S/Extras/a.jpg',
+      'Extras/a.cbz',
+      'Extras/a.jpg',
       'S/Vol 1.mokuro',
+      'S/Vol 1/series.json',
+      'S/Vol 2.cbz',
       'T/Vol 1.cbz'
     ]);
-    // The files of the series `S` name the folder `S`, not a stranger's.
-    expect(cache.getListedSeriesFolderIds('S')).toEqual([drive.folder('S').id]);
   });
 
   it('drops a page that was stored with a wrong type', async () => {
@@ -581,6 +584,151 @@ describe('listings beside the cache', () => {
     await cache.replaceFolderEntries('Group', () => cache.listSeriesFolder('Group', ['reader']));
     expect(files()).toEqual(['Group/note.mokuro', 'Series/Vol 1.cbz']);
     expect(cache.listing.read()).toBe(before);
+  });
+
+  describe('a series inside a group folder', () => {
+    const one = (series: string) => cache.listSeriesFolder(series, ['reader']);
+    const refresh = (series: string) => cache.replaceFolderEntries(series, () => one(series));
+
+    beforeEach(async () => {
+      drive.file('Group/Series/Vol 1.cbz');
+      drive.file('Group/Series/Vol 1.mokuro');
+      drive.file('Group/Series/Vol 2.cbz');
+      await cache.fetch();
+    });
+
+    it('is listed where the cache files it, and stays in the cache', async () => {
+      const before = cache.listing.read();
+      const listing = await one('Series');
+      expect(listing.files.map((file) => file.path).sort()).toEqual([
+        'Series/Vol 1.cbz',
+        'Series/Vol 1.mokuro',
+        'Series/Vol 2.cbz'
+      ]);
+      expect(listing.otherFolders).toEqual([]);
+      await refresh('Series');
+      expect(cache.listing.read()).toBe(before);
+    });
+
+    it('is one series with the folder of its name in the library, or outside it', async () => {
+      drive.file('Series/Vol 3.cbz');
+      const loose = drive.add({ name: 'Series', mimeType: MIME });
+      drive.fileIn(loose, 'Vol 4.cbz');
+      await cache.fetch();
+      await refresh('Series');
+      expect(files()).toEqual([
+        'Series/Vol 1.cbz',
+        'Series/Vol 1.mokuro',
+        'Series/Vol 2.cbz',
+        'Series/Vol 3.cbz',
+        'Series/Vol 4.cbz'
+      ]);
+    });
+
+    it('says what else its folder holds, so that nobody deletes it whole', async () => {
+      drive.file('Group/Series/Scans/1.jpg');
+      drive.file('Group/Series/Extras/a.cbz');
+      drive.folder('Group/Series/Empty');
+      expect(await one('Series')).toMatchObject({ pageFolders: [], otherFolders: ['Scans'] });
+    });
+
+    // An id outlives every rename and move: what it names by now has to be asked.
+    const group = () => drive.folder('Group');
+    const held = () => drive.folder('Group/Series');
+    const MIME = 'application/vnd.google-apps.folder';
+    const outside = () => drive.add({ name: 'Backups', mimeType: MIME });
+    const elsewhere: Record<string, () => unknown> = {
+      'was renamed': () => (held().name = 'New'),
+      'was renamed in case only': () => (held().name = 'series'),
+      'was moved into another series': () => (held().parents = [drive.folder('Other').id]),
+      'was moved out of the library': () => (held().parents = [outside().id]),
+      'is in a folder that was renamed': () => (group().name = 'Finished'),
+      'is in a folder that was moved out of the library': () => (group().parents = [outside().id]),
+      'is in a library that was renamed': () => (drive.nodes.get('reader')!.name = 'Old library'),
+      'was made a page folder': () => {
+        for (const node of drive.childrenOf(held().id)) drive.nodes.delete(node.id);
+        drive.file('Group/Series/001.jpg');
+      }
+    };
+    for (const [what, change] of Object.entries(elsewhere)) {
+      it(`is this series no longer once it ${what}`, async () => {
+        const readers = what.startsWith('is in a library') ? [] : ['reader'];
+        change();
+        const listing = await cache.listSeriesFolder('Series', readers);
+        expect(listing).toMatchObject({ files: [], otherFolders: [], moved: true });
+        await cache.replaceFolderEntries('Series', async () => listing);
+        expect(files()).toEqual([]);
+        // The feed moves only what the cache holds, so it could not bring it back.
+        expect(cache.changeFeedUsable()).toBe(false);
+      });
+    }
+
+    it('is the same series in Unicode of the same form only', async () => {
+      const [composed, apart] = ['ガガ', 'ガガ'].map((name, i) =>
+        name.normalize(i ? 'NFD' : 'NFC')
+      );
+      drive.file(`Group/${composed}/Vol 1.cbz`);
+      await cache.fetch();
+      expect((await one(composed)).files).toHaveLength(1);
+      drive.folder(`Group/${composed}`).name = apart;
+      expect(await one(composed)).toMatchObject({ files: [], moved: true });
+    });
+
+    it('is empty once it is gone, in the trash or for good', async () => {
+      held().trashed = true;
+      const inTrash = await one('Series');
+      expect(inTrash.files).toEqual([]);
+      expect(inTrash.moved).toBeUndefined();
+      drive.trash(held());
+      expect((await one('Series')).files).toEqual([]);
+      expect((await one('Series')).moved).toBeUndefined();
+    });
+
+    it('is not the new folder that took its name', async () => {
+      for (const gone of [() => (held().name = 'New'), () => (held().trashed = true)]) {
+        use(new FakeDrive());
+        drive.file('Group/Series/Vol 1.cbz');
+        await cache.fetch();
+        gone();
+        drive.file('Series/Vol 1.cbz');
+        const listing = await one('Series');
+        expect(listing.files).toHaveLength(1);
+        expect(listing.files[0]).toMatchObject({ parentId: drive.folder('Series').id });
+        expect(listing.moved).toBe(true);
+        // Shown now, it is the series.
+        await refresh('Series');
+        expect((await one('Series')).moved).toBeUndefined();
+      }
+    });
+
+    it('is still the series when the library, and all in it, lies elsewhere', async () => {
+      drive.nodes.get('reader')!.parents = [outside().id];
+      const listing = await one('Series');
+      expect(listing.files).toHaveLength(3);
+      expect(listing.moved).toBeUndefined();
+    });
+
+    it('cannot be listed when Drive does not say what became of it', async () => {
+      const before = cache.listing.read();
+      for (const status of [403, 400]) {
+        for (const asked of [held().id, group().id]) {
+          drive.beforeGet = (id) => {
+            if (id === asked) throw refusal(status, 'cannotSay');
+          };
+          await expect(refresh('Series')).rejects.toBeDefined();
+        }
+      }
+      expect(cache.listing.read()).toBe(before);
+    });
+
+    it('lends its text to no page folder of that name, and is not lost to it', async () => {
+      drive.file('Series/Vol 1/1.jpg');
+      const listing = await one('Series');
+      expect(listing.pageFolders.map((folder) => folder.path)).toEqual(['Series/Vol 1']);
+      expect(listing.files).toEqual([]);
+      await refresh('Series');
+      expect(files()).toEqual(['Series/Vol 1.cbz', 'Series/Vol 1.mokuro', 'Series/Vol 2.cbz']);
+    });
   });
 
   it('lists the root', async () => {

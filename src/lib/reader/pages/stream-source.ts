@@ -120,6 +120,12 @@ export class StreamPageSource implements PageSource, OpenSource {
   private readonly gone = new Set<number>();
   /** Not found; the folder is being asked. */
   private readonly checking = new Set<number>();
+  /** No answer for these: is it them, or the server? The server's next answer tells. */
+  private readonly doubted = new Set<number>();
+  /** Those, and the page that was asked for because of them: the folder tells. */
+  private askingFolder = false;
+  /** No answer for these either, since the source waits. */
+  private readonly unanswered = new Set<number>();
 
   private readonly jobs = new Map<number, Job>();
   private readonly waiters = new Map<number, Waiter>();
@@ -399,6 +405,7 @@ export class StreamPageSource implements PageSource, OpenSource {
     for (const index of [...this.waiters.keys()]) {
       if (!this.wanted.has(index)) this.want(index, this.farTicket(index));
     }
+    this.askAnother();
   }
 
   private want(index: number, ticket: PageTicket): void {
@@ -407,7 +414,8 @@ export class StreamPageSource implements PageSource, OpenSource {
       if (this.near.has(index)) this.held.set(index, file);
       if (!this.outdated.has(index)) return;
     }
-    if (this.jobs.has(index) || this.checking.has(index) || this.failed.has(index)) return;
+    if (this.jobs.has(index) || this.failed.has(index)) return;
+    if (this.checking.has(index) || this.doubted.has(index)) return;
     const page = this.located[index];
     if (!page || this.gone.has(index)) return;
     const asked = this.waiters.has(index);
@@ -491,14 +499,59 @@ export class StreamPageSource implements PageSource, OpenSource {
 
   private fail(index: number, job: Job, error: unknown): void {
     const reason = error instanceof NotAnImageError ? 'not-an-image' : failureOf(error);
-    if (reason === 'no-answer') return this.enterWait('unreachable');
+    if (reason === 'no-answer' && this.wait) {
+      this.unanswered.add(index);
+      return this.enterWait('unreachable');
+    }
+    if (reason === 'no-answer') {
+      this.doubted.add(index);
+      return job.probe ? void this.askFolder() : undefined;
+    }
     if (reason === 'sign-in') return this.enterWait('sign-in');
     this.answered();
     if (reason === 'gone' || reason === 'nested') return void this.lookFor(index, job.page);
     if (reason === 'refused' || reason === 'not-an-image') return this.failPage(index, reason);
+    this.serverFailed(index);
+  }
+
+  private serverFailed(index: number): void {
     if (this.isVisible(index)) return this.failPage(index, 'server');
     this.tired.add(index);
     this.refuse(index, 'server');
+  }
+
+  /**
+   * Pages whose answer always breaks off must not stop all the others. So before the
+   * source waits, another page is asked for, once, and when that is silent too the
+   * folder: it is listed. With no page left to ask for, those on their way tell, and
+   * without any the folder at once.
+   */
+  private askAnother(): void {
+    if (this.doubted.size === 0 || this.askingFolder || !this.mayFetch()) return;
+    if ([...this.jobs.values()].some((job) => job.probe)) return;
+    const from = this.front();
+    const others = this.located
+      .map((_, index) => index)
+      .filter((index) => this.isLacking(index) && !this.failed.has(index))
+      .filter((index) => !this.doubted.has(index) && !this.tired.has(index))
+      .sort((a, b) => Math.abs(a - from) - Math.abs(b - from));
+    if (others.length > 0) this.askOnce(others[0]);
+    else if (this.jobs.size === 0) void this.askFolder();
+  }
+
+  private async askFolder(): Promise<void> {
+    this.askingFolder = true;
+    await this.list().finally(() => (this.askingFolder = false));
+    // An answer of any kind has ended the doubt.
+    if (this.doubted.size > 0 && this.mayFetch()) this.enterWait('unreachable');
+  }
+
+  /** The server answered, if only with a refusal: it is not away, and the doubted pages are broken. */
+  private answered(): void {
+    if (this.wait) this.resume();
+    const broken = [...this.doubted];
+    this.doubted.clear();
+    for (const index of broken) this.serverFailed(index);
   }
 
   private failPage(index: number, reason: PageFailedReason): void {
@@ -612,6 +665,7 @@ export class StreamPageSource implements PageSource, OpenSource {
       if (!this.isKept(index)) this.refuse(index, reason);
     }
     this.retrying = null;
+    this.doubted.clear();
     clearInterval(this.probeTimer);
     if (reason === 'unreachable') {
       this.probeTimer = setInterval(() => {
@@ -621,14 +675,10 @@ export class StreamPageSource implements PageSource, OpenSource {
     this.changedAll();
   }
 
-  /** The server answered, if only to refuse one page. */
-  private answered(): void {
-    if (this.wait) this.resume();
-  }
-
   private resume(): void {
     this.wait = null;
     clearInterval(this.probeTimer);
+    this.unanswered.clear();
     this.tired.clear();
     this.changedAll();
     this.listWhenPossible();
@@ -637,7 +687,8 @@ export class StreamPageSource implements PageSource, OpenSource {
 
   /**
    * One page, one try: is the server back? `asked`: the page whose "Try again"
-   * was pressed, which shows that it is loading.
+   * was pressed, which shows that it is loading. Else each time another page, and
+   * after the last one the folder, for the one on screen may be broken itself.
    */
   private probe(asked?: number): void {
     if (this.disposed || !this.wait || !this.started) return;
@@ -645,19 +696,32 @@ export class StreamPageSource implements PageSource, OpenSource {
     if (!this.access) return void this.signInFirst(asked);
     if ([...this.jobs.values()].some((job) => job.probe)) return;
     if (!this.files) return this.listWhenPossible();
-    const lacking = (index: number) =>
-      !!this.located[index] &&
-      !this.peek(index) &&
-      !this.isKept(index) &&
-      !this.gone.has(index) &&
-      !this.jobs.has(index);
     const order = [...(asked === undefined ? [] : [asked]), ...this.wanted.keys()];
-    const index = order.find(lacking);
-    if (index === undefined) return;
+    const lacking = order.filter((index) => this.isLacking(index));
+    const index = lacking.find((index) => index === asked || !this.unanswered.has(index));
+    if (index === undefined) {
+      this.unanswered.clear();
+      return void this.list();
+    }
     if (asked !== undefined) {
       this.retrying = index;
       this.changed(index);
     }
+    this.askOnce(index);
+  }
+
+  /** In the folder, and neither here nor on its way. */
+  private isLacking(index: number): boolean {
+    return (
+      !!this.located[index] &&
+      !this.peek(index) &&
+      !this.isKept(index) &&
+      !this.gone.has(index) &&
+      !this.jobs.has(index)
+    );
+  }
+
+  private askOnce(index: number): void {
     this.run(index, {
       page: this.located[index]!,
       ticket: { level: 'visible', rank: 0 },
@@ -775,6 +839,7 @@ export class StreamPageSource implements PageSource, OpenSource {
           continue;
         }
         this.listingFailed(reason, folder);
+        if (reason !== 'no-answer' && this.mayFetch()) this.answered();
         return false;
       }
     }
@@ -845,6 +910,7 @@ export class StreamPageSource implements PageSource, OpenSource {
       if (!same) {
         this.failed.delete(index);
         this.tired.delete(index);
+        this.doubted.delete(index);
         this.cancel(index);
         if (was && now) this.replaced(index);
         changed.push(index);

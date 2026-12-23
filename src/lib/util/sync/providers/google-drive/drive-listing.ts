@@ -8,9 +8,15 @@
  */
 import type { FoundVerdict } from '#lib/catalog/page-folder-verdicts.js';
 import { otherFoldersOf } from '../../core/page-request';
-import { isImageName, isPagePath, storedVerdict } from '../../page-folders';
+import {
+  evidenceInside,
+  isImageName,
+  isJunkFolder,
+  isPagePath,
+  storedVerdict
+} from '../../page-folders';
 import type { DriveFileMetadata, PageFolder, SeriesListing } from '../../provider-interface';
-import { isSyncableFile } from '../../syncable-file';
+import { isDirectlyInFolder, isSyncableFile } from '../../syncable-file';
 import { driveApiClient, escapeNameForDriveQuery, type ListFilesOptions } from './api-client';
 import type { DriveFile } from './constants';
 import {
@@ -24,14 +30,16 @@ import {
   LibraryTree,
   notePages,
   pageHoldersOf,
-  placementOf,
+  placeFile,
+  idsOf,
   READER_FOLDER,
   recogniseFolders,
   treeFileOf,
   type BookMap,
   type Candidate,
+  type DriveFolder,
   type FolderMap,
-  type PagePlacement,
+  type PageFolderIds,
   type PagesInside,
   type Recognised,
   type TreeFile
@@ -61,7 +69,25 @@ const LOOK_SIZE = 20;
 /** Walk bound below a series folder. */
 const MAX_LEVELS = 8;
 
-export type DriveSeriesListing = SeriesListing & { files: DriveFileMetadata[] };
+export type DriveSeriesListing = SeriesListing & {
+  /**
+   * By their whole paths. What lies in a folder of the series' name elsewhere is among
+   * them only while the series has no page folder: it stands beside none.
+   */
+  files: DriveFileMetadata[];
+  /** What the cache has under the series' name ({@link placeFile}), wherever it lies. */
+  filed: DriveFileMetadata[];
+};
+
+/** The folders a series was listed in: what the cache holds of them. */
+export interface HeldFolders {
+  /** Those with a file of the series directly in them. */
+  ids: ReadonlySet<string>;
+  /** Those of them that held an archive. */
+  withArchives: ReadonlySet<string>;
+  /** Every folder as it was listed. */
+  folders: FolderMap;
+}
 
 export interface DriveListingOptions {
   /** The account is known to hold page folders: do not begin with a query for everything. */
@@ -83,7 +109,7 @@ export interface DriveListing {
   readerFolderId: string | null;
   /** Every page folder, two of one path included. */
   pageFolders: PageFolder[];
-  pages: PagePlacement;
+  pages: PageFolderIds;
   pagesInside: PagesInside;
   books: BookMap;
   /** Requests this listing took. */
@@ -96,7 +122,7 @@ export interface DriveListing {
 
 /** {@link Recognised}, with every candidate settled. */
 export interface Settled extends Recognised {
-  pages: PagePlacement;
+  pages: PageFolderIds;
   /** What the images inside told, to be stored ({@link saveFound}). */
   verdicts: FoundVerdict[];
 }
@@ -116,8 +142,67 @@ export interface SettleOptions {
   alive?: () => boolean;
 }
 
-function isRefusedQuery(error: unknown): boolean {
-  return (error as { status?: unknown } | null)?.status === 400;
+const statusOf = (error: unknown) => (error as { status?: unknown } | null)?.status;
+const isRefusedQuery = (error: unknown) => statusOf(error) === 400;
+
+/** One folder as it is now; null when this app can see none of that id, or not in use. */
+export async function lookUpFolder(id: string): Promise<DriveFolder | null> {
+  try {
+    const meta = (await driveApiClient.getFileMetadata(
+      id,
+      'id,name,mimeType,parents,trashed,ownedByMe,modifiedTime'
+    )) as DriveFile | undefined;
+    if (!meta || meta.mimeType !== FOLDER_MIME || meta.trashed || meta.ownedByMe === false) {
+      return null;
+    }
+    return driveFolderOf(meta);
+  } catch (error) {
+    // Drive's answer for a folder this app cannot see (`drive.file`): not
+    // in the whole-account listing either.
+    if (statusOf(error) === 404) return null;
+    throw error;
+  }
+}
+
+/**
+ * What became of the folder of a series that is held by its id. An id outlives every
+ * rename and move, so it is `there` only while the folder, and each one above it up
+ * to the library, has the name and the parent it was listed with.
+ */
+async function whereIsFolder(
+  id: string,
+  series: string,
+  known: FolderMap,
+  readerIds: ReadonlySet<string>
+): Promise<'there' | 'moved' | 'gone'> {
+  const way = [id];
+  for (
+    let up = known.get(id)?.parent;
+    up && known.has(up) && !readerIds.has(up) && !way.includes(up);
+    up = known.get(up)?.parent
+  ) {
+    way.push(up);
+  }
+  const [folder, ...above] = await Promise.all(way.map(lookUpFolder));
+  if (!folder) return 'gone';
+  const same = (now: DriveFolder | null, at: string, name = known.get(at)?.name) =>
+    known.has(at) && now?.name === name && now?.parent === known.get(at)?.parent;
+  const there = same(folder, id, series) && above.every((now, i) => same(now, way[i + 1]));
+  return there ? 'there' : 'moved';
+}
+
+/**
+ * Do volumes lie deeper in the series than its own folder? Each has its card by the
+ * name of the folder it lies in: they are other series'. (`paths`: of the library.)
+ */
+function holdsOthers(series: string, paths: Iterable<string>): boolean {
+  return [...paths].some((path) => {
+    const below = path
+      .slice(series.length + 1)
+      .split('/')
+      .slice(0, -1);
+    return below.length > 0 && !below.some(isJunkFolder) && isSyncableFile(path);
+  });
 }
 
 /** Runs `work` over `items`, a few at once; the first failure ends it. */
@@ -307,7 +392,7 @@ export class DriveLister {
     }
     return {
       ...found,
-      pages: placementOf(found.pageFolders),
+      pages: idsOf(found.pageFolders),
       verdicts: found.byImages.flatMap(({ id, path, modifiedTime }) =>
         modifiedTime && pagesInside.get(id) && !known.has(id)
           ? [{ path, stamp: modifiedTime, verdict: 'pages' as const }]
@@ -338,10 +423,10 @@ export class DriveLister {
    * images, given up once naming the folders would have been cheaper, or batches
    * of folders.
    */
-  private async covers(tree: LibraryTree, pages: PagePlacement, bill: Bill): Promise<DriveFile[]> {
+  private async covers(tree: LibraryTree, pages: PageFolderIds, bill: Bill): Promise<DriveFile[]> {
     const holders = coverFoldersOf(tree, pages);
     const batches = Math.ceil(holders.length / this.parentsPerQuery);
-    const volumes = pages.ids.size;
+    const volumes = pages.size;
     if (volumes * PAGES_PER_VOLUME <= batches * ENTRIES_PER_REQUEST) {
       let requests = 0;
       let stopped = false;
@@ -355,13 +440,16 @@ export class DriveLister {
 
   /**
    * One series folder, afresh: everything directly in it, and what its subfolders
-   * hold except the pages of page folders.
+   * hold except the pages of page folders. `held`: where the cache has the series,
+   * which can be anywhere (`Group/Series`, see `placeFile`).
    */
   async listSeries(
     series: string,
     readerIds: string[],
-    readerFolderId: string | null
+    readerFolderId: string | null,
+    held: HeldFolders = { ids: new Set(), withArchives: new Set(), folders: new Map() }
   ): Promise<DriveSeriesListing> {
+    if (series === READER_FOLDER) return this.listLoose(readerIds, held);
     const bill: Bill = { requests: 0 };
     const folders: FolderMap = new Map(readerIds.map((id) => [id, { name: READER_FOLDER }]));
     const named = ` and name='${escapeNameForDriveQuery(series)}' and mimeType='${FOLDER_MIME}'`;
@@ -369,21 +457,17 @@ export class DriveLister {
       (folder) => folder.name === series
     );
     for (const folder of own) folders.set(folder.id, driveFolderOf(folder));
+    const elsewhere = await this.listElsewhere(
+      series,
+      [...held.ids].filter((id) => !folders.has(id)),
+      held,
+      new Set(readerIds),
+      bill
+    );
 
-    const files: DriveFile[] = [];
-    let level = own.map((folder) => folder.id);
-    for (let depth = 0; level.length > 0 && depth < MAX_LEVELS; depth++) {
-      // Below the series folder an image may be a page: those are asked for by folder.
-      const items = await this.childrenOf(level, depth === 0 ? 'all' : 'other', ENTRY_FIELDS, bill);
-      level = [];
-      for (const item of items) {
-        if (item.mimeType !== FOLDER_MIME) files.push(item);
-        else if (!folders.has(item.id)) {
-          folders.set(item.id, driveFolderOf(item));
-          level.push(item.id);
-        }
-      }
-    }
+    // Below the series folder an image may be a page: those are asked for by folder.
+    const ownIds = own.map((folder) => folder.id);
+    const { files, whole } = await this.walk(ownIds, folders, 'other', bill);
 
     const tree = new LibraryTree(folders);
     const candidates = candidatesOf(tree);
@@ -398,9 +482,9 @@ export class DriveLister {
     // asks may be about to delete the series.
     const { pages } = found;
     const others = coverFoldersOf(tree, pages).filter((id) => tree.place(id)!.ids.length > 1);
-    const held = new Set(files.map((file) => file.id));
+    const seen = new Set(files.map((file) => file.id));
     for (const image of await this.childrenOf(others, 'images', ENTRY_FIELDS, bill)) {
-      if (image.mimeType !== FOLDER_MIME && !held.has(image.id)) files.push(image);
+      if (image.mimeType !== FOLDER_MIME && !seen.has(image.id)) files.push(image);
     }
 
     const paths = new Map<DriveFile, string>();
@@ -411,13 +495,132 @@ export class DriveLister {
     }
     const kinds = new Map([...candidates.values()].map((c) => [c.path, found.kinds.get(c.id)]));
     for (const folder of found.pageFolders) kinds.set(folder.path, 'pages');
+    const listed = [...paths]
+      .filter(([, path]) => isSyncableFile(path))
+      .map(([file, path]) => driveEntry(file, path));
+    const apart = found.pageFolders.length > 0;
+    const shared = elsewhere.shared || !whole || holdsOthers(series, paths.values());
+    const filed = new Map(elsewhere.files.map((entry) => [entry.fileId, entry]));
+    for (const file of files) {
+      const placed = placeFile(file, tree, pages);
+      if (placed?.key === series) filed.set(placed.entry.fileId, placed.entry);
+    }
+    // A folder of this name that was not there before: what is in it nobody was shown.
+    const direct = [...listed, ...elsewhere.files].filter((f) =>
+      isDirectlyInFolder(f.path, series)
+    );
+    const unseen = held.ids.size > 0 && direct.some((f) => !held.ids.has(f.parentId!));
     return {
-      files: [...paths]
-        .filter(([, path]) => isSyncableFile(path))
-        .map(([file, path]) => driveEntry(file, path)),
+      files: apart ? listed : [...listed, ...elsewhere.files],
       pageFolders: found.pageFolders,
-      otherFolders: otherFoldersOf(series, paths.values(), (path) => kinds.get(path))
+      otherFolders: [
+        ...otherFoldersOf(series, paths.values(), (path) => kinds.get(path)),
+        ...elsewhere.otherFolders
+      ],
+      filed: [...filed.values()],
+      ...(shared ? { shared } : {}),
+      ...(elsewhere.moved || unseen ? { moved: true as const } : {})
     };
+  }
+
+  /**
+   * The volumes that lie in the library's own folder: the card has its name, as every
+   * card has that of the folder its files lie in.
+   */
+  private async listLoose(readerIds: string[], held: HeldFolders): Promise<DriveSeriesListing> {
+    const tree = new LibraryTree(new Map(readerIds.map((id) => [id, { name: READER_FOLDER }])));
+    const files = (await this.listRoot(readerIds)).flatMap((file) => {
+      const placed = placeFile(file, tree);
+      return placed?.key === READER_FOLDER ? [placed.entry] : [];
+    });
+    const readers = new Set(readerIds);
+    const moved =
+      [...held.ids].some((id) => !readers.has(id)) ||
+      (held.ids.size > 0 && files.some((file) => !held.ids.has(file.parentId!)));
+    return {
+      files,
+      filed: files,
+      pageFolders: [],
+      otherFolders: [],
+      shared: true,
+      ...(moved ? { moved } : {})
+    };
+  }
+
+  /**
+   * The series' folders of `ids`, which do not lie at the library's top. `moved`:
+   * one of them is the series no longer, and has become something else.
+   */
+  private async listElsewhere(
+    series: string,
+    ids: string[],
+    held: HeldFolders,
+    readerIds: ReadonlySet<string>,
+    bill: Bill
+  ) {
+    const found = {
+      files: [] as DriveFileMetadata[],
+      otherFolders: [] as string[],
+      moved: false,
+      shared: false
+    };
+    await inParallel(ids, async (id) => {
+      const now = await whereIsFolder(id, series, held.folders, readerIds);
+      if (now !== 'there') {
+        found.moved ||= now === 'moved';
+        return;
+      }
+      const folders: FolderMap = new Map([
+        [READER_FOLDER, { name: READER_FOLDER }],
+        [id, { name: series, parent: READER_FOLDER }]
+      ]);
+      const { files, whole } = await this.walk([id], folders, 'all', bill);
+      const tree = new LibraryTree(folders);
+      const pathOf = (file: DriveFile) =>
+        [...tree.place(file.parents?.[0])!.names, file.name].join('/');
+      const inside = evidenceInside(files.map((file) => pathOf(file).slice(series.length + 1)));
+      // Images without an archive are none of the series' here, but somebody's pictures or
+      // scans. Where its archives were, it has been replaced.
+      if (inside.imageInside && !inside.archiveInside) {
+        found.moved ||= held.withArchives.has(id);
+        return;
+      }
+      found.shared ||= !whole || holdsOthers(series, files.map(pathOf));
+      for (const file of files) {
+        if (file.parents?.[0] !== id || !isSyncableFile(pathOf(file))) continue;
+        found.files.push(driveEntry(file, pathOf(file)));
+      }
+      found.otherFolders.push(...otherFoldersOf(series, files.map(pathOf), () => undefined));
+    });
+    return found;
+  }
+
+  /**
+   * Every file below the folders `level`, and every folder there into `folders`. Not
+   * `whole` when something below was not looked into: a `mokuro-reader`, which is a
+   * library of its own wherever it lies, or what is deeper than any library goes.
+   */
+  private async walk(
+    level: string[],
+    folders: FolderMap,
+    below: 'all' | 'other',
+    bill: Bill
+  ): Promise<{ files: DriveFile[]; whole: boolean }> {
+    const files: DriveFile[] = [];
+    let whole = true;
+    for (let depth = 0; level.length > 0 && depth < MAX_LEVELS; depth++) {
+      const items = await this.childrenOf(level, depth === 0 ? 'all' : below, ENTRY_FIELDS, bill);
+      level = [];
+      for (const item of items) {
+        if (item.mimeType !== FOLDER_MIME) files.push(item);
+        else if (item.name === READER_FOLDER) whole = false;
+        else if (!folders.has(item.id)) {
+          folders.set(item.id, driveFolderOf(item));
+          level.push(item.id);
+        }
+      }
+    }
+    return { files, whole: whole && level.length === 0 };
   }
 
   /** Everything directly in the reader folders. */

@@ -102,6 +102,8 @@ export function positionPlan(volume: string): Readable<PositionPlan> {
  * Answer an offer. `jump` moves to the offered page (not a page view, no
  * completion notice); `stay` keeps the current one. Either way the answer is a
  * history event, so it syncs and is never asked again for that reading.
+ * `pageCount` is what the page may be judged finished by: 0 for a volume that is
+ * streamed (`pageCountToFinish`), whose flag then stays as it is.
  */
 export async function answerPosition(
   volume: string,
@@ -115,8 +117,9 @@ export async function answerPosition(
       volume,
       offer.page,
       offer.chars,
-      isVolumeComplete(offer.page, pageCount),
-      offer.at
+      pageCount > 0 ? isVolumeComplete(offer.page, pageCount) : undefined,
+      offer.at,
+      offer.last
     );
   }
   await recordEvent(

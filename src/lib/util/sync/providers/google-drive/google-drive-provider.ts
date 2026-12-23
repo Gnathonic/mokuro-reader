@@ -13,7 +13,6 @@ import type {
   PageAccess,
   PageFolder,
   RootListing,
-  SeriesListing,
   StorageQuota,
   UploadFileResult
 } from '../../provider-interface';
@@ -44,6 +43,7 @@ import {
   escapeNameForDriveQuery
 } from '#lib/util/sync/providers/google-drive/api-client.js';
 import { driveFilesCache } from '#lib/util/sync/providers/google-drive/drive-files-cache.js';
+import type { DriveSeriesListing } from './drive-listing';
 import {
   GOOGLE_DRIVE_CONFIG,
   type DriveFile
@@ -728,9 +728,8 @@ class GoogleDriveProvider implements SyncProvider {
     }
   }
 
-  async listSeriesFolder(series: string): Promise<SeriesListing> {
+  async listSeriesFolder(series: string): Promise<DriveSeriesListing> {
     const readers = await this.ownReaderFolderIds();
-    if (readers.length === 0) return { files: [], pageFolders: [], otherFolders: [] };
     return driveFilesCache.listSeriesFolder(series.replace(/^\/+|\/+$/g, ''), readers);
   }
 
@@ -873,8 +872,8 @@ class GoogleDriveProvider implements SyncProvider {
   /**
    * Every live reader folder's id this account OWNS (duplicates included, as
    * the listing sees them — it lists `'me' in owners` only). The quick tier's
-   * three reads start together: one lookup serves them all (30 s), a failed
-   * one is not kept.
+   * three reads start together: one lookup serves them all (30 s). A failed one
+   * is not kept, nor one that found none: the first upload makes the folder.
    */
   private quickReaderFolderIds(): Promise<string[]> {
     if (this.quickReaderIds && Date.now() - this.quickReaderIds.at < 30_000) {
@@ -891,9 +890,10 @@ class GoogleDriveProvider implements SyncProvider {
     })();
     const entry = { at: Date.now(), ids };
     this.quickReaderIds = entry;
-    ids.catch(() => {
+    const forget = () => {
       if (this.quickReaderIds === entry) this.quickReaderIds = null;
-    });
+    };
+    ids.then((found) => found.length === 0 && forget(), forget);
     return ids;
   }
 
@@ -1347,12 +1347,18 @@ class GoogleDriveProvider implements SyncProvider {
 
       // Only a file directly in the folder names it: one that lies deeper names a
       // subfolder.
-      const folderId = seriesFiles.find((f) => isDirectlyInFolder(f.path, seriesTitle))?.parentId;
+      const direct = seriesFiles.filter((f) => isDirectlyInFolder(f.path, seriesTitle));
+      const [folderId, another] = new Set(direct.map((f) => f.parentId));
 
-      if (!folderId) {
-        // No parent ID stored - fall back to individual file deletion
+      // The library's own folder never goes, and of a series in two folders neither
+      // does: what else they hold, nobody was shown. Its files go one by one.
+      if (
+        !folderId ||
+        another !== undefined ||
+        seriesTitle === GOOGLE_DRIVE_CONFIG.FOLDER_NAMES.READER
+      ) {
         throw new ProviderError(
-          `Series folder ID not found in cache for '${seriesTitle}'`,
+          `No one folder is the series '${seriesTitle}'`,
           'google-drive',
           'FOLDER_NOT_FOUND',
           false,

@@ -23,6 +23,7 @@ import {
   adoptPosition,
   registerCompletionListener,
   reopenGrownVolume,
+  restoreVolumePosition,
   updateProgress,
   volumes,
   volumesWithTrash
@@ -72,6 +73,25 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   _resetHistoryTurns();
+});
+
+it('a move that says nothing of the end leaves a finish, however young, and its date', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(REVISIT);
+  volumesWithTrash.set({ v: new VolumeData({ progress: PAGES - 1 }) });
+  updateProgress('v', PAGES, 10, true, PAGES);
+  const { completedAt } = get(volumesWithTrash).v;
+  updateProgress('v', PAGES - 1, undefined, false, undefined, { onlyMoves: true });
+  expect(get(volumesWithTrash).v).toMatchObject({
+    progress: PAGES - 1,
+    chars: 10,
+    completed: true,
+    completedAt
+  });
+  updateProgress('v', PAGES - 2, undefined, false);
+  expect(get(volumesWithTrash).v.completed).toBe(false);
+  vi.useRealTimers();
+  clearVolumes();
 });
 
 describe('#304 revisiting a finished volume', () => {
@@ -360,6 +380,70 @@ describe('a folder that was still being filled when its last page was read', () 
     adoptPosition('v', 40, 0, true, REVISIT + 1000);
     reopenGrownVolume('v', 40);
     expect(record().completed).toBe(true);
+  });
+
+  it('takes back no finish that was the whole volume, on this device or as a copy of it', () => {
+    for (const marked of [undefined, 5]) {
+      // Read here from an archive, or marked as read; the folder has 5 pages so far.
+      finishedLastYear();
+      if (marked) markVolumeAsComplete('v', marked);
+      updateProgress('v', 3, 0, false, 5, { mayGrow: true });
+      finishAt(5, 5);
+      expect(JSON.stringify(record())).not.toContain('finishedPages');
+      reopenGrownVolume('v', 200);
+      expect(record()).toMatchObject({ completed: true, completedAt: FINISHED });
+    }
+  });
+
+  it('nor one another device brings without knowing how many pages there are', () => {
+    finishAt(5, 5);
+    adoptPosition('v', 200, 0, undefined, REVISIT + 1000);
+    expect(record().completed).toBe(true);
+    reopenGrownVolume('v', 201);
+    expect(record().completed).toBe(true);
+
+    // A page that is not the end is no such finish.
+    clearVolumes();
+    finishAt(5, 5);
+    adoptPosition('v', 6, 0, false, REVISIT + 1000);
+    expect(record().finishedPages).toBe(5);
+  });
+
+  it('is what a look-up puts back with the rest of the position', () => {
+    finishAt(5, 5);
+    const { progress, chars, completed, completedAt, finishedPages } = record();
+    updateProgress('v', 1, 0, false, 5, { mayGrow: true });
+    updateProgress('v', 5, 0, true, 5);
+    expect(record().finishedPages).toBeUndefined();
+    const before = { progress, chars, completed, completedAt, finishedPages };
+    restoreVolumePosition('v', before, REVISIT + 1000, { announce: false });
+    expect(record().finishedPages).toBe(5);
+
+    restoreVolumePosition('v', { progress: 2, chars: 0, completed: false }, REVISIT + 2000, {
+      announce: false
+    });
+    expect(JSON.stringify(record())).not.toContain('finishedPages');
+  });
+
+  // Whatever the merge goes by, the taking back must be newer than the finish,
+  // and the count must stay with the finish it belongs to.
+  it('stays reopened when it meets the copy of a device that has not looked', async () => {
+    const { unifiedSyncService } = await import('#lib/util/sync/unified-sync-service.js');
+    const merge = (a: VolumeData, b: VolumeData): VolumeData =>
+      (unifiedSyncService as any).mergeVolumeData({ v: a }, { v: b }).v;
+    finishAt(5, 5);
+    const elsewhere = record();
+    expect(merge(elsewhere, new VolumeData({})).finishedPages).toBe(5);
+    reopenGrownVolume('v', 40);
+    for (const merged of [merge(record(), elsewhere), merge(elsewhere, record())]) {
+      expect(merged.completed).toBeFalsy();
+      expect(merged.completedAt).toBeUndefined();
+    }
+    // One who read on there meanwhile is newer, page and all, and looks for itself.
+    vi.setSystemTime(REVISIT + 60_000);
+    volumesWithTrash.set({ v: elsewhere });
+    updateProgress('v', 6, 0, false, 40, { mayGrow: true });
+    expect(merge(elsewhere, record()).progress).toBe(6);
   });
 
   it('stays finished when the user marks it as read', () => {

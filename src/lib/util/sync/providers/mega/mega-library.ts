@@ -71,6 +71,11 @@ class MegaLibraryTree {
   private readonly live = new Map<any, boolean>();
   private readonly children = new Map<any, Set<any>>();
   private readonly volumes: VolumeFolder[] = [];
+  /**
+   * Libraries that lie in a folder of another one, by their place in that one. What
+   * they hold is listed as theirs, so nothing else says that the folder has it.
+   */
+  readonly nested: string[] = [];
 
   /** `among`: the nodes to look at, when not at all of them. They keep the tree's order. */
   constructor(
@@ -116,6 +121,8 @@ class MegaLibraryTree {
   private findPlace(folder: any): Place | null {
     if (!this.isLive(folder)) return null;
     if (folder.name === MOKURO_FOLDER && folder.directory) {
+      const around = this.placeOf(folder.parent);
+      if (around) this.nested.push(join(around.path, folder.name));
       return { path: '', depth: 0, volume: null, inVolume: '' };
     }
     const above = this.placeOf(folder.parent);
@@ -304,12 +311,15 @@ export function megaLibrary(storage: MegaTreeSource, only?: string): SeriesListi
   return {
     files: tree.files(only),
     pageFolders,
-    otherFolders: only === undefined ? [] : otherFolders(volumes, only)
+    otherFolders: only === undefined ? [] : otherFolders(volumes, tree.nested, only)
   };
 }
 
-function otherFolders(volumes: VolumeFolder[], series: string): string[] {
+function otherFolders(volumes: VolumeFolder[], nested: string[], series: string): string[] {
   const names = new Set<string>();
+  for (const path of nested) {
+    if (path.startsWith(`${series}/`)) names.add(seriesOf(path.slice(series.length + 1)));
+  }
   for (const { name, path, inside, recognised } of volumes) {
     // `series` itself, for a title with a `/`: its subfolders are the ones asked about.
     const subfolders = path === series ? subfoldersOf(inside) : new Map([[name, inside]]);

@@ -12,6 +12,7 @@ import type { VolumeMetadata } from '#lib/types/index.js';
 import { hasFreshPassSince } from '#lib/util/volume-helpers.js';
 import { SERIES_SECTION_KEY } from './series-data';
 import { TRACKING_SECTION_KEY } from './tracking-data';
+import { noteReadElsewhere, readToEndElsewhereAt } from '#lib/positions/read-elsewhere.js';
 import { recordEvent } from '#lib/reading-history/record.js';
 import { VISIT_GAP_MS } from '#lib/reading-history/visits.js';
 
@@ -856,8 +857,12 @@ export function updateProgress(
   chars?: number,
   completed = false,
   pageCount?: number,
-  /** The folder may still be filled: its end now need not be the volume's. */
-  { mayGrow = false } = {}
+  /**
+   * `mayGrow`: the folder may still be filled, its end now need not be the volume's.
+   * `onlyMoves`: the page moves for another reason than reading (the cover toggle), which
+   * says nothing about the end: a finish stands, however young.
+   */
+  { mayGrow = false, onlyMoves = false } = {}
 ) {
   let becameCompleted = false;
   let moved = false;
@@ -897,7 +902,7 @@ export function updateProgress(
       !completed &&
       currentVolume.completed &&
       progress > 0 &&
-      finishSettled(currentVolume.completedAt, Date.parse(nowIso)) &&
+      (onlyMoves || finishSettled(currentVolume.completedAt, Date.parse(nowIso))) &&
       !(
         pageCount &&
         startedFreshPassSince(volume, currentVolume, currentVolume.completedAt, pageCount, false)
@@ -922,6 +927,31 @@ export function updateProgress(
       finished === currentVolume.completed
     ) {
       return prev;
+    }
+
+    // A finish of the whole volume stays one: the end of a part of it, reached
+    // again, must not leave a count that takes that finish back later.
+    const finishedWhole =
+      (currentVolume.completed || currentVolume.completedAt) && !currentVolume.finishedPages;
+    const finishedPages = mayGrow && !finishedWhole ? pageCount : undefined;
+
+    // The end, at the very place another device left: that device read it. The finish
+    // takes the time of that reading and leaves the stamp, so whatever its own record
+    // says wins, and nobody is told of it a second time.
+    const readAt =
+      progress === currentVolume.progress
+        ? readToEndElsewhereAt(volume, Date.parse(currentVolume.lastProgressUpdate), pageCount)
+        : undefined;
+    if (finished && readAt !== undefined) {
+      return {
+        ...prev,
+        [volume]: new VolumeData({
+          ...currentVolume,
+          completed: true,
+          completedAt: currentVolume.completedAt ?? new Date(readAt).toISOString(),
+          finishedPages
+        })
+      };
     }
     moved = true;
 
@@ -977,7 +1007,7 @@ export function updateProgress(
          * into the current goal period. A first finish is a new completion.
          */
         completedAt: newCompletion ? nowIso : currentVolume.completedAt,
-        finishedPages: completed ? (mayGrow ? pageCount : undefined) : currentVolume.finishedPages,
+        finishedPages: completed ? finishedPages : currentVolume.finishedPages,
         lastProgressUpdate: nowIso
       })
     };
@@ -991,11 +1021,12 @@ export function updateProgress(
  * The volume is open and has `pageCount` pages. When it was finished with fewer
  * (a folder that was still uploading), it was not finished, and the date of that
  * goes too. No page was turned: the stamp moves just past the finish it takes
- * back, so that reading done on any device since still wins the merge.
+ * back, so that reading done on any device since still wins the merge. True when
+ * it was so.
  */
-export function reopenGrownVolume(volume: string, pageCount: number): void {
+export function reopenGrownVolume(volume: string, pageCount: number): boolean {
   const { completed, finishedPages } = get(_volumesInternal)[volume] ?? {};
-  if (!completed || !finishedPages || pageCount <= finishedPages) return;
+  if (!completed || !finishedPages || pageCount <= finishedPages) return false;
   _volumesInternal.update((prev) => ({
     ...prev,
     [volume]: new VolumeData({
@@ -1007,11 +1038,15 @@ export function reopenGrownVolume(volume: string, pageCount: number): void {
       ).toISOString()
     })
   }));
+  return true;
 }
 
-/** A finish another device reports, beyond the pages this one finished with, is of the whole. */
+/**
+ * A finish another device reports, beyond the pages this one finished with, is of
+ * the whole. So may one be that it could not tell for want of the page count.
+ */
 const finishedPagesAfter = (current: VolumeData, page: number, completed?: boolean) =>
-  completed && page > (current.finishedPages ?? 0) ? undefined : current.finishedPages;
+  completed !== false && page > (current.finishedPages ?? 0) ? undefined : current.finishedPages;
 
 /**
  * Put a position back as it was, with the given stamp (look-up visits: the
@@ -1021,7 +1056,13 @@ const finishedPagesAfter = (current: VolumeData, page: number, completed?: boole
  */
 export function restoreVolumePosition(
   volume: string,
-  snapshot: { progress: number; chars: number; completed: boolean; completedAt?: string },
+  snapshot: {
+    progress: number;
+    chars: number;
+    completed: boolean;
+    completedAt?: string;
+    finishedPages?: number;
+  },
   stamp: number,
   options: { announce: boolean }
 ): boolean {
@@ -1038,6 +1079,7 @@ export function restoreVolumePosition(
         chars: snapshot.chars,
         completed: snapshot.completed,
         completedAt: snapshot.completedAt,
+        finishedPages: snapshot.finishedPages,
         lastProgressUpdate: new Date(stamp).toISOString()
       })
     };
@@ -1058,20 +1100,25 @@ export function jumpToPosition(
   volume: string,
   progress: number,
   chars: number,
-  completed: boolean,
+  /** undefined = keep the flag: the page does not say. */
+  completed: boolean | undefined,
   /** When that reading happened: a completion it brings is dated then, not now. */
-  readAt: number = Date.now()
+  readAt: number = Date.now(),
+  /** The last page on screen then: past `progress` in a spread. */
+  last: number = progress
 ) {
+  const now = Date.now();
+  if (completed === undefined) noteReadElsewhere(volume, { stamp: now, readAt, last });
   _volumesInternal.update((prev) => {
     const current = prev[volume] || new VolumeData();
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(now).toISOString();
     return {
       ...prev,
       [volume]: new VolumeData({
         ...current,
         progress,
         chars,
-        completed,
+        completed: completed ?? current.completed,
         completedAt: completed
           ? (current.completedAt ?? new Date(readAt).toISOString())
           : current.completedAt,
@@ -1094,7 +1141,7 @@ export function adoptPosition(
   volume: string,
   page: number,
   chars: number,
-  /** undefined = keep the local flag (the page count was unknown). */
+  /** undefined = keep the local flag (the page count was unknown, or the page does not say). */
   completed: boolean | undefined,
   setAt: number
 ): boolean {
@@ -1105,6 +1152,7 @@ export function adoptPosition(
     const stamp = Date.parse(current.lastProgressUpdate);
     if (!(setAt > (Number.isNaN(stamp) ? 0 : stamp))) return prev;
     adopted = true;
+    if (completed === undefined) noteReadElsewhere(volume, { stamp: setAt, readAt: setAt });
     const nextCompleted = completed ?? current.completed;
     return {
       ...prev,

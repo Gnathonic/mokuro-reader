@@ -28,6 +28,7 @@ import { noteRootFileUpload } from './root-file-memo';
 import { providerManager } from './provider-manager';
 import { generateVolumeSidecarsFromDb } from '#lib/util/compress-volume.js';
 import { isMetadataOnly } from '#lib/catalog/volume-state.js';
+import { streamScopeOf } from '#lib/catalog/stream-scope.js';
 import { volumesForFoldedSeriesTitle } from '#lib/catalog/volumes-by-series.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { db } from '#lib/catalog/db.js';
@@ -149,11 +150,15 @@ interface VolumeLayerFile {
  * names are compared by basename, so a subfolder's would read as this one's.
  * Its page folders are volumes like its archives: without them the text of the
  * folder `Vol 1.5` would be a layer of the archive `Vol 1`.
+ *
+ * `exactly`: `volumeBaseName` is the cloud's own spelling ({@link VolumeSpelling}), and
+ * a name that only folds alike is another volume.
  */
 function layerFilesOfVolume(
   folderFiles: CloudFileMetadata[],
   pageFolders: PageFolder[],
-  volumeBaseName: string
+  volumeBaseName: string,
+  { exactly = false } = {}
 ): VolumeLayerFile[] {
   const names = folderFiles.map((f) => basenameOfPath(f.path));
   const stems = volumeStemsOf(folderFiles, pageFolders);
@@ -174,12 +179,14 @@ function layerFilesOfVolume(
     ? volumeBaseName
     : [...spelled].filter((stem) => normalizeVolumeTitleKey(stem) === key).sort(naturalSort)[0];
   const out: VolumeLayerFile[] = [];
+  if (exactly && own !== undefined && own !== volumeBaseName) return out;
   if (own === undefined) {
     for (const file of folderFiles) {
       const name = basenameOfPath(file.path);
       if (classifyMokuroSidecar(name, stems).kind === 'primary') continue;
       const split = splitLayerSidecarName(name);
       if (!split || normalizeVolumeTitleKey(split.stem) !== key) continue;
+      if (exactly && split.stem !== volumeBaseName) continue;
       out.push({ file, layerId: split.layerId, gz: split.gz, byLocalTitle: true });
     }
     return out;
@@ -265,6 +272,22 @@ export interface SeriesDeleteResult {
   failed: number;
   /** Page folders of the series, which stay in the cloud. Absent when it has none. */
   pageFoldersKept?: number;
+}
+
+/** A volume's folder and base name as the CLOUD spells them: what its files are called, exactly. */
+interface VolumeSpelling {
+  folderTitle: string;
+  volumeTitle: string;
+}
+
+/** The library something was decided about, and whether the app still has it. */
+interface OpenLibrary {
+  provider: SyncProvider;
+  /**
+   * False once another provider or account is signed in, or this one was meanwhile
+   * signed out: the paths and ids of the old list may be other files there.
+   */
+  isOpen(): boolean;
 }
 
 /** See `UnifiedCloudManager.listingFolderIndex`. */
@@ -518,8 +541,7 @@ class UnifiedCloudManager implements LibraryManager {
   }
 
   /**
-   * See `LibraryManager`. A provider's own whole listing keeps its errors to
-   * itself, so true after one says only that there is a listing.
+   * See `LibraryManager`. False = the listing is as old as it was.
    *
    * `maxAgeMs`: how old an answer may be that is used again. By default none
    * is: a caller that just changed the cloud, or is about to rename in it, has
@@ -539,16 +561,27 @@ class UnifiedCloudManager implements LibraryManager {
       );
       return fresh && this.getActiveProvider() === provider;
     }
+    const fresh = await this.listLibraryAnew(provider, true);
+    return fresh && this.getActiveProvider() === provider;
+  }
+
+  /**
+   * The library's listing brought up to date as a whole, by Google Drive's change
+   * feed where the caller takes its word. False = it did not arrive: a cache keeps
+   * the error of a failed listing to itself, and goes on showing the one before.
+   */
+  private async listLibraryAnew(provider: SyncProvider, fromChangeFeed: boolean): Promise<boolean> {
     try {
-      await this.fetchAllCloudVolumes({ refreshIndexes: false, fromChangeFeed: true });
+      const fed = fromChangeFeed && (await this.refreshFromChangeFeed());
+      if (fed) return fed !== 'failed';
+      const listing = cacheManager.getCache(provider.type)?.listing;
+      const before = listing?.listingsArrived();
+      await this.fetchAllCloudVolumes({ refreshIndexes: false });
+      return !listing || listing.listingsArrived() !== before;
     } catch (error) {
       console.warn('[cloud] could not refresh the listing:', error);
       return false;
     }
-    return (
-      this.getActiveProvider() === provider &&
-      cacheManager.getCache(provider.type)?.isLoaded() === true
-    );
   }
 
   /** See `LibraryManager`: found as {@link getCloudFile} finds the archive. */
@@ -578,6 +611,11 @@ class UnifiedCloudManager implements LibraryManager {
     );
   }
 
+  /** The page folder of a volume whose titles are settled, in that folder alone. */
+  private pageFolderNamed({ folderTitle, volumeTitle }: VolumeSpelling): PageFolder | null {
+    return pageFolderOfVolume(this.pageFoldersIn(folderTitle), volumeTitle);
+  }
+
   /** The page folder that uses this file, by what the listing shows now ({@link pageFolderUsing}). */
   private pageFolderUsing(path: string): PageFolder | null {
     const folderTitle = normalizeCloudPath(path).split('/')[0];
@@ -589,26 +627,31 @@ class UnifiedCloudManager implements LibraryManager {
   /**
    * The series folder as it is now, before anything in it is deleted: a page
    * folder made on another device since the last listing must be seen, or its
-   * text goes with the archive. Throws when it cannot be listed: then nothing
-   * may be deleted. Null for a provider that cannot list one series.
+   * text goes with the archive. Throws when it cannot be listed, when another account
+   * is signed in by the time it is, and when the series is not where this device had
+   * it: then nothing may be deleted. Null for a provider that cannot list one series.
    */
   private async checkBeforeDelete(
-    provider: SyncProvider,
+    { provider, isOpen }: OpenLibrary,
     folderTitle: string
   ): Promise<SeriesListing | null> {
     if (!provider.listSeriesFolder) return null;
+    let listing: SeriesListing;
     try {
-      return await listSeriesNow(provider, folderTitle);
+      listing = await listSeriesNow(provider, folderTitle);
     } catch (error) {
       console.warn(`[cloud] could not check '${folderTitle}' before a delete:`, error);
       throw pageFolderRefusal.notChecked(provider, 'deleted');
     }
+    if (!isOpen()) throw pageFolderRefusal.notChecked(provider, 'deleted');
+    if (listing.moved) throw pageFolderRefusal.moved(provider, folderTitle);
+    return listing;
   }
 
   /**
-   * Before a cover or a `.mokuro` goes up in a library without page folders, which
-   * is listed again for no other reason: another device may have made the first one
-   * meanwhile, and its text would be replaced. One request per series, at most
+   * Before a cover or a `.mokuro` goes up: another device may have made a page
+   * folder of that name since the listing, and its text would be replaced, in a
+   * library that shows others as in one without any. One request per series, at most
    * every 30 seconds. Answers the series when no cache took it; throws when it
    * cannot be listed: then nothing may go up.
    */
@@ -616,7 +659,6 @@ class UnifiedCloudManager implements LibraryManager {
     provider: SyncProvider,
     seriesTitle: string
   ): Promise<SeriesListing | null> {
-    if (this.pageFoldersIn().length > 0) return null;
     try {
       return await this.listingRefresh.look(provider, seriesTitle, SIDECAR_LISTING_MAX_AGE_MS);
     } catch (error) {
@@ -811,6 +853,39 @@ class UnifiedCloudManager implements LibraryManager {
   }
 
   /**
+   * The library `provider` has open now. Taken BEFORE the first request of a delete
+   * or rename, and asked after each one: a sign-in can fall into any of them.
+   *
+   * Google Drive names its account only once a listing has landed (its scope is null
+   * until then): the first name it gives is this library's. A sign-out before that
+   * ends the session.
+   */
+  private openLibrary(provider: SyncProvider): OpenLibrary {
+    const listing = cacheManager.getCache(provider.type)?.listing;
+    const session = listing?.session();
+    let scope = streamScopeOf(provider);
+    return {
+      provider,
+      isOpen: () => {
+        const now = streamScopeOf(provider);
+        scope ??= now;
+        return (
+          this.getActiveProvider() === provider && now === scope && listing?.session() === session
+        );
+      }
+    };
+  }
+
+  private assertOpen({ provider, isOpen }: OpenLibrary): void {
+    if (!isOpen()) throw pageFolderRefusal.signedOut(provider);
+  }
+
+  /** Where what was done to it is written down: nowhere, once another one is open. */
+  private cacheOf({ provider, isOpen }: OpenLibrary) {
+    return isOpen() ? cacheManager.getCache(provider.type) : undefined;
+  }
+
+  /**
    * Upload a volume CBZ to the current provider
    */
   async uploadFile(
@@ -867,9 +942,12 @@ class UnifiedCloudManager implements LibraryManager {
       throw new Error('No cloud provider authenticated');
     }
     const folderTitle = normalizeCloudPath(path).split('/')[0];
-    const seen = VOLUME_SIDECAR_RE.test(path)
-      ? await this.lookForPageFolders(provider, folderTitle)
-      : null;
+    let seen: SeriesListing | null = null;
+    if (VOLUME_SIDECAR_RE.test(path)) {
+      const { isOpen } = this.openLibrary(provider);
+      seen = await this.lookForPageFolders(provider, folderTitle);
+      if (!isOpen()) throw pageFolderRefusal.notChecked(provider, 'uploaded');
+    }
     const pageFolders = this.knownPageFolders(folderTitle, seen);
     if (pageFolders.length > 0) {
       const listed = [...this.getCloudVolumesBySeries(folderTitle), ...(seen?.files ?? [])];
@@ -932,12 +1010,14 @@ class UnifiedCloudManager implements LibraryManager {
       throw new Error('No cloud provider authenticated');
     }
 
+    const library = this.openLibrary(provider);
     // A placeholder names its archive without the extension, which is the path
     // of the page folder beside it: the listed file of that id is what is meant.
-    const path = normalizeCloudPath(this.getCloudVolume(file.fileId)?.path ?? file.path);
+    const listed = this.getCloudVolume(file.fileId) ?? file;
+    const path = normalizeCloudPath(listed.path);
     if (isCbzFile(path) && this.archiveTakesItsSidecars(provider)) {
       const folderTitle = path.split('/')[0];
-      const listing = await this.checkBeforeDelete(provider, folderTitle);
+      const listing = await this.checkBeforeDelete(library, folderTitle);
       this.assertServerLeavesPageFolders(
         provider,
         path,
@@ -950,9 +1030,9 @@ class UnifiedCloudManager implements LibraryManager {
         path.slice(0, Math.max(slash, 0)),
         path.slice(slash + 1, -4)
       );
-      if (folder) await this.assertHoldsEveryPage(provider, folder, [file]);
+      if (folder) await this.assertHoldsEveryPage(provider, folder, [listed]);
     }
-    await this.deleteListed(provider, file, path);
+    await this.deleteListed(library, file, path);
   }
 
   /**
@@ -996,17 +1076,41 @@ class UnifiedCloudManager implements LibraryManager {
   }
 
   /**
-   * The one place this manager deletes a file. What a page folder uses is
-   * refused here whatever the caller decided: the last line, not the rule.
+   * The one place this manager deletes a file. What a page folder uses, and
+   * anything once another account is signed in, is refused here whatever the
+   * caller decided: the last line, not the rule.
    */
   private async deleteListed(
-    provider: SyncProvider,
+    library: OpenLibrary,
     file: CloudFileMetadata,
     path = file.path
   ): Promise<void> {
+    this.assertOpen(library);
+    const { provider } = library;
     if (this.pageFolderUsing(path)) throw pageFolderRefusal.deleteSidecar(provider);
     await provider.deleteFile(path === file.path ? file : { ...file, path });
-    cacheManager.getCache(provider.type)?.removeById?.(file.fileId);
+    this.cacheOf(library)?.removeById?.(file.fileId);
+  }
+
+  /**
+   * `files` were shown in a series, and a fresh listing of it has none of them left to
+   * delete. Throws unless the cloud holds them no more: moved, or needed by something
+   * else, they are not deleted, and whoever asked would say that they are.
+   */
+  private async assertGone(
+    { provider, isOpen }: OpenLibrary,
+    files: CloudFileMetadata[],
+    volumeTitle: string
+  ): Promise<void> {
+    let held = false;
+    try {
+      for (const file of files) held ||= !!(await provider.statFile?.(file));
+    } catch (error) {
+      console.warn(`[cloud] could not look for '${volumeTitle}':`, error);
+      throw pageFolderRefusal.notChecked(provider, 'deleted');
+    }
+    if (!isOpen()) throw pageFolderRefusal.notChecked(provider, 'deleted');
+    if (held) throw pageFolderRefusal.moved(provider, volumeTitle);
   }
 
   /** The cache's page folders of a series, and those of a listing no cache took (none loaded yet). */
@@ -1026,6 +1130,9 @@ class UnifiedCloudManager implements LibraryManager {
    * With a page folder beside the archive only the `.cbz` goes, and only once the
    * folder holds every page: it uses the rest. A page folder alone is refused, and
    * so is every delete before which the folder could not be listed.
+   *
+   * What the titles mean is settled ONCE, before that listing. Asked again after it,
+   * a volume that is gone would mean the next one that folds alike: somebody else's.
    */
   async deleteManagedVolume(
     seriesTitle: string,
@@ -1037,20 +1144,23 @@ class UnifiedCloudManager implements LibraryManager {
       throw new Error('No cloud provider authenticated');
     }
 
+    const library = this.openLibrary(provider);
+    const named = this.spellingOf(seriesTitle, volumeTitle);
+    const { folderTitle } = named;
     // Layer files are swept only when this device's layer rows vouch for them,
     // so callers removing the volume locally too must call this FIRST.
-    const sweep = () => this.getSweepableCloudFilesForVolume(seriesTitle, volumeTitle, volumeUuid);
+    const sweep = () => this.sweepableFilesOf(named, volumeUuid);
     let files = await sweep();
-    if (files.length === 0 && !this.pageFolderOf(seriesTitle, volumeTitle)) return;
+    if (files.length === 0 && !this.pageFolderOf(folderTitle, named.volumeTitle)) return;
 
-    const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-    const listing = await this.checkBeforeDelete(provider, folderTitle);
+    const listing = await this.checkBeforeDelete(library, folderTitle);
+    const shown = files;
     if (listing) files = await sweep();
     const pageFolders = this.knownPageFolders(folderTitle, listing);
     if (pageFolders.length > 0) {
       const listed = this.getCloudVolumesBySeries(folderTitle);
       files = files.filter((file) => !pageFolderUsing(file.path, listed, pageFolders));
-      const folder = pageFolderOfVolume(pageFolders, volumeTitle);
+      const folder = pageFolderOfVolume(pageFolders, named.volumeTitle);
       if (files.length === 0 && folder) throw pageFolderRefusal.deleteFolder(provider);
       const archives = files.filter((file) => isCbzFile(file.path));
       for (const { path } of archives) {
@@ -1060,7 +1170,7 @@ class UnifiedCloudManager implements LibraryManager {
         await this.assertHoldsEveryPage(provider, folder, archives, volumeUuid, pageFolders);
       }
     }
-    if (files.length === 0) return;
+    if (files.length === 0) return this.assertGone(library, shown, named.volumeTitle);
 
     const ordered = [...files].sort(
       (a, b) =>
@@ -1071,7 +1181,7 @@ class UnifiedCloudManager implements LibraryManager {
     const failures: string[] = [];
     for (const file of ordered) {
       try {
-        await this.deleteListed(provider, file);
+        await this.deleteListed(library, file);
       } catch (error) {
         failures.push(`${file.path}: ${error instanceof Error ? error.message : 'error'}`);
       }
@@ -1083,7 +1193,7 @@ class UnifiedCloudManager implements LibraryManager {
       );
     }
 
-    await this.cleanupSeriesFileIfFolderEmptied(seriesTitle);
+    await this.cleanupSeriesFileIfFolderEmptied(library, folderTitle);
     // When the folder still holds volumes, its series.json now lists one too
     // many; either way the catalog's counts and freshness moved.
     await this.scheduleMetadataMaintenance([seriesTitle]);
@@ -1137,31 +1247,32 @@ class UnifiedCloudManager implements LibraryManager {
     }
   }
 
-  private async cleanupSeriesFileIfFolderEmptied(seriesTitle: string): Promise<void> {
+  /** `folderTitle` is the CLOUD's spelling: emptied, it would fold onto another folder. */
+  private async cleanupSeriesFileIfFolderEmptied(
+    library: OpenLibrary,
+    folderTitle: string
+  ): Promise<void> {
     try {
-      // Same folder the write path uses, and the same key it cached the record
-      // under: a caller holding the local spelling of a decomposed folder must
-      // still find the sidecar it is cleaning up after.
-      const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-      if (this.cloudVolumeTitles(folderTitle).size > 0) return;
+      if (!library.isOpen() || this.cloudVolumeTitles(folderTitle).size > 0) return;
 
       // A server that compiles `series.json` refuses a client DELETE of it and
       // retires the orphan itself; only the local cache is ours to drop.
-      if (this.getActiveProvider()?.getStatus().serverCompilesMetadata !== true) {
+      if (library.provider.getStatus().serverCompilesMetadata !== true) {
         const sidecar = this.getCloudSeriesFile(folderTitle);
-        if (sidecar) await this.deleteFileIdempotent(sidecar);
+        if (sidecar) await this.deleteFileIdempotent(library, sidecar);
       }
       await deleteSeriesIndex(normalizeSeriesKey(folderTitle));
     } catch (error) {
-      console.warn(`Failed to clean up series.json for '${seriesTitle}':`, error);
+      console.warn(`Failed to clean up series.json for '${folderTitle}':`, error);
     }
   }
 
-  private replaceCachedFile(oldFile: CloudFileMetadata, updatedFile: CloudFileMetadata): void {
-    const provider = this.getActiveProvider();
-    if (!provider) return;
-
-    const cache = cacheManager.getCache(provider.type);
+  private replaceCachedFile(
+    library: OpenLibrary,
+    oldFile: CloudFileMetadata,
+    updatedFile: CloudFileMetadata
+  ): void {
+    const cache = this.cacheOf(library);
     cache?.removeById?.(oldFile.fileId);
     // `updatedFile` comes from `provider.renameFile`, which — like
     // `renameFolder` — already sets `modifiedTimeProvisional` correctly
@@ -1185,11 +1296,22 @@ class UnifiedCloudManager implements LibraryManager {
    * Anything that deletes or moves must go through
    * `getSweepableCloudFilesForVolume` instead.
    *
+   * Two steps, so that a caller can do the second alone: what the titles mean
+   * ({@link spellingOf}), then the files of exactly that name.
+   */
+  getManagedCloudFilesForVolume(seriesTitle: string, volumeTitle: string): CloudFileMetadata[] {
+    return this.managedFilesOf(this.spellingOf(seriesTitle, volumeTitle));
+  }
+
+  /**
+   * Which volume of the cloud a title means, as the listing has it NOW. Unknown to
+   * the cloud, a title stays as it is.
+   *
    * Only files directly in the series folder match by fold; the exact match is
    * on the whole path, so it reaches deeper only for a title that itself holds
    * a `/` (a legacy backup).
    */
-  getManagedCloudFilesForVolume(seriesTitle: string, volumeTitle: string): CloudFileMetadata[] {
+  private spellingOf(seriesTitle: string, volumeTitle: string): VolumeSpelling {
     // Both halves resolve the same way the folder does: byte-exact first, and a
     // folded match only when nothing is spelled exactly right. A backend that
     // decomposes a folder name decomposes the FILENAMES too, so a byte-wise
@@ -1198,41 +1320,44 @@ class UnifiedCloudManager implements LibraryManager {
     // anything: with the file the caller named present, a sibling that merely
     // folds the same way is somebody else's backup and is never touched.
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-    const files = this.filesInFolder(folderTitle);
-    const pageFolders = this.pageFoldersIn(folderTitle);
+    if (this.filesNamed({ folderTitle, volumeTitle }).length > 0) {
+      return { folderTitle, volumeTitle };
+    }
+    // Two filenames that fold alike are two volumes, and the pick between them is
+    // ordered rather than first-seen so it cannot depend on listing order (same
+    // rule as `resolveCloudFolderTitle`).
+    const key = normalizeVolumeTitleKey(volumeTitle);
+    const alike = this.filesInFolder(folderTitle)
+      .map((file) => basenameOfPath(stripManagedFileExtension(file.path)))
+      .filter((name) => key && normalizeVolumeTitleKey(name) === key)
+      .sort(naturalSort);
+    return { folderTitle, volumeTitle: alike[0] ?? volumeTitle };
+  }
 
+  /** The files called exactly so, up to the extension. */
+  private filesNamed({ folderTitle, volumeTitle }: VolumeSpelling): CloudFileMetadata[] {
     const basePath = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
-    const withLayers = (group: CloudFileMetadata[], baseName: string): CloudFileMetadata[] => {
-      // The volume's OCR layer files ride with it: moved on rename, removed
-      // on delete. They are never in `group` — their stripped base is
-      // `<title>.<id>`, not `<title>` — so they are joined here by
-      // classification against the folder's archives.
-      const layers = layerFilesOfVolume(files, pageFolders, baseName).map((l) => l.file);
-      return layers.length > 0 ? [...group, ...layers] : group;
-    };
-    const exact = this.getCloudVolumesBySeries(folderTitle).filter(
+    return this.getCloudVolumesBySeries(folderTitle).filter(
       (file) => stripManagedFileExtension(normalizeCloudPath(file.path)) === basePath
     );
-    if (exact.length > 0) return withLayers(exact, volumeTitle);
+  }
 
-    const key = normalizeVolumeTitleKey(volumeTitle);
-    if (!key) return exact;
-    const byBase = new Map<string, CloudFileMetadata[]>();
-    for (const file of files) {
-      const base = stripManagedFileExtension(normalizeCloudPath(file.path));
-      const name = base.slice(base.lastIndexOf('/') + 1);
-      if (normalizeVolumeTitleKey(name) !== key) continue;
-      const group = byBase.get(base);
-      if (group) group.push(file);
-      else byBase.set(base, [file]);
-    }
-    if (byBase.size === 0) return exact;
-    // Still ONE volume's files, as the contract says: two filenames that fold
-    // alike are two volumes, and the pick between them is ordered rather than
-    // first-seen so it cannot depend on listing order (same rule as
-    // `resolveCloudFolderTitle`).
-    const base = [...byBase.keys()].sort(naturalSort)[0];
-    return withLayers(byBase.get(base)!, base.slice(base.lastIndexOf('/') + 1));
+  /** {@link getManagedCloudFilesForVolume} of a volume by its spelling in the cloud. */
+  private managedFilesOf(named: VolumeSpelling): CloudFileMetadata[] {
+    const files = this.filesNamed(named);
+    // The volume's OCR layer files ride with it: moved on rename, removed on
+    // delete. Their stripped base is `<title>.<id>`, not `<title>`, so they are
+    // joined here by classification against the folder's archives.
+    return files.length > 0 ? [...files, ...this.layersOf(named).map((l) => l.file)] : files;
+  }
+
+  private layersOf({ folderTitle, volumeTitle }: VolumeSpelling): VolumeLayerFile[] {
+    return layerFilesOfVolume(
+      this.filesInFolder(folderTitle),
+      this.pageFoldersIn(folderTitle),
+      volumeTitle,
+      { exactly: true }
+    );
   }
 
   /**
@@ -1250,20 +1375,20 @@ class UnifiedCloudManager implements LibraryManager {
     volumeTitle: string,
     volumeUuid?: string
   ): Promise<CloudFileMetadata[]> {
-    const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
+    return this.sweepableFilesOf(this.spellingOf(seriesTitle, volumeTitle), volumeUuid);
+  }
+
+  private async sweepableFilesOf(
+    named: VolumeSpelling,
+    volumeUuid?: string
+  ): Promise<CloudFileMetadata[]> {
+    const { folderTitle, volumeTitle } = named;
     const pageFolders = this.pageFoldersIn(folderTitle);
     const listed = this.getCloudVolumesBySeries(folderTitle);
-    const managed = this.getManagedCloudFilesForVolume(seriesTitle, volumeTitle).filter(
+    const managed = this.managedFilesOf(named).filter(
       (file) => !pageFolderUsing(file.path, listed, pageFolders)
     );
-    // The same classification `getManagedCloudFilesForVolume` joined them by
-    // (it folds the title, so the caller's spelling finds the cloud's), kept
-    // to the files that view actually returned.
-    const layers = layerFilesOfVolume(
-      this.filesInFolder(folderTitle),
-      pageFolders,
-      volumeTitle
-    ).filter((l) => managed.includes(l.file));
+    const layers = this.layersOf(named).filter((l) => managed.includes(l.file));
     if (layers.length === 0) return managed;
     const swept = managed.filter((file) => !layers.some((l) => l.file === file));
 
@@ -1334,26 +1459,27 @@ class UnifiedCloudManager implements LibraryManager {
       return 0;
     }
 
-    const checked = await this.listBeforeRename(provider, [oldSeriesTitle, newSeriesTitle]);
+    const library = this.openLibrary(provider);
+    // Every step below reads and writes the folder and the files of exactly these names.
+    const { checked, named } = await this.listBeforeRename(
+      library,
+      [oldSeriesTitle, newSeriesTitle],
+      () => this.spellingOf(oldSeriesTitle, oldVolumeTitle)
+    );
+    const { folderTitle: oldFolderTitle } = named;
 
     // Nothing backed up → nothing remote to keep in sync. This must be
     // decided BEFORE the read-only gate so a read-only provider (anonymous
     // session, or auto-demoted after a write failure) never blocks a
     // purely-local rename.
-    // The old folder as the CLOUD spells it, so every step below reads and
-    // writes the folder that exists rather than the caller's local spelling of
-    // it (see `resolveCloudFolderTitle`).
-    const oldFolderTitle = this.resolveCloudFolderTitle(oldSeriesTitle);
     // Its own name again is no rename: nothing below would touch a file.
     const keepsItsName =
       normalizeCloudPath(`${oldFolderTitle}/${oldVolumeTitle}`) ===
       normalizeCloudPath(`${this.resolveCloudFolderTitle(newSeriesTitle)}/${newVolumeTitle}`);
-    if (!keepsItsName && this.pageFolderOf(oldFolderTitle, oldVolumeTitle)) {
+    if (!keepsItsName && this.pageFolderNamed(named)) {
       throw pageFolderRefusal.renameVolume(provider);
     }
-    if (this.getManagedCloudFilesForVolume(oldFolderTitle, oldVolumeTitle).length === 0) {
-      return 0;
-    }
+    if (this.managedFilesOf(named).length === 0) return 0;
     if (!checked) throw pageFolderRefusal.notChecked(provider, 'renamed');
 
     // The remote rename GATES the local commit (caller updates the DB only if
@@ -1363,9 +1489,8 @@ class UnifiedCloudManager implements LibraryManager {
     this.assertWritable(provider);
 
     const changed = await this.renameVolumeFiles(
-      provider,
-      oldFolderTitle,
-      oldVolumeTitle,
+      library,
+      named,
       newSeriesTitle,
       newVolumeTitle,
       volumeUuid,
@@ -1375,8 +1500,8 @@ class UnifiedCloudManager implements LibraryManager {
     if (changed > 0 && oldFolderTitle !== newSeriesTitle) {
       // Sidecar first: while `series.json` is still there the old directory can
       // never be empty, so the prune below would always no-op.
-      await this.cleanupSeriesFileIfFolderEmptied(oldFolderTitle);
-      await this.pruneSeriesDirectoryIfEmpty(provider, oldFolderTitle);
+      await this.cleanupSeriesFileIfFolderEmptied(library, oldFolderTitle);
+      await this.pruneSeriesDirectoryIfEmpty(library, oldFolderTitle);
     }
 
     if (changed > 0) {
@@ -1391,25 +1516,27 @@ class UnifiedCloudManager implements LibraryManager {
 
   /**
    * The listing a rename decides by, without an index refresh (see
-   * `fetchAllCloudVolumes`). False = it did not arrive, and a page folder may be
-   * there that this device does not know of: nothing in the cloud may be renamed.
+   * `fetchAllCloudVolumes`). Not `checked` = it did not arrive, and a page folder may
+   * be there that this device does not know of, or it is another account's: nothing in
+   * the cloud may be renamed.
+   *
+   * `named`: what `meaning` answers of the titles, settled ONCE as for a delete, by the
+   * list the user saw. Without one yet, by the first that lands.
    */
-  private async listBeforeRename(provider: SyncProvider, seriesTitles: string[]): Promise<boolean> {
+  private async listBeforeRename<T>(
+    { provider, isOpen }: OpenLibrary,
+    seriesTitles: string[],
+    meaning: () => T
+  ): Promise<{ checked: boolean; named: T }> {
+    const listing = cacheManager.getCache(provider.type)?.listing;
+    const shown = listing?.hasListing() ? meaning() : undefined;
     // While no page folder is known, a rename lists the library as it always did.
     const known = this.pageFoldersIn().length > 0;
-    if (known && this.refreshesSeriesAlone()) return this.refreshListingFor(seriesTitles);
-    const listing = cacheManager.getCache(provider.type)?.listing;
-    const before = listing?.listingsArrived();
-    try {
-      const fed = known && (await this.refreshFromChangeFeed());
-      if (fed === false) await this.fetchAllCloudVolumes({ refreshIndexes: false });
-      else if (fed !== 'reset') return this.getActiveProvider() === provider;
-    } catch (error) {
-      console.warn('[cloud] could not list the library before a rename:', error);
-      return false;
-    }
-    if (this.getActiveProvider() !== provider) return false;
-    return !listing || listing.listingsArrived() !== before;
+    const listed =
+      known && this.refreshesSeriesAlone()
+        ? await this.refreshListingFor(seriesTitles)
+        : await this.listLibraryAnew(provider, known);
+    return { checked: listed && isOpen(), named: shown ?? meaning() };
   }
 
   /**
@@ -1419,21 +1546,14 @@ class UnifiedCloudManager implements LibraryManager {
    */
   private assertRenameLeavesPageFolders(
     provider: SyncProvider,
-    oldFolderTitle: string,
-    oldVolumeTitle: string,
+    named: VolumeSpelling,
     newFolderTitle: string,
     newVolumeTitle: string
   ): void {
-    if (this.pageFolderOf(oldFolderTitle, oldVolumeTitle)) {
-      throw pageFolderRefusal.renameVolume(provider);
-    }
+    if (this.pageFolderNamed(named)) throw pageFolderRefusal.renameVolume(provider);
     const pageFolders = this.pageFoldersIn(newFolderTitle);
     if (pageFolders.length === 0) return;
-    const layerNames = layerFilesOfVolume(
-      this.filesInFolder(oldFolderTitle),
-      this.pageFoldersIn(oldFolderTitle),
-      oldVolumeTitle
-    ).map((layer) => `${newVolumeTitle}.${layer.layerId}`);
+    const layerNames = this.layersOf(named).map((layer) => `${newVolumeTitle}.${layer.layerId}`);
     const taken = [newVolumeTitle, ...layerNames].find((name) =>
       pageFolderOfVolume(pageFolders, name)
     );
@@ -1480,10 +1600,10 @@ class UnifiedCloudManager implements LibraryManager {
    * this app's to remove.
    */
   private async pruneSeriesDirectoryIfEmpty(
-    provider: SyncProvider,
+    { provider, isOpen }: OpenLibrary,
     seriesTitle: string
   ): Promise<void> {
-    if (!provider.removeDirectoryIfEmpty) return;
+    if (!provider.removeDirectoryIfEmpty || !isOpen()) return;
     // Google Drive cannot see files this app did not make: to it, a folder of
     // page folders can look empty.
     if (this.pageFoldersIn(seriesTitle).length > 0) return;
@@ -1496,22 +1616,22 @@ class UnifiedCloudManager implements LibraryManager {
 
   /**
    * Move/regenerate ONE volume's managed cloud files into a new series/volume
-   * name. Assumes the caller already checked write access and refreshed the
+   * name. `named`: as the cloud spells it, settled by the caller. Assumes the caller already checked write access and refreshed the
    * cache, so a series rename can fan this out over many volumes on a single
    * fetch. Idempotent + destructive-last → converges on retry. Returns the
    * number of remote files changed. Provider-agnostic: only the SyncProvider
    * interface (uploadFile/renameFile/deleteFile + optional removeDirectoryIfEmpty).
    */
   private async renameVolumeFiles(
-    provider: SyncProvider,
-    oldSeriesTitle: string,
-    oldVolumeTitle: string,
+    library: OpenLibrary,
+    named: VolumeSpelling,
     newSeriesTitle: string,
     newVolumeTitle: string,
     volumeUuid?: string,
     options?: { overwrite?: boolean }
   ): Promise<number> {
-    const oldBasePath = normalizeCloudPath(`${oldSeriesTitle}/${oldVolumeTitle}`);
+    const { provider } = library;
+    const oldBasePath = normalizeCloudPath(`${named.folderTitle}/${named.volumeTitle}`);
     // The DESTINATION folder as the cloud spells it, for the same reason the
     // source resolves: on a normalizing backend the caller's composed spelling
     // and a decomposed folder already there are ONE folder. The collision gate
@@ -1524,34 +1644,24 @@ class UnifiedCloudManager implements LibraryManager {
     if (oldBasePath === newBasePath) {
       return 0;
     }
-    this.assertRenameLeavesPageFolders(
-      provider,
-      oldSeriesTitle,
-      oldVolumeTitle,
-      newFolderTitle,
-      newVolumeTitle
-    );
+    this.assertRenameLeavesPageFolders(provider, named, newFolderTitle, newVolumeTitle);
 
     // Sweepable, not merely managed: a file that only LOOKS like one of this
     // volume's layers is neither moved nor mistaken for the stale `.mokuro`.
-    const managedFiles = await this.getSweepableCloudFilesForVolume(
-      oldSeriesTitle,
-      oldVolumeTitle,
-      volumeUuid
-    );
+    const managedFiles = await this.sweepableFilesOf(named, volumeUuid);
     if (managedFiles.length === 0) {
       return 0;
+    }
+    const [{ path }] = managedFiles;
+    if (await provider.isSameFile?.(path, `${newBasePath}${path.slice(oldBasePath.length)}`)) {
+      throw pageFolderRefusal.sameName(provider, named.volumeTitle, newVolumeTitle);
     }
 
     // OCR layer files (`<title>.<id>.mokuro`) are content-agnostic to the
     // rename (attachment is by filename) and are MOVED like the archive and
     // cover — never regenerated, never deleted as "the stale .mokuro".
     const layerDestinations = new Map<CloudFileMetadata, string>();
-    for (const layer of layerFilesOfVolume(
-      this.filesInFolder(oldSeriesTitle),
-      this.pageFoldersIn(oldSeriesTitle),
-      oldVolumeTitle
-    )) {
+    for (const layer of this.layersOf(named)) {
       if (!managedFiles.includes(layer.file)) continue;
       layerDestinations.set(
         layer.file,
@@ -1670,7 +1780,7 @@ class UnifiedCloudManager implements LibraryManager {
       // Explicit, user-confirmed overwrite: clear the occupant's files so the
       // moves below land cleanly.
       for (const file of destinationFiles) {
-        if (await this.deleteFileIdempotent(file)) changed++;
+        if (await this.deleteFileIdempotent(library, file)) changed++;
       }
     }
 
@@ -1688,8 +1798,11 @@ class UnifiedCloudManager implements LibraryManager {
     //    library waits 120 s before acting on arrivals; a local DAV library is
     //    not known to wait), so the archive moves only once every sidecar is
     //    in place at the new name.
+    let freshFileId: string | undefined;
     if (freshMokuroBlob) {
-      await this.uploadFile(`${newBasePath}.mokuro`, freshMokuroBlob);
+      this.assertOpen(library);
+      const fresh = await this.uploadFile(`${newBasePath}.mokuro`, freshMokuroBlob);
+      freshFileId = fresh.fileId;
       changed++;
       if (volumeUuid && cloudMain) {
         // The cloud's newer main, retitled: not the base this device's
@@ -1713,7 +1826,7 @@ class UnifiedCloudManager implements LibraryManager {
     } else {
       for (const file of managedFiles) {
         if (!isPrimaryMokuro(file)) continue;
-        await this.moveFile(provider, file, `${newBasePath}${managedExtensionOf(file.path)}`);
+        await this.moveFile(library, file, `${newBasePath}${managedExtensionOf(file.path)}`);
         changed++;
       }
     }
@@ -1726,7 +1839,7 @@ class UnifiedCloudManager implements LibraryManager {
     //    re-enters these loops.
     for (const file of managedFiles) {
       if (!isLayerFile(file)) continue;
-      await this.moveFile(provider, file, layerDestinations.get(file)!);
+      await this.moveFile(library, file, layerDestinations.get(file)!);
       changed++;
     }
     const movedByName = managedFiles.filter(
@@ -1737,16 +1850,22 @@ class UnifiedCloudManager implements LibraryManager {
       ...movedByName.filter((file) => isCbzFile(file.path))
     ];
     for (const file of archivesLast) {
-      await this.moveFile(provider, file, `${newBasePath}${managedExtensionOf(file.path)}`);
+      await this.moveFile(library, file, `${newBasePath}${managedExtensionOf(file.path)}`);
       changed++;
     }
 
     // 3. DESTRUCTIVE, LAST: drop the stale .mokuro now that the fresh one is
-    //    up and everything else has moved.
+    //    up and everything else has moved. Where the names differ in case alone,
+    //    the fresh one may have gone into that very file (OneDrive): it then
+    //    only lacks its name.
     if (freshMokuroBlob) {
       for (const file of managedFiles) {
         if (!isPrimaryMokuro(file)) continue;
-        if (await this.deleteFileIdempotent(file)) changed++;
+        if (file.fileId === freshFileId) {
+          await this.moveFile(library, file, `${newBasePath}.mokuro`);
+          continue;
+        }
+        if (await this.deleteFileIdempotent(library, file)) changed++;
       }
     }
 
@@ -1792,12 +1911,13 @@ class UnifiedCloudManager implements LibraryManager {
    * destructive delete step must never run after a failed move.
    */
   private async moveFile(
-    provider: SyncProvider,
+    library: OpenLibrary,
     file: CloudFileMetadata,
     newPath: string
   ): Promise<void> {
-    const updated = await provider.renameFile(file, newPath);
-    this.replaceCachedFile(file, updated);
+    this.assertOpen(library);
+    const updated = await library.provider.renameFile(file, newPath);
+    this.replaceCachedFile(library, file, updated);
   }
 
   /**
@@ -1806,17 +1926,18 @@ class UnifiedCloudManager implements LibraryManager {
    * moves. Only the provider's typed NOT_FOUND counts. Returns whether it
    * actually deleted.
    */
-  private async deleteFileIdempotent(file: CloudFileMetadata): Promise<boolean> {
-    const provider = this.getActiveProvider();
-    if (!provider) throw new Error('No cloud provider authenticated');
+  private async deleteFileIdempotent(
+    library: OpenLibrary,
+    file: CloudFileMetadata
+  ): Promise<boolean> {
     try {
-      await this.deleteListed(provider, file);
+      await this.deleteListed(library, file);
       return true;
     } catch (error) {
       if (isAlreadyGoneError(error)) {
         // Already deleted by a prior attempt — drop the stale cache entry so
         // it stops advertising a file that no longer exists.
-        cacheManager.getCache(provider.type)?.removeById?.(file.fileId);
+        this.cacheOf(library)?.removeById?.(file.fileId);
         return false;
       }
       throw error;
@@ -1858,13 +1979,17 @@ class UnifiedCloudManager implements LibraryManager {
       return allRenamed();
     }
 
-    const checked = await this.listBeforeRename(provider, [oldSeriesTitle, newSeriesTitle]);
-
+    const library = this.openLibrary(provider);
     // The OLD folder as the cloud spells it. Everything below reads that folder
     // — the file list, the gates built from its paths, the per-volume renames,
-    // the sidecar carry-over and the empty-directory prune — so it is resolved
-    // once, here, and never re-derived from the caller's (local) spelling.
-    const oldFolderTitle = this.resolveCloudFolderTitle(oldSeriesTitle);
+    // the sidecar carry-over and the empty-directory prune — so it is settled
+    // once, here, and never re-derived from the caller's (local) spelling: with the
+    // folder emptied, that would mean another one that only folds alike.
+    const { checked, named: oldFolderTitle } = await this.listBeforeRename(
+      library,
+      [oldSeriesTitle, newSeriesTitle],
+      () => this.resolveCloudFolderTitle(oldSeriesTitle)
+    );
     if (this.pageFoldersIn(oldFolderTitle).length > 0) {
       throw pageFolderRefusal.renameSeries(provider);
     }
@@ -1974,22 +2099,17 @@ class UnifiedCloudManager implements LibraryManager {
       // that would land on a page folder, but by then others would have moved.
       const newFolderTitle = this.resolveCloudFolderTitle(newSeriesTitle);
       for (const { volumeTitle } of volumes) {
-        this.assertRenameLeavesPageFolders(
-          provider,
-          oldFolderTitle,
-          volumeTitle,
-          newFolderTitle,
-          volumeTitle
-        );
+        const named = { folderTitle: oldFolderTitle, volumeTitle };
+        this.assertRenameLeavesPageFolders(provider, named, newFolderTitle, volumeTitle);
       }
 
       const result: SeriesRenameResult = { changed: 0, renamedVolumeUuids: [], failures: [] };
       for (const { volumeUuid, volumeTitle } of volumes) {
         try {
           result.changed += await this.renameVolumeFiles(
-            provider,
-            oldFolderTitle,
-            volumeTitle,
+            library,
+            // Exactly so: the gate above refused every other spelling.
+            { folderTitle: oldFolderTitle, volumeTitle },
             newSeriesTitle,
             volumeTitle,
             volumeUuid,
@@ -2005,14 +2125,14 @@ class UnifiedCloudManager implements LibraryManager {
       // The series sidecar follows the volumes, once, after the fan-out: it
       // describes the folder, not any single volume.
       if (result.renamedVolumeUuids.length > 0) {
-        await this.moveSeriesFileAfterRename(oldFolderTitle, newSeriesTitle);
+        await this.moveSeriesFileAfterRename(library, oldFolderTitle, newSeriesTitle);
       }
 
       // ONE prune attempt after the whole fan-out (not per volume): the
       // provider server-checks emptiness, so this is safe even when some
       // volumes failed and their files still occupy the old directory.
       if (result.renamedVolumeUuids.length > 0) {
-        await this.pruneSeriesDirectoryIfEmpty(provider, oldFolderTitle);
+        await this.pruneSeriesDirectoryIfEmpty(library, oldFolderTitle);
         // The moved series.json still says "series_title": old name inside it,
         // and the catalog still lists the old folder. Rewrite both.
         await this.scheduleMetadataMaintenance([oldFolderTitle, newSeriesTitle]);
@@ -2044,7 +2164,7 @@ class UnifiedCloudManager implements LibraryManager {
     // catalog still lists the old folder. Rewrite both.
     await this.scheduleMetadataMaintenance([oldFolderTitle, newSeriesTitle]);
 
-    const cache = cacheManager.getCache(provider.type);
+    const cache = this.cacheOf(library);
     if (cache?.removeById && cache?.add) {
       for (const file of existingFiles) {
         cache.removeById(file.fileId);
@@ -2947,13 +3067,10 @@ class UnifiedCloudManager implements LibraryManager {
    * index is a rebuildable convenience.
    */
   private async moveSeriesFileAfterRename(
-    oldSeriesTitle: string,
+    library: OpenLibrary,
+    oldFolderTitle: string,
     newSeriesTitle: string
   ): Promise<void> {
-    // The OLD folder as the cloud spells it — the sidecar being retired is its
-    // file, and the "does it still hold archives?" test below reads the same
-    // folder. Resolved once so the two cannot disagree.
-    const oldFolderTitle = this.resolveCloudFolderTitle(oldSeriesTitle);
     const staleFile = this.getCloudSeriesFile(oldFolderTitle);
     try {
       // Move the cache first so the write below merges the OLD index instead of
@@ -2968,7 +3085,7 @@ class UnifiedCloudManager implements LibraryManager {
         console.debug(`Could not move the cached catalog entry to '${newSeriesTitle}':`, error);
       }
       const outcome = await this.writeSeriesFile(newSeriesTitle, {
-        localSeriesTitle: oldSeriesTitle
+        localSeriesTitle: oldFolderTitle
       });
       // Retire the old file once the new one exists — or when the old folder
       // holds no archive any more (a stale sidecar with nothing to index). A
@@ -2984,7 +3101,7 @@ class UnifiedCloudManager implements LibraryManager {
         normalizeCloudPath(file.path).toLowerCase().endsWith('.cbz')
       );
       if (staleFile && (outcome === 'written' || !oldFolderStillHasArchive)) {
-        await this.deleteFileIdempotent(staleFile);
+        await this.deleteFileIdempotent(library, staleFile);
       }
     } catch (error) {
       console.warn(`Failed to move series.json to '${newSeriesTitle}':`, error);
@@ -2993,27 +3110,30 @@ class UnifiedCloudManager implements LibraryManager {
 
   /**
    * Delete an entire series folder (all volumes in the series), after listing
-   * it afresh: with a page folder in it, or a folder whose content nobody was
-   * told about, only its archives go ({@link deleteArchivesOnly}). Throws, with
-   * nothing deleted, when that listing fails.
+   * it afresh: with a page folder in it, a folder whose content nobody was told
+   * about, or volumes of other series, only its archives go
+   * ({@link deleteArchivesOnly}). Throws, with nothing deleted, when that listing
+   * fails.
    */
   async deleteSeriesFolder(seriesTitle: string): Promise<SeriesDeleteResult> {
     // The folder as the CLOUD spells it: the files to delete live under that
     // name, and both cached records were written under its key.
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
     const provider = this.getActiveProvider();
-    if (provider && this.getCloudVolumesBySeries(folderTitle).length > 0) {
-      const listing = await this.checkBeforeDelete(provider, folderTitle);
+    if (!provider) throw new Error('No cloud provider authenticated');
+    const library = this.openLibrary(provider);
+    if (this.getCloudVolumesBySeries(folderTitle).length > 0) {
+      const listing = await this.checkBeforeDelete(library, folderTitle);
       const pageFolders = this.knownPageFolders(folderTitle, listing);
-      if (pageFolders.length > 0 || listing?.otherFolders.length) {
-        return this.deleteArchivesOnly(provider, folderTitle, pageFolders);
+      if (pageFolders.length > 0 || listing?.otherFolders.length || listing?.shared) {
+        return this.deleteArchivesOnly(library, folderTitle, pageFolders, listing?.shared);
       }
     }
     const pageFolders = this.pageFoldersIn(folderTitle);
     if (pageFolders.length > 0) {
       return { succeeded: 0, failed: 0, pageFoldersKept: pageFolders.length };
     }
-    const result = await this.deleteSeriesFolderFiles(folderTitle);
+    const result = await this.deleteSeriesFolderFiles(library, folderTitle);
     // The cached index describes a folder that no longer exists. Dropping it is
     // safe either way: it is a download cache, re-fetched if the folder returns.
     try {
@@ -3035,15 +3155,17 @@ class UnifiedCloudManager implements LibraryManager {
   /**
    * A series delete that may not take the folder: its archives, each with its
    * own sidecars and last, one file at a time. A volume with a page folder stays
-   * whole, archive included, and so does every file no archive claims.
+   * whole, archive included, and so does every file no archive claims. `shared`:
+   * see `SeriesListing`; what lies deeper is another series'.
    */
   private async deleteArchivesOnly(
-    provider: SyncProvider,
+    library: OpenLibrary,
     folderTitle: string,
-    pageFolders: PageFolder[]
+    pageFolders: PageFolder[],
+    shared = false
   ): Promise<SeriesDeleteResult> {
-    const listed = this.getCloudVolumesBySeries(folderTitle);
     const direct = this.filesInFolder(folderTitle);
+    const listed = shared ? direct : this.getCloudVolumesBySeries(folderTitle);
     const inUse = (file: CloudFileMetadata) =>
       pageFolderUsing(file.path, listed, pageFolders) !== null;
     let succeeded = 0;
@@ -3062,15 +3184,17 @@ class UnifiedCloudManager implements LibraryManager {
             (direct.includes(archive) && layers.some((layer) => layer.file === file)))
       );
       try {
-        this.assertServerLeavesPageFolders(provider, archive.path, pageFolders);
-        for (const file of [...sidecars, archive]) await this.deleteListed(provider, file);
+        this.assertServerLeavesPageFolders(library.provider, archive.path, pageFolders);
+        // Google Drive can hold two archives of one path: their sidecars are the same
+        // files, and went with the first.
+        for (const file of [...sidecars, archive]) await this.deleteFileIdempotent(library, file);
         succeeded += 1;
       } catch (error) {
         console.error(`Failed to delete ${archive.path}:`, error);
         failed += 1;
       }
     }
-    await this.cleanupSeriesFileIfFolderEmptied(folderTitle);
+    await this.cleanupSeriesFileIfFolderEmptied(library, folderTitle);
     await this.scheduleMetadataMaintenance([folderTitle]);
     return {
       succeeded,
@@ -3080,12 +3204,10 @@ class UnifiedCloudManager implements LibraryManager {
   }
 
   private async deleteSeriesFolderFiles(
+    library: OpenLibrary,
     seriesTitle: string
   ): Promise<{ succeeded: number; failed: number }> {
-    const provider = this.getActiveProvider();
-    if (!provider) {
-      throw new Error('No cloud provider authenticated');
-    }
+    const { provider } = library;
 
     // Get all volumes for this series from the current provider
     const seriesVolumes = this.getCloudVolumesBySeries(seriesTitle);
@@ -3146,7 +3268,7 @@ class UnifiedCloudManager implements LibraryManager {
 
       for (const volume of orderedSeriesVolumes) {
         try {
-          await this.deleteListed(provider, volume);
+          await this.deleteListed(library, volume);
         } catch (error) {
           console.error(`Failed to delete ${volume.path}:`, error);
           const owner = volumeOf(volume);
@@ -3163,7 +3285,7 @@ class UnifiedCloudManager implements LibraryManager {
         await provider.deleteSeriesFolder(seriesTitle);
 
         // Remove all volumes from cache
-        const cache = cacheManager.getCache(provider.type);
+        const cache = this.cacheOf(library);
         if (cache && cache.removeById) {
           for (const volume of orderedSeriesVolumes) {
             cache.removeById(volume.fileId);
@@ -3172,13 +3294,8 @@ class UnifiedCloudManager implements LibraryManager {
 
         return { succeeded: archiveBases.length, failed: 0 };
       } catch (error: unknown) {
-        // Check if this is a "folder not found" error - fall back to individual deletion
-        if (
-          typeof error === 'object' &&
-          error !== null &&
-          'errorType' in error &&
-          (error as { errorType?: string }).errorType === 'FOLDER_NOT_FOUND'
-        ) {
+        // No one folder is this series: its files go, and no folder does.
+        if (error instanceof ProviderError && error.code === 'FOLDER_NOT_FOUND') {
           console.log(`Series folder not found, falling back to individual file deletion`);
           return deleteFilesIndividually();
         }
@@ -3190,7 +3307,7 @@ class UnifiedCloudManager implements LibraryManager {
         if (error instanceof ProviderError && error.code === 'FOLDER_DELETE_REFUSED') {
           console.log(`Series folder delete refused, deleting its files one by one`);
           const result = await deleteFilesIndividually();
-          await this.pruneSeriesDirectoryIfEmpty(provider, seriesTitle);
+          await this.pruneSeriesDirectoryIfEmpty(library, seriesTitle);
           return result;
         }
 

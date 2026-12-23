@@ -62,9 +62,15 @@ export interface VolumeOptions {
   cover?: boolean;
   /** How many of the pages are there: an upload that is still running. */
   uploaded?: number;
+  /** Width and height of the last page, when it has another shape. */
+  last?: [number, number];
 }
 
-export function mokuroOf(series: string, volume: string, { pages = 4, uuid }: VolumeOptions = {}) {
+export function mokuroOf(
+  series: string,
+  volume: string,
+  { pages = 4, uuid, last = [WIDTH, HEIGHT] }: VolumeOptions = {}
+) {
   return Buffer.from(
     JSON.stringify({
       version: '0.2.1',
@@ -75,8 +81,8 @@ export function mokuroOf(series: string, volume: string, { pages = 4, uuid }: Vo
       chars: TEXT.length * pages,
       pages: Array.from({ length: pages }, (_, i) => ({
         version: '0.2.1',
-        img_width: WIDTH,
-        img_height: HEIGHT,
+        img_width: i === pages - 1 ? last[0] : WIDTH,
+        img_height: i === pages - 1 ? last[1] : HEIGHT,
         img_path: pageName(i),
         blocks: [
           {
@@ -117,12 +123,14 @@ export function exploded(
   volume: string,
   options: VolumeOptions = {}
 ) {
-  const { pages = 4, uploaded = pages, number } = options;
+  const { pages = 4, uploaded = pages, number, last } = options;
   stub.dir(`${ROOT}/${series}`);
   const folder = `${ROOT}/${series}/${volume}`;
   stub.dir(folder);
   for (let i = 0; i < uploaded; i++) {
-    stub.file(`${folder}/${pageName(i)}`, pageImage(i, number), DATE);
+    const image =
+      last && i === pages - 1 ? solidPng(...last, colourOf(i, number)) : pageImage(i, number);
+    stub.file(`${folder}/${pageName(i)}`, image, DATE);
   }
   sidecars(stub, series, volume, options);
 }
@@ -334,6 +342,18 @@ export async function storedProgress(page: Page, uuid: string): Promise<number |
     let all: Record<string, { progress: number }> = {};
     volumesWithTrash.subscribe((v) => (all = v))();
     return all[id]?.progress ?? null;
+  }, uuid);
+}
+
+/** What is recorded of a volume: where it was left, and whether and when it was finished. */
+export async function storedRecord(page: Page, uuid: string) {
+  return page.evaluate(async (id) => {
+    const { volumesWithTrash } = await import('/src/lib/settings/volume-data.ts');
+    type Stored = Record<'completedAt' | 'lastProgressUpdate', string | undefined>;
+    let all: Record<string, Stored & { progress: number; completed: boolean }> = {};
+    volumesWithTrash.subscribe((records) => (all = records))();
+    const { progress, completed, completedAt, lastProgressUpdate } = all[id];
+    return { progress, completed, completedAt, lastProgressUpdate };
   }, uuid);
 }
 

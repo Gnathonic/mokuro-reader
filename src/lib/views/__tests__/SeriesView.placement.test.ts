@@ -69,7 +69,16 @@ vi.mock('#lib/settings/settings.js', () => ({
 }));
 vi.mock('#lib/settings/index.js', () => ({
   deleteVolume: vi.fn(),
-  volumes: emptyStore<Record<string, unknown>>({ 'uuid-1': { progress: 1 } }),
+  // `progress` is derived from the records, so the two agree here too.
+  volumes: {
+    subscribe: (fn: (records: Record<string, unknown>) => void) =>
+      readingProgress.subscribe((pages: Record<string, number>) =>
+        fn({
+          'uuid-1': { progress: 1 },
+          ...Object.fromEntries(Object.entries(pages).map(([id, progress]) => [id, { progress }]))
+        })
+      )
+  },
   progress: readingProgress,
   settings: emptyStore({}),
   markVolumeAsComplete: vi.fn(),

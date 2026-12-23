@@ -11,8 +11,8 @@
   import { applyHorizontalAlignment, applyHorizontalZoomLayout } from '#lib/reader/zoom-layout.js';
   import {
     detectHorizontalPage,
-    horizontalVisibilityRatio,
-    visiblePageRange
+    visiblePageRange,
+    wholePages
   } from '#lib/reader/page-detection.js';
   import {
     GAP_WHEEL_STEP_SIZE,
@@ -38,10 +38,11 @@
   import type { MotionGate } from '#lib/reader/input/motion-gate.js';
   import { DeferredPlacement } from '#lib/reader/input/deferred-placement.js';
   import {
+    PageDemand,
     PageWindow,
     keepInPlace,
-    nearestFirst,
-    seedPageWindow
+    seedPageWindow,
+    type Offset
   } from '#lib/reader/page-window.js';
   import { flushSync, onMount, onDestroy, tick } from 'svelte';
 
@@ -57,7 +58,8 @@
     onOverlayToggle?: () => void;
     /** The gap-adjust wheel chord changed the divider gap to this value (px). */
     onGapChange?: (px: number) => void;
-    onVisibleCountChange?: (count: number) => void;
+    /** How many pages are wholly on screen, and the last of them (1-based, 0 = none). */
+    onVisibleCountChange?: (count: number, last: number) => void;
     onContextMenu?: (data: any) => void;
     /** Pages with any part on screen, 1-based inclusive (reading history). */
     onVisibleRangeChange?: (first: number, last: number) => void;
@@ -257,7 +259,7 @@
   /** Where {@link place} scrolled the strip to: the event of that is no reading. */
   let keptAt: { x: number; y: number } | null = null;
   /** How far off the page is that {@link place} keeps: less than a pixel. */
-  let off = 0;
+  let off: Offset = { x: 0, y: 0 };
   let pageElements: HTMLDivElement[] = [];
   let lastReportedRange = '';
 
@@ -285,22 +287,19 @@
       onPageChange(pageNum, charCount, pageNum >= pages.length);
     }
 
-    // Report how many pages are visible for the page counter display
-    if (onVisibleCountChange && scrollContainer) {
-      const containerRect = scrollContainer.getBoundingClientRect();
-      let count = 0;
-      for (let i = 0; i < pageElements.length; i++) {
-        const el = pageElements[i];
-        if (!el) continue;
-        if (horizontalVisibilityRatio(el.getBoundingClientRect(), containerRect) > 0.95) count++;
-      }
-      onVisibleCountChange(Math.max(count, 1));
-    }
-
-    reportRange();
+    reportOnScreen();
   }
 
-  function reportRange() {
+  function reportOnScreen() {
+    if (onVisibleCountChange && scrollContainer) {
+      const { count, last } = wholePages(
+        scrollContainer.getBoundingClientRect(),
+        pageElements.map((el) => el?.getBoundingClientRect()),
+        'x'
+      );
+      onVisibleCountChange(Math.max(count, 1), last);
+    }
+
     if (onVisibleRangeChange && scrollContainer) {
       const range = visiblePageRange(
         scrollContainer.getBoundingClientRect(),
@@ -321,7 +320,7 @@
     const kept = keptAt?.x === x && keptAt.y === y;
     keptAt = null;
     if (kept) return;
-    off = 0;
+    off = { x: 0, y: 0 };
     scroller?.onScroll();
     activityTracker.recordActivity();
 
@@ -344,16 +343,12 @@
   // Pages of a streamed volume
   // ============================================================
 
-  // What is near is what the source loads.
-  let readBefore = 0;
-  let direction: 1 | -1 = 1;
-  $effect(() => {
-    if (!source.streamed) return;
-    const current = currentPage - 1;
-    if (current !== readBefore) direction = current < readBefore ? -1 : 1;
-    readBefore = current;
-    source.source.setView({ visible: nearestFirst(nearPages, current), direction });
-  });
+  /** An animation is scrolling the strip. */
+  function isGliding(): boolean {
+    if (!scrollContainer || !scroller) return false;
+    const rest = scroller.restingTarget();
+    return rest.x !== scrollContainer.scrollLeft || rest.y !== scrollContainer.scrollTop;
+  }
 
   /**
    * A page's size can arrive after the page was laid out with a likely one: the
@@ -366,8 +361,7 @@
       if (opening.pending || settling || zoomController.isActive || tracker.pointerCount > 0) {
         return true;
       }
-      const rest = scroller.restingTarget();
-      return rest.x !== scrollContainer.scrollLeft || rest.y !== scrollContainer.scrollTop;
+      return isGliding();
     },
     keep(change) {
       if (!scrollContainer) return change();
@@ -389,11 +383,11 @@
       if (lastReportedPage !== read) {
         // The change itself moved the reader on: the page read elsewhere is here now.
         navigateToPage(lastReportedPage - 1, { instant: true });
-        off = 0;
+        off = { x: 0, y: 0 };
       }
       const { scrollLeft: x, scrollTop: y } = scrollContainer;
       if (x !== scrollLeft || y !== scrollTop) keptAt = { x, y };
-      reportRange();
+      reportOnScreen();
     }
   };
   $effect(() => {
@@ -408,6 +402,14 @@
       lastReportedPage = currentPage;
       navigateToPage(currentPage - 1);
     }
+  });
+
+  // What is near is what the source loads. After the effect above: its jump has begun.
+  const demand = new PageDemand({ near: () => nearPages, heading: () => navTarget, isGliding });
+  $effect(() => {
+    void navTarget;
+    void nearPages;
+    if (source.streamed) demand.ask(source.source);
   });
 
   // ============================================================
@@ -787,6 +789,7 @@
     scroller?.destroy();
     zoomController.destroy();
     pageWindow.detach();
+    demand.stop();
     outerDiv?.removeEventListener('wheel', handleWheel);
     tracker.detach();
     taps.cancel();

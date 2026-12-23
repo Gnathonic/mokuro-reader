@@ -7,8 +7,7 @@ import { isMetadataOnly } from '#lib/catalog/volume-state.js';
 import { storesBlobsFaithfully } from '#lib/import/archive-reader.js';
 import { parseMokuroFile } from '#lib/import/processing.js';
 import type { DecompressedVolume } from '#lib/import/types.js';
-import { groupSeriesSidecarFiles } from '#lib/metadata/cloud-sidecar-stamps.js';
-import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
+import { sidecarsOfVolume } from '#lib/metadata/cloud-sidecar-stamps.js';
 import {
   NotAnImageError,
   dropStreamedPages,
@@ -137,10 +136,9 @@ async function listFolder(
 }
 
 function sidecarsOf(folder: PageFolder) {
-  const [series, title] = folder.path.split('/');
+  const [series] = folder.path.split('/');
   const files = cacheManager.getBySeries(series) as CloudFileMetadata[];
-  const groups = groupSeriesSidecarFiles(files, series, cacheManager.getPageFolders(series));
-  return groups.get(normalizeVolumeTitleKey(title)) ?? {};
+  return sidecarsOfVolume(folder, files, cacheManager.getPageFolders(series));
 }
 
 const readFile = (provider: SyncProvider, file: CloudFileMetadata): Promise<Blob> =>

@@ -92,6 +92,30 @@ describe('one series of the tree', () => {
     expect(looked.length).toBeGreaterThan(0);
   });
 
+  // Its files are listed under other names, so only this keeps the folder from being deleted whole.
+  it.each([
+    ['directly in it', [], 'mokuro-reader'],
+    ['deeper', ['Vol 9', 'old'], 'Vol 9']
+  ])('tells of a library that lies %s', (_, between, name) => {
+    const { storage, drive, trash, add, folder } = tree();
+    const root = folder(drive, 'mokuro-reader');
+    const series = folder(root, 'Backup');
+    add(series, 'Vol 1.cbz');
+    expect(megaLibrary(storage, 'Backup').otherFolders).toEqual([]);
+    const above = between.reduce((parent, next) => folder(parent, next), series);
+    const nested = folder(above, 'mokuro-reader');
+    add(folder(nested, 'Fate'), 'Vol 1.cbz');
+    const listing = megaLibrary(storage, 'Backup');
+    expect(listing.files.map(({ path }) => path)).toEqual(['Backup/Vol 1.cbz']);
+    expect(listing.otherFolders).toEqual([name]);
+    expect(megaLibrary(storage, 'Fate').otherFolders).toEqual([]);
+    // Deleted by now.
+    above.children!.pop();
+    trash.children!.push(nested);
+    nested.parent = trash;
+    expect(megaLibrary(storage, 'Backup').otherFolders).toEqual([]);
+  });
+
   it('the root: its own files, and its folders by their first segment', () => {
     const { storage } = messy();
     const { files, folders } = megaRoot(storage);

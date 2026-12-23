@@ -2350,6 +2350,7 @@ export class MegaProvider implements SyncProvider {
       throw new ProviderError('Not authenticated', 'mega', 'NOT_AUTHENTICATED', true);
     }
 
+    let found = false;
     try {
       // Wrap delete in retry logic to handle stale cache
       await retryWithCacheRefresh(
@@ -2360,10 +2361,8 @@ export class MegaProvider implements SyncProvider {
           const children = await this.childrenOfNode(mokuroFolder);
           const seriesFolder = children.find((f: any) => f.name === seriesTitle && f.directory);
 
-          if (!seriesFolder) {
-            console.log(`Series folder '${seriesTitle}' not found in MEGA`);
-            return;
-          }
+          found = !!seriesFolder;
+          if (!seriesFolder) return;
 
           // With everything in it, files the reader never lists included.
           await this.moveToRubbishBin(seriesFolder);
@@ -2381,6 +2380,14 @@ export class MegaProvider implements SyncProvider {
         'DELETE_FAILED',
         false,
         true
+      );
+    }
+    // The series may lie in another `mokuro-reader` folder, whose files are listed too.
+    if (!found) {
+      throw new ProviderError(
+        `Series folder '${seriesTitle}' not found`,
+        'mega',
+        'FOLDER_NOT_FOUND'
       );
     }
   }

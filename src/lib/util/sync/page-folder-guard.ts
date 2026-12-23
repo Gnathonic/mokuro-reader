@@ -19,8 +19,13 @@ import {
 
 /** `ProviderError.code`: refused because of a page folder. The message is for the user. */
 export const PAGE_FOLDER_CODE = 'PAGE_FOLDER';
-/** `ProviderError.code`: the folder could not be listed afresh. Nothing was changed. */
+/**
+ * `ProviderError.code`: the folder could not be listed afresh, is not where the list
+ * had it, or is not in the account that is signed in now. Nothing (more) was changed.
+ */
 export const LISTING_FAILED_CODE = 'LISTING_FAILED';
+/** A rename to a name the provider holds for the one the file has (`SyncProvider.isSameFile`). */
+export const SAME_NAME_CODE = 'SAME_NAME';
 
 type Listed = Pick<CloudFileMetadata, 'path'>;
 type Named = Pick<SyncProvider, 'name' | 'type'>;
@@ -188,10 +193,31 @@ export const pageFolderRefusal = {
       provider,
       `'${title}' is already a page folder in ${provider.name}. Choose another name.`
     ),
+  sameName: (provider: Named, from: string, to: string) =>
+    refuse(
+      provider,
+      `The disk of the ${provider.name} takes '${from}' and '${to}' for one name. ` +
+        'Rename it there. Nothing was renamed.',
+      SAME_NAME_CODE
+    ),
   notChecked: (provider: Named, nothing: 'deleted' | 'renamed' | 'uploaded') =>
     refuse(
       provider,
       `Could not check the folder in ${provider.name}. Nothing was ${nothing}.`,
+      LISTING_FAILED_CODE
+    ),
+  /** Between two files of a delete or a rename. */
+  signedOut: (provider: Named) =>
+    refuse(
+      provider,
+      `This device is no longer signed in to that account in ${provider.name}. The rest was left as it was.`,
+      LISTING_FAILED_CODE
+    ),
+  /** A series or a volume. */
+  moved: (provider: Named, title: string) =>
+    refuse(
+      provider,
+      `'${title}' was renamed, moved or replaced in ${provider.name} since it was listed. Nothing was deleted.`,
       LISTING_FAILED_CODE
     )
 };

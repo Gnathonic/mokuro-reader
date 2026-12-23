@@ -99,7 +99,11 @@ never the account-wide listing). The quick tier is READ-ONLY: every write
 waits for the full sync, the only thing that shows every copy an upload must
 not clobber, and each half merges newest-wins or unions by id, so the full
 sync redoing it changes nothing. Opening a page never stamps a
-position, and an adopted position keeps the other device's stamp. Not
+position, and an adopted position keeps the other device's stamp. An entry does not say
+whether the volume was finished, so an adopted record can carry the wrong flag under the
+right stamp: of two live records with ONE stamp the merge takes the finished one, and a
+finish made here at such a place is that reading's (`positions/read-elsewhere.ts`,
+`streaming.md`). Not
 authoritative: history and `volume-data.json` still carry every position.
 mokuro-bunko gets it only when it lists it in `per_user_files`
 (`ProviderStatus.positionsSync`; no version floor, unlike `historySync`) — a
@@ -156,8 +160,8 @@ moved volume is on its way through `positions.json` (a changed-mark EQUAL to
 the record's stamp — the push sends only those, and a look-up restore leaves a
 mark above it — or a known cloud entry with `t >=` it, `positions-cloud.ts`).
 Anything else — a first read, a reset, a `completed` flip (positions entries
-carry no flag, and an adopting device keeps its own for a closed volume), a new
-or removed record, any other field — uploads as before. The session's END
+carry no flag, and an adopting device keeps its own for a closed or streamed
+volume), a new or removed record, any other field — uploads as before. The session's END
 uploads: `ReaderView` calls `noteReaderClosed` BEFORE `activityTracker.flush()`,
 a hidden tab is already `hidden` when the flush runs, and a deferral sets
 `noteVolumeDataDeferred` so that flush syncs even with no turn since. The flush
@@ -178,7 +182,10 @@ On coming home the record is put back as it was when the reader opened — its
 own stamp when nothing of the visit was uploaded, else 1 ms above the newest
 upload (`positions/escapes.ts`, reported before each PUT starts) — unless the
 page on screen would move, or another device's position landed during the
-visit (even while the reader was closed between two opens of it). After a
+visit (even while the reader was closed between two opens of it). Of a STREAMED
+volume a finish that is there on the page the visit began at stands, for its last
+page can come late: it is announced at once, and a later restore puts the record
+back as that finish left it. An installed volume's goes with the look-up. After a
 restore a newer position elsewhere is an offer, never a silent move. A
 completion is held only while the visit could still be a look-up, and a
 restore drops it; offers, characters read and speed samples ignore look-up

@@ -60,12 +60,22 @@
     return status.kind === 'failed' && status.reason === 'not-an-image' ? null : 'Try again';
   });
 
-  function press() {
+  /** The button had the keyboard when it was pressed. It is not there while the page loads. */
+  let hadFocus = false;
+
+  function press({ currentTarget }: MouseEvent) {
+    hadFocus = document.activeElement === currentTarget;
     if (status.kind === 'waiting' && status.reason === 'sign-in') {
       if (provider) signInAgain(provider);
     } else {
       onRetry();
     }
+  }
+
+  /** The next Space would turn the page otherwise. */
+  function takeFocusBack(button: HTMLElement) {
+    if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
+    hadFocus = false;
   }
 
   /** The reader turns the page on Space, from a listener on the window. */
@@ -82,7 +92,7 @@
   style:height={`${page.img_height}px`}
 >
   <div
-    class="absolute top-0 flex flex-col items-center justify-center gap-4 p-4 text-center text-base text-gray-500"
+    class="absolute top-0 flex flex-col items-center justify-center gap-4 p-4 text-center text-base text-gray-100"
     class:from-right={rtl}
     style:width={`${width}px`}
     style:height={`${height}px`}
@@ -95,6 +105,7 @@
         {#if button}
           <button
             class="rounded bg-primary-600 px-4 py-2 text-white hover:bg-primary-700"
+            use:takeFocusBack
             onclick={press}
             onkeydown={keepPress}
           >

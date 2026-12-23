@@ -10,7 +10,10 @@
    * that reading happened (phase 4). The chip's own text stays short, so
    * nothing on the card moves when the device list loads.
    */
-  let { volumeId, pageCount }: { volumeId: string; pageCount: number } = $props();
+  let {
+    volumeId,
+    pageCount
+  }: { volumeId: string; /** `pageCountToFinish` of the volume. */ pageCount: number } = $props();
 
   let plan = $derived(positionPlan(volumeId));
   let answered = $state<number | null>(null);
