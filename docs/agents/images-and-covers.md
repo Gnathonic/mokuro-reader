@@ -32,7 +32,8 @@ cloud cover: surfaces through `createCoverClaims`, the series-open pass through
 onto the row when the volume is metadata-only AND read, `coverBelongsOnRow`) → fetch. A cached cover
 whose recorded stamp is stale against the listing is fetched again (stampless rows wait for the
 14-day expiry); a rewrite at the same key reaches cards already showing it
-(`replaceCoverKeys`). The
+(`replaceCoverKeys`). A cover sidecar is a file DIRECTLY in the series folder, never a page
+image in a subfolder (`cloud-sync.md`). The
 write queue (`cover-persist.ts`) routes by the same predicate. Never fetch or write a cover
 from anywhere else. Synced-progress rows are minted after every progress sync
 (`resolveSyncedProgress`), never from a view mount.

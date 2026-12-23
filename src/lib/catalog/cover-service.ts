@@ -384,7 +384,7 @@ async function resolveBarePlaceholder(vol: VolumeMetadata): Promise<
 
   const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(vol.series_title);
   const folderFiles = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
-  const sidecars = groupSeriesSidecarFiles(folderFiles).get(
+  const sidecars = groupSeriesSidecarFiles(folderFiles, folderTitle).get(
     normalizeVolumeTitleKey(vol.volume_title)
   );
 

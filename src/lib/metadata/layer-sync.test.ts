@@ -1292,6 +1292,23 @@ describe('pending layer deletes (no resurrection)', () => {
     expect(localStorage.length).toBe(0);
   });
 
+  it('an archive in a subfolder never stands in for the volume’s own', async () => {
+    // The row says `Vol 1`; the cloud spells it `vol 1` and holds a namesake deeper.
+    const own = [cloudFile('Series/vol 1.cbz'), cloudFile('Series/vol 1.fix.mokuro', { size: 55 })];
+    const nested = cloudFile('Series/Extras/Vol 1.cbz');
+    await seedSyncedLayer();
+    cachedFiles = [nested, ...own];
+    expect(await userDeletes()).toBe('gone');
+    expect(deleteFile).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ path: 'Series/vol 1.fix.mokuro' })
+    );
+
+    // Alone, it is no proof that the volume is listed.
+    await seedSyncedLayer();
+    cachedFiles = [nested];
+    expect(await userDeletes()).toBe('unconfirmed');
+  });
+
   it('synced, writable, but the cached listing cannot vouch for the file → unconfirmed until a listing says so', async () => {
     await seedSyncedLayer();
     cachedFiles = []; // cache not loaded yet: "not listed" proves nothing

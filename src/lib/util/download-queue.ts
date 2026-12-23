@@ -44,7 +44,12 @@ import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import { dropStrandedMetadataOnlyRow } from '#lib/catalog/stranded-rows.js';
 import { isMetadataOnly, needsDownload } from '#lib/catalog/volume-state.js';
 import { recordArchiveSize } from '#lib/catalog/archive-size.js';
-import { foldStem, miscasedLayerStem, splitLayerSidecarName } from './sync/syncable-file';
+import {
+  foldStem,
+  isDirectlyInFolder,
+  miscasedLayerStem,
+  splitLayerSidecarName
+} from './sync/syncable-file';
 import { attachLayerToVolume, readLayerFile } from '#lib/reader/edit/layer-import.js';
 import { pullLayersForVolume } from '#lib/metadata/layer-sync.js';
 import {
@@ -699,16 +704,13 @@ function findSidecarFiles(
     (placeholder as VolumeMetadata & { cloudPath?: string }).cloudPath ||
     `${placeholder.series_title}/${placeholder.volume_title}.cbz`;
   const cloudDir = normalizePathKey(dirname(cloudPath));
-  const seriesPrefix = `${normalizePathKey(placeholder.series_title)}/`;
+  const seriesDir = normalizePathKey(placeholder.series_title);
 
   const fallbackMatches = allFiles.filter((file) => {
     const filePathKey = normalizePathKey(file.path);
-    // Prefer the original cloud directory when available, then fall back to series title.
-    if (
-      cloudDir &&
-      !filePathKey.startsWith(`${cloudDir}/`) &&
-      !filePathKey.startsWith(seriesPrefix)
-    ) {
+    // Directly in the archive's own directory or the series folder: deeper, a
+    // namesake is a page image or another volume's file.
+    if (!isDirectlyInFolder(filePathKey, cloudDir) && !isDirectlyInFolder(filePathKey, seriesDir)) {
       return false;
     }
 
