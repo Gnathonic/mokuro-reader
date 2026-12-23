@@ -1,13 +1,14 @@
 /**
- * The page's own record of Content-Security-Policy violations: the last
- * {@link CSP_VIOLATION_CAPACITY} `securitypolicyviolation` events, kept in
- * memory and sent nowhere.
+ * The page's own record of Content-Security-Policy violations: up to
+ * {@link CSP_VIOLATION_CAPACITY} `securitypolicyviolation` events (which go
+ * first past that: {@link ViolationRing}), kept in memory and sent nowhere.
  *
- * A report-only policy blocks nothing, so the only way to learn what an
- * enforced one WOULD break — on a real device, with real extensions and real
+ * What `CSP_MODE=report-only` reports it does not block (the always-on script
+ * floor apart: `csp-policy.js`), so the only way to learn what enforcing it
+ * WOULD break — on a real device, with real extensions and real
  * providers — is to look. Open the console on the page and run
  * `__mokuroCspViolations()`; it returns a copy of the buffer, oldest first.
- * The policy names a reporting group nothing defines (`csp-policy.js`), so
+ * The reported policy names a reporting group nothing defines (`csp-policy.js`), so
  * this buffer is the whole collection mechanism: no request ever carries a
  * report off the device.
  *
@@ -108,7 +109,33 @@ export function fromForwarded(data: unknown): CspViolation | null {
   return violation as unknown as CspViolation;
 }
 
-/** A fixed-size ring: pushing past capacity drops the oldest entry. */
+/** What was refused, without the part that differs per file: a URL's origin, else the keyword. */
+function blockedOrigin(blockedURI: string): string {
+  return /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(blockedURI)?.[0] ?? blockedURI;
+}
+
+/** The largest group of `entries` by `key`; of equal ones, the one seen first. */
+function largestGroup(
+  entries: CspViolation[],
+  key: (violation: CspViolation) => string
+): CspViolation[] {
+  const groups = new Map<string, CspViolation[]>();
+  for (const entry of entries) {
+    const group = groups.get(key(entry));
+    if (group) group.push(entry);
+    else groups.set(key(entry), [entry]);
+  }
+  let largest: CspViolation[] = [];
+  for (const group of groups.values()) if (group.length > largest.length) largest = group;
+  return largest;
+}
+
+/**
+ * A buffer of fixed size. Past capacity the entry that goes is the oldest of the
+ * most repeated kind: of the directive with the most entries, the origin with
+ * the most. So a flood (Migaku has a hundred fonts refused on every load) makes
+ * room for itself, and cannot push out the one refused script that matters.
+ */
 export class ViolationRing {
   private readonly entries: CspViolation[] = [];
 
@@ -116,8 +143,10 @@ export class ViolationRing {
 
   push(violation: CspViolation): void {
     this.entries.push(violation);
-    if (this.entries.length > this.capacity)
-      this.entries.splice(0, this.entries.length - this.capacity);
+    if (this.entries.length <= this.capacity) return;
+    const directive = largestGroup(this.entries, (v) => `${v.disposition} ${v.directive}`);
+    const [oldest] = largestGroup(directive, (v) => blockedOrigin(v.blockedURI));
+    this.entries.splice(this.entries.indexOf(oldest), 1);
   }
 
   /** A copy, oldest first. */

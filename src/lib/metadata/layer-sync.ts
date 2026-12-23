@@ -70,6 +70,7 @@ import {
   layerSidecarName
 } from '#lib/util/sync/syncable-file.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { isoToEpochSeconds } from './cloud-sidecar-stamps';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
 
@@ -784,12 +785,6 @@ async function rowsInFolder(
   return byTitle;
 }
 
-async function gunzipBlob(blob: Blob): Promise<Blob | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
-  const stream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).blob();
-}
-
 function isPageArray(value: unknown): value is Page[] {
   return (
     Array.isArray(value) &&
@@ -820,9 +815,8 @@ async function decodeLayerBlob(
 ): Promise<PulledLayerFile | null> {
   try {
     if (gz) {
-      const plain = await gunzipBlob(blob);
-      if (!plain) return null;
-      blob = plain;
+      if (typeof DecompressionStream === 'undefined') return null;
+      blob = await gunzip(blob);
     }
     const json = JSON.parse(await blob.text()) as Record<string, unknown>;
     if (!isPageArray(json.pages)) return null;

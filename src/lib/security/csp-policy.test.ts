@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { CSP_NOOP_REPORT_GROUP, cspDirectives, kitCsp, parseCspMode } from './csp-policy.js';
+import {
+  CSP_MODES,
+  CSP_NOOP_REPORT_GROUP,
+  DEV_ANALYTICS_SCRIPT,
+  cspDirectives,
+  cspFloor,
+  kitCsp,
+  parseCspMode
+} from './csp-policy.js';
 import { GOOGLE_SCRIPT_URLS } from '#lib/util/sync/providers/google-drive/google-scripts.js';
 
 describe('parseCspMode', () => {
@@ -23,14 +31,22 @@ describe('parseCspMode', () => {
 
 describe('kitCsp', () => {
   it('always uses hashes, never nonces (the shell is cached by the CDN)', () => {
-    for (const mode of ['off', 'report-only', 'enforce'] as const) {
+    for (const mode of CSP_MODES) {
       expect(kitCsp(mode).mode).toBe('hash');
     }
   });
 
-  it('off: no policy of either kind', () => {
+  it('every mode enforces the whole floor: no setting ships a page without it', () => {
+    for (const mode of CSP_MODES) {
+      expect(kitCsp(mode).directives, mode).toMatchObject(cspFloor());
+    }
+    // ...the default included: production sets no CSP_MODE.
+    expect(kitCsp(parseCspMode(undefined)).directives).toEqual(cspFloor());
+  });
+
+  it('off: the floor alone, nothing report-only', () => {
     const csp = kitCsp('off');
-    expect(csp.directives).toBeUndefined();
+    expect(csp.directives).toEqual(cspFloor());
     expect(csp.reportOnly).toBeUndefined();
   });
 
@@ -42,20 +58,68 @@ describe('kitCsp', () => {
     expect(csp.directives?.['report-to']).toBeUndefined();
   });
 
-  it('report-only: the same directives plus the no-op report-to group kit requires', () => {
+  it('report-only: the floor enforced, the whole policy reported, with the no-op report-to group kit requires', () => {
     // Without report-to (or report-uri) kit throws while rendering every page.
     const csp = kitCsp('report-only');
-    expect(csp.directives).toBeUndefined();
+    expect(csp.directives).toEqual(cspFloor());
     expect(csp.reportOnly).toEqual({ ...cspDirectives(), 'report-to': [CSP_NOOP_REPORT_GROUP] });
     // Never a report-uri: a same-origin one makes every report a function call.
     expect(csp.reportOnly?.['report-uri']).toBeUndefined();
   });
 
+  it('allows Vercel Analytics’ debug script on the dev server, and in no build', () => {
+    for (const mode of CSP_MODES) {
+      expect(JSON.stringify(kitCsp(mode)), mode).not.toContain('va.vercel-scripts.com');
+      const { directives, reportOnly } = kitCsp(mode, { devServer: true });
+      const expected = [...(cspFloor()['script-src'] ?? []), DEV_ANALYTICS_SCRIPT];
+      expect(directives?.['script-src'], mode).toEqual(expected);
+      if (mode === 'report-only') expect(reportOnly?.['script-src']).toEqual(expected);
+    }
+  });
+
   it('hands kit fresh arrays each time (kit appends its hashes to them)', () => {
-    const a = kitCsp('enforce');
-    const b = kitCsp('enforce');
-    a.directives?.['script-src']?.push('sha256-x');
-    expect(b.directives?.['script-src']).not.toContain('sha256-x');
+    for (const mode of CSP_MODES) {
+      const a = kitCsp(mode);
+      a.directives?.['script-src']?.push('sha256-x');
+      expect(kitCsp(mode).directives?.['script-src'], mode).not.toContain('sha256-x');
+      // The two policies of one mode share no array either.
+      expect(a.reportOnly?.['script-src'] ?? [], mode).not.toContain('sha256-x');
+    }
+  });
+});
+
+describe('the floor', () => {
+  it('is exactly the directives that decide what runs as code, and where a form or <base> points', () => {
+    expect(cspFloor()).toEqual({
+      'script-src': [
+        'self',
+        'wasm-unsafe-eval',
+        'https://apis.google.com/js/api.js',
+        'https://apis.google.com/_/scs/',
+        'https://accounts.google.com/gsi/client'
+      ],
+      // Without it, workers fall back to script-src: zip.js's data: and pica's
+      // blob: workers would be refused.
+      'worker-src': ['self', 'blob:', 'data:'],
+      'object-src': ['none'],
+      'base-uri': ['none'],
+      'form-action': ['none']
+    });
+  });
+
+  it('leaves out what is still being phased: styles, fonts, images, connections, frames', () => {
+    const phased = Object.keys(cspDirectives()).filter((key) => !(key in cspFloor()));
+    expect(phased.sort()).toEqual([
+      'connect-src',
+      'font-src',
+      'frame-ancestors',
+      'frame-src',
+      'img-src',
+      'style-src',
+      'style-src-attr'
+    ]);
+    // A default-src would bring every one of them in by the back door.
+    expect(Object.keys(cspFloor())).not.toContain('default-src');
   });
 });
 
@@ -119,8 +183,8 @@ describe('the directives', () => {
     // pica's resize workers are blob: URLs; zip.js's codec workers are data: URLs.
     expect(d['worker-src']).toEqual(['self', 'blob:', 'data:']);
     expect(d['object-src']).toEqual(['none']);
-    expect(d['base-uri']).toEqual(['self']);
-    expect(d['form-action']).toEqual(['self']);
+    expect(d['base-uri']).toEqual(['none']);
+    expect(d['form-action']).toEqual(['none']);
     expect(d['frame-ancestors']).toEqual(['self']);
   });
 
