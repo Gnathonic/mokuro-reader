@@ -1,5 +1,5 @@
 import type { VolumeMetadata } from '#lib/types/index.js';
-import { updateVolumeMetadata } from '#lib/settings/volume-data.js';
+import { updateVolumeMetadata, type VolumeData } from '#lib/settings/volume-data.js';
 
 export interface VolumeSpeedData {
   volumeId: string;
@@ -19,6 +19,25 @@ export interface VolumeSpeedData {
   percentVsSeriesAvg?: number;
   isMilestone?: number; // 1, 5, 10, 25, 50, 100
 }
+
+/**
+ * A row of the "Completed Volumes" table: any completed volume, `null` where a
+ * figure is unknown. Only a `VolumeSpeedData` row enters speed figures.
+ */
+export interface CompletedVolumeRow extends Pick<
+  VolumeSpeedData,
+  'volumeId' | 'volumeTitle' | 'seriesTitle' | 'seriesId'
+> {
+  completionDate: Date | null;
+  durationMinutes: number | null;
+  charsRead: number | null;
+  charsPerMinute: number | null;
+  percentVsAverage: number | null;
+  /** Why the volume is not among the speed figures; absent when it is. */
+  untrackedReason?: string;
+}
+
+export type CompletedVolumeColumn = 'dateFinished' | 'speed' | 'series' | 'volume' | 'duration';
 
 /**
  * A volume's time and characters as the stats count them — from reading
@@ -53,13 +72,22 @@ export interface SeriesSpeedInfo {
   mostRecentDate: Date; // Most recent completion date for sorting
 }
 
+// Filter out garbage dates (before 2005 - app didn't exist then)
+const EARLIEST_VALID_DATE = new Date('2005-01-01').getTime();
+
+/** Faster than this was marked as read or flipped through, not read. */
+const MAX_PLAUSIBLE_CPM = 1000;
+
 /**
  * Process volumes data into speed history data
+ *
+ * `completions` says which volumes are completed and when (`completionsByVolume`).
  */
 export function processVolumeSpeedData(
   volumesData: Record<string, any>,
   catalog: VolumeMetadata[],
-  figuresOf: FiguresOf
+  figuresOf: FiguresOf,
+  completions: ReadonlyMap<string, number | null>
 ): VolumeSpeedData[] {
   const completed: VolumeSpeedData[] = [];
 
@@ -69,14 +97,11 @@ export function processVolumeSpeedData(
     catalogMap.set(vol.volume_uuid, vol);
   });
 
-  // Filter out garbage dates (before 2005 - app didn't exist then)
-  const EARLIEST_VALID_DATE = new Date('2005-01-01').getTime();
-
   // Process each completed volume
   // Follow same filtering rules as calculateReadingSpeed() in reading-speed.ts
   for (const [volumeId, data] of Object.entries(volumesData)) {
-    // Must be marked as completed
-    if (!data.completed) {
+    const completedOn = completions.get(volumeId);
+    if (completedOn === undefined) {
       continue;
     }
 
@@ -97,14 +122,11 @@ export function processVolumeSpeedData(
     // Calculate CPM and filter out unreasonably fast reads
     // This filters out volumes that were marked as read without actually reading them
     const cpm = figures.chars / timeInMinutes;
-    if (cpm <= 0 || cpm > 1000) {
+    if (cpm <= 0 || cpm > MAX_PLAUSIBLE_CPM) {
       continue;
     }
 
-    // `completedAt` first: `lastProgressUpdate` is a merge key, moved by any
-    // write that must win a sync (a look-up's restore, a cover toggle).
-    const completedOn = data.completedAt ?? data.lastProgressUpdate;
-    const completionDate = completedOn ? new Date(completedOn) : new Date(0);
+    const completionDate = new Date(completedOn ?? 0);
 
     // Filter out garbage dates (epoch tricks from before app existed)
     if (completionDate.getTime() < EARLIEST_VALID_DATE) {
@@ -125,8 +147,9 @@ export function processVolumeSpeedData(
       seriesTitle = seriesTitle || volumeInfo?.series_title || '[Missing Series Info]';
       seriesId = seriesId || volumeInfo?.series_uuid || 'missing-series-info';
 
-      // Save to progress data for existing users (one-time enrichment)
-      if (volumeInfo) {
+      // Save to progress data for existing users (one-time enrichment), never
+      // to a record this page only reads because it was finished once.
+      if (volumeInfo && data.completed) {
         updateVolumeMetadata(
           volumeId,
           volumeInfo.series_uuid,
@@ -194,17 +217,94 @@ export function processVolumeSpeedData(
 }
 
 /**
+ * Every completed volume, newest first and undated last: the speed rows as they
+ * are, plus a row for each volume `processVolumeSpeedData` could not use, saying
+ * why. Read only: it never writes a title back to a record.
+ */
+export function listCompletedVolumes(
+  speedRows: VolumeSpeedData[],
+  volumesData: Record<string, VolumeData>,
+  catalog: VolumeMetadata[],
+  figuresOf: FiguresOf,
+  completions: ReadonlyMap<string, number | null>
+): CompletedVolumeRow[] {
+  const tracked = new Set(speedRows.map((row) => row.volumeId));
+  const catalogMap = new Map(catalog.map((vol) => [vol.volume_uuid, vol]));
+  const rows: CompletedVolumeRow[] = [...speedRows];
+
+  for (const [volumeId, completedOn] of completions) {
+    if (tracked.has(volumeId)) continue;
+    const data = volumesData[volumeId];
+    const info = catalogMap.get(volumeId);
+    const { timeMs, chars } = figuresOf(volumeId, data);
+    const minutes = timeMs / 60_000;
+    const cpm = chars > 0 && minutes > 0 ? chars / minutes : null;
+
+    let untrackedReason = 'Finish date unknown';
+    if (!chars && !minutes) untrackedReason = 'No reading recorded';
+    else if (!chars) untrackedReason = 'No characters recorded';
+    else if (!minutes) untrackedReason = 'No reading time recorded';
+    else if (cpm! > MAX_PLAUSIBLE_CPM) untrackedReason = 'Too fast to count';
+
+    rows.push({
+      volumeId,
+      volumeTitle: data.volume_title || info?.volume_title || `Volume ${volumeId.slice(0, 8)}...`,
+      seriesTitle: data.series_title || info?.series_title || '[Missing Series Info]',
+      seriesId: data.series_uuid || info?.series_uuid || 'missing-series-info',
+      completionDate:
+        completedOn !== null && completedOn >= EARLIEST_VALID_DATE ? new Date(completedOn) : null,
+      durationMinutes: minutes || null,
+      charsRead: chars || null,
+      charsPerMinute: cpm !== null && cpm <= MAX_PLAUSIBLE_CPM ? cpm : null,
+      percentVsAverage: null,
+      untrackedReason
+    });
+  }
+
+  return sortCompletedVolumes(rows, 'dateFinished', 'desc');
+}
+
+/** The table's order for a column. An unknown value is last in both directions. */
+export function sortCompletedVolumes<T extends CompletedVolumeRow>(
+  rows: T[],
+  column: CompletedVolumeColumn,
+  direction: 'asc' | 'desc'
+): T[] {
+  const sign = direction === 'asc' ? 1 : -1;
+  if (column === 'series' || column === 'volume') {
+    const title = column === 'series' ? 'seriesTitle' : 'volumeTitle';
+    return [...rows].sort((a, b) => sign * a[title].localeCompare(b[title]));
+  }
+
+  const valueOf = (row: T): number | null =>
+    column === 'speed'
+      ? row.charsPerMinute
+      : column === 'duration'
+        ? row.durationMinutes
+        : (row.completionDate?.getTime() ?? null);
+  return [...rows].sort((a, b) => {
+    const x = valueOf(a);
+    const y = valueOf(b);
+    if (x === null || y === null) return Number(x === null) - Number(y === null);
+    return sign * (x - y);
+  });
+}
+
+/**
  * Calculate overall reading speed statistics
+ *
+ * `completedCount` is every completed volume (`completionsByVolume`), for the
+ * volume-count achievements; `volumesCompleted` counts the speed-tracked ones.
  */
 export function calculateReadingSpeedStats(
   volumeData: VolumeSpeedData[],
   currentPersonalizedSpeed: number,
   allVolumesData: Record<string, any>,
   figuresOf: FiguresOf,
+  completedCount: number,
   isSpeedPersonalized: boolean = true
 ): ReadingSpeedStats {
-  // Count volumes and aggregate stats from ALL volumes
-  let allCompletedCount = 0;
+  // Aggregate stats from ALL volumes
   let allCharsRead = 0;
   let allVolumesTime = 0;
   let allSkipped = 0;
@@ -218,13 +318,9 @@ export function calculateReadingSpeedStats(
     // Count chars from ALL volumes (not just completed)
     allCharsRead += figures.chars;
     allSkipped += figures.skippedChars;
-
-    if (data.completed && figures.chars > 0) {
-      allCompletedCount++;
-    }
   }
 
-  if (volumeData.length === 0 && allCharsRead === 0 && allVolumesTime === 0) {
+  if (completedCount === 0 && allCharsRead === 0 && allVolumesTime === 0) {
     return {
       totalTimeMinutes: 0,
       totalSkippedChars: allSkipped,
@@ -307,34 +403,34 @@ export function calculateReadingSpeedStats(
   }
 
   // Volume count achievements (10 levels) - Use ALL completed volumes
-  if (allCompletedCount >= 1) {
+  if (completedCount >= 1) {
     badges.push('First Volume');
   }
-  if (allCompletedCount >= 3) {
+  if (completedCount >= 3) {
     badges.push('First Steps');
   }
-  if (allCompletedCount >= 5) {
+  if (completedCount >= 5) {
     badges.push('Getting Started');
   }
-  if (allCompletedCount >= 10) {
+  if (completedCount >= 10) {
     badges.push('Consistent Reader');
   }
-  if (allCompletedCount >= 25) {
+  if (completedCount >= 25) {
     badges.push('Dedicated Reader');
   }
-  if (allCompletedCount >= 50) {
+  if (completedCount >= 50) {
     badges.push('Veteran Reader');
   }
-  if (allCompletedCount >= 100) {
+  if (completedCount >= 100) {
     badges.push('Century Club');
   }
-  if (allCompletedCount >= 250) {
+  if (completedCount >= 250) {
     badges.push('Master Reader');
   }
-  if (allCompletedCount >= 500) {
+  if (completedCount >= 500) {
     badges.push('Bookworm');
   }
-  if (allCompletedCount >= 1000) {
+  if (completedCount >= 1000) {
     badges.push('Librarian');
   }
 

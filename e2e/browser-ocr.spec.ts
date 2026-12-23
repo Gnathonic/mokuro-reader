@@ -211,6 +211,18 @@ test.describe('In-browser OCR (real ONNX WASM)', () => {
 
     // Verify decoupled storage: legacy primary volume_ocr remains empty, ppocr-manga
     // layer holds the OCR text, and volume character_count is populated.
+    // The status goes away before the run's last write (`finalizeJob`), and the
+    // counts are the last of it: wait for them.
+    await expect
+      .poll(
+        () =>
+          page.evaluate(async (uuid) => {
+            const { db } = await import('/src/lib/catalog/db.ts');
+            return (await db.volumes.get(uuid))?.character_count ?? 0;
+          }, VOLUME_UUID),
+        { timeout: 15_000 }
+      )
+      .toBeGreaterThan(0);
     const dbState = await page.evaluate(async (uuid) => {
       const { db } = await import('/src/lib/catalog/db.ts');
       const { listLayersWithPages } = await import('/src/lib/catalog/layer-store.ts');

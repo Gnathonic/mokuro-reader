@@ -39,7 +39,14 @@ vi.mock('dexie', () => ({
 vi.mock('#lib/catalog/index.js', () => ({
   currentSeries: currentSeriesStore,
   currentVolume: currentVolumeStore,
-  currentVolumeData: currentVolumeDataStore
+  currentVolumeData: currentVolumeDataStore,
+  // Read by the stats in the settings panel.
+  volumesWithPlaceholders: {
+    subscribe: (run: (value: object) => void) => {
+      run({});
+      return () => {};
+    }
+  }
 }));
 vi.mock('#lib/catalog/db.js', () => ({ db: { volumes: { get: vi.fn(async () => undefined) } } }));
 vi.mock('#lib/catalog/layer-store.js', () => ({ listLayerMetas: vi.fn(async () => []) }));

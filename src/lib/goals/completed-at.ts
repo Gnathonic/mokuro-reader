@@ -28,7 +28,7 @@ import type { CompletedAtMap } from './types';
  * guard is read-side on purpose: clamping at merge time would re-clamp to a
  * fresher `now` on each device on each sync and ping-pong the file forever.
  */
-function isUsableStamp(stamp: string | undefined, now: number): stamp is string {
+export function isUsableStamp(stamp: string | undefined, now: number): stamp is string {
   if (!stamp) return false;
   const parsed = Date.parse(stamp);
   return !Number.isNaN(parsed) && parsed <= now + FUTURE_TOLERANCE_MS;
