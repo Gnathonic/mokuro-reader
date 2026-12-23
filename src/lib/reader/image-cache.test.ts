@@ -77,3 +77,99 @@ describe('ImageCache.updateCache', () => {
     expect(created).toBe(first * 2);
   });
 });
+
+describe('ImageCache after a failed load', () => {
+  /** Every `new Image()` the cache makes, settled by the test. */
+  class FakeImage {
+    static made: FakeImage[] = [];
+    src = '';
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor() {
+      FakeImage.made.push(this);
+    }
+    decode() {
+      return Promise.resolve();
+    }
+  }
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+  const unhandled = vi.fn();
+
+  let seq = 0;
+  beforeEach(() => {
+    FakeImage.made = [];
+    seq = 0;
+    unhandled.mockReset();
+    process.on('unhandledRejection', unhandled);
+    vi.stubGlobal('Image', FakeImage);
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: () => `blob:${++seq}`,
+      revokeObjectURL: () => {}
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    process.off('unhandledRejection', unhandled);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('answers null, and loads the page again on the next request', async () => {
+    const cache = new ImageCache();
+    const files = filesFor(['1.png']);
+    const pages = [page('1.png')];
+    cache.updateCache(files, pages, 0);
+    const waiting = cache.getImage(0);
+    FakeImage.made[0].onerror!();
+    await expect(waiting).resolves.toBeNull();
+    expect(cache.getImageSync(0)).toBeNull();
+    // Nothing asked again: the failure alone must not start a load.
+    await settle();
+    expect(FakeImage.made).toHaveLength(1);
+
+    cache.updateCache(files, pages, 0);
+    expect(FakeImage.made).toHaveLength(2);
+    const retried = cache.getImage(0);
+    FakeImage.made[1].onload!();
+    await expect(retried).resolves.toBe(FakeImage.made[1].src);
+    expect(cache.getImageSync(0)).toBe(FakeImage.made[1].src);
+  });
+
+  it('retries once per request while the page keeps failing, with no unhandled rejection', async () => {
+    const cache = new ImageCache();
+    const files = filesFor(['1.png']);
+    const pages = [page('1.png')];
+    for (let request = 1; request <= 3; request++) {
+      cache.updateCache(files, pages, 0);
+      expect(FakeImage.made).toHaveLength(request);
+      void cache.getImage(0);
+      FakeImage.made[request - 1].onerror!();
+      await settle();
+    }
+    // One with no preload behind it: getImage starts the load itself.
+    void cache.getImage(0);
+    FakeImage.made[3].onerror!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(FakeImage.made).toHaveLength(4);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it('a load that outlives its entry neither drops nor marks ready the one that replaced it', async () => {
+    const cache = new ImageCache();
+    const pages = [page('1.png')];
+    cache.updateCache(filesFor(['1.png']), pages, 0);
+    cache.updateCache(filesFor(['1.png']), pages, 0); // new Files: entry replaced
+    cache.updateCache(filesFor(['1.png']), pages, 0);
+    expect(FakeImage.made).toHaveLength(3);
+    FakeImage.made[0].onerror!();
+    FakeImage.made[1].onload!();
+    await settle();
+    expect(cache.getStats()).toMatchObject({ cached: [0], decoded: [] });
+    FakeImage.made[2].onload!();
+    await settle();
+    expect(cache.getImageSync(0)).toBe(FakeImage.made[2].src);
+  });
+});

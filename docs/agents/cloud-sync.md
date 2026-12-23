@@ -174,6 +174,28 @@ fails the rig as the user would miss it.
   every add/remove/install) and holding the archive records themselves, so a
   per-volume caller — hit or miss — costs O(1), not a pass over the listing.
 
+**A volume's files sit directly in its series folder** (every provider).
+`getCloudVolumesBySeries` returns everything BELOW the folder, subfolders
+included; whatever pairs files with a volume by name takes only the direct ones
+(`isDirectlyInFolder`, `syncable-file.ts`): the sidecar grouping
+(`groupSeriesSidecarFiles`), a delete or rename
+(`getManagedCloudFilesForVolume`, layer files too), `getCloudFile`, the archive
+titles `series.json` is pruned to (`cloudVolumeTitles`), layer sync's own-archive
+pick (`archiveSpellingsOf`), the sidecars a download takes (`findSidecarFiles`),
+and the archives both backfills work from. A page image
+`<Series>/<Volume>/001.jpg` is no cover, and an archive in a subfolder is no
+backup. Ask against the folder, not by
+counting segments: a Drive folder name may hold a `/`. The one exact match that
+reaches deeper is the full path of a legacy title that itself holds a `/`.
+**Google Drive caveat:** its cache builds a path from the IMMEDIATE parent only
+(`placeFile`), so a subfolder's files are listed as a series named after the
+subfolder, `<Volume>/001.jpg`. They stay out of their own series, but every folder
+of one name is ONE series by path, wherever it sits: a subfolder named like a
+series pairs with that series' volumes, and same-named subfolders of two series
+(`A/Volume 01/`, `B/Volume 01/`) pair with each other, so one delete or rename
+takes the files of both. Only a path built from the folder ancestry would tell
+them apart.
+
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 
 - **Write root.** Of several `mokuro-reader` folders, one directly in My Drive /
@@ -215,6 +237,22 @@ fails the rig as the user would miss it.
   folder, where Drive keeps them for 30 days. Recoverable from the trash, but
   not a "never deletes files" promise. Bunko's merge (below) has the same
   blind spot and does the same; both sides document it (owner decision, 0.8).
+  The same holds for every other folder removal (`removeDirectoryIfEmpty` after
+  a rename or move, `deleteSeriesFolder`): Drive's trash, MEGA's Rubbish Bin
+  (`moveToRubbishBin`), and OneDrive's recycle bin, where a Graph DELETE puts
+  it. Never `files.delete` or `node.delete(true)` on a folder. WebDAV and a
+  local folder give the app no trash to use: deleting a series there is
+  permanent unless the server keeps its own, unlisted files included.
+- **A trashed folder still takes uploads**, by its id and without an error
+  (MEGA; assumed of Drive), so no folder id outlives the upload it was
+  resolved for: `prepareSeriesUploadTarget` shares only a preparation that is
+  still running. A folder trashed while an upload is on its way fails that
+  upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
+  "backed up"; MEGA's worker first falls back to the folder's name when its
+  tree already shows the id in the bin. Trashed files still count against the
+  account, and the storage-full wording says so.
+- **Restored from Drive's trash:** when the change feed reports only the
+  folder, its files stay missing until the next full listing.
 - **Bunko merges, the reader steps aside.** Before each pass
   (`runDeduplication`, `mega-cache.ts` / `drive-files-cache.ts`) the cache
   re-reads the marker (`refreshCloudBunkoMarker`) and skips the pass while

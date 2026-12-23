@@ -43,6 +43,7 @@ import {
 } from './mega-session';
 import { megaGatewayOption } from '../../cloud-test-hooks';
 import { cancelProviderUploads } from '../../upload-cancellation';
+import { storageFullMessage } from '../../core/storage-full';
 
 /**
  * How long an explicit logout waits for MEGA to end the session server-side
@@ -1730,11 +1731,7 @@ export class MegaProvider implements SyncProvider {
       // Typed QUOTA_EXCEEDED with a message users can act on, instead of
       // megajs's raw "EOVERQUOTA (-17): Request over quota".
       if (isMegaOverQuotaError(error)) {
-        throw new ProviderError(
-          'MEGA storage is full — free up space or upgrade your plan',
-          'mega',
-          'QUOTA_EXCEEDED'
-        );
+        throw new ProviderError(storageFullMessage('mega'), 'mega', 'QUOTA_EXCEEDED');
       }
       throw new ProviderError(
         `Failed to upload volume CBZ: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -2195,7 +2192,7 @@ export class MegaProvider implements SyncProvider {
 
   /**
    * Remove a series directory only if the SERVER confirms it is empty — never
-   * a blind recursive delete (folder.delete on MEGA is recursive). Emptiness
+   * a blind recursive removal (a MEGA folder takes its contents along). Emptiness
    * is checked with a live `f` API query for the folder's nodes, NOT the local
    * tree, which can lag behind just-completed moves until the sc packet lands.
    */
@@ -2219,11 +2216,7 @@ export class MegaProvider implements SyncProvider {
         return;
       }
 
-      await this.raceLogout(
-        new Promise<void>((resolve, reject) => {
-          target.delete(true, (error: Error | null) => (error ? reject(error) : resolve()));
-        })
-      );
+      await this.moveToRubbishBin(target);
       console.log(`✅ Pruned empty series folder '${normalized}' from MEGA`);
     } catch (error) {
       // Best-effort: an orphaned empty directory is harmless.
@@ -2251,19 +2244,9 @@ export class MegaProvider implements SyncProvider {
             return;
           }
 
-          // Delete the folder (recursive delete)
-          await this.raceLogout(
-            new Promise<void>((resolve, reject) => {
-              seriesFolder.delete(true, (error: Error | null) => {
-                if (error) {
-                  reject(error);
-                } else {
-                  console.log(`✅ Deleted series folder '${seriesTitle}' from MEGA`);
-                  resolve();
-                }
-              });
-            })
-          );
+          // With everything in it, files the reader never lists included.
+          await this.moveToRubbishBin(seriesFolder);
+          console.log(`✅ Moved series folder '${seriesTitle}' to MEGA's Rubbish Bin`);
         },
         `Delete series folder '${seriesTitle}' from MEGA`,
         () => this.reinitialize()
@@ -2436,6 +2419,19 @@ export class MegaProvider implements SyncProvider {
     });
   }
 
+  /**
+   * To the Rubbish Bin, never a permanent delete; without one, stop. Resolves
+   * once the local tree shows the move, so the next write cannot pick a folder
+   * that is already in the bin.
+   */
+  private async moveToRubbishBin(node: any): Promise<void> {
+    const trash = this.storage?.trash;
+    if (!trash) throw new Error('MEGA: no Rubbish Bin in the tree');
+    const stateSynced = this.waitForNodeEvent(node, 'move');
+    await this.raceLogout(node.moveTo(trash));
+    await stateSynced;
+  }
+
   /** A `mokuro-reader` folder, or anything inside one. */
   private isInLibrary(node: any): boolean {
     for (let current = node; current; current = current.parent) {
@@ -2548,23 +2544,14 @@ export class MegaProvider implements SyncProvider {
         }
         // The Rubbish Bin, never a permanent delete, as Drive and Bunko do: an
         // upload that landed after the count above is still recoverable there.
-        const trash = this.storage?.trash;
-        if (!trash) throw new Error('MEGA dedup: no Rubbish Bin in the tree');
-        const stateSynced = this.waitForNodeEvent(folder, 'move');
-        await this.raceLogout(folder.moveTo(trash));
-        await stateSynced;
+        await this.moveToRubbishBin(folder);
         return true;
       },
 
       trashFile: async (fileId): Promise<void> => {
         const file = this.findNodeById(fileId);
         if (!file) return;
-        // The Rubbish Bin, never a permanent delete; without one, stop.
-        const trash = this.storage?.trash;
-        if (!trash) throw new Error('MEGA dedup: no Rubbish Bin in the tree');
-        const stateSynced = this.waitForNodeEvent(file, 'move');
-        await this.raceLogout(file.moveTo(trash));
-        await stateSynced;
+        await this.moveToRubbishBin(file);
       },
 
       onRootFolderConfirmed: (folderId): void => {

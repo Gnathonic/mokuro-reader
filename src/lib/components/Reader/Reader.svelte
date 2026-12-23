@@ -1312,6 +1312,9 @@
     const currentIndex = index;
     const files = volumeData?.files;
     const pgs = pages;
+    // Off once this run is superseded (page turn, other volume, unmount): an
+    // image that finishes loading later belongs to a page no longer shown.
+    let live = true;
 
     if (files && pgs.length > 0 && currentIndex >= 0) {
       // Update cache first (non-blocking - preloads in background)
@@ -1325,7 +1328,7 @@
         // Not ready yet, get it async and update when ready
         cachedImageUrl1 = null;
         imageCache.getImage(currentIndex).then((url) => {
-          cachedImageUrl1 = url;
+          if (live) cachedImageUrl1 = url;
         });
       }
 
@@ -1337,7 +1340,7 @@
         } else {
           cachedImageUrl2 = null;
           imageCache.getImage(currentIndex + 1).then((url) => {
-            cachedImageUrl2 = url;
+            if (live) cachedImageUrl2 = url;
           });
         }
       } else {
@@ -1347,6 +1350,10 @@
       cachedImageUrl1 = null;
       cachedImageUrl2 = null;
     }
+
+    return () => {
+      live = false;
+    };
   });
 
   onDestroy(() => {

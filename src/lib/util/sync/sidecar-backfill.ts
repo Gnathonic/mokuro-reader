@@ -19,7 +19,7 @@ import {
 import { downloadQueue } from '#lib/util/download-queue.js';
 import { cacheManager } from './cache-manager';
 import { uploadCacheEntry } from './cloud-cache-interface';
-import { isCbzFile } from './syncable-file';
+import { isCbzFile, isDirectlyInFolder } from './syncable-file';
 import { accountCanAddToSeries } from './account-capabilities';
 import type { CloudFileMetadata, ProviderType, SyncProvider } from './provider-interface';
 import { unifiedCloudManager } from './unified-cloud-manager';
@@ -938,13 +938,14 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   const folderListing = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
   const volumeKey = normalizeVolumeTitleKey(volume.volume_title);
   const archive = folderListing.find((file) => {
+    if (!isDirectlyInFolder(file.path, folderTitle)) return false;
     const name = basename(file.path);
     return isCbzFile(name) && normalizeVolumeTitleKey(name.replace(/\.cbz$/i, '')) === volumeKey;
   });
   // No archive (or no folder): out of scope, silently — see the module doc.
   if (!archive) return null;
 
-  const entry = groupSeriesSidecarFiles(folderListing).get(volumeKey);
+  const entry = groupSeriesSidecarFiles(folderListing, folderTitle).get(volumeKey);
   const wantsMokuro = wantsMokuroUpload(entry, volume);
   const wantsCover = !entry?.cover && !!volume.thumbnail;
   if (!wantsMokuro && !wantsCover) return null;

@@ -487,6 +487,17 @@ describe('sidecar backfill — the sweep trigger', () => {
     debugSpy.mockRestore();
   });
 
+  it('an archive in a subfolder is not the volume: nothing uploads beside it', async () => {
+    await withOcr(installedVolume());
+    cloud.state.files.push(
+      listed('Legacy Series/extras/Volume 01.cbz'),
+      listed('Legacy Series/Volume 02.cbz')
+    );
+    queueSidecarBackfillForVolume('uuid-1');
+    await settle();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+  });
+
   it('ignores placeholder and metadata-only rows', async () => {
     await db.volumes.put(installedVolume({ isPlaceholder: true } as Partial<VolumeMetadata>));
     await db.volumes.put(

@@ -105,8 +105,8 @@ ways out of `provider-manager.ts` (`logout`, and the switch in `setCurrentProvid
 taken before the provider's own logout. `relist(path)`: Drive's change feed saw a page change.
 
 **Owners** where the design's plan (9.1) names none: `provider-manager.ts` is WP4's (the purge),
-`catalog/page-folder-verdicts.ts` is done. `refreshListingFor`, `cloudCopyOf` and `lookAgain` are typed
-in `LibraryManager` and not yet on `UnifiedCloudManager`: WP3b builds them. After an upload, WP8 calls
+`catalog/page-folder-verdicts.ts` is done. `refreshListingFor` and `cloudCopyOf`
+are `notBuilt` stubs on `UnifiedCloudManager`, and its `lookAgain` is ignored: WP3b builds them. After an upload, WP8 calls
 `refreshListingFor([series])`; it cannot build a `PageFolder`, whose id most receipts do not name.
 
 **Settings** (`settings/misc.ts`): `streamOpenMode`, `streamAhead`, `streamCacheMB`. The defaults
