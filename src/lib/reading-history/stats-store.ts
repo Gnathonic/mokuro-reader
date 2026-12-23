@@ -314,7 +314,10 @@ export function seriesReadingSpeed(
  */
 export function recentReadingSpeed(
   stats: ReadingStatsState,
-  records: Record<string, Pick<VolumeData, 'completed' | 'lastProgressUpdate' | 'legacyStats'>>
+  records: Record<
+    string,
+    Pick<VolumeData, 'completed' | 'completedAt' | 'lastProgressUpdate' | 'legacyStats'>
+  >
 ): ReadingSpeedResult {
   let minutes = stats.recent.minutes;
   let chars = stats.recent.charsPerMinute * minutes;
@@ -322,12 +325,14 @@ export function recentReadingSpeed(
   for (const totals of stats.byVolume.values()) if (totals.samples.length > 0) used++;
 
   if (minutes < RECENT_MIN_MINUTES) {
+    // Newest finish first. `lastProgressUpdate` only stands in for a missing
+    // date: every look back in a finished volume moves it.
     const completed = Object.entries(records)
       .flatMap(([id, r]) => {
         if (!r.completed || !r.legacyStats) return [];
         const rest = unexplained(r.legacyStats, stats.byVolume.get(id));
         return rest.timeMs > 0 && rest.chars > 0
-          ? [{ at: r.lastProgressUpdate, time_ms: rest.timeMs, chars: rest.chars }]
+          ? [{ at: r.completedAt ?? r.lastProgressUpdate, time_ms: rest.timeMs, chars: rest.chars }]
           : [];
       })
       .filter((r) => (r.chars / r.time_ms) * 60_000 <= 1000)

@@ -108,3 +108,118 @@ test('the volume editor corrects a finish date', async ({ page }) => {
   expect(local).toEqual([2025, 7, 15]);
   expect(after!.completed).toBe(true);
 });
+
+test('a finished volume left on an earlier page stays behind the unread ones', async ({ page }) => {
+  await finishedLastYear(page);
+  await page.evaluate(async (VOL) => {
+    const { db } = await import('/src/lib/catalog/db.ts');
+    const row = (await db.volumes.get(VOL))!;
+    await db.volumes.put({ ...row, volume_uuid: 'e2e-swap-volume-2', volume_title: 'Vol 2' });
+  }, VOL);
+
+  await openVolume(page);
+  await expect(counter(page, PAGES)).toBeVisible({ timeout: 20000 });
+  for (let p = PAGES - 1; p >= 44; p--) await turn(page, 'ArrowRight', p);
+
+  await page.evaluate((uuid) => (window.location.hash = `#/series/${uuid}`), SERIES_UUID);
+  await page.getByRole('button', { name: 'List' }).click();
+  await expect(page.locator('[title="Mark as unread"]')).toHaveCount(1, { timeout: 20000 });
+  expect(await record(page)).toMatchObject({ progress: 44, completed: true });
+  await expect(page.getByText(/^Vol \d$/)).toHaveText(['Vol 2', 'Vol 1']);
+});
+
+for (const [scrollMode, forward, back] of [
+  ['vertical', 'PageDown', 'PageUp'],
+  ['horizontal', 'ArrowLeft', 'ArrowRight']
+] as const) {
+  test(`continuous ${scrollMode} finishes on the second-to-last page, as paged mode does`, async ({
+    page
+  }) => {
+    await gotoApp(page);
+    await installVolume(page);
+    await page.evaluate(
+      async ({ VOL, PAGES, scrollMode }) => {
+        const { updateSetting } = await import('/src/lib/settings/index.ts');
+        updateSetting('continuousScroll', true);
+        updateSetting('scrollMode', scrollMode);
+        updateSetting('pageKeysScrollFirst', false);
+        const { updateProgress } = await import('/src/lib/settings/volume-data.ts');
+        updateProgress(VOL, PAGES - 3, 0, false, PAGES);
+      },
+      { VOL, PAGES, scrollMode }
+    );
+    const at = (progress: number) =>
+      expect.poll(async () => (await record(page))?.progress).toBe(progress);
+
+    await openVolume(page);
+    await expect(page.locator('#page-num')).toContainText(`${PAGES - 3}`, { timeout: 20000 });
+    await page.waitForTimeout(1500);
+
+    await page.keyboard.press(forward);
+    await at(PAGES - 2);
+    expect(await record(page)).toMatchObject({ completed: false });
+    expect((await record(page))!.completedAt).toBeUndefined();
+
+    await page.keyboard.press(forward);
+    await at(PAGES - 1);
+    expect(await record(page)).toMatchObject({ completed: true, completedAt: expect.any(String) });
+
+    // Left there, and looked back in a year later: still finished, same date.
+    await page.evaluate((uuid) => (window.location.hash = `#/series/${uuid}`), SERIES_UUID);
+    await expect(page.locator('#page-num')).toHaveCount(0);
+    await page.evaluate(
+      async ({ VOL, FINISHED }) => {
+        const { volumesWithTrash, VolumeData } = await import('/src/lib/settings/volume-data.ts');
+        volumesWithTrash.update((all) => ({
+          ...all,
+          [VOL]: new VolumeData({ ...all[VOL], completedAt: FINISHED })
+        }));
+      },
+      { VOL, FINISHED }
+    );
+    await openVolume(page);
+    await page.locator('dialog button', { hasText: 'Not now' }).click({ timeout: 20000 });
+    await page.waitForTimeout(1500);
+    await page.keyboard.press(back);
+    await at(PAGES - 2);
+    expect(await record(page)).toMatchObject({ completed: true, completedAt: FINISHED });
+  });
+}
+
+test('a look back does not move the reading speed to that volume', async ({ page }) => {
+  await finishedLastYear(page);
+  // Two volumes from before the reading history, a full speed window each.
+  await page.evaluate(async (VOL) => {
+    const { volumesWithTrash, VolumeData } = await import('/src/lib/settings/volume-data.ts');
+    const hours8 = 8 * 60 * 60_000;
+    const on = '2025-09-01T12:00:00.000Z';
+    volumesWithTrash.update((all) => ({
+      ...all,
+      [VOL]: new VolumeData({
+        ...all[VOL],
+        legacyStats: { time_ms: hours8, chars: 48_000, before: Date.parse(on) }
+      }),
+      'e2e-later-volume': new VolumeData({
+        progress: 50,
+        completed: true,
+        completedAt: on,
+        lastProgressUpdate: on,
+        legacyStats: { time_ms: hours8, chars: 96_000, before: Date.parse(on) }
+      })
+    }));
+  }, VOL);
+  const speed = () =>
+    page.evaluate(async () => {
+      const { personalizedReadingSpeed } = await import('/src/lib/settings/reading-speed.ts');
+      let now = 0;
+      personalizedReadingSpeed.subscribe((s) => (now = s.charsPerMinute))();
+      return now;
+    });
+  expect(await speed()).toBe(200);
+
+  await openVolume(page);
+  await page.locator('dialog button', { hasText: 'Not now' }).click({ timeout: 20000 });
+  await expect(counter(page, PAGES)).toBeVisible({ timeout: 20000 });
+  await turn(page, 'ArrowRight', PAGES - 1);
+  expect(await speed()).toBe(200);
+});
