@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.3] - 2026-12-23
+
+### Fixed
+
+- New covers no longer come out black on some Firefox-based browsers (#422, @BalderSKY)
+
 ## [1.12.2] - 2026-12-13
 
 ### Fixed
