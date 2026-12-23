@@ -29,6 +29,7 @@ import {
 import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+import { isBlankCover } from './blank-cover';
 import { fetchCloudThumbnail, type CloudThumbnailResult } from './cloud-thumbnails';
 import { coverBelongsOnRow, installCover } from './cover-persist';
 
@@ -728,7 +729,13 @@ async function resolveAndDeliver(
         size: vol.cloudThumbnailSize,
         modified: isoToEpochSeconds(vol.cloudThumbnailModifiedTime)
       };
-      const stale = isSidecarStale(cachedStamp, currentStamp);
+      // A blank cover (`blank-cover.ts`) without a stamp would never be stale, and
+      // would go back onto the row it was just cleared from. With one, what the
+      // cloud lists is the same file.
+      const stampless = cached.cover_size === undefined && cached.cover_modified === undefined;
+      const stale =
+        isSidecarStale(cachedStamp, currentStamp) ||
+        (stampless && (await isBlankCover(cached.thumbnail)));
       if (!wantsRow(vol)) {
         // No relationship: the surface drawing this volume resolves the cache
         // by path (`cover-resolver.ts`). Fresh (or stampless — the same

@@ -8,6 +8,7 @@
     parseHtmlDownloadRequest,
     type HtmlDownloadResult
   } from '#lib/import/index.js';
+  import { isBlankCover } from '#lib/catalog/blank-cover.js';
   import { db } from '#lib/catalog/db.js';
   import { installedUuids, pickCoverTarget } from '#lib/import/cover-sidecar.js';
   import { importDeepLinkedArchive, localSeriesKeys } from '#lib/import/deep-link-import.js';
@@ -69,6 +70,10 @@
     const cover = await toRasterImageFile(coverFile, coverFile.name);
     if (!cover) {
       console.warn('[HTML Download] Sidecar thumbnail is not a raster image; skipped');
+      return;
+    }
+    if (await isBlankCover(cover)) {
+      console.warn('[HTML Download] Sidecar thumbnail is blank; the cover made from pages stays');
       return;
     }
 

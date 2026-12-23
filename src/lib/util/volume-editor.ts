@@ -5,108 +5,27 @@
 import { db } from '#lib/catalog/db.js';
 import { accountCanAddToSeries } from '#lib/util/sync/account-capabilities.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
-import { isImageExtension } from '#lib/import/index.js';
-import { naturalSort } from '#lib/util/natural-sort.js';
 import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
 import { recordEvent } from '#lib/reading-history/record.js';
 import { get } from 'svelte/store';
+import {
+  coverPagePaths,
+  isCoverCandidateImage,
+  pageOrderComparator
+} from '#lib/catalog/cover-page.js';
 import { convertToWebP, generateThumbnail } from '#lib/catalog/thumbnails.js';
 import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { getCharCount } from '#lib/util/count-chars.js';
-import { normalizeFilename } from '#lib/util/misc.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 
 type Volumes = Record<string, VolumeData>;
-
-/**
- * A page that may be a generated missing-page placeholder the row does not
- * list by path. Placeholders keep the missing page's own name (often `.jpg`)
- * and are always PNG blobs, so the type/name mismatch was once a usable hint.
- * It no longer is on its own: every stored page is now typed by its bytes, so
- * a real PNG page named `001.jpg` is `image/png` too. Callers apply this only
- * to a row that reports more missing pages than `missing_page_paths` lists
- * ({@link hasUnlistedPlaceholders}); every other row lists its placeholders.
- */
-function isLikelyGeneratedMissingPlaceholder(path: string, file: File): boolean {
-  if (!file?.type || file.type.toLowerCase() !== 'image/png') {
-    return false;
-  }
-
-  const lowerPath = path.toLowerCase();
-  return (
-    lowerPath.endsWith('.jpg') ||
-    lowerPath.endsWith('.jpeg') ||
-    lowerPath.endsWith('.webp') ||
-    lowerPath.endsWith('.avif') ||
-    lowerPath.endsWith('.gif') ||
-    lowerPath.endsWith('.bmp') ||
-    lowerPath.endsWith('.tif') ||
-    lowerPath.endsWith('.tiff')
-  );
-}
-
-/**
- * Does this row report missing pages it does not name? Every import that
- * generates placeholders records both `missing_pages` and
- * `missing_page_paths`, so only a damaged or partially written row can.
- */
-function hasUnlistedPlaceholders(volume: VolumeMetadata): boolean {
-  return (volume.missing_pages ?? 0) > (volume.missing_page_paths?.length ?? 0);
-}
-
-function isCoverCandidateImage(path: string, file: File): boolean {
-  if (file.type?.toLowerCase().startsWith('image/')) {
-    return true;
-  }
-  const ext = path.split('.').pop()?.toLowerCase() || '';
-  return isImageExtension(ext);
-}
-
-function basename(path: string): string {
-  return path.split('/').pop() || path;
-}
 
 async function getPageOrderComparator(
   volumeUuid: string
 ): Promise<(a: string, b: string) => number> {
   const volumeOcr = await db.volume_ocr.get(volumeUuid);
-  const pages = volumeOcr?.pages || [];
-
-  const pageIndexByPath = new Map<string, number>();
-  const pageIndexByBasename = new Map<string, number>();
-
-  pages.forEach((page, index) => {
-    const normalizedPath = normalizeFilename(page.img_path).toLowerCase();
-    const normalizedBase = basename(normalizedPath);
-
-    if (!pageIndexByPath.has(normalizedPath)) {
-      pageIndexByPath.set(normalizedPath, index);
-    }
-    if (!pageIndexByBasename.has(normalizedBase)) {
-      pageIndexByBasename.set(normalizedBase, index);
-    }
-  });
-
-  return (a: string, b: string) => {
-    const normalizedA = normalizeFilename(a).toLowerCase();
-    const normalizedB = normalizeFilename(b).toLowerCase();
-
-    const aIndex =
-      pageIndexByPath.get(normalizedA) ??
-      pageIndexByBasename.get(basename(normalizedA)) ??
-      Infinity;
-    const bIndex =
-      pageIndexByPath.get(normalizedB) ??
-      pageIndexByBasename.get(basename(normalizedB)) ??
-      Infinity;
-
-    if (aIndex !== bIndex) {
-      return aIndex - bIndex;
-    }
-
-    return naturalSort(a, b);
-  };
+  return pageOrderComparator(volumeOcr?.pages || []);
 }
 
 async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File): Promise<void> {
@@ -119,16 +38,20 @@ async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File):
   if (!volume) {
     throw new Error(`Volume ${volumeUuid} not found`);
   }
+  const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(volume.series_title);
   // A progress-only account cannot add the cover file, nor can any account
   // in a series another one owns (bunko 0.8): skip, quietly.
-  if (!accountCanAddToSeries(provider.getStatus(), volume.series_title)) return;
+  if (!accountCanAddToSeries(provider.getStatus(), folderTitle)) return;
+
+  // Beside the listed archive, as the listing spells it. The local spelling could
+  // mint a second folder, which every later lookup takes for the series' own and
+  // finds no archive in. None listed: where a backup would put the archive.
+  const archive = unifiedCloudManager.getCloudFile(volume.series_title, volume.volume_title);
+  const stem = archive?.path.replace(/\.cbz$/i, '') ?? `${folderTitle}/${volume.volume_title}`;
 
   const coverWebP = await convertToWebP(thumbnailFile);
   try {
-    await unifiedCloudManager.uploadFile(
-      `${volume.series_title}/${volume.volume_title}.webp`,
-      coverWebP
-    );
+    await unifiedCloudManager.uploadFile(`${stem}.webp`, coverWebP);
   } catch (error) {
     // A server that records series owners (bunko 0.8) refused this one file —
     // a volume another account uploaded: the cover is saved on this device,
@@ -427,19 +350,12 @@ export async function resetVolumeCover(volumeUuid: string): Promise<void> {
     throw new Error(`Volume ${volumeUuid} not found`);
   }
 
-  // Exclude known placeholder pages generated for missing files.
-  const placeholderPaths = new Set(volume.missing_page_paths || []);
-  const guessPlaceholders = hasUnlistedPlaceholders(volume);
-  const compareByPageOrder = await getPageOrderComparator(volumeUuid);
-  const candidatePaths = Object.keys(volumeFiles.files).filter((path) => {
-    if (placeholderPaths.has(path)) return false;
-    const file = volumeFiles.files[path];
-    if (!isCoverCandidateImage(path, file)) return false;
-    return !guessPlaceholders || !isLikelyGeneratedMissingPlaceholder(path, file);
-  });
-
-  // Prefer OCR page order, then natural filename order.
-  const filePaths = candidatePaths.sort(compareByPageOrder);
+  // OCR page order, then natural filename order; placeholder pages excluded.
+  const filePaths = coverPagePaths(
+    volume,
+    volumeFiles.files,
+    await getPageOrderComparator(volumeUuid)
+  );
 
   if (filePaths.length === 0) {
     throw new Error('No non-placeholder image files in volume');
