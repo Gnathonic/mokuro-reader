@@ -34,6 +34,7 @@
   import { initCatalogFileSync } from '#lib/metadata/catalog-file-sync.js';
   import { initSwUpdateDetection } from '#lib/util/sw-update.js';
   import { navigateBack, currentView } from '#lib/util/hash-router.js';
+  import { escapeClaimed } from '#lib/util/escape-claim.js';
   import { checkMigrationNeeded, hasCachedNoLegacyDb } from '#lib/catalog/migration/index.js';
   import { startThumbnailProcessing } from '#lib/catalog/db.js';
   import { volumes as catalogVolumes } from '#lib/catalog/index.js';
@@ -106,6 +107,9 @@
   // Handle global Escape key for back navigation
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
+      // The view on screen has something of its own to close first
+      if (event.defaultPrevented || escapeClaimed()) return;
+
       // Don't interfere with Escape on inputs or textareas
       const target = event.target as HTMLElement;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {

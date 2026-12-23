@@ -108,6 +108,7 @@
   import VerticalScrollReader from './VerticalScrollReader.svelte';
   import HorizontalScrollReader from './HorizontalScrollReader.svelte';
   import { nav, navigateBack } from '#lib/util/hash-router.js';
+  import { claimEscape } from '#lib/util/escape-claim.js';
   import { onMount, onDestroy } from 'svelte';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
@@ -1127,6 +1128,12 @@
   // The settings panel runs the same layer actions without being a child of
   // the reader; it reaches the session through this registration.
   onMount(() => registerBeforeLayerMutation(settleEditsBeforeLayerMutation));
+
+  // The OCR editor and the layer UI answer Escape themselves (`handleShortcuts`,
+  // the line editor, the name prompt's dialog); it must not leave the reader too.
+  onMount(() =>
+    claimEscape(() => editSession !== null || layerPickerOpen || $layerNamePrompt !== null)
+  );
 
   function runLayerActionFromReader(action: LayerAction, layerId: string | null) {
     if (!volume) return;
