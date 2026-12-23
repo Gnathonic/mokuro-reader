@@ -316,6 +316,32 @@ describe('syncPositions', () => {
     expect(get(volumesWithTrash).v.completed).toBe(true);
   });
 
+  it.each([
+    ['open', 200],
+    ['open, page count unknown', undefined],
+    ['closed', 200]
+  ])(
+    'a finished volume (%s) stays finished when another device looks back in it',
+    async (state, pages) => {
+      // #304: the adopted page is not the end, which takes no finish away.
+      stubCache([listed('a')]);
+      if (pages) pageCounts.set('v', pages);
+      updateProgress('v', 200, 20_000, true, 200);
+      const finishedAt = get(volumesWithTrash).v.completedAt;
+      vi.advanceTimersByTime(60 * 60_000);
+      if (state !== 'closed') noteReaderOpened('v', Date.now());
+      const provider = makeProvider(async () =>
+        fileBlob({ v: [Date.now() - 1000, 120, 12000, 'phone'] })
+      );
+      expect((await syncPositions(provider)).adopted).toEqual(['v']);
+      expect(get(volumesWithTrash).v).toMatchObject({
+        progress: 120,
+        completed: true,
+        completedAt: finishedAt
+      });
+    }
+  );
+
   it('uploads its own turn once, then a second run with nothing new uploads nothing', async () => {
     const cache = stubCache([]);
     updateProgress('v', 41, 4100, false);

@@ -20,6 +20,8 @@
  * come back from a stale copy.
  */
 
+import { stampMs } from '#lib/util/volume-helpers.js';
+
 type Turn = number[];
 
 export interface VolumeRecordLike {
@@ -86,6 +88,80 @@ export function mergeLiveVolumeRecords<T extends VolumeRecordLike>(winner: T, lo
     );
   }
   return record;
+}
+
+export interface FinishLike {
+  completed?: boolean;
+  completedAt?: string;
+  finishUpdate?: string;
+  lastProgressUpdate?: string;
+  forgotAt?: string;
+  addedOn?: string;
+}
+
+/**
+ * The finish (`completed`, `completedAt`) of two live copies: the side that set
+ * or took it back last (`finishUpdate`) has it, whichever side has the page. A
+ * device that missed a finish and turned a page is newer, and knows nothing of
+ * it; an un-read is newer than every finish it took back.
+ *
+ * A copy without the stamp is from an older client. As the newest one it is
+ * taken at its word: a volume un-read and begun again looks the same as a stale
+ * page turn there, and a finish the user removed must not come back. `tied` = one
+ * position seen twice: this device took the page from `positions.json` and kept
+ * its own finish, so the older client's record is still the newest word. Unless
+ * it was itself made from that file (no `addedOn`): then, as for an older copy,
+ * only a finish it holds counts, by its date.
+ */
+export function mergeFinish(
+  winner: FinishLike,
+  loser: FinishLike,
+  tied: boolean
+): Pick<FinishLike, 'completed' | 'completedAt' | 'finishUpdate'> {
+  const held = (side: FinishLike) =>
+    stampMs(side.completedAt ?? (side.completed ? side.lastProgressUpdate : undefined));
+  const setAt = (side: FinishLike, unstamped: number) =>
+    Math.max(side.finishUpdate ? stampMs(side.finishUpdate) : unstamped, stampMs(side.forgotAt));
+  const known = (side: FinishLike) => (side.completed ? 2 : 0) + (side.completedAt ? 1 : 0);
+
+  const tiedAt = (side: FinishLike) =>
+    side.completed || side.completedAt || !side.addedOn
+      ? held(side)
+      : stampMs(side.lastProgressUpdate);
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  // The same finish on both: only the stamp an older client dropped can differ.
+  if (tied && known(winner) === known(loser) && winner.completedAt === loser.completedAt) {
+    const stamped = Math.max(stampMs(winner.finishUpdate), stampMs(loser.finishUpdate));
+    const { completed, completedAt } = winner;
+    const hasStamp = winner.finishUpdate || loser.finishUpdate;
+    return { completed, completedAt, finishUpdate: hasStamp ? iso(stamped) : undefined };
+  }
+
+  // A finish without a date (an older client, or not backfilled yet) inherits the
+  // other side's: dropping it would re-date the completion on every device. One
+  // that is not finished has none to take.
+  const dateOf = (side: FinishLike, other: FinishLike) =>
+    side.completedAt ?? (side.completed ? other.completedAt : undefined);
+
+  const winnerAt = setAt(winner, tied ? tiedAt(winner) : Infinity);
+  const loserAt = setAt(loser, tied ? tiedAt(loser) : held(loser));
+  // Set at the same moment: the fuller one, then the later date, so that both
+  // devices settle on the same.
+  const fuller =
+    known(loser) - known(winner) || stampMs(loser.completedAt) - stampMs(winner.completedAt);
+  if (loserAt > winnerAt || (loserAt === winnerAt && fuller > 0)) {
+    return {
+      completed: loser.completed,
+      completedAt: dateOf(loser, winner),
+      finishUpdate: iso(loserAt)
+    };
+  }
+  return {
+    completed: winner.completed,
+    completedAt: dateOf(winner, loser),
+    finishUpdate: winner.finishUpdate ?? (tied && winnerAt > 0 ? iso(winnerAt) : undefined)
+  };
 }
 
 /** A live record that won over a "forget stats" tombstone keeps nothing older. */

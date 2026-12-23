@@ -7,7 +7,7 @@ import { accountCanAddToSeries } from '#lib/util/sync/account-capabilities.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
 import { isImageExtension } from '#lib/import/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
-import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
+import { finishStampOf, volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
 import { recordEvent } from '#lib/reading-history/record.js';
 import { get } from 'svelte/store';
 import { convertToWebP, generateThumbnail } from '#lib/catalog/thumbnails.js';
@@ -276,16 +276,22 @@ export function updateVolumeStats(
       updates.completedAt !== currentVolume.completedAt
         ? updates.completedAt
         : undefined;
-    const statChanged =
-      (updates.progress !== undefined && updates.progress !== currentVolume.progress) ||
+    const finishChanged =
       (updates.completed !== undefined && updates.completed !== currentVolume.completed) ||
       completedAtEdit !== undefined;
+    const statChanged =
+      (updates.progress !== undefined && updates.progress !== currentVolume.progress) ||
+      finishChanged;
+    const nowIso = new Date().toISOString();
 
     return {
       ...prev,
       [volumeUuid]: new VolumeData({
         ...currentVolume,
-        ...(statChanged && { lastProgressUpdate: new Date().toISOString() }),
+        ...(statChanged && {
+          lastProgressUpdate: nowIso,
+          finishUpdate: finishChanged ? nowIso : finishStampOf(currentVolume)
+        }),
         ...(updates.progress !== undefined && { progress: updates.progress }),
         ...(updates.chars !== undefined && { chars: updates.chars }),
         ...(updates.completed !== undefined && { completed: updates.completed }),

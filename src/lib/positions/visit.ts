@@ -50,6 +50,7 @@ interface Snapshot {
   chars: number;
   completed: boolean;
   completedAt?: string;
+  finishUpdate?: string;
   stamp: number;
 }
 
@@ -82,6 +83,7 @@ function snapshotOf(volume: string): Snapshot | null {
     chars: record.chars,
     completed: record.completed,
     completedAt: record.completedAt,
+    finishUpdate: record.finishUpdate,
     stamp: stampMs(record.lastProgressUpdate)
   };
 }

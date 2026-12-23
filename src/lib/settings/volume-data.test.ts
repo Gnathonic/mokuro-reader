@@ -633,6 +633,30 @@ describe('cross-device position writers', () => {
     stop?.();
   });
 
+  it('jumpToPosition to an earlier page keeps a settled finish, and takes back a fresh one (#304)', () => {
+    const DONE = '2026-01-01T00:00:00.000Z';
+    const finished = { progress: 200, chars: 2000, completed: true };
+    volumesWithTrash.set({
+      old: new VolumeData({ ...finished, completedAt: DONE, lastProgressUpdate: DONE }),
+      fresh: new VolumeData({ ...finished, completedAt: new Date().toISOString() })
+    });
+    const freshDate = get(volumesWithTrash).fresh.completedAt;
+    jumpToPosition('old', 120, 1200, false);
+    jumpToPosition('fresh', 120, 1200, false);
+    expect(get(volumesWithTrash).old).toMatchObject({
+      progress: 120,
+      chars: 2000,
+      completed: true,
+      completedAt: DONE
+    });
+    expect(get(volumesWithTrash).fresh).toMatchObject({
+      progress: 120,
+      chars: 1200,
+      completed: false,
+      completedAt: freshDate
+    });
+  });
+
   it('applyMissedRestart resets the position and archives the missed pass at the given stamp', async () => {
     const { applyMissedRestart } = await import('./volume-data');
     volumesWithTrash.set({
@@ -855,6 +879,57 @@ describe('position stamps (positions.json)', () => {
       completed: true,
       completedAt: new Date(later).toISOString()
     });
+  });
+});
+
+describe('finishUpdate, the stamp the finish merges by', () => {
+  const start = Date.parse('2026-10-05T10:00:00.000Z');
+  const stampOf = () => get(volumesWithTrash).v.finishUpdate;
+  const after = (minutes: number) => vi.setSystemTime(start + minutes * 60_000);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(start);
+    clearVolumes();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('moves with the finish, never with the page', () => {
+    updateProgress('v', 40, 400, false, 200);
+    expect(stampOf()).toBe(new Date(0).toISOString());
+    after(1);
+    updateProgress('v', 200, 2000, true, 200);
+    const finish = new Date(start + 60_000).toISOString();
+    expect(stampOf()).toBe(finish);
+    after(60);
+    updateProgress('v', 150, 1500, false, 200); // a look back
+    jumpToPosition('v', 120, 1200, false);
+    adoptPosition('v', 110, 1100, false, Date.now() + 1);
+    expect(stampOf()).toBe(finish);
+    after(120);
+    markVolumeAsUnread('v');
+    expect(stampOf()).toBe(new Date(start + 120 * 60_000).toISOString());
+  });
+
+  it("starts from the last move of an older client's record, which may have been an un-read", () => {
+    const last = '2026-10-01T00:00:00.000Z';
+    volumesWithTrash.set({ v: new VolumeData({ progress: 20, lastProgressUpdate: last }) });
+    updateProgress('v', 21, 210, false, 200);
+    expect(stampOf()).toBe(last);
+  });
+
+  it('marks an un-read of a volume this device never saw finished', () => {
+    updateProgress('v', 40, 400, false, 200);
+    after(5);
+    markVolumeAsUnread('v');
+    expect(stampOf()).toBe(new Date(start + 5 * 60_000).toISOString());
+  });
+
+  it('round-trips through JSON; junk is dropped', () => {
+    const finishUpdate = new Date(0).toISOString();
+    const json = JSON.stringify(new VolumeData({ progress: 3, finishUpdate }));
+    expect(VolumeData.fromJSON(json).finishUpdate).toBe(finishUpdate);
+    expect(new VolumeData({ finishUpdate: 'soon' }).finishUpdate).toBeUndefined();
+    expect('finishUpdate' in new VolumeData({ progress: 3 }).toJSON()).toBe(false);
   });
 });
 

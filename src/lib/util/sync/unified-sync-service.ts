@@ -35,7 +35,7 @@ import { noteUploaded, watchedEscapes } from '#lib/positions/escapes.js';
 import { historySyncAllowed } from '#lib/reading-history/history-capability.js';
 import { noteMergedRemoteReads } from '#lib/reading-history/remote-reads.js';
 import { FUTURE_TOLERANCE_MS, normalizeUpdatedAt } from '#lib/metadata/sanitize.js';
-import { applyForgetHorizon, mergeLiveVolumeRecords } from './volume-record-merge';
+import { applyForgetHorizon, mergeFinish, mergeLiveVolumeRecords } from './volume-record-merge';
 import { planVolumeDataUpload, stableStringify } from './volume-data-deferral';
 import { backendAuthEnabled } from './providers/google-drive/auth-backend';
 import {
@@ -1264,9 +1264,9 @@ class UnifiedSyncService {
 
   /**
    * One volume held on both sides (or in two duplicate cloud copies; `a` wins
-   * a tie). The newest user action picks the record whose position and
-   * completion stand; when both are live, the other side's reading is merged
-   * in (`mergeLiveVolumeRecords`).
+   * a tie). The newest user action picks the record whose position stands; when
+   * both are live, the other side's reading is merged in
+   * (`mergeLiveVolumeRecords`) and the finish by its own stamp (`mergeFinish`).
    */
   private mergeVolumePair(volumeId: string, a: any, b: any): any {
     const parse = (vol: any) => parseVolumesFromJson(JSON.stringify({ [volumeId]: vol }))[volumeId];
@@ -1329,16 +1329,15 @@ class UnifiedSyncService {
     // Preserve metadata from both records - fill in missing fields
     return parse({
       ...live,
+      // A forget takes back every finish before it, as an un-read does.
+      ...mergeFinish(
+        winner,
+        loser.deletedOn ? { forgotAt: loser.deletedOn } : loser,
+        aMostRecent === bMostRecent
+      ),
       series_uuid: winner.series_uuid || a.series_uuid || b.series_uuid,
       series_title: winner.series_title || a.series_title || b.series_title,
-      volume_title: winner.volume_title || a.volume_title || b.volume_title,
-      // A completed winner without a stamp (written by a client that
-      // predates `completedAt`, or one that has not backfilled yet)
-      // inherits the other side's: dropping it would re-date the
-      // completion on every device. A winner that is not completed
-      // was un-read, so there is nothing to carry.
-      completedAt:
-        winner.completedAt ?? (winner.completed ? (a.completedAt ?? b.completedAt) : undefined)
+      volume_title: winner.volume_title || a.volume_title || b.volume_title
     });
   }
 
