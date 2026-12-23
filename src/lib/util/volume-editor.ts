@@ -6,6 +6,7 @@ import { db } from '#lib/catalog/db.js';
 import { accountCanAddToSeries } from '#lib/util/sync/account-capabilities.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
 import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
+import { clearedAtOf } from '#lib/util/sync/volume-record-merge.js';
 import { recordEvent } from '#lib/reading-history/record.js';
 import { get } from 'svelte/store';
 import {
@@ -203,12 +204,16 @@ export function updateVolumeStats(
       (updates.progress !== undefined && updates.progress !== currentVolume.progress) ||
       (updates.completed !== undefined && updates.completed !== currentVolume.completed) ||
       completedAtEdit !== undefined;
+    const nowIso = new Date().toISOString();
 
     return {
       ...prev,
       [volumeUuid]: new VolumeData({
         ...currentVolume,
-        ...(statChanged && { lastProgressUpdate: new Date().toISOString() }),
+        ...(statChanged && {
+          lastProgressUpdate: nowIso,
+          finishClearedAt: clearedAtOf(currentVolume)
+        }),
         ...(updates.progress !== undefined && { progress: updates.progress }),
         ...(updates.chars !== undefined && { chars: updates.chars }),
         ...(updates.completed !== undefined && { completed: updates.completed }),
@@ -219,11 +224,13 @@ export function updateVolumeStats(
          * re-saving the editor never walks an existing completion forward.
          */
         ...(updates.completed === true &&
-          !currentVolume.completedAt && { completedAt: new Date().toISOString() }),
+          !currentVolume.completedAt && { completedAt: nowIso, finishClearedAt: undefined }),
         ...(updates.completed === false && { completedAt: undefined }),
+        ...(updates.completed === false && datable && { finishClearedAt: nowIso }),
         ...(completedAtEdit !== undefined &&
           updates.completed !== false && {
-            completedAt: completedAtEdit
+            completedAt: completedAtEdit,
+            finishClearedAt: undefined
           }),
         ...(updates.series_uuid !== undefined && { series_uuid: updates.series_uuid }),
         ...(updates.series_title !== undefined && { series_title: updates.series_title }),
@@ -310,7 +317,8 @@ export function resetVolumeProgress(volumeUuid: string): void {
         // comes back. Left as-is — it is this function's existing sync
         // behaviour for every other field, and clearing the date here at least
         // keeps the LOCAL state self-consistent in the meantime.
-        lastProgressUpdate: new Date(0).toISOString()
+        lastProgressUpdate: new Date(0).toISOString(),
+        finishClearedAt: new Date().toISOString()
       })
     };
   });
