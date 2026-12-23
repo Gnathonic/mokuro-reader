@@ -1580,6 +1580,35 @@ describe('WebDAVProvider listing of foreign archives', () => {
     expect(files.map((f) => f.path)).toEqual(['Series/Vol 01.cbz', 'Series/Vol 01.5.mokuro']);
     expect(foreignArchiveNamesIn('webdav', 'series')).toEqual(['Vol 01.5.ZIP']);
   });
+
+  it('notes it from the folder-by-folder listing too', async () => {
+    const { foreignArchiveNamesIn, resetForeignArchivesForTest } =
+      await import('../../foreign-archives');
+    resetForeignArchivesForTest();
+    const provider = await freshProvider();
+    identityMock.mockResolvedValue({ kind: 'unsupported' });
+    await provider.login({ serverUrl: 'https://host' });
+    const entry = (type: 'file' | 'directory', path: string) => ({
+      type,
+      filename: `/mokuro-reader/${path}`,
+      basename: path.split('/').pop(),
+      lastmod: 'Mon, 05 Oct 2026 00:00:00 GMT',
+      size: 1
+    });
+    mockClient.getDirectoryContents.mockImplementation(
+      async (path: string, options?: { deep?: boolean }) => {
+        if (options?.deep) throw new Error('403 Forbidden: Depth infinity');
+        return path === '/mokuro-reader'
+          ? [entry('directory', 'Series')]
+          : [entry('file', 'Series/Vol 01.cbz'), entry('file', 'Series/Vol 01.5.zip')];
+      }
+    );
+
+    const files = await provider.listCloudVolumes();
+
+    expect(files.map((f) => f.path)).toEqual(['Series/Vol 01.cbz']);
+    expect(foreignArchiveNamesIn('webdav', 'series')).toEqual(['Vol 01.5.zip']);
+  });
 });
 
 describe('WebDAVProvider getStatus().historySync (per-user reading history)', () => {

@@ -108,6 +108,27 @@ function makeProvider(root: FakeDirHandle): FilesystemProvider {
   return provider;
 }
 
+describe('FilesystemProvider listing of foreign archives', () => {
+  it.each([
+    ['the library', (p: FilesystemProvider) => p.listCloudVolumes()],
+    ['one series', (p: FilesystemProvider) => p.listFolder('Series')]
+  ] as const)(
+    'listing %s lists no .zip, and notes it so a sweep keeps off its files (rule 2, R2)',
+    async (_, list) => {
+      const { foreignArchiveNamesIn, resetForeignArchivesForTest } =
+        await import('../../../foreign-archives');
+      resetForeignArchivesForTest();
+      const root = new FakeDirHandle('');
+      for (const name of ['Vol 01.cbz', 'Vol 01.5.zip', 'notes.txt', 'Vol 01.5.mokuro']) {
+        await seedFile(root, `Series/${name}`, 'x');
+      }
+      const files = await list(makeProvider(root));
+      expect(files.map((f) => f.path)).toEqual(['Series/Vol 01.cbz', 'Series/Vol 01.5.mokuro']);
+      expect(foreignArchiveNamesIn('filesystem', 'series')).toEqual(['Vol 01.5.zip']);
+    }
+  );
+});
+
 describe('FilesystemProvider.renameFolder', () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -79,6 +79,14 @@ describe('planCloudSpellingAdoptions', () => {
     expect(plans).toEqual([{ from: 'one piece', to: 'One Piece', volumeUuids: ['u1'] }]);
   });
 
+  it('matches an archive whose suffix only the fold reads as .cbz', () => {
+    const plans = planCloudSpellingAdoptions(
+      [row('u1', 'one piece', 'Vol 1')],
+      [file('One Piece/Vol 1.cb\u{200B}z')]
+    );
+    expect(plans).toEqual([{ from: 'one piece', to: 'One Piece', volumeUuids: ['u1'] }]);
+  });
+
   it('plans nothing when two cloud folders fold alike', () => {
     expect(
       planCloudSpellingAdoptions(

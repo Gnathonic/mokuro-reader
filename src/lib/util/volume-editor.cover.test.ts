@@ -74,6 +74,13 @@ describe('where a volume cover goes', () => {
     expect(uploadFile).toHaveBeenCalledWith('admin series/VOLUME 1.webp', expect.any(Blob));
   });
 
+  it('beside an archive whose suffix only the fold reads as .cbz', async () => {
+    listing.archive = { path: 'admin series/Volume 1.cb\u{200B}z' };
+    listing.folder = 'admin series';
+    await updateVolumeCover('v1', image());
+    expect(uploadFile).toHaveBeenCalledWith('admin series/Volume 1.webp', expect.any(Blob));
+  });
+
   it('with no archive listed, into the folder a backup would use', async () => {
     listing.folder = 'admin series';
     await updateVolumeCover('v1', image());

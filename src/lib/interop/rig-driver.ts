@@ -120,6 +120,9 @@ export const RIG_DRIVER_API_VERSION = 1;
  *   `docs/design/queue-file-v2.md`; `catalog/series-queue-loop.ts`,
  *   `series-queue-watch.ts`), no root queue file on a cloud library, and a
  *   finished volume pulled by listing its one series (`refreshSeriesFolder`).
+ * - `sidecar-rule-2`: names are compared by fold v2 and volume files read by
+ *   sidecar names rule 2, both from Bunko's own vectors
+ *   (`util/names/fold.ts`, `util/sync/syncable-file.ts`, `interop/contract/`).
  * - `local-folder`: `connectFolder`, the Local Folder provider signed in to a
  *   folder on the rig's disk that the rig drops on the page, in place of the
  *   picker (`setFolderTestHandle`); a Bunko that keeps its library in that
@@ -134,6 +137,7 @@ export const RIG_CAPABILITIES: readonly string[] = [
   'case-merge-rename',
   'dedup',
   'series-queue-v2',
+  'sidecar-rule-2',
   'local-folder'
 ];
 

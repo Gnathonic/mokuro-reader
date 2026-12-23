@@ -27,7 +27,7 @@ vi.mock('../graph-client', () => ({
 }));
 
 import { OneDriveProvider } from '../onedrive-provider';
-import { getItemByPath, downloadItemContent, createFolder } from '../graph-client';
+import { getItemByPath, downloadItemContent, createFolder, listChildren } from '../graph-client';
 import { onedriveTokenManager } from '../token-manager';
 import { ProviderError } from '../../../provider-interface';
 import type { ControlFileRead } from '../../../provider-interface';
@@ -235,5 +235,23 @@ describe('OneDriveProvider.readControlFile()', () => {
     expect(status.serverCompilesMetadata).toBe(true);
     expect(status.cloudBunko?.fresh).toBe(true);
     expect(status.cloudBunko?.holder?.instanceId).toBe('aaa');
+  });
+});
+
+describe('OneDriveProvider listing of foreign archives', () => {
+  it('lists no .zip, and notes it so a sweep keeps off its files (rule 2, R2)', async () => {
+    const { foreignArchiveNamesIn, resetForeignArchivesForTest } =
+      await import('../../../foreign-archives');
+    resetForeignArchivesForTest();
+    vi.mocked(listChildren).mockImplementation(async (_token, path) =>
+      path.endsWith('/Series')
+        ? ['Vol 01.cbz', 'Vol 01.5.zip', 'notes.txt'].map((name) => ({ id: name, name, file: {} }))
+        : [{ id: 'series', name: 'Series', folder: {} }]
+    );
+
+    const files = await new OneDriveProvider().listCloudVolumes();
+
+    expect(files.map((f) => f.path)).toEqual(['Series/Vol 01.cbz']);
+    expect(foreignArchiveNamesIn('onedrive', 'series')).toEqual(['Vol 01.5.zip']);
   });
 });

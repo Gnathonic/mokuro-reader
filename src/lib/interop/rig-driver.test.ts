@@ -400,6 +400,7 @@ describe('install()', () => {
         'case-merge-rename',
         'dedup',
         'series-queue-v2',
+        'sidecar-rule-2',
         'local-folder'
       ].sort()
     );
