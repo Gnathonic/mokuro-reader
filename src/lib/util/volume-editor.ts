@@ -9,6 +9,7 @@ import { isImageExtension } from '#lib/import/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
 import { recordEvent } from '#lib/reading-history/record.js';
+import { currentPassChars, readingStats } from '#lib/reading-history/stats-store.js';
 import { get } from 'svelte/store';
 import { convertToWebP, generateThumbnail } from '#lib/catalog/thumbnails.js';
 import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
@@ -219,13 +220,39 @@ export async function renameVolumeInCloud(
 }
 
 /**
+ * What a page edit does to the characters READ (`record.chars` is only the
+ * position's count, which Mark as read / unread rewrite without any reading):
+ * raising the page credits what history has not seen up to it, lowering it
+ * takes back what history counted past it. A finished volume's page is a look
+ * back, and page 0 with reading behind it was un-read: the page is only put
+ * somewhere, so neither moves the characters (#224).
+ */
+function pageEditCharsDelta(
+  volumeUuid: string,
+  record: VolumeData,
+  progress: number,
+  chars: number
+): number {
+  if (progress === record.progress || record.completed) return 0;
+  const stats = get(readingStats);
+  if (!stats.ready) return chars - record.chars;
+  const { read, skimmed } = currentPassChars(stats, volumeUuid, record);
+  if (progress < record.progress) return Math.min(0, chars - Math.min(record.chars, read));
+  if (record.progress === 0 && read > 0) return 0;
+  return Math.max(0, chars - Math.max(record.chars, read + skimmed));
+}
+
+/**
  * Update volume stats in localStorage
  */
 export function updateVolumeStats(
   volumeUuid: string,
   updates: {
     progress?: number;
+    /** The characters up to `progress`: a position, not reading (`pageEditCharsDelta`). */
     chars?: number;
+    /** "Reset All": what this read-through counted becomes `chars`. */
+    resetChars?: boolean;
     /**
      * Time read, in minutes: `from` is what the stats showed when the editor
      * opened (history + baseline), `to` what the user entered. The difference
@@ -253,19 +280,17 @@ export function updateVolumeStats(
     if (updates.timeRead) {
       timeDeltaMs = (updates.timeRead.to - updates.timeRead.from) * 60000;
     }
-    // The modal re-sends `chars` as a linear estimate on every save; only a
-    // real progress edit makes its chars a user edit.
-    if (
-      updates.chars !== undefined &&
-      updates.progress !== undefined &&
-      updates.progress !== currentVolume.progress
-    ) {
-      charsDelta = updates.chars - currentVolume.chars;
+    // The modal re-sends `chars` on every save; only a real progress edit (or
+    // Reset All) makes it a user edit.
+    if (updates.chars !== undefined && updates.progress !== undefined) {
+      charsDelta = updates.resetChars
+        ? updates.chars - currentPassChars(get(readingStats), volumeUuid, currentVolume).read
+        : pageEditCharsDelta(volumeUuid, currentVolume, updates.progress, updates.chars);
     }
     // A stat edit is a user action and must win the next merge like a page
     // turn does; without a fresh stamp the other device's older copy replaced
     // it. Only a real change counts: the modal re-sends every field on save
-    // (chars as a linear re-estimate), and a rename on a device that missed a
+    // (chars as the position's count), and a rename on a device that missed a
     // sync must not outrank reading done elsewhere. A time edit is history
     // (an `adjust` event), not record state, so it needs no stamp.
     const datable = currentVolume.completed || !!currentVolume.completedAt;

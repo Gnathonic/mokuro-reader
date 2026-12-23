@@ -74,9 +74,17 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
   first (`estimatePace`, `recentSpeed`) — never sort the whole library there.
 - `timeReadInMinutes` is frozen: parsed, never written. The volume editor
   edits the derived time and records the difference as an `adjust` event (no
-  record stamp). The reader timer is that figure plus the open view counted by
-  the same rule (`countedDwell`: up to its cap); clicking it ends the view
-  until the next page.
+  record stamp). Its page field is a POSITION: `record.chars` counts up to the
+  page, and Mark as read / unread rewrite it without any reading, so its change
+  alone is never a `chars_delta` (`pageEditCharsDelta`, #224). Raising the page
+  credits only what the read-through's history has not seen (`currentPassChars`:
+  read or skimmed); lowering it brings the characters read down to at most the
+  new page's count; a
+  finished volume, or page 0 with reading behind it (un-read), records no
+  characters. "Reset All" (`resetChars`) takes back exactly what the
+  read-through counted. The reader timer is that figure plus the open view
+  counted by the same rule (`countedDwell`: up to its cap); clicking it ends
+  the view until the next page.
 - Recent speed = the newest 8 h of counted reading, by time (no per-volume
   window); under 30 min, completed volumes' BASELINES fill in. A series' own
   speed (≥ 60 min of its reading) drives its time left (`series-speeds.ts`,

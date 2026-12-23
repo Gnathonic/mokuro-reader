@@ -64,10 +64,16 @@
   // Volume stats (read-only, from metadata)
   let characterCount = $state(0);
   let pageCount = $state(0);
+  let pageCharCounts = $state<number[]>([]);
   let missingPagePaths = $state<string[]>([]);
 
-  // Derived characters read based on progress
-  let chars = $derived(pageCount > 0 ? Math.round((progress / pageCount) * characterCount) : 0);
+  // Characters up to the page: counted as the reader counts them, estimated without counts.
+  let chars = $derived(
+    pageCharCounts[progress - 1] ??
+      (pageCount > 0 ? Math.round((progress / pageCount) * characterCount) : 0)
+  );
+  /** "Reset All" was pressed: the save zeroes the characters read, not only the page. */
+  let resetChars = false;
 
   // Sync time fields to/from timeReadInMinutes
   function updateTimeFromMinutes(totalMinutes: number) {
@@ -155,12 +161,14 @@
       seriesTitle = data.metadata.series_title;
       volumeTitle = data.metadata.volume_title;
       pageCount = data.metadata.page_count || 0;
+      pageCharCounts = data.metadata.page_char_counts ?? [];
       missingPagePaths = data.metadata.missing_page_paths || [];
 
       // Calculate character count from volume_ocr (matches VolumeItem display)
       characterCount = await calculateVolumeCharacterCount(volumeUuid);
 
       progress = data.stats.progress || 0;
+      resetChars = false;
       // A save records the DIFFERENCE from the time shown here, so it must be
       // the counted figure: before the stats' first pass the history half is
       // empty and the baseline alone would make every edit overshoot.
@@ -333,6 +341,8 @@
       updateVolumeStats(volumeUuid, {
         progress,
         chars,
+        // A page typed after Reset All is an ordinary page edit again.
+        ...(resetChars && progress === 0 && { resetChars }),
         timeRead: { from: loadedMinutes, to: timeReadInMinutes },
         ...(completedAt && { completedAt }),
         series_uuid: finalSeriesUuid,
@@ -358,6 +368,7 @@
 
   function handleResetProgress() {
     progress = 0;
+    resetChars = true;
     timeReadInMinutes = 0;
     timeHours = 0;
     timeMinutes = 0;

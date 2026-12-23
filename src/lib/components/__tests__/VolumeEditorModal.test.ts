@@ -102,6 +102,69 @@ describe('VolumeEditorModal time read', () => {
   });
 });
 
+describe('VolumeEditorModal characters read', () => {
+  beforeEach(() => {
+    editor.updateVolumeStats.mockClear();
+    stats.release();
+    editor.getVolumeData.mockResolvedValue({
+      metadata: {
+        volume_uuid: 'vol-1',
+        series_uuid: 's1',
+        series_title: 'Series',
+        volume_title: 'Vol 1',
+        page_count: 4,
+        page_char_counts: [3000, 4000, 4500, 5000]
+      },
+      stats: new VolumeData({ progress: 2, chars: 4000 })
+    });
+  });
+  afterEach(() => {
+    closeVolumeEditor();
+    cleanup();
+  });
+
+  async function open() {
+    const { getByText } = render(VolumeEditorModal);
+    promptVolumeEditor('vol-1');
+    await waitFor(() => expect(document.querySelector('#progress')).not.toBeNull());
+    return getByText;
+  }
+
+  it('counts them from the pages, not in proportion to the page number', async () => {
+    const getByText = await open();
+    await fireEvent.input(document.querySelector('#progress')!, { target: { value: '1' } });
+    expect(getByText('3,000 / 5,000')).toBeTruthy();
+    await fireEvent.click(getByText('Save'));
+    await waitFor(() => expect(editor.updateVolumeStats).toHaveBeenCalled());
+    const sent = editor.updateVolumeStats.mock.calls[0][1];
+    expect(sent).toMatchObject({ progress: 1, chars: 3000 });
+    expect('resetChars' in sent).toBe(false);
+  });
+
+  it('Reset All asks for the characters read to be zeroed', async () => {
+    const getByText = await open();
+    await fireEvent.click(getByText('Reset All'));
+    await fireEvent.click(getByText('Save'));
+    await waitFor(() => expect(editor.updateVolumeStats).toHaveBeenCalled());
+    expect(editor.updateVolumeStats.mock.calls[0][1]).toMatchObject({
+      progress: 0,
+      chars: 0,
+      resetChars: true
+    });
+  });
+
+  it('a page typed after Reset All is an ordinary page edit again', async () => {
+    const getByText = await open();
+    await fireEvent.click(getByText('Reset All'));
+    await fireEvent.input(document.querySelector('#progress')!, { target: { value: '1' } });
+    await fireEvent.click(getByText('Save'));
+    await waitFor(() => expect(editor.updateVolumeStats).toHaveBeenCalled());
+    const sent = editor.updateVolumeStats.mock.calls[0][1];
+    expect(sent).toMatchObject({ progress: 1, chars: 3000 });
+    expect('resetChars' in sent).toBe(false);
+  });
+});
+
 describe('VolumeEditorModal cover preview', () => {
   const originalCreate = globalThis.URL.createObjectURL;
   const originalRevoke = globalThis.URL.revokeObjectURL;
