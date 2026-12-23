@@ -7,7 +7,7 @@
   import { promptConfirmation, zipManga, showSnackbar } from '#lib/util/index.js';
   import { promptExtraction, promptSeriesEditor } from '#lib/util/modals.js';
   import { progressTrackerStore } from '#lib/util/progress-tracker.js';
-  import { volumes, progress, settings } from '#lib/settings/index.js';
+  import { volumes, settings } from '#lib/settings/index.js';
   import { figuresFor, readingStats } from '#lib/reading-history/stats-store.js';
   import { seriesSpeeds } from '#lib/reading-history/series-speeds.js';
   import { nav, routeParams, navigateBack } from '#lib/util/hash-router.js';
@@ -38,7 +38,7 @@
   import { resolveDisplayTitle } from '#lib/metadata/display-title.js';
   import { isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
   import { sortVolumes } from '#lib/catalog/sort-volumes.js';
-  import { isVolumeComplete } from '#lib/util/volume-helpers.js';
+  import { isVolumeFinished } from '#lib/util/volume-helpers.js';
   import { isIndexedPlaceholder } from '#lib/catalog/placeholders.js';
   import { deleteSeriesFromCloudByTitle, promptSeriesRemoval } from '#lib/catalog/series-delete.js';
   import { getCloudFileId } from '#lib/util/cloud-fields.js';
@@ -222,9 +222,9 @@
           : 'unread-first';
   }
 
-  /** Read through? The app's one completion rule, over this list's raw progress. */
+  /** Read through? The app's one completion rule, as the volume's own card asks it. */
   function isReadThrough(vol: { volume_uuid: string; page_count: number }): boolean {
-    return isVolumeComplete($progress?.[vol.volume_uuid] || 0, vol.page_count);
+    return isVolumeFinished(vol, $volumes?.[vol.volume_uuid]);
   }
 
   // Reactive sorted volumes - uses currentSeries which handles title/UUID matching

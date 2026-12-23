@@ -319,6 +319,36 @@ describe('speed', () => {
     expect(speed).toMatchObject({ charsPerMinute: 200, isPersonalized: true });
   });
 
+  it('fills in from the volumes finished last, not the ones looked back in last', () => {
+    // One full 8 h window each, so only the first in order counts.
+    const finished = (chars: number, completedAt: string | undefined, lastProgressUpdate: string) =>
+      new VolumeData({
+        completed: true,
+        chars,
+        completedAt,
+        lastProgressUpdate,
+        legacyStats: { time_ms: 480 * MIN, chars, before: 1 }
+      });
+    const LONG_AGO = '2025-01-01T00:00:00.000Z';
+    const RECENT = '2026-01-01T00:00:00.000Z';
+    const LOOK_BACK = '2026-02-01T00:00:00.000Z';
+    const lookedBack = finished(48_000, LONG_AGO, LOOK_BACK);
+
+    expect(
+      recentReadingSpeed(get(readingStats), {
+        lookedBack,
+        latest: finished(96_000, RECENT, RECENT)
+      })
+    ).toMatchObject({ charsPerMinute: 200, sessionsUsed: 1 });
+    // No finish date (from before completion dates): its last update stands in.
+    expect(
+      recentReadingSpeed(get(readingStats), {
+        lookedBack,
+        undated: finished(96_000, undefined, RECENT)
+      })
+    ).toMatchObject({ charsPerMinute: 200, sessionsUsed: 1 });
+  });
+
   it("the fill-in adds only what a completed volume's pre-freeze events do not explain", async () => {
     // 4 min of events at 250 cpm from before the freeze are already in the
     // recent samples; the snapshot (20 min, 4000 chars = 200 cpm) covers

@@ -19,6 +19,7 @@ import {
   RUNNER_OUTPUT_DOCUMENT,
   RUNNER_OUTPUT_SEAL
 } from '#lib/catalog/__fixtures__/seal-vector.js';
+import { blankCoverBytes } from '#lib/catalog/__fixtures__/blank-covers.js';
 
 // Mock thumbnail generation since we can't use canvas in tests
 vi.mock('#lib/catalog/thumbnails.js', () => ({
@@ -727,6 +728,21 @@ describe('raster images only', () => {
     expect(generateThumbnail).toHaveBeenCalledTimes(1);
     expect(result.metadata.thumbnail).not.toBeNull();
     expect(await result.metadata.thumbnail!.text()).not.toContain('<svg');
+    warn.mockRestore();
+  });
+
+  it('a blank thumbnail sidecar (#422) is no cover: it is built from the pages', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(generateThumbnail).mockClear();
+    const result = await processVolume(
+      createDecompressedVolume({
+        thumbnailSidecar: new File([blankCoverBytes()], 'Test Volume 01.webp')
+      })
+    );
+
+    expect(generateThumbnail).toHaveBeenCalledTimes(1);
+    expect((result.metadata.thumbnail as File).name).toBe('thumbnail.jpg');
+    expect(result.metadata.thumbnailWidth).toBe(200);
     warn.mockRestore();
   });
 
