@@ -88,6 +88,7 @@ import {
   cbzStemsOf,
   classifyMokuroSidecar,
   isCbzFile,
+  isDirectlyInFolder,
   layerOwnerArchive,
   splitLayerSidecarName
 } from './syncable-file';
@@ -128,6 +129,9 @@ interface VolumeLayerFile {
  * layer-shaped file whose stem folds to the LOCAL title is that volume's,
  * unless the listing says its whole base is another volume's primary
  * (`<Volume>.<id>.cbz` listed).
+ *
+ * `folderFiles` are the files DIRECTLY in the series folder (`filesInFolder`):
+ * names are compared by basename, so a subfolder's would read as this one's.
  */
 function layerFilesOfVolume(
   folderFiles: CloudFileMetadata[],
@@ -244,7 +248,7 @@ interface ListingFolderIndex {
   foldedFolders: Map<string, string[]>;
   /**
    * `<folded folder>\n<folded volume>` → every listed `.cbz` folding onto that
-   * pair, at any depth, in listing order. The records themselves, so a folded
+   * pair, directly in the folder, in listing order. The records themselves, so a folded
    * HIT is answered from here too (`getCloudFile`), not by a series filter.
    */
   foldedArchives: Map<string, CloudFileMetadata[]>;
@@ -625,6 +629,18 @@ class UnifiedCloudManager {
   }
 
   /**
+   * The files DIRECTLY in a series folder, as the cloud spells it.
+   * {@link getCloudVolumesBySeries} answers with everything below the folder;
+   * whatever pairs files with a volume by NAME must read this instead, or a
+   * delete or rename reaches a namesake in a subfolder.
+   */
+  private filesInFolder(folderTitle: string): CloudFileMetadata[] {
+    return this.getCloudVolumesBySeries(folderTitle).filter((file) =>
+      isDirectlyInFolder(file.path, folderTitle)
+    );
+  }
+
+  /**
    * Get the current provider
    */
   getActiveProvider(): SyncProvider | null {
@@ -854,10 +870,7 @@ class UnifiedCloudManager {
       // under: a caller holding the local spelling of a decomposed folder must
       // still find the sidecar it is cleaning up after.
       const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-      const stillHasArchive = this.getCloudVolumesBySeries(folderTitle).some((file) =>
-        normalizeCloudPath(file.path).toLowerCase().endsWith('.cbz')
-      );
-      if (stillHasArchive) return;
+      if (this.cloudVolumeTitles(folderTitle).size > 0) return;
 
       // A server that compiles `series.json` refuses a client DELETE of it and
       // retires the orphan itself; only the local cache is ours to drop.
@@ -898,6 +911,10 @@ class UnifiedCloudManager {
    * alone, so it answers "is anything backed up?" and "is that path taken?".
    * Anything that deletes or moves must go through
    * `getSweepableCloudFilesForVolume` instead.
+   *
+   * Only files directly in the series folder match by fold; the exact match is
+   * on the whole path, so it reaches deeper only for a title that itself holds
+   * a `/` (a legacy backup).
    */
   getManagedCloudFilesForVolume(seriesTitle: string, volumeTitle: string): CloudFileMetadata[] {
     // Both halves resolve the same way the folder does: byte-exact first, and a
@@ -908,7 +925,7 @@ class UnifiedCloudManager {
     // anything: with the file the caller named present, a sibling that merely
     // folds the same way is somebody else's backup and is never touched.
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-    const files = this.getCloudVolumesBySeries(folderTitle);
+    const files = this.filesInFolder(folderTitle);
 
     const basePath = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
     const withLayers = (group: CloudFileMetadata[], baseName: string): CloudFileMetadata[] => {
@@ -919,7 +936,7 @@ class UnifiedCloudManager {
       const layers = layerFilesOfVolume(files, baseName).map((l) => l.file);
       return layers.length > 0 ? [...group, ...layers] : group;
     };
-    const exact = files.filter(
+    const exact = this.getCloudVolumesBySeries(folderTitle).filter(
       (file) => stripManagedFileExtension(normalizeCloudPath(file.path)) === basePath
     );
     if (exact.length > 0) return withLayers(exact, volumeTitle);
@@ -963,10 +980,9 @@ class UnifiedCloudManager {
     // The same classification `getManagedCloudFilesForVolume` joined them by
     // (it folds the title, so the caller's spelling finds the cloud's), kept
     // to the files that view actually returned.
-    const layers = layerFilesOfVolume(
-      this.getCloudVolumesBySeries(folderTitle),
-      volumeTitle
-    ).filter((l) => managed.includes(l.file));
+    const layers = layerFilesOfVolume(this.filesInFolder(folderTitle), volumeTitle).filter((l) =>
+      managed.includes(l.file)
+    );
     if (layers.length === 0) return managed;
     const swept = managed.filter((file) => !layers.some((l) => l.file === file));
 
@@ -1168,10 +1184,7 @@ class UnifiedCloudManager {
     // rename (attachment is by filename) and are MOVED like the archive and
     // cover — never regenerated, never deleted as "the stale .mokuro".
     const layerDestinations = new Map<CloudFileMetadata, string>();
-    for (const layer of layerFilesOfVolume(
-      this.getCloudVolumesBySeries(oldSeriesTitle),
-      oldVolumeTitle
-    )) {
+    for (const layer of layerFilesOfVolume(this.filesInFolder(oldSeriesTitle), oldVolumeTitle)) {
       if (!managedFiles.includes(layer.file)) continue;
       layerDestinations.set(
         layer.file,
@@ -1524,8 +1537,9 @@ class UnifiedCloudManager {
       // names no volume: placed by the folder's archives — or, with its
       // archive unlisted, by the LOCAL title — as the per-volume rename places
       // it, it is its volume's, never a cloud-only one.
+      const directFiles = this.filesInFolder(oldFolderTitle);
       const knownLayerFiles = new Set(
-        volumes.flatMap((v) => layerFilesOfVolume(existingFiles, v.volumeTitle).map((l) => l.file))
+        volumes.flatMap((v) => layerFilesOfVolume(directFiles, v.volumeTitle).map((l) => l.file))
       );
       const cloudOnlyBases = [
         ...new Set(
@@ -1666,7 +1680,7 @@ class UnifiedCloudManager {
    * linger in the cache until the next full fetch.
    */
   private getCloudSeriesFile(seriesTitle: string): CloudFileMetadata | undefined {
-    const candidates = this.getCloudVolumesBySeries(seriesTitle).filter((file) =>
+    const candidates = this.filesInFolder(seriesTitle).filter((file) =>
       isSeriesFilePath(file.path)
     );
     return candidates.reduce<CloudFileMetadata | undefined>(
@@ -1781,10 +1795,10 @@ class UnifiedCloudManager {
     return best;
   }
 
-  /** Volume titles the cloud listing shows as `.cbz` archives in a series folder. */
+  /** Volume titles the cloud listing shows as `.cbz` archives DIRECTLY in a series folder. */
   private cloudVolumeTitles(seriesTitle: string): Set<string> {
     const titles = new Set<string>();
-    for (const file of this.getCloudVolumesBySeries(seriesTitle)) {
+    for (const file of this.filesInFolder(seriesTitle)) {
       const path = normalizeCloudPath(file.path);
       if (!path.toLowerCase().endsWith('.cbz')) continue;
       const basename = path.split('/').pop();
@@ -1862,9 +1876,8 @@ class UnifiedCloudManager {
         if (!folders) foldedFolders.set(folderKey, [parts[0]]);
         else if (!folders.includes(parts[0])) folders.push(parts[0]);
       }
-      if (path.toLowerCase().endsWith('.cbz')) {
-        const base = stripManagedFileExtension(path);
-        const name = base.slice(base.lastIndexOf('/') + 1);
+      if (parts.length === 2 && path.toLowerCase().endsWith('.cbz')) {
+        const name = stripManagedFileExtension(parts[1]);
         const archiveKey = `${folderKey}\n${normalizeVolumeTitleKey(name)}`;
         const archives = foldedArchives.get(archiveKey);
         if (archives) archives.push(file);
@@ -2119,7 +2132,10 @@ class UnifiedCloudManager {
     // on every write, not just a backfill-triggered one — an ordinary install
     // or fact edit is exactly where an INSTALLED row picks up its own
     // `mokuro_size`/`cover_size` stamps (see `buildSeriesFile`).
-    const cloudSidecarStamps = buildCloudSidecarStamps(this.getCloudVolumesBySeries(folderTitle));
+    const cloudSidecarStamps = buildCloudSidecarStamps(
+      this.getCloudVolumesBySeries(folderTitle),
+      folderTitle
+    );
 
     return { folderTitle, folderKey, meta, localVolumes, cloudTitles, cloudSidecarStamps };
   }

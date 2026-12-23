@@ -170,6 +170,28 @@ fails the rig as the user would miss it.
   every add/remove/install) and holding the archive records themselves, so a
   per-volume caller — hit or miss — costs O(1), not a pass over the listing.
 
+**A volume's files sit directly in its series folder** (every provider).
+`getCloudVolumesBySeries` returns everything BELOW the folder, subfolders
+included; whatever pairs files with a volume by name takes only the direct ones
+(`isDirectlyInFolder`, `syncable-file.ts`): the sidecar grouping
+(`groupSeriesSidecarFiles`), a delete or rename
+(`getManagedCloudFilesForVolume`, layer files too), `getCloudFile`, the archive
+titles `series.json` is pruned to (`cloudVolumeTitles`), layer sync's own-archive
+pick (`archiveSpellingsOf`), the sidecars a download takes (`findSidecarFiles`),
+and the archives both backfills work from. A page image
+`<Series>/<Volume>/001.jpg` is no cover, and an archive in a subfolder is no
+backup. Ask against the folder, not by
+counting segments: a Drive folder name may hold a `/`. The one exact match that
+reaches deeper is the full path of a legacy title that itself holds a `/`.
+**Google Drive caveat:** its cache builds a path from the IMMEDIATE parent only
+(`placeFile`), so a subfolder's files are listed as a series named after the
+subfolder, `<Volume>/001.jpg`. They stay out of their own series, but every folder
+of one name is ONE series by path, wherever it sits: a subfolder named like a
+series pairs with that series' volumes, and same-named subfolders of two series
+(`A/Volume 01/`, `B/Volume 01/`) pair with each other, so one delete or rename
+takes the files of both. Only a path built from the folder ancestry would tell
+them apart.
+
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 
 - **Write root.** Of several `mokuro-reader` folders, one directly in My Drive /
