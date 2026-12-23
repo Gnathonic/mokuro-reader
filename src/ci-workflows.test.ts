@@ -87,8 +87,17 @@ describe('GitHub workflows', () => {
     const job = jobBlocks(guard).find((j) => j.id === 'require-develop-to-main')!;
     const condition = job.lines.find((line) => /^ {4}if: /.test(line))!;
     expect(condition).toContain("github.event.pull_request.base.ref == 'main'");
-    expect(condition).toContain("github.event.pull_request.head.ref != 'develop'");
+    expect(condition).toContain("github.event.pull_request.head.ref == 'develop'");
+    expect(condition).toContain(
+      'github.event.pull_request.head.repo.full_name == github.repository'
+    );
     expect(condition).toContain("github.event.pull_request.user.login != 'dependabot[bot]'");
+  });
+
+  it.each(workflows)('$name never uses pull_request_target', ({ text }) => {
+    // GitHub blocks it on public repositories by default: every run is a
+    // startup failure, so a workflow on it silently checks nothing.
+    expect(text).not.toMatch(/^\s+pull_request_target:/m);
   });
 
   it.each(workflows)('$name defaults its token to read-only contents', ({ text }) => {
@@ -112,7 +121,7 @@ describe('GitHub workflows', () => {
     for (const line of runScriptLines(text)) expect(line).not.toContain('${{');
   });
 
-  it('grants write access only to the release job and the PR guard', () => {
+  it('grants write access only to the release job', () => {
     const writers = workflows.flatMap(({ name, text }) =>
       jobBlocks(text)
         .filter((job) => job.lines.some((line) => /^ {6}[a-z-]+: write$/.test(line)))
@@ -121,8 +130,6 @@ describe('GitHub workflows', () => {
     expect(writers.sort()).toEqual([
       // id-token: write is the action's OIDC exchange, not repository access.
       'claude.yml:claude',
-      'pr-target-guard.yml:redirect-forks',
-      'pr-target-guard.yml:require-develop-to-main',
       'release.yml:release'
     ]);
   });
