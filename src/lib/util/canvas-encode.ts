@@ -18,6 +18,11 @@
  * back to after its timeouts, without the wait — tens of ms for a page-sized
  * JPEG. Main thread only (an `OffscreenCanvas` is copied onto a document canvas
  * first, which needs a `document`).
+ *
+ * A page canvas to be encoded takes `willReadFrequently: true` on its FIRST
+ * `getContext('2d')` (later ones are ignored): some Firefox-based browsers read
+ * an accelerated canvas back as zeros (#422). That was measured with
+ * `getImageData`; an encode reads the same pixels, so it is taken to fail alike.
  */
 
 /** `canvas` as a data URL of `type` (the browser's PNG if it cannot write `type`). */
@@ -36,7 +41,7 @@ export function canvasDataUrlNow(
     target = document.createElement('canvas');
     target.width = canvas.width;
     target.height = canvas.height;
-    const context = target.getContext('2d');
+    const context = target.getContext('2d', { willReadFrequently: true });
     if (!context) throw new Error('could not get a 2D context to encode on');
     context.drawImage(canvas, 0, 0);
   }
