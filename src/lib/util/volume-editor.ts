@@ -149,7 +149,17 @@ export function updateVolumeStats(
   volumeUuid: string,
   updates: {
     progress?: number;
+    /** The characters up to `progress`. */
     chars?: number;
+    /**
+     * The page the editor showed when it opened. When `progress` is still that
+     * page the user did not edit it: page and characters stay as they are,
+     * even if a sync has moved them since. Absent: `progress` is an edit
+     * ("Reset All" is one on page 0 too).
+     */
+    loadedProgress?: number;
+    /** The characters read the stats showed when the editor opened, every pass. */
+    charsRead?: number;
     /**
      * Time read, in minutes: `from` is what the stats showed when the editor
      * opened (history + baseline), `to` what the user entered. The difference
@@ -177,21 +187,35 @@ export function updateVolumeStats(
     if (updates.timeRead) {
       timeDeltaMs = (updates.timeRead.to - updates.timeRead.from) * 60000;
     }
-    // The modal re-sends `chars` as a linear estimate on every save; only a
-    // real progress edit makes its chars a user edit.
-    if (
-      updates.chars !== undefined &&
-      updates.progress !== undefined &&
-      updates.progress !== currentVolume.progress
-    ) {
-      charsDelta = updates.chars - currentVolume.chars;
+    const page = updates.progress === updates.loadedProgress ? undefined : updates.progress;
+    // A mark moved the position without reading: the edit replaces the one
+    // before it.
+    const mark = currentVolume.beforeMark;
+    const from = mark ?? currentVolume;
+    const chars = updates.chars ?? from.chars;
+    if (page !== undefined) {
+      // The same page again is no edit, even if its characters now read otherwise.
+      charsDelta = page === from.progress ? 0 : chars - from.chars;
+      if (mark) {
+        // What the stats count for this pass. An edit adds only what they miss;
+        // those of a finished volume may miss all of it (never read, only marked).
+        const earlier = currentVolume.archivedReads.reduce((sum, read) => sum + read.chars, 0);
+        const counted =
+          updates.charsRead === undefined ? from.chars : Math.max(0, updates.charsRead - earlier);
+        if (mark.unread) charsDelta = chars - Math.min(from.chars, counted);
+        if (charsDelta > 0) charsDelta = Math.min(charsDelta, Math.max(0, chars - counted));
+        // Unread, the volume starts over: that takes back nothing really read.
+        else if (!currentVolume.completed) charsDelta = 0;
+      }
     }
+    // An edit that counted nothing leaves the next one to count from there too.
+    const beforeMark = page === undefined || charsDelta === 0 ? mark : undefined;
     // A stat edit is a user action and must win the next merge like a page
     // turn does; without a fresh stamp the other device's older copy replaced
-    // it. Only a real change counts: the modal re-sends every field on save
-    // (chars as a linear re-estimate), and a rename on a device that missed a
-    // sync must not outrank reading done elsewhere. A time edit is history
-    // (an `adjust` event), not record state, so it needs no stamp.
+    // it. Only a real change counts: the modal re-sends every field on save,
+    // and a rename on a device that missed a sync must not outrank reading done
+    // elsewhere. A time edit is history (an `adjust` event), not record state,
+    // so it needs no stamp.
     const datable = currentVolume.completed || !!currentVolume.completedAt;
     const completedAtEdit =
       updates.completedAt !== undefined &&
@@ -201,7 +225,8 @@ export function updateVolumeStats(
         ? updates.completedAt
         : undefined;
     const statChanged =
-      (updates.progress !== undefined && updates.progress !== currentVolume.progress) ||
+      (page !== undefined &&
+        (page !== currentVolume.progress || beforeMark !== currentVolume.beforeMark)) ||
       (updates.completed !== undefined && updates.completed !== currentVolume.completed) ||
       completedAtEdit !== undefined;
     const nowIso = new Date().toISOString();
@@ -214,8 +239,7 @@ export function updateVolumeStats(
           lastProgressUpdate: nowIso,
           finishClearedAt: clearedAtOf(currentVolume)
         }),
-        ...(updates.progress !== undefined && { progress: updates.progress }),
-        ...(updates.chars !== undefined && { chars: updates.chars }),
+        ...(page !== undefined && { progress: page, chars, beforeMark }),
         ...(updates.completed !== undefined && { completed: updates.completed }),
         /*
          * Unlike `updateProgress`, a `false` here is an EXPLICIT user edit in

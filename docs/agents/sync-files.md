@@ -71,6 +71,7 @@ Rules:
 | Shelf alignment (`spine_offset`, per-volume `offset`)              | `<Series>/series.json` (index fields)     | local wins, else the published value   |
 | Primary OCR identity (`mokuro_sha256`)                             | `<Series>/series.json` (index field)      | rides with its file's `mokuro_*` stamp |
 | Volume finish (`completed`, `completedAt`)                         | `volume-data.json` (volume uuid keys)     | the newest page's, or rescued (below)  |
+| Position before Mark as read / unread (`beforeMark`)               | `volume-data.json` (volume uuid keys)     | rides the whole-entry volume merge     |
 | Reading goals, custom goals, closed-period snapshots               | `goals.json`                              | `lastUpdated` per key; snapshots union |
 | Per-volume reading deadlines                                       | `goals.json` → `volumeDeadlines`          | `lastUpdated` per volume uuid          |
 | Idle cutoff (automatic / manual override, `k`), long-pause default | `volume-data.json` → `tracking` section   | `lastUpdated` per key                  |

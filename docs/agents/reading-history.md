@@ -77,6 +77,20 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
   record stamp). The reader timer is that figure plus the open view counted by
   the same rule (`countedDwell`: up to its cap); clicking it ends the view
   until the next page.
+- The volume editor's page field records `chars_delta` = the characters up to
+  the new page minus `record.chars`, so an edit and its correction cancel. The
+  characters up to a page come from `page_char_counts`, in proportion to the
+  page number only for a volume without counts. Mark as read / unread move the
+  position with no reading behind it, so the record keeps where it stood before
+  them (`beforeMark`) and the next page edit counts from there; every other move
+  of the position clears it, except an edit that counts nothing. Such an edit
+  adds only what the stats miss up to its page, and once the volume is unread it
+  takes nothing back: Mark as unread starts no pass, so reading those pages again
+  would not count. A finished volume's characters may themselves come from a mark
+  the record does not know of (made before the field existed, or adopted from
+  another device; `beforeMark.unread`), so then the stats decide. The editor also
+  sends the page it loaded: a save that leaves it alone changes neither page nor
+  characters, even if a sync moved them meanwhile (#224).
 - Recent speed = the newest 8 h of counted reading, by time (no per-volume
   window); under 30 min, completed volumes' BASELINES fill in. A series' own
   speed (≥ 60 min of its reading) drives its time left (`series-speeds.ts`,

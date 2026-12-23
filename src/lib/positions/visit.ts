@@ -38,7 +38,8 @@ import {
   registerPositionListener,
   releaseHeldCompletion,
   restoreVolumePosition,
-  volumesWithTrash
+  volumesWithTrash,
+  type BeforeMark
 } from '#lib/settings/volume-data.js';
 import { clearedAtOf } from '#lib/util/sync/volume-record-merge.js';
 import { stampMs } from '#lib/util/volume-helpers.js';
@@ -53,6 +54,7 @@ interface Snapshot {
   completed: boolean;
   completedAt?: string;
   finishClearedAt?: string;
+  beforeMark?: BeforeMark;
   stamp: number;
 }
 
@@ -90,6 +92,7 @@ function snapshotOf(volume: string): Snapshot | null {
     completed: record.completed,
     completedAt: record.completedAt,
     finishClearedAt: clearedAtOf(record),
+    beforeMark: record.beforeMark,
     stamp: stampMs(record.lastProgressUpdate)
   };
 }
