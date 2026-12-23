@@ -35,7 +35,12 @@ import { noteUploaded, watchedEscapes } from '#lib/positions/escapes.js';
 import { historySyncAllowed } from '#lib/reading-history/history-capability.js';
 import { noteMergedRemoteReads } from '#lib/reading-history/remote-reads.js';
 import { FUTURE_TOLERANCE_MS, normalizeUpdatedAt } from '#lib/metadata/sanitize.js';
-import { applyForgetHorizon, mergeFinish, mergeLiveVolumeRecords } from './volume-record-merge';
+import {
+  applyForgetHorizon,
+  mergeFinish,
+  mergeLiveVolumeRecords,
+  ownsFinish
+} from './volume-record-merge';
 import { planVolumeDataUpload, stableStringify } from './volume-data-deferral';
 import { backendAuthEnabled } from './providers/google-drive/auth-backend';
 import {
@@ -1264,9 +1269,9 @@ class UnifiedSyncService {
 
   /**
    * One volume held on both sides (or in two duplicate cloud copies; `a` wins
-   * a tie). The newest user action picks the record whose position stands; when
-   * both are live, the other side's reading is merged in
-   * (`mergeLiveVolumeRecords`) and the finish by its own stamp (`mergeFinish`).
+   * a tie). The newest user action picks the record whose position and
+   * completion stand; when both are live, the other side's reading is merged
+   * in (`mergeLiveVolumeRecords`).
    */
   private mergeVolumePair(volumeId: string, a: any, b: any): any {
     const parse = (vol: any) => parseVolumesFromJson(JSON.stringify({ [volumeId]: vol }))[volumeId];
@@ -1308,11 +1313,31 @@ class UnifiedSyncService {
       // A tie between live records must not depend on which side is local, or
       // two devices each keep their own copy and re-upload it on every sync.
       // The earlier-added record wins (a legacy one without `addedOn` first),
-      // then the content decides.
+      // then the content decides. `finishClearedAt` is left out: an older client
+      // does not see it, and must pick the same record. Where both have it the
+      // finish has an order of its own (`mergeFinish`) and does not count here;
+      // where one has it, a finish of the other's own goes first, at the point
+      // where `completed` decides for an older client: after what sorts before it.
       const addedA = new Date(a.addedOn || 0).getTime();
       const addedB = new Date(b.addedOn || 0).getTime();
+      const both = a.finishClearedAt && b.finishClearedAt;
+      const contentOf = (vol: any) =>
+        stableStringify({
+          ...plain(vol),
+          finishClearedAt: undefined,
+          ...(both && { completed: undefined, completedAt: undefined })
+        });
+      const headOf = ({ archivedReads, chars }: any) => stableStringify([archivedReads, chars]);
+      const ownA = ownsFinish(a);
+      const ownB = ownsFinish(b);
       const bFirst =
-        addedA !== addedB ? addedB < addedA : stableStringify(plain(b)) < stableStringify(plain(a));
+        addedA !== addedB
+          ? addedB < addedA
+          : ownA !== ownB &&
+              (a.finishClearedAt || b.finishClearedAt) &&
+              headOf(plain(a)) === headOf(plain(b))
+            ? ownB
+            : contentOf(b) < contentOf(a);
       [winner, loser] = bFirst ? [b, a] : [a, b];
     } else {
       // Both deleted - arbitrary choice: a
@@ -1329,15 +1354,10 @@ class UnifiedSyncService {
     // Preserve metadata from both records - fill in missing fields
     return parse({
       ...live,
-      // A forget takes back every finish before it, as an un-read does.
-      ...mergeFinish(
-        winner,
-        loser.deletedOn ? { forgotAt: loser.deletedOn } : loser,
-        aMostRecent === bMostRecent
-      ),
       series_uuid: winner.series_uuid || a.series_uuid || b.series_uuid,
       series_title: winner.series_title || a.series_title || b.series_title,
-      volume_title: winner.volume_title || a.volume_title || b.volume_title
+      volume_title: winner.volume_title || a.volume_title || b.volume_title,
+      ...mergeFinish(winner, loser, live.forgotAt, aMostRecent === bMostRecent)
     });
   }
 

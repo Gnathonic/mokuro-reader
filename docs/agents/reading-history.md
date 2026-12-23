@@ -156,8 +156,8 @@ offered instead of silently losing to it. Rules that must hold:
   on any device, whatever stale copy arrives. Marking a volume read/unread
   records a `stay` (`settlePositionOffers`). A `forget` hides earlier events;
   converted `legacy:` events never drive offers.
-- Jump (`jumpToPosition`) is not a page view, fires no completion notice and takes no
-  settled finish away.
+- Jump (`jumpToPosition`) is not a page view and fires no completion notice. It
+  takes a finish back only where paging back would (`docs/agents/sync-files.md`).
 - Cadence (`position-store.ts`, localStorage `position-offer:shown`): the reader
   banner shows an offer at most once a session, in at most 2 sessions; then the
   volume card shows a chip (`PositionOfferChip.svelte`) until answered.

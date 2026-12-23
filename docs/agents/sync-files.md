@@ -70,7 +70,7 @@ Rules:
 | Series facts (link, titles, synonyms, tag, unit)                   | `<Series>/series.json` (+ `catalog.json`) | `updated_at` = the facts stamp         |
 | Shelf alignment (`spine_offset`, per-volume `offset`)              | `<Series>/series.json` (index fields)     | local wins, else the published value   |
 | Primary OCR identity (`mokuro_sha256`)                             | `<Series>/series.json` (index field)      | rides with its file's `mokuro_*` stamp |
-| Volume finish (`completed`, `completedAt`)                         | `volume-data.json` (volume uuid keys)     | `finishUpdate` per volume              |
+| Volume finish (`completed`, `completedAt`)                         | `volume-data.json` (volume uuid keys)     | the newest page's, or rescued (below)  |
 | Reading goals, custom goals, closed-period snapshots               | `goals.json`                              | `lastUpdated` per key; snapshots union |
 | Per-volume reading deadlines                                       | `goals.json` → `volumeDeadlines`          | `lastUpdated` per volume uuid          |
 | Idle cutoff (automatic / manual override, `k`), long-pause default | `volume-data.json` → `tracking` section   | `lastUpdated` per key                  |
@@ -139,15 +139,52 @@ its HEAD probe. `positions-cloud.ts`'s memo is cleared on the same occasions
 and on every connect (`cacheManager.setActiveProvider`): Local Folder's
 account scope is a folder basename, which two folders can share.
 
+**A finish outlives a device that never heard of it** (#304, `mergeFinish` in
+`util/sync/volume-record-merge.ts`). A volume's finish goes with the newest page
+position, with one exception. `finishClearedAt` on an unfinished record says up
+to when finishes were taken back, or may have been by an older client; when such
+a record wins, it takes over a later finish from the losing one. Mark as unread,
+restart series, the volume editor, paging back from the end and a re-read set
+the field to now; any other write of an unfinished record adds it
+(`clearedAtOf`), and reading to the end drops it. A forget needs none: nothing up
+to `forgotAt` is taken over.
+
+- A winner WITHOUT the field keeps its word, finished or not: it is an older
+  client's record, or a finish of the device's own.
+- On a finished record the field means one of two things. Before `completedAt`,
+  the finish is borrowed: a merge took it over, or it was kept where older
+  clients drop it (a Jump, or a page adopted in the open reader, before the end).
+  It goes again when a copy arrives that took finishes back since; an unfinished
+  copy without the field counts as one. Equal to `completedAt`, only the date is
+  a guess (a position at the volume's end): such a finish stays, is never taken
+  over, and its date gives way to a copy that knows of a finish no older.
+- A tie (one page, one stamp) picks its record without the field, since an older
+  client does not see it and must pick the same one. Its finish has an order of
+  its own where both copies carry the field (`lastWord`): the last thing that
+  happened, a finish or its taking back. It must stay ONE order for every pair:
+  a rule per pair let three devices overwrite each other until the next page turn.
+- The fields of a finish are listed in `FINISH_FIELDS`: a field that belongs to
+  it goes there, and is carried over or dropped with it.
+- Adopting a position never drops a finish. In a closed volume, where the page
+  count is unknown, a finish of the device's own stays its own. Jump and a page
+  turn take one back only from the volume's end, within `FINISH_SETTLE_MS` of it.
+- Older clients carry no field, so beside one an un-read can still be undone:
+  their copy of a taken-over finish wins a tie with the record that dropped it,
+  and they cannot say that they un-read a volume once a newer record replaced
+  theirs. Rarely, one older client and two others on the same page swap copies
+  at every sync until the next page turn.
+- A volume finished again under its old date (Mark as read after paging back)
+  loses that finish to a device that knows only the paging back.
+
 **Mid-session page turns do not upload `volume-data.json`**
 (`util/sync/volume-data-deferral.ts`, pure; inputs gathered by
 `deferVolumeDataUpload` in `unified-sync-service.ts`). While a reading session
 is active — reader open on a volume (`positions/reader-open.ts`) AND the
 document visible, read at decision time after the sync's downloads
 (`util/sync/reading-session.ts`) — a sync whose merged file differs from the
-cloud survivor copy ONLY in `progress`/`chars`/`lastProgressUpdate` of
-records that exist on both sides with `progress > 0` (same series and tracking
-sections) skips the upload, provided it is covered: `historySyncAllowed`, not
+cloud survivor copy ONLY in `progress`/`chars`/`lastProgressUpdate` (or the
+`finishClearedAt` a turn adds to a record that had none) of records that exist
+on both sides with `progress > 0` (same series and tracking sections) skips the upload, provided it is covered: `historySyncAllowed`, not
 read-only, `positionsWriteAllowed`, `legacyCarriedBy` the provider, and every
 moved volume is on its way through `positions.json` (a changed-mark EQUAL to
 the record's stamp — the push sends only those, and a look-up restore leaves a
@@ -178,7 +215,8 @@ page on screen would move, or another device's position landed during the
 visit (even while the reader was closed between two opens of it). After a
 restore a newer position elsewhere is an offer, never a silent move. A
 completion is held only while the visit could still be a look-up, and a
-restore drops it; offers, characters read and speed samples ignore look-up
+restore drops it, but keeps a finish or an un-read that a sync merged in during
+the visit; offers, characters read and speed samples ignore look-up
 views. "Last read" (smart sort, progress tracker) comes from history
 (`reading-history/last-read.ts`): the newest reading view, else a
 `lastProgressUpdate` from before the volume's first event (reading history
@@ -188,27 +226,6 @@ a position adopted from `positions.json` (with its device), or — where history
 does not sync — a record `volume-data.json`'s merge moved to a newer stamp
 (device unknown). It counts until that device's own page events reach the
 stamp; then history judges it, look-ups and all.
-
-**A finish merges apart from the page** (`mergeFinish`, `volume-record-merge.ts`;
-#304). Every page turn moves `lastProgressUpdate`, so one turn on a device that
-missed a finish used to erase it everywhere. `finishUpdate` is when `completed`
-or `completedAt` was last set or taken back, and the newer one decides both,
-whichever side has the page. Rules that must hold:
-
-- Code that changes the finish (a finish, an un-read, a restart, a date edit, a
-  look-up's restore) stamps it now, an un-read also where no finish is known
-  here. Code that only moves the page writes `finishStampOf(record)`.
-- An adopted position never takes a finish away, and a Jump only one that has not
-  settled. When they bring the volume's end they finish it, but keep the old
-  stamp: that date is a guess, and the device that read the volume has the real
-  one.
-- A forget (`deletedOn`, `forgotAt`) takes back every finish before it.
-- The epoch is written too: "never finished or un-read here". A MISSING stamp is
-  an older client's record. As the newest copy it is taken at its word, because
-  a volume un-read and begun again looks the same there as a stale page turn;
-  also where this device already adopted its page (a tie), unless that record
-  was itself made from `positions.json` (no `addedOn`). So
-  a turn on an older client can still erase a finish, or undo an un-read.
 
 Read progress, the series section, settings profiles and goals all sync
 automatically on every `syncProvider` call — there is no per-file opt-in and no
@@ -234,16 +251,14 @@ value is only adopted when local has no entry at all. See
 `goals.json` gets the same clamp and FORFEIT-ON-BOGUS treatment, on every
 section that has a tombstone. `completedAt` is guarded differently — read-side,
 in the goals module, where a stamp beyond `FUTURE_TOLERANCE_MS` is treated as
-absent. It dates an older client's finish in the merge (`mergeFinish`, no
-`finishUpdate`) and it IS a goal-period key, so a fast clock
+absent. It is not a merge key but it IS a goal-period key, so a fast clock
 would otherwise park a volume in a future period permanently, on every device;
 a merge-side clamp would re-clamp to a fresher `now` per device per sync and
 ping-pong the file forever.
 
 Known and out of scope (pre-existing): only the `series` section of
 `volume-data.json` got the clamp and FORFEIT-ON-BOGUS. The volume half still
-merges on the raw, unclamped stamps
-(`lastProgressUpdate`/`finishUpdate`/`addedOn`/`deletedOn`),
+merges on the raw, unclamped stamps (`lastProgressUpdate`/`addedOn`/`deletedOn`),
 so a fast-clock device can still out-rank a local progress edit there.
 
 ```json

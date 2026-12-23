@@ -16,9 +16,10 @@ import {
 } from './helpers/positions';
 
 /**
- * #304 between devices: a finish and its date outlive another device's page
- * turns, whichever file arrives first, and an explicit un-read still wins.
- * Two devices (browser contexts) share an in-memory WebDAV server.
+ * #304 between devices: a finish and its date outlive the page turns of a
+ * device that never heard of it, whichever file arrives first, and an un-read
+ * is not undone by one. The devices (browser contexts) share an in-memory
+ * WebDAV server.
  */
 
 test.describe.configure({ timeout: 120_000 });
@@ -217,14 +218,21 @@ test('opening where another device looked back keeps the finish', async ({ brows
   await settlesOn(stub, [laptop, phone], expected);
 });
 
-test('marked unread and begun again, it stays unread over a finished copy', async ({ browser }) => {
+test('marked unread, it stays so when a device that missed it turns a page last', async ({
+  browser
+}) => {
   const stub = new WebDavStub();
   const phone = await device(browser, stub);
   const laptop = await device(browser, stub);
-  await bothFinishedLastYear(stub, [phone, laptop]);
+  const tablet = await device(browser, stub);
+  for (const page of [phone, laptop, tablet]) await installVolume(page);
+  await read(phone, [38, 39, 40]);
+  for (const page of [phone, laptop]) await sync(page);
 
   const release = await holdRequests(laptop);
-  await toSeries(phone);
+  const completedAt = await finishInReader(phone, stub);
+  await sync(tablet);
+  expect(await record(tablet)).toMatchObject({ completed: true, completedAt });
   await phone.getByRole('button', { name: 'List' }).click();
   await phone.locator('[title="Mark as unread"]').first().click();
   await read(
@@ -233,12 +241,16 @@ test('marked unread and begun again, it stays unread over a finished copy', asyn
   );
   await sync(phone);
 
-  // The laptop, unaware, looks at an earlier page of its finished copy last.
-  await openFinished(laptop);
-  await expect(counter(laptop, PAGES)).toBeVisible({ timeout: 20000 });
-  for (const p of [49, 48, 47]) await turn(laptop, 'ArrowRight', p);
+  // The laptop knows of neither, and the tablet still holds the finish.
+  await openVolume(laptop);
+  await expect(counter(laptop, 40)).toBeVisible({ timeout: 20000 });
+  await turn(laptop, 'ArrowLeft', 41);
   await toSeries(laptop);
   release();
 
-  await settlesOn(stub, [laptop, phone], { progress: 47, completed: false, completedAt: null });
+  await settlesOn(stub, [laptop, tablet, phone], {
+    progress: 41,
+    completed: false,
+    completedAt: null
+  });
 });
