@@ -2194,7 +2194,9 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     });
 
     it('deleting the last volume removes series.json, whatever a subfolder holds', async () => {
-      const listing = [...files, file('S/series.json')];
+      // The newest one is not the series' own.
+      const nested = { ...file('S/Extras/series.json'), modifiedTime: '2099-01-01T00:00:00.000Z' };
+      const listing = [...files, file('S/series.json'), nested];
       const { provider, unifiedCloudManager } = await managerOver(listing);
       getCache.mockReturnValue({
         removeById: vi.fn((id: string) => {

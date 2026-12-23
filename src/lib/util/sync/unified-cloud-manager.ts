@@ -1680,7 +1680,7 @@ class UnifiedCloudManager {
    * linger in the cache until the next full fetch.
    */
   private getCloudSeriesFile(seriesTitle: string): CloudFileMetadata | undefined {
-    const candidates = this.getCloudVolumesBySeries(seriesTitle).filter((file) =>
+    const candidates = this.filesInFolder(seriesTitle).filter((file) =>
       isSeriesFilePath(file.path)
     );
     return candidates.reduce<CloudFileMetadata | undefined>(
