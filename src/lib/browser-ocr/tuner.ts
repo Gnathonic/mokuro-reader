@@ -2,12 +2,14 @@
  * The engine's side of "Auto": this device's speed table, kept in localStorage,
  * and the decisions taken from it (`tuning.ts`).
  */
+import { findGpuAdapter } from './gpu-adapter';
 import type { BrowserOcrBackend } from './protocol';
 import {
   WEBGPU_BLOCK_MS,
   decidePool,
   loadSpeedTable,
   newSpeedTable,
+  recordFirstCpuPage,
   recordPage,
   saveSpeedTable,
   speedTableClears,
@@ -19,25 +21,18 @@ import {
   type SpeedTable
 } from './tuning';
 
-/** The GPU as far as the browser names it; null when it offers none. */
-export async function describeGpu(): Promise<string | null> {
-  const gpu = (
-    globalThis.navigator as
-      | (Navigator & {
-          gpu?: { requestAdapter(): Promise<{ info?: object } | null> };
-        })
-      | undefined
-  )?.gpu;
-  if (!gpu) return null;
+/** The GPU as far as the browser names it; null: it offers none; undefined: no answer yet. */
+export async function describeGpu(): Promise<string | null | undefined> {
   try {
     // A wedged GPU process must not hold up OCR: the worker finds out itself.
     const adapter = await Promise.race([
-      gpu.requestAdapter(),
-      new Promise<undefined>((resolve) => setTimeout(resolve, 3000))
+      findGpuAdapter(),
+      new Promise<undefined>((resolve) => setTimeout(resolve, 4000))
     ]);
-    if (adapter === null) return null;
-    const info = adapter?.info as Record<string, unknown> | undefined;
-    const names = ['vendor', 'architecture', 'device', 'description'].map((k) => info?.[k] ?? '');
+    if (!adapter) return adapter;
+    const names = ['vendor', 'architecture', 'device', 'description'].map(
+      (k) => adapter.info?.[k] ?? ''
+    );
     return names.join(' ').trim() || 'unnamed';
   } catch {
     return null;
@@ -51,7 +46,7 @@ export interface PoolTunerOptions {
   /** Backend fixed in the settings: only the worker count is chosen. */
   only?: BrowserOcrBackend;
   oneBackendAtATime?: boolean;
-  gpu?: () => Promise<string | null>;
+  gpu?: () => Promise<string | null | undefined>;
   now?: () => number;
 }
 
@@ -103,6 +98,15 @@ export class PoolTuner {
   record(backend: BrowserOcrBackend, workers: number, work: number, ms: number): void {
     this.startOverIfCleared();
     recordPage(this.table, backend, workers, work, ms);
+    saveSpeedTable(this.table);
+  }
+
+  /** A worker's first page, warm-up included: only a hopeless CPU is judged by it. */
+  recordFirst(backend: BrowserOcrBackend, workers: number, work: number, ms: number): void {
+    if (backend !== 'wasm' || !(work > 0) || !(ms > 0)) return;
+    this.startOverIfCleared();
+    const most = this.options.fixedWorkers ? workers : this.limits.wasm;
+    recordFirstCpuPage(this.table, workers, most, work, ms);
     saveSpeedTable(this.table);
   }
 

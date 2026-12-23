@@ -14,6 +14,7 @@ import type * as Ort from 'onnxruntime-web/webgpu';
 import singleWasmUrl from '../../../node_modules/onnxruntime-web-single/dist/ort-wasm-simd.wasm?url';
 import initBunkoWeb, { PageReader } from '#lib/browser-ocr/bunko-web/bunko_web.js';
 import { CTC_STEPS, unpackCtcSteps, withCtcSteps } from '#lib/browser-ocr/ctc-fragment.js';
+import { findGpuAdapter } from '#lib/browser-ocr/gpu-adapter.js';
 import { PPOCR_FILES, loadModelFile, opfsModelStore } from '#lib/browser-ocr/models.js';
 import { pageWork } from '#lib/browser-ocr/tuning.js';
 import type {
@@ -89,15 +90,9 @@ async function init({
 }: Extract<WorkerRequest, { type: 'init' }>): Promise<void> {
   lowMemoryMode = lowMemory;
   if (backend === 'webgpu') {
-    const adapter = await (
-      navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }
-    ).gpu?.requestAdapter();
+    const adapter = await findGpuAdapter();
     if (!adapter) throw new Error('WebGPU has no adapter here');
-    const a = adapter as {
-      info?: { isFallbackAdapter?: boolean };
-      isFallbackAdapter?: boolean;
-    };
-    if (a.info?.isFallbackAdapter || a.isFallbackAdapter) {
+    if (adapter.info?.isFallbackAdapter || adapter.isFallbackAdapter) {
       throw new Error('WebGPU only offers a software adapter here');
     }
   }

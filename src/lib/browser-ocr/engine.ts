@@ -621,7 +621,7 @@ export class BrowserOcrEngine {
     const lead = plan[this.backend] > 0 ? this.backend : plan.webgpu > 0 ? 'webgpu' : 'wasm';
     if (lead !== this.backend && this.ready(lead).length > 0) {
       this.backend = lead;
-      this.events.onBackend?.(lead, 'faster on this device');
+      this.events.onBackend?.(lead, settled ? 'faster on this device' : 'still comparing');
     }
   }
 
@@ -700,8 +700,9 @@ export class BrowserOcrEngine {
       epoch === this.epoch[backend] &&
       this.ready(backend).length >= workers &&
       this.ready(backend).every((s) => !s.busy || working.includes(s));
-    if (warm && steady && !draining && workers > 0 && ms !== undefined && work !== undefined) {
-      this.tuner.record(backend, workers, work, ms);
+    if (steady && !draining && workers > 0 && ms !== undefined && work !== undefined) {
+      if (warm) this.tuner.record(backend, workers, work, ms);
+      else this.tuner.recordFirst(backend, workers, work, ms);
     }
     return page;
   }

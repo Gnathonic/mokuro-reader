@@ -40,6 +40,10 @@ in full before changing or reviewing code in this area. (Layers and sidecars of 
   share) predicts a CPU worker's page time within a few percent, so different pages compare.
 - A page counts only if its worker had read one before (shaders, JIT), the backend's working
   workers stayed the same meanwhile, and the queue had not run dry.
+- One exception: a CPU worker's FIRST page ends the comparison when the CPU would lose to the
+  measured GPU even at twice that speed and with all its workers (`recordFirstCpuPage`). Where
+  only one backend runs at a time, every page of that trial holds up the volume: 20 s a page
+  against 4 to 5 s on a Quest 2. WebGPU's first page is never judged; it compiles the shaders.
 - When the queue is empty, an idle worker of the other backend takes over a page that has
   already run twice as long as its own pages (`takeOverSlowPage`): a hopeless GPU held the last
   page of a volume for a minute. The time it ran counts as a sample of the slow backend.
@@ -53,6 +57,10 @@ in full before changing or reviewing code in this area. (Layers and sidecars of 
   workers already running keep theirs). If fewer WebGPU workers had worked, later runs stop at
   that number (video memory); else Auto leaves WebGPU alone for a day. A backend chosen by hand
   is tried on every run. No adapter is not a failure to remember.
+- Ask for the adapter through `findGpuAdapter` (`gpu-adapter.ts`), never once: Chrome on Windows
+  answered null while its GPU process was starting and named the GPU on a later request, after
+  1.5 to 5.4 s. A GPU that has not answered within 4 s is UNKNOWN (`undefined`), which matches the
+  table stored for this browser; only `null` means there is none.
 - WebGPU sessions use `storageBufferCacheMode: 'lazyRelease'`: about 300 MB of video memory per
   worker instead of 550, at the same speed or better.
 - With low memory (phones, tablets, 4 GB or less) the two runtimes are never loaded at once.

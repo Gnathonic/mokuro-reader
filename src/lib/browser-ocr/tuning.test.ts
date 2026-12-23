@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { BrowserOcrEngine, poolLimits, type PoolTask } from './engine';
+import { findGpuAdapter } from './gpu-adapter';
 import { PoolTuner, type PoolTunerOptions } from './tuner';
 import {
   SPEED_TABLE_MAX_AGE_MS,
@@ -449,6 +450,27 @@ describe('memory and settings', () => {
     expect(run.working).toEqual({ webgpu: 0, wasm: 2 });
   });
 
+  it('one page is enough to rule out a CPU that is many times slower than the GPU', async () => {
+    const limits = { webgpu: 1, wasm: 1 };
+    const cpuPages = (run: { pool: FakeDevice }) =>
+      run.pool.workers.filter((w) => w.backend === 'wasm').reduce((n, w) => n + w.pages, 0);
+    // A Quest 2: 5 s a page on its GPU, 20 s on its CPU.
+    const headset: Device = { webgpu: shared(5, 1), wasm: cpu(20) };
+    const run = await readVolume(headset, 40, { lowMemory: true, limits });
+    expect(run.read).toEqual(all(40));
+    expect(run.backend).toBe('webgpu');
+    expect(cpuPages(run)).toBe(1);
+    expect((await readVolume(headset, 40, { lowMemory: true, limits })).pool.workers).toHaveLength(
+      1
+    );
+
+    // So close that the warm-up may explain it: measured properly, and the CPU wins.
+    localStorage.clear();
+    const close: Device = { webgpu: shared(5, 1), wasm: cpu(4) };
+    const other = await readVolume(close, 40, { lowMemory: true, limits });
+    expect(other.backend).toBe('wasm');
+  });
+
   it('a backend chosen by hand is kept; only its worker count is measured', async () => {
     const gpu = await readVolume(weakGpu, 60, { only: 'webgpu' });
     expect(gpu.pool.workers.every((w) => w.backend === 'webgpu')).toBe(true);
@@ -489,6 +511,33 @@ describe('memory and settings', () => {
     expect(poolLimits(2, 2, false, false)).toEqual({ webgpu: 1, wasm: 1 });
     expect(poolLimits(8, 8, true, false)).toEqual({ webgpu: 1, wasm: 2 });
     expect(poolLimits(6, undefined, true, true)).toEqual({ webgpu: 1, wasm: 1 });
+  });
+});
+
+describe('a GPU that answers late', () => {
+  it('is asked again before "no GPU" is believed', async () => {
+    const gpu = { info: { vendor: 'x' } };
+    const answers = [null, gpu];
+    expect(await findGpuAdapter({ requestAdapter: async () => answers.shift() ?? null })).toBe(gpu);
+    let asked = 0;
+    const none = { requestAdapter: async () => (asked++, null) };
+    expect(await findGpuAdapter(none)).toBeNull();
+    expect(asked).toBe(3);
+    expect(await findGpuAdapter(undefined)).toBeNull();
+  });
+
+  it('keeps what was measured, whichever run did not learn its name', async () => {
+    await readVolume(strongGpu, 120);
+    const late = await readVolume(strongGpu, 60, { gpu: async () => undefined });
+    expect(late.pool.workers.every((w) => w.backend === 'webgpu')).toBe(true);
+
+    clearSpeedTable();
+    await readVolume(strongGpu, 120, { gpu: async () => undefined });
+    const named = await readVolume(strongGpu, 60);
+    expect(named.pool.workers.every((w) => w.backend === 'webgpu')).toBe(true);
+    // Now it has a name: another GPU is measured afresh.
+    const other = await readVolume(strongGpu, 60, { gpu: async () => 'another gpu' });
+    expect(other.pool.workers.some((w) => w.backend === 'wasm')).toBe(true);
   });
 });
 

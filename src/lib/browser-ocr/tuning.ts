@@ -56,6 +56,11 @@ const MAX_PAGES = 60;
 const SCALING = 0.85;
 /** More workers, or leaving WebGPU, must be worth at least this much. */
 const WORTHWHILE = 1.1;
+/**
+ * A CPU worker's first page takes at most about this many times as long as its
+ * later ones. (No such limit for WebGPU: its first page compiles the shaders.)
+ */
+const CPU_WARM_UP = 2;
 
 const BACKENDS: readonly BrowserOcrBackend[] = ['webgpu', 'wasm'];
 
@@ -71,9 +76,22 @@ export function pageWork(recognizerWidth: number, detectorPixels: number): numbe
 export function speedTableKey(parts: {
   userAgent: string;
   cores: number;
-  gpu: string | null;
+  /** null: none; undefined: the browser has not answered yet. */
+  gpu: string | null | undefined;
 }): string {
-  return [SPEED_TABLE_VERSION, parts.cores, parts.gpu ?? 'no-gpu', parts.userAgent].join('|');
+  const gpu = parts.gpu === undefined ? UNKNOWN_GPU : (parts.gpu ?? 'no-gpu');
+  return [SPEED_TABLE_VERSION, parts.cores, gpu, parts.userAgent].join('|');
+}
+
+const UNKNOWN_GPU = '?';
+
+/** A GPU that answered too late to be named is taken for the one known here. */
+function sameDevice(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [x, y] = [a.split('|'), b.split('|')];
+  if (x[2] !== UNKNOWN_GPU && y[2] !== UNKNOWN_GPU) return false;
+  x[2] = y[2] = '';
+  return x.join('|') === y.join('|');
 }
 
 export function newSpeedTable(key: string, now: number): SpeedTable {
@@ -106,6 +124,28 @@ export function throughput(
   const s = table.rates[backend][workers];
   if (!s || s.pages < Math.max(MIN_PAGES, workers)) return null;
   return (workers * s.work) / s.ms;
+}
+
+/**
+ * The first page of a CPU worker does not count, except where it settles the
+ * question: the CPU would lose to the measured GPU even without the warm-up and
+ * with all its workers. On a headset that saves two pages of 20 s each.
+ */
+export function recordFirstCpuPage(
+  table: SpeedTable,
+  workers: number,
+  mostWorkers: number,
+  work: number,
+  ms: number
+): void {
+  if (table.rates.wasm[workers]) return;
+  const gpu = Object.keys(table.rates.webgpu).map((k) => throughput(table, 'webgpu', Number(k)));
+  const atBest =
+    CPU_WARM_UP * ((workers * work) / ms) * Math.max(1, mostWorkers / workers) ** SCALING;
+  if (!(atBest * WORTHWHILE < Math.max(0, ...gpu.map((rate) => rate ?? 0)))) return;
+  for (let i = 0; i < Math.max(MIN_PAGES, workers); i++) {
+    recordPage(table, 'wasm', workers, work, ms);
+  }
 }
 
 /** Worker counts tried for a backend, smallest first. */
@@ -250,13 +290,15 @@ export function loadSpeedTable(
     const t = JSON.parse(storage?.getItem(SPEED_TABLE_STORAGE_KEY) ?? 'null') as SpeedTable | null;
     if (
       t &&
-      t.key === key &&
+      typeof t.key === 'string' &&
+      sameDevice(t.key, key) &&
       typeof t.at === 'number' &&
       t.at <= now &&
       now - t.at < SPEED_TABLE_MAX_AGE_MS &&
       typeof t.rates?.webgpu === 'object' &&
       typeof t.rates?.wasm === 'object'
     ) {
+      if (t.key.split('|')[2] === UNKNOWN_GPU) t.key = key;
       return t;
     }
   } catch {
