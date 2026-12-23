@@ -35,6 +35,8 @@ import {
   isCuratedLayerId,
   isPersonalLayerId
 } from '#lib/reader/edit/layer-names.js';
+import { migrateLegacyBrowserOcr } from '#lib/browser-ocr/migrate.js';
+import { syncLayerCharCounts } from '#lib/catalog/layer-char-counts.js';
 import { editLayerEpoch } from '#lib/reader/edit/edit-layer-epoch.js';
 import { isCloudModelOutput } from '#lib/reader/edit/layer-kind.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
@@ -68,6 +70,7 @@ import {
   layerSidecarName
 } from '#lib/util/sync/syncable-file.js';
 import { compareCodePoints } from '#lib/util/names/fold.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { isoToEpochSeconds } from './cloud-sidecar-stamps';
 import { normalizeVolumeTitleKey } from './series-key';
 
@@ -503,7 +506,7 @@ export function layerNeedsPull(
   providerType: string,
   account?: string
 ): boolean {
-  if (!row || isPassiveSnapshot(row)) return true;
+  if (!row || isPassiveSnapshot(row) || row.incomplete) return true;
   if (row.cloud && row.cloud.provider !== providerType) return !editedSinceSync(row);
   if (syncedForOtherAccount(row, account)) return !editedSinceSync(row);
   if (!cloudCopyMoved(row, file)) return false;
@@ -695,11 +698,16 @@ function ownArchiveOfRow(volumeTitle: string, archiveStems: Iterable<string>): s
   return best;
 }
 
-/** A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every spelling. */
+/**
+ * A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every
+ * spelling. One level deep, as `collectLayerFiles`: an archive in a subfolder
+ * is no volume of the series.
+ */
 function archiveSpellingsOf(files: CloudFileMetadata[]): string[] {
   const out: string[] = [];
   for (const file of files) {
-    const stem = cbzStemOf(basename(file.path));
+    const parts = normalizeCloudPath(file.path).split('/');
+    const stem = parts.length === 2 ? cbzStemOf(parts[1]) : null;
     if (stem !== null) out.push(stem);
   }
   return out;
@@ -774,12 +782,6 @@ async function rowsInFolder(
   return byTitle;
 }
 
-async function gunzipBlob(blob: Blob): Promise<Blob | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
-  const stream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).blob();
-}
-
 function isPageArray(value: unknown): value is Page[] {
   return (
     Array.isArray(value) &&
@@ -810,9 +812,8 @@ async function decodeLayerBlob(
 ): Promise<PulledLayerFile | null> {
   try {
     if (gz) {
-      const plain = await gunzipBlob(blob);
-      if (!plain) return null;
-      blob = plain;
+      if (typeof DecompressionStream === 'undefined') return null;
+      blob = await gunzip(blob);
     }
     const json = JSON.parse(await blob.text()) as Record<string, unknown>;
     if (!isPageArray(json.pages)) return null;
@@ -993,6 +994,7 @@ async function storePulledLayer(
     }
   };
   await putLayerWithPages(db, { ...layer, pages });
+  await syncLayerCharCounts(layer.volume_uuid);
   return true;
 }
 
@@ -1303,6 +1305,7 @@ async function runSync(
   const gate = pushGateOf(provider);
 
   await migrateEditedPrimariesToEditLayers();
+  await migrateLegacyBrowserOcr();
   await dropPendingDeletesOfMissingVolumes().catch(() => {});
   await dropRejectedFilesOfMissingVolumes().catch(() => {});
   const pendingDeletes = pendingDeletesFor(providerType, gate.account);
@@ -2011,6 +2014,7 @@ export async function publishCuratedLayer(volumeUuid: string): Promise<CuratedPu
       },
       pages: structuredClone(edit.pages)
     });
+    await syncLayerCharCounts(volumeUuid);
     clearPendingLayerDelete(volumeUuid, CURATED_LAYER_ID);
     // An engine's `.gz` of the layer would sit shadowed behind the plain file.
     await removeGzSiblings(provider, gzCopiesOf(listedLayerOf(listing, row, CURATED_LAYER_ID)));
@@ -2090,6 +2094,7 @@ export async function unpublishCuratedLayer(volumeUuid: string): Promise<Curated
     }
     if (outcome === 'gone') clearPendingLayerDelete(volumeUuid, CURATED_LAYER_ID);
     await deleteLayerRows(db, volumeUuid, CURATED_LAYER_ID);
+    await syncLayerCharCounts(volumeUuid);
     return outcome;
   } catch (error) {
     console.warn('[layer-sync] could not unpublish the shared corrections:', error);

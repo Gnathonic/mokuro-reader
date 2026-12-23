@@ -88,6 +88,7 @@ vi.mock('megajs', () => {
 
 import { MegaProvider } from './mega-provider';
 import { megaCache } from './mega-cache';
+import { storageFullMessage } from '../../core/storage-full';
 import {
   ingestMarkerRead,
   resetCloudBunkoMarkersForTest
@@ -540,8 +541,11 @@ describe('MegaProvider.removeDirectoryIfEmpty()', () => {
       directory: true,
       nodeId: 'series-1',
       parent: mokuroFolder,
-      delete: vi.fn((_permanent: boolean, cb: (e: Error | null) => void) => cb(null))
+      delete: vi.fn(),
+      moveTo: vi.fn(async () => {}),
+      once: vi.fn((_event: string, landed: () => void) => landed())
     };
+    storage.trash = { name: 'Rubbish Bin', directory: true, nodeId: 'bin' };
     mokuroFolder.children.push(seriesFolder);
     storage.files = { root: mokuroFolder, series: seriesFolder };
     storage.api = {
@@ -552,7 +556,7 @@ describe('MegaProvider.removeDirectoryIfEmpty()', () => {
     return { provider, seriesFolder, storage };
   }
 
-  it('deletes the folder when the SERVER reports it empty', async () => {
+  it('bins the folder when the SERVER reports it empty, never a permanent delete', async () => {
     const { provider, seriesFolder, storage } = await providerWithSeriesFolder([
       { h: 'series-1' } // only the folder's own node comes back
     ]);
@@ -563,10 +567,11 @@ describe('MegaProvider.removeDirectoryIfEmpty()', () => {
       expect.objectContaining({ a: 'f', n: 'series-1' }),
       expect.any(Function)
     );
-    expect(seriesFolder.delete).toHaveBeenCalled();
+    expect(seriesFolder.moveTo).toHaveBeenCalledExactlyOnceWith(storage.trash);
+    expect(seriesFolder.delete).not.toHaveBeenCalled();
   });
 
-  it('does NOT delete when the server still reports contents (never a blind recursive delete)', async () => {
+  it('does NOT remove it when the server still reports contents (never a blind recursive delete)', async () => {
     const { provider, seriesFolder } = await providerWithSeriesFolder([
       { h: 'series-1' },
       { h: 'file-9', p: 'series-1' } // a straggler another device just added
@@ -574,11 +579,12 @@ describe('MegaProvider.removeDirectoryIfEmpty()', () => {
 
     await provider.removeDirectoryIfEmpty('Old Series');
 
+    expect(seriesFolder.moveTo).not.toHaveBeenCalled();
     expect(seriesFolder.delete).not.toHaveBeenCalled();
   });
 
   it("counts only the folder's own subtree when the server answers with the whole tree", async () => {
-    const { provider, seriesFolder } = await providerWithSeriesFolder([
+    const { provider, seriesFolder, storage } = await providerWithSeriesFolder([
       { h: 'drive' },
       { h: 'root-1', p: 'drive' },
       { h: 'series-1', p: 'root-1' },
@@ -588,7 +594,8 @@ describe('MegaProvider.removeDirectoryIfEmpty()', () => {
 
     await provider.removeDirectoryIfEmpty('Old Series');
 
-    expect(seriesFolder.delete).toHaveBeenCalled();
+    expect(seriesFolder.moveTo).toHaveBeenCalledExactlyOnceWith(storage.trash);
+    expect(seriesFolder.delete).not.toHaveBeenCalled();
   });
 
   it('counts nested contents as contents', async () => {
@@ -600,6 +607,7 @@ describe('MegaProvider.removeDirectoryIfEmpty()', () => {
 
     await provider.removeDirectoryIfEmpty('Old Series');
 
+    expect(seriesFolder.moveTo).not.toHaveBeenCalled();
     expect(seriesFolder.delete).not.toHaveBeenCalled();
   });
 
@@ -1084,7 +1092,7 @@ describe('MegaProvider over-quota handling', () => {
       provider.uploadFile('volume-data.json', new Uint8Array([1]))
     ).rejects.toMatchObject({
       code: 'QUOTA_EXCEEDED',
-      message: expect.stringContaining('storage is full')
+      message: storageFullMessage('mega')
     });
   });
 });

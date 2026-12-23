@@ -28,6 +28,7 @@
   import { isCuratedLayerId } from '#lib/reader/edit/layer-names.js';
   import { beforeLayerMutation } from '#lib/reader/edit/reader-edit-rules.js';
   import { db } from '#lib/catalog/db.js';
+  import { hasPrimaryOcrMetadata } from '#lib/catalog/layer-char-counts.js';
   import type { Page } from '#lib/types/index.js';
 
   // Derived visibility flags
@@ -97,6 +98,7 @@
   );
   // The primary row is named after what made it, from the volume's DB row (`ocr-label.ts`).
   let primaryName = $state('mokuro');
+  let hasPrimaryOcr = $state(true);
   $effect(() => {
     const id = inReader ? volumeId : '';
     if (!id) return;
@@ -104,7 +106,10 @@
     db.volumes
       .get(id)
       .then((row) => {
-        if (!cancelled) primaryName = primaryLayerName(row);
+        if (!cancelled) {
+          primaryName = primaryLayerName(row);
+          hasPrimaryOcr = !row || hasPrimaryOcrMetadata(row);
+        }
       })
       .catch(() => {});
     return () => {
@@ -287,11 +292,13 @@
             value={currentLayer}
             onchange={onLayerChange}
           >
-            <option value="" selected={currentLayer === ''}>{primaryName}</option>
+            {#if hasPrimaryOcr || layers.length === 0}
+              <option value="" selected={currentLayer === ''}>{primaryName}</option>
+            {/if}
             {#each layers as layer (layer.layer_id)}
-              <option value={layer.layer_id} selected={currentLayer === layer.layer_id}
-                >{layer.name} ({LAYER_KIND_LABEL[layer.kind]})</option
-              >
+              <option value={layer.layer_id} selected={currentLayer === layer.layer_id}>
+                {layer.name} ({layer.incomplete ? 'Incomplete' : LAYER_KIND_LABEL[layer.kind]})
+              </option>
             {/each}
           </select>
         </Label>
@@ -300,31 +307,39 @@
             size="xs"
             color="alternative"
             aria-label="New layer"
-            onclick={() => layerAction('new')}>New layer…</Button
+            onclick={() => layerAction('new')}
           >
+            New layer…
+          </Button>
           {#if currentLayer}
             {#if currentLayer !== ORIGINAL_LAYER_ID}
               <Button
                 size="xs"
                 color="alternative"
                 aria-label="Rename layer"
-                onclick={() => layerAction('rename')}>Rename</Button
+                onclick={() => layerAction('rename')}
               >
+                Rename
+              </Button>
               <Button
                 size="xs"
                 color="alternative"
                 aria-label="Promote layer"
                 disabled={promoteBlocked}
                 title={promoteBlocked ? TRANSLATION_PROMOTE_BLOCKED : undefined}
-                onclick={() => layerAction('promote')}>Promote to primary</Button
+                onclick={() => layerAction('promote')}
               >
+                Promote to primary
+              </Button>
             {/if}
             <Button
               size="xs"
               color="alternative"
               aria-label="Export layer"
-              onclick={() => layerAction('export')}>Export</Button
+              onclick={() => layerAction('export')}
             >
+              Export
+            </Button>
             <!-- Never on the shared layer: Unpublish (the layer menu) removes it. -->
             {#if currentLayer !== ORIGINAL_LAYER_ID && !isCuratedLayerId(currentLayer)}
               <Button
@@ -332,8 +347,10 @@
                 color="red"
                 outline
                 aria-label="Delete layer"
-                onclick={() => layerAction('delete')}>Delete</Button
+                onclick={() => layerAction('delete')}
               >
+                Delete
+              </Button>
             {/if}
           {/if}
         </div>

@@ -5,6 +5,7 @@ import 'fake-indexeddb/auto';
 // once when it opens a database — so it must be in place before the Dexie
 // instance below is ever used. See `idb-op-counter.ts`.
 import { countIdbOps } from '#lib/catalog/__tests__/idb-op-counter.js';
+import { NOT_BLANK, blankCoverBytes } from '#lib/catalog/__fixtures__/blank-covers.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
 /**
@@ -59,6 +60,7 @@ const cloud = vi.hoisted(() => {
   };
   const fetchAllCloudVolumes = vi.fn(async () => {});
   const uploadFile = vi.fn();
+  const downloadFile = vi.fn();
   const defaultUpload = async (path: string, blob: Blob) => {
     // Mirrors the real `unifiedCloudManager.uploadFile`: the upload lands in
     // the provider's listing cache immediately (`cache.add`), so every later
@@ -88,9 +90,11 @@ const cloud = vi.hoisted(() => {
     state,
     provider,
     uploadFile,
+    downloadFile,
     defaultUpload,
     fetchAllCloudVolumes,
     manager: {
+      downloadFile,
       getActiveProvider: () => provider,
       getAllCloudVolumes: () => [...state.files],
       getCloudVolumesBySeries,
@@ -219,6 +223,11 @@ vi.mock('#lib/catalog/db.js', async () => {
   db.processThumbnails = async () => {};
   return { db };
 });
+const convertToWebP = vi.hoisted(() => vi.fn());
+vi.mock('#lib/catalog/thumbnails.js', async (actual) => ({
+  ...(await actual<typeof import('#lib/catalog/thumbnails.js')>()),
+  convertToWebP
+}));
 vi.mock('#lib/metadata/series-backfill.js', () => ({
   hasWritableNonServerProvider: () => gate.writable
 }));
@@ -316,6 +325,7 @@ beforeEach(async () => {
   cloud.state.addFilesPermissions = undefined;
   cloud.uploadFile.mockReset();
   cloud.uploadFile.mockImplementation(cloud.defaultUpload);
+  cloud.downloadFile.mockReset();
   cloud.fetchAllCloudVolumes.mockClear();
   cloud.provider.listCloudVolumes.mockClear();
   cloud.provider.supportsWorkerUpload = undefined;
@@ -485,6 +495,17 @@ describe('sidecar backfill — the sweep trigger', () => {
     expect(uploadedPaths()).toEqual(['Legacy Series/Volume 03.mokuro']);
     expect(debugSpy).not.toHaveBeenCalled();
     debugSpy.mockRestore();
+  });
+
+  it('an archive in a subfolder is not the volume: nothing uploads beside it', async () => {
+    await withOcr(installedVolume());
+    cloud.state.files.push(
+      listed('Legacy Series/extras/Volume 01.cbz'),
+      listed('Legacy Series/Volume 02.cbz')
+    );
+    queueSidecarBackfillForVolume('uuid-1');
+    await settle();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
   });
 
   it('ignores placeholder and metadata-only rows', async () => {
@@ -1735,6 +1756,200 @@ describe('sidecar backfill — the deferred feed uploads through the worker pool
       'Legacy Series/Volume 02.mokuro',
       'Legacy Series/Volume 02.webp'
     ]);
+  });
+});
+
+// #422: covers uploaded by a browser that read its canvases back as zeros.
+describe('sidecar backfill — a blank cover in the cloud is replaced', () => {
+  const BLANK_SIZE = 268;
+  /** The archive, its `.mokuro` and a cover of a size that may be a blank one. */
+  function givenListed(cover = 'Legacy Series/Volume 01.webp', size = BLANK_SIZE) {
+    cloud.state.files.push(
+      listed('Legacy Series/Volume 01.cbz'),
+      listed('Legacy Series/Volume 01.mokuro'),
+      listed(cover, size)
+    );
+  }
+  const stored = (bytes: Uint8Array<ArrayBuffer>) =>
+    cloud.downloadFile.mockImplementation(async () => new Blob([bytes]));
+  /** An overwrite replaces the listed entry, as the listing cache does. */
+  const overwrite = async (path: string, blob: Blob) => {
+    cloud.state.files.splice(
+      cloud.state.files.findIndex((file) => file.path === path),
+      1
+    );
+    return cloud.defaultUpload(path, blob);
+  };
+  const run = async () => {
+    await sweepInstalledVolumesForSidecarBackfill();
+    await settle();
+  };
+  const downloadedPaths = () =>
+    cloud.downloadFile.mock.calls.map((call) => (call[0] as { path: string }).path);
+
+  beforeEach(() => {
+    cloud.uploadFile.mockImplementation(overwrite);
+    stored(blankCoverBytes());
+  });
+
+  it.each([false, true])(
+    'with the volume’s own, at the path it is listed at (worker uploads: %s)',
+    async (worker) => {
+      cloud.provider.supportsWorkerUpload = worker;
+      // Spelled unlike the archive: a cover beside it would be a second one.
+      givenListed('Legacy Series/volume 01.webp');
+      await withOcr(installedVolume());
+
+      await run();
+
+      expect(downloadedPaths()).toEqual(['Legacy Series/volume 01.webp']);
+      expect(uploadedPaths()).toEqual(['Legacy Series/volume 01.webp']);
+      const sent = cloud.uploadFile.mock.calls[0][1] as Blob;
+      expect([...new Uint8Array(await sent.arrayBuffer())]).toEqual([1, 2, 3, 4]);
+      expect(workerPool.addTask).not.toHaveBeenCalled();
+      expect(cloud.fetchAllCloudVolumes).not.toHaveBeenCalled();
+    }
+  );
+
+  it('as WebP, whatever the volume’s own is stored as', async () => {
+    givenListed();
+    const own = new File([new Uint8Array([9])], 'thumb.jpg', { type: 'image/jpeg' });
+    convertToWebP.mockResolvedValueOnce(new Blob([new Uint8Array([5, 6])]));
+    await withOcr(installedVolume({ thumbnail: own }));
+    await run();
+    expect(convertToWebP).toHaveBeenCalledTimes(1);
+    expect(uploadedPaths()).toEqual(['Legacy Series/Volume 01.webp']);
+    const sent = cloud.uploadFile.mock.calls[0][1] as Blob;
+    expect([...new Uint8Array(await sent.arrayBuffer())]).toEqual([5, 6]);
+  });
+
+  it('and a missing .mokuro still goes up with it', async () => {
+    cloud.state.files.push(
+      listed('Legacy Series/Volume 01.cbz'),
+      listed('Legacy Series/Volume 01.webp', BLANK_SIZE)
+    );
+    await withOcr(installedVolume());
+    await run();
+    expect(uploadedPaths().sort()).toEqual([
+      'Legacy Series/Volume 01.mokuro',
+      'Legacy Series/Volume 01.webp'
+    ]);
+  });
+
+  it.each(Object.entries(NOT_BLANK))(
+    'but a small cover that is not blank stays, asked once a session: %s',
+    async (_name, bytes) => {
+      givenListed();
+      stored(bytes());
+      await withOcr(installedVolume());
+      await run();
+      await run();
+      expect(downloadedPaths()).toHaveLength(1);
+      expect(cloud.uploadFile).not.toHaveBeenCalled();
+    }
+  );
+
+  it('and an ordinary cover is never downloaded', async () => {
+    givenListed(undefined, 32_000);
+    await withOcr(installedVolume());
+    await run();
+    expect(cloud.downloadFile).not.toHaveBeenCalled();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('only by a volume with a cover to give; once its own is rebuilt, at once', async () => {
+    givenListed();
+    const blank = new File([blankCoverBytes()], 'thumb.webp', { type: 'image/webp' });
+    await withOcr(installedVolume({ thumbnail: blank }));
+    await run();
+    expect(cloud.downloadFile).not.toHaveBeenCalled();
+
+    await withOcr(installedVolume());
+    queueSidecarBackfillForVolume('uuid-1');
+    await settle();
+    expect(uploadedPaths()).toEqual(['Legacy Series/Volume 01.webp']);
+  });
+
+  it('never by a volume that is not installed', async () => {
+    givenListed();
+    await withOcr(installedVolume({ metadata_only: true }));
+    await run();
+    expect(cloud.downloadFile).not.toHaveBeenCalled();
+  });
+
+  it('never where this account may not write: read-only, compiled, or another owner’s', async () => {
+    givenListed();
+    await withOcr(installedVolume());
+    gate.writable = false;
+    await run();
+    gate.writable = true;
+    cloud.state.addFilesPermissions = { scope: 'open', closedSeries: ['legacy series'] };
+    await run();
+    expect(cloud.downloadFile).not.toHaveBeenCalled();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('not when the listing moved on, or writing ended, while it was checked', async () => {
+    givenListed();
+    await withOcr(installedVolume());
+    cloud.downloadFile.mockImplementation(async () => {
+      // Another device's repair arrived.
+      cloud.state.files.find((file) => file.path.endsWith('.webp'))!.size = 32_000;
+      return new Blob([blankCoverBytes()]);
+    });
+    await run();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+
+    _resetSidecarBackfillForTests();
+    cloud.state.files.find((file) => file.path.endsWith('.webp'))!.size = BLANK_SIZE;
+    cloud.downloadFile.mockImplementation(async () => {
+      gate.writable = false;
+      return new Blob([blankCoverBytes()]);
+    });
+    await run();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('nor does a missing .mokuro go up when writing ended meanwhile', async () => {
+    cloud.state.files.push(
+      listed('Legacy Series/Volume 01.cbz'),
+      listed('Legacy Series/Volume 01.webp', BLANK_SIZE)
+    );
+    await withOcr(installedVolume());
+    cloud.downloadFile.mockImplementation(async () => {
+      gate.writable = false;
+      return new Blob([blankCoverBytes()]);
+    });
+    await run();
+    expect(cloud.downloadFile).toHaveBeenCalledTimes(1);
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('waits for the download queue, and a failure waits for the next session', async () => {
+    givenListed();
+    await withOcr(installedVolume());
+    cloud.downloadFile.mockRejectedValue(new Error('offline'));
+    downloadQueueMock.set([{ volumeUuid: 'something-downloading' }]);
+    await sweepInstalledVolumesForSidecarBackfill();
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(cloud.downloadFile).not.toHaveBeenCalled();
+
+    downloadQueueMock.set([]);
+    await settle();
+    await run();
+    expect(cloud.downloadFile).toHaveBeenCalledTimes(1);
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('and a blank cover of this device is never uploaded where none is listed', async () => {
+    cloud.state.files.push(
+      listed('Legacy Series/Volume 01.cbz'),
+      listed('Legacy Series/Volume 01.mokuro')
+    );
+    const blank = new File([blankCoverBytes()], 'thumb.webp', { type: 'image/webp' });
+    await withOcr(installedVolume({ thumbnail: blank }));
+    await run();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
   });
 });
 

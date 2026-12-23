@@ -113,8 +113,10 @@
             class="px-2 py-0.5"
             aria-label={`Reset ${label.toLowerCase()}`}
             disabled={value === PAGE_ADJUST_DEFAULT}
-            onclick={() => updateSetting(key, PAGE_ADJUST_DEFAULT)}>Reset</Button
+            onclick={() => updateSetting(key, PAGE_ADJUST_DEFAULT)}
           >
+            Reset
+          </Button>
         </div>
         <Range
           id={`page-adjust-${key}`}
@@ -128,9 +130,9 @@
     {/each}
     <div>
       <div class="flex items-center justify-between gap-2">
-        <Label for="page-ink-color" class="text-gray-900 dark:text-white"
-          >Magazine print effect <span lang="ja">（更紙）</span></Label
-        >
+        <Label for="page-ink-color" class="text-gray-900 dark:text-white">
+          Magazine print effect <span lang="ja">（更紙）</span>
+        </Label>
         {#if swatchName}
           <span
             class="h-4 w-4 rounded-full border border-gray-300 dark:border-gray-600"
@@ -170,8 +172,10 @@
               class="px-2 py-0.5"
               aria-label={`Reset ${slider.label.toLowerCase()}`}
               disabled={value === slider.def}
-              onclick={() => updateSetting(slider.key, slider.def)}>Reset</Button
+              onclick={() => updateSetting(slider.key, slider.def)}
             >
+              Reset
+            </Button>
           </div>
           <Range
             id={`page-effect-${slider.key}`}

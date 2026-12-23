@@ -7,6 +7,7 @@ import {
   incrementPoolUsers
 } from '#lib/util/file-processing-pool.js';
 import { generateUUID } from '#lib/util/uuid.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { mayBeImageType } from '#lib/util/image-content-type.js';
 import { RASTER_FORMAT_NAMES, toRasterImageFile } from '#lib/util/raster-image.js';
 import { assertNoRedirectEscape } from '#lib/util/link-safety.js';
@@ -17,6 +18,8 @@ import {
   type VolumeManifest
 } from './deep-link-manifest';
 import { parseImportedSeriesFile, type PendingSeriesFile } from './series-file-import';
+import { storesBlobsFaithfully } from './archive-reader';
+import { leaseScratchDirectory, scratchFilesSupported } from './archive-scratch';
 
 export type HtmlImportType = 'directory' | 'cbz';
 
@@ -45,6 +48,12 @@ export interface HtmlDownloadResult {
   manifest: VolumeManifest | null;
   /** Where that manifest was fetched from (the link's `manifest` param). */
   manifestUrl: string | null;
+  /**
+   * Lets go of the scratch space `archiveFile` may point into. Call once
+   * nothing will read the archive any more — its import, and the import of any
+   * archive found inside it, is over. Never throws.
+   */
+  dispose?: () => Promise<void>;
 }
 
 export interface HtmlDownloadProgress {
@@ -103,17 +112,24 @@ async function fetchBlobWithProgress(
   return { response, blob };
 }
 
+/** The scratch file a link's archive is downloaded into. */
+const SCRATCH_ARCHIVE = 'archive';
+
+interface CbzBundle {
+  archiveFile: File;
+  mokuroFile: File | null;
+  coverFile: File | null;
+  /** See `HtmlDownloadResult.dispose`. */
+  dispose?: () => Promise<void>;
+}
+
 async function downloadCbzBundleViaWorker(
   cbzUrl: string,
   normalizedVolume: string,
   mokuroUrls: string[],
   coverUrls: string[],
   onProgress?: (state: HtmlDownloadProgress) => void
-): Promise<{
-  archiveFile: File;
-  mokuroFile: File | null;
-  coverFile: File | null;
-}> {
+): Promise<CbzBundle> {
   // Counted as a pool user for the whole download, so another user's count
   // dropping to zero (an import's pre-scan, a queue draining) cannot
   // terminate the pool under this task.
@@ -131,13 +147,15 @@ async function runCbzBundleTask(
   mokuroUrls: string[],
   coverUrls: string[],
   onProgress?: (state: HtmlDownloadProgress) => void
-): Promise<{
-  archiveFile: File;
-  mokuroFile: File | null;
-  coverFile: File | null;
-}> {
+): Promise<CbzBundle> {
   const pool = await getFileProcessingPool();
   const taskId = `html-download-${generateUUID()}`;
+  // Straight to disk where the browser can then import a file-backed archive by
+  // reference (`archive-reader.ts`); elsewhere the worker returns the bytes.
+  const lease =
+    (await storesBlobsFaithfully()) && (await scratchFilesSupported())
+      ? await leaseScratchDirectory(taskId).catch(() => null)
+      : null;
 
   return await new Promise((resolve, reject) => {
     pool.addTask({
@@ -151,7 +169,8 @@ async function runCbzBundleTask(
         fileName: `${normalizedVolume}.cbz`,
         archiveUrl: cbzUrl,
         mokuroUrls,
-        coverUrls
+        coverUrls,
+        ...(lease ? { scratch: { directory: lease.directory, file: SCRATCH_ARCHIVE } } : {})
       },
       onProgress: (data) => {
         if (!data?.total || data.total <= 0) {
@@ -168,13 +187,29 @@ async function runCbzBundleTask(
         completeTask();
         const bundle = result?.bundle;
         if (!bundle?.archive?.data) {
+          await lease?.release();
           reject(new Error('Worker download bundle missing archive payload'));
           return;
         }
 
+        let archiveBytes: BlobPart = bundle.archive.data;
+        let dispose: (() => Promise<void>) | undefined;
+        if (bundle.archive.onDisk && lease) {
+          try {
+            archiveBytes = await lease.open(SCRATCH_ARCHIVE);
+            dispose = lease.release;
+          } catch (error) {
+            await lease.release();
+            reject(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+        } else {
+          await lease?.release();
+        }
+
         // Fixed types, never the server's: a remote Content-Type must not
         // reach a Blob this app keeps (see `$lib/util/raster-image`).
-        const archiveFile = new File([bundle.archive.data], `${normalizedVolume}.cbz`, {
+        const archiveFile = new File([archiveBytes], `${normalizedVolume}.cbz`, {
           type: 'application/zip'
         });
         setRelativePath(archiveFile, `/${normalizedVolume}.cbz`);
@@ -200,9 +235,10 @@ async function runCbzBundleTask(
           }
         }
 
-        resolve({ archiveFile, mokuroFile, coverFile });
+        resolve({ archiveFile, mokuroFile, coverFile, ...(dispose ? { dispose } : {}) });
       },
       onError: (error) => {
+        void lease?.release();
         reject(new Error(error?.error || 'HTML worker download failed'));
       }
     });
@@ -362,8 +398,7 @@ async function tryFetchMokuroSidecar(
       continue;
     }
     const gzBlob = await gzResponse.blob();
-    const stream = gzBlob.stream().pipeThrough(new DecompressionStream('gzip'));
-    const blob = await new Response(stream).blob();
+    const blob = await gunzip(gzBlob);
     const file = new File([blob], `${normalizedVolume}.mokuro`, {
       type: 'application/json'
     });
@@ -448,13 +483,6 @@ async function fetchListedFile(url: string, what: string): Promise<Response | nu
   return null;
 }
 
-async function gunzip(blob: Blob): Promise<Blob> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('this browser cannot decompress gzip');
-  }
-  return new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).blob();
-}
-
 async function fetchManifestOcr(
   ocr: NonNullable<VolumeManifest['ocr']>,
   normalizedVolume: string
@@ -463,7 +491,12 @@ async function fetchManifestOcr(
   if (!response) return null;
   try {
     let blob = await response.blob();
-    if (ocr.gz) blob = await gunzip(blob);
+    if (ocr.gz) {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('this browser cannot decompress gzip');
+      }
+      blob = await gunzip(blob);
+    }
     const file = new File([blob], `${normalizedVolume}.mokuro`, { type: 'application/json' });
     setRelativePath(file, `/${normalizedVolume}.mokuro`);
     return file;
@@ -555,52 +588,58 @@ async function downloadFromManifest(
     [],
     onProgress
   );
+  // The archive may sit in scratch space now: a failure below must not leave it there.
+  try {
+    let mokuroFile: File | null = null;
+    if (manifest.ocr) {
+      onProgress?.({ status: 'Fetching OCR...', progress: 72 });
+      mokuroFile = await fetchManifestOcr(manifest.ocr, normalizedVolume);
+    } else {
+      console.log('[HTML Download] The manifest lists no OCR for volume:', normalizedVolume);
+    }
 
-  let mokuroFile: File | null = null;
-  if (manifest.ocr) {
-    onProgress?.({ status: 'Fetching OCR...', progress: 72 });
-    mokuroFile = await fetchManifestOcr(manifest.ocr, normalizedVolume);
-  } else {
-    console.log('[HTML Download] The manifest lists no OCR for volume:', normalizedVolume);
+    let layers: FetchedLayerFile[] = [];
+    if (manifest.layers.length > 0) {
+      onProgress?.({ status: `Fetching OCR layers (${manifest.layers.length})...`, progress: 78 });
+      layers = await fetchManifestLayers(manifest.layers);
+    }
+
+    // A `cover` param on the link wins; the manifest's cover is used without one,
+    // or when the param fetches no image (bunko's catalog passes a library-relative
+    // path there, which does not resolve on the origin root).
+    const coverUrls = [coverParamUrl(request), manifest.cover?.url].filter(
+      (url): url is string => !!url
+    );
+    let coverFile: File | null = null;
+    for (const coverUrl of coverUrls) {
+      onProgress?.({ status: 'Fetching cover...', progress: 86 });
+      coverFile = await fetchCoverFile(coverUrl, normalizedVolume);
+      if (coverFile) break;
+    }
+
+    let seriesFile: PendingSeriesFile | null = null;
+    if (manifest.series_file) {
+      onProgress?.({ status: 'Fetching series info...', progress: 92 });
+      seriesFile = await fetchSeriesFile(manifest.series_file);
+    }
+
+    onProgress?.({ status: 'Download complete', progress: 98 });
+    return {
+      bundleType: mokuroFile && coverFile ? 'triple' : mokuroFile || coverFile ? 'pair' : 'single',
+      archiveFile: bundle.archiveFile,
+      mokuroFile,
+      importFiles: mokuroFile ? [bundle.archiveFile, mokuroFile] : [bundle.archiveFile],
+      coverFile,
+      layers,
+      seriesFile,
+      manifest,
+      manifestUrl: null,
+      ...(bundle.dispose ? { dispose: bundle.dispose } : {})
+    };
+  } catch (error) {
+    await bundle.dispose?.();
+    throw error;
   }
-
-  let layers: FetchedLayerFile[] = [];
-  if (manifest.layers.length > 0) {
-    onProgress?.({ status: `Fetching OCR layers (${manifest.layers.length})...`, progress: 78 });
-    layers = await fetchManifestLayers(manifest.layers);
-  }
-
-  // A `cover` param on the link wins; the manifest's cover is used without one,
-  // or when the param fetches no image (bunko's catalog passes a library-relative
-  // path there, which does not resolve on the origin root).
-  const coverUrls = [coverParamUrl(request), manifest.cover?.url].filter(
-    (url): url is string => !!url
-  );
-  let coverFile: File | null = null;
-  for (const coverUrl of coverUrls) {
-    onProgress?.({ status: 'Fetching cover...', progress: 86 });
-    coverFile = await fetchCoverFile(coverUrl, normalizedVolume);
-    if (coverFile) break;
-  }
-
-  let seriesFile: PendingSeriesFile | null = null;
-  if (manifest.series_file) {
-    onProgress?.({ status: 'Fetching series info...', progress: 92 });
-    seriesFile = await fetchSeriesFile(manifest.series_file);
-  }
-
-  onProgress?.({ status: 'Download complete', progress: 98 });
-  return {
-    bundleType: mokuroFile && coverFile ? 'triple' : mokuroFile || coverFile ? 'pair' : 'single',
-    archiveFile: bundle.archiveFile,
-    mokuroFile,
-    importFiles: mokuroFile ? [bundle.archiveFile, mokuroFile] : [bundle.archiveFile],
-    coverFile,
-    layers,
-    seriesFile,
-    manifest,
-    manifestUrl: null
-  };
 }
 
 class HtmlDownloadPseudoProvider {
@@ -677,7 +716,8 @@ class HtmlDownloadPseudoProvider {
         layers: [],
         seriesFile: null,
         manifest: null,
-        manifestUrl: null
+        manifestUrl: null,
+        ...(bundle.dispose ? { dispose: bundle.dispose } : {})
       };
     }
 

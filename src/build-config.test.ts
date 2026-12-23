@@ -45,12 +45,21 @@ describe('production build', () => {
     expect(viteConfig).toMatch(/adapter\(\{\s*runtime:\s*'nodejs24\.x'\s*\}\)/);
   });
 
-  it('overrides one peer only: @vercel/analytics on SvelteKit', () => {
-    // Every stable @vercel/analytics still peers on @sveltejs/kit ^1 || ^2. The
-    // app imports only its framework-free entry (`inject` from the package
-    // root, which imports nothing), so the peer is moot; drop the override once
-    // a stable release accepts kit 3.
-    expect(pkg.overrides).toEqual({ '@vercel/analytics': { '@sveltejs/kit': '$@sveltejs/kit' } });
+  it('overrides two packages only: the @vercel/analytics peer and tar', () => {
+    expect(pkg.overrides).toEqual({
+      // Every stable @vercel/analytics still peers on @sveltejs/kit ^1 || ^2.
+      // The app imports only its framework-free entry (`inject` from the
+      // package root, which imports nothing), so the peer is moot; drop the
+      // override once a stable release accepts kit 3.
+      '@vercel/analytics': { '@sveltejs/kit': '$@sveltejs/kit' },
+      // tar reaches the lockfile only through adapter-vercel → @vercel/nft →
+      // @mapbox/node-pre-gyp, which pins ^7, and tar 7 has open advisories
+      // fixed only in 8. Nothing here extracts an archive: nft calls
+      // node-pre-gyp's `find`, never its install/package commands, the only
+      // code that loads tar. Drop the override once node-pre-gyp accepts tar 8.
+      tar: '^8.1.2'
+    });
+    expect(lock.packages['node_modules/tar']?.version).toMatch(/^8\./);
   });
 
   it('builds on Node 24 and installs from the lockfile on Vercel', () => {

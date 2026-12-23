@@ -117,7 +117,12 @@ function isUnauthorized(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 401;
 }
 
-/** Last-resort version of a body when the server sent neither ETag nor Last-Modified. */
+/**
+ * The version of a body the page cannot read an ETag for (a cross-origin server
+ * that does not expose it). `Last-Modified` has one-second resolution, so two
+ * writes inside a second share it: the body's fingerprint rides along to tell
+ * them apart. With no `Last-Modified` either, the fingerprint stands alone.
+ */
 async function bodyFingerprint(blob: Blob): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let hash = 0x811c9dc5; // FNV-1a
@@ -303,8 +308,12 @@ export class WebDAVProvider implements SyncProvider {
   private sessionEpoch = 0;
   /** Set when stored credentials were rejected and the user must re-login */
   private _needsAttention = false;
-  /** Per control-file name: the last read's set etag and the server's raw ETag for its one node. */
-  private controlReads = new Map<string, { setEtag: string; serverEtag: string }>();
+  /**
+   * Per control-file name: the last read's set etag and the server's raw ETag
+   * for its one node (null when the page could not read one: a derived version
+   * is never sent back to the server).
+   */
+  private controlReads = new Map<string, { setEtag: string; serverEtag: string | null }>();
   /** Whether the current session was established with a password */
   private _hasPassword = false;
   private cloudCore = getCloudProviderCore('webdav');
@@ -1380,6 +1389,19 @@ export class WebDAVProvider implements SyncProvider {
 
       const client = this.client;
 
+      // Check persisted Depth: infinity probe result for this server URL so
+      // servers that reject Depth: infinity (Nextcloud, Apache, nginx) don't
+      // pay a wasted failing PROPFIND on every app startup.
+      const serverUrl = this.sessionAccount()?.serverUrl;
+      const depthCacheKey = serverUrl
+        ? `webdav_depth_infinity:${stripUrlUserinfo(serverUrl)}`
+        : null;
+      if (this._supportsDepthInfinity === null && depthCacheKey && browser) {
+        const cached = localStorage.getItem(depthCacheKey);
+        if (cached === '0') this._supportsDepthInfinity = false;
+        else if (cached === '1') this._supportsDepthInfinity = true;
+      }
+
       // Try Depth: infinity first if we haven't determined it's unsupported
       // Only use depth infinity on mokuro-reader folder (not root) for performance + safety
       if (this._supportsDepthInfinity !== false) {
@@ -1389,6 +1411,7 @@ export class WebDAVProvider implements SyncProvider {
           if (this._supportsDepthInfinity === null) {
             console.log('[WebDAV] Server supports Depth: infinity - using fast listing');
             this._supportsDepthInfinity = true;
+            if (depthCacheKey && browser) localStorage.setItem(depthCacheKey, '1');
           }
           console.log(`✅ Listed ${files.length} files from WebDAV (depth infinity)`);
           return files;
@@ -1408,6 +1431,7 @@ export class WebDAVProvider implements SyncProvider {
               '[WebDAV] Server does not support Depth: infinity - falling back to recursive listing'
             );
             this._supportsDepthInfinity = false;
+            if (depthCacheKey && browser) localStorage.setItem(depthCacheKey, '0');
           } else if (this._supportsDepthInfinity === null) {
             // Unknown error on first try - still fall back but don't cache the result
             console.warn(
@@ -1415,51 +1439,87 @@ export class WebDAVProvider implements SyncProvider {
               errorMessage
             );
           } else {
-            // Re-throw if we thought it was supported but it failed
+            // Cached '1' stopped working — invalidate cache and re-throw
+            if (depthCacheKey && browser) localStorage.removeItem(depthCacheKey);
+            this._supportsDepthInfinity = null;
             throw error;
           }
         }
       }
 
-      // Fall back to manual recursive folder traversal
+      // Fall back to bounded-concurrency recursive folder traversal so large
+      // libraries don't pay N sequential PROPFIND round-trips.
       const allFiles: import('../../provider-interface').CloudFileMetadata[] = [];
+      const LIST_CONCURRENCY = 6;
+      const folderQueue: string[] = [MOKURO_FOLDER];
+      let active = 0;
+      let firstError: unknown = null;
 
-      const processFolder = async (folderPath: string): Promise<void> => {
-        const contents = (await client.getDirectoryContents(folderPath)) as Array<{
-          type: string;
-          filename: string;
-          basename: string;
-          lastmod: string;
-          size: number;
-          etag?: string | null;
-        }>;
-
-        for (const item of contents) {
-          if (item.type === 'directory') {
-            // Recurse into subdirectories
-            await processFolder(item.filename);
-          } else {
-            // Include CBZ files, sidecars, JSON config files and reading
-            // history — judged by the path RELATIVE to the mokuro folder,
-            // since history is recognised by its folders, not its basename.
-            const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
-            if (isSyncableFile(relativePath)) {
-              allFiles.push({
-                provider: 'webdav',
-                fileId: item.filename, // Full WebDAV path as fileId
-                path: relativePath,
-                modifiedTime: item.lastmod || new Date().toISOString(),
-                size: item.size || 0,
-                ...etagFields(item.etag)
-              });
-            } else {
-              noteSkippedListedFile('webdav', relativePath);
-            }
+      await new Promise<void>((resolve, reject) => {
+        const pump = () => {
+          if (firstError) {
+            if (active === 0) reject(firstError);
+            return;
           }
-        }
-      };
-
-      await processFolder(MOKURO_FOLDER);
+          while (active < LIST_CONCURRENCY && folderQueue.length > 0) {
+            const folderPath = folderQueue.shift()!;
+            active++;
+            (
+              client.getDirectoryContents(folderPath) as Promise<
+                Array<{
+                  type: string;
+                  filename: string;
+                  basename: string;
+                  lastmod: string;
+                  size: number;
+                  etag?: string | null;
+                }>
+              >
+            )
+              .then((contents) => {
+                if (firstError) return;
+                for (const item of contents) {
+                  if (item.type === 'directory') {
+                    folderQueue.push(item.filename);
+                  } else {
+                    // Include CBZ files, sidecars, JSON config files and reading
+                    // history — judged by the path RELATIVE to the mokuro folder,
+                    // since history is recognised by its folders, not its basename.
+                    const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
+                    if (isSyncableFile(relativePath)) {
+                      allFiles.push({
+                        provider: 'webdav',
+                        fileId: item.filename, // Full WebDAV path as fileId
+                        path: relativePath,
+                        modifiedTime: item.lastmod || new Date().toISOString(),
+                        size: item.size || 0,
+                        ...etagFields(item.etag)
+                      });
+                    } else {
+                      noteSkippedListedFile('webdav', relativePath);
+                    }
+                  }
+                }
+              })
+              .catch((err) => {
+                if (!firstError) firstError = err;
+              })
+              .finally(() => {
+                active--;
+                if (firstError) {
+                  if (active === 0) reject(firstError);
+                  return;
+                }
+                if (folderQueue.length > 0) {
+                  pump();
+                } else if (active === 0) {
+                  resolve();
+                }
+              });
+          }
+        };
+        pump();
+      });
 
       console.log(`✅ Listed ${allFiles.length} files from WebDAV (recursive)`);
       return allFiles;
@@ -1819,7 +1879,7 @@ export class WebDAVProvider implements SyncProvider {
     const request = async (): Promise<{ response: Response; sent: string | null }> => {
       const sent = this.authorizationHeader();
       const headers: Record<string, string> = webdavAuthHeaders(this.sessionAuth());
-      if (conditional) headers['If-None-Match'] = previous.serverEtag;
+      if (conditional && previous.serverEtag) headers['If-None-Match'] = previous.serverEtag;
       try {
         // bunko's lease fence answers the marker itself 503 + Retry-After.
         const response = await fetchWithRetryAfter(fetch, url, {
@@ -1875,10 +1935,16 @@ export class WebDAVProvider implements SyncProvider {
 
     const blob = await response.blob();
     const lastModified = response.headers.get('Last-Modified');
+    const realEtag = response.headers.get('ETag') || null;
+    // No readable ETag: the version is derived from the body (and Last-Modified,
+    // whose one-second resolution alone cannot tell two quick writes apart).
     const serverEtag =
-      response.headers.get('ETag') || lastModified || (await bodyFingerprint(blob));
+      realEtag ||
+      (lastModified
+        ? `${lastModified} ${await bodyFingerprint(blob)}`
+        : await bodyFingerprint(blob));
     const etag = controlSetEtag([{ id: url, etag: serverEtag }]);
-    this.controlReads.set(key, { setEtag: etag, serverEtag });
+    this.controlReads.set(key, { setEtag: etag, serverEtag: realEtag });
     // A server that ignored the conditional still answers 'unchanged' honestly.
     if (opts?.ifNoneMatch !== undefined && opts.ifNoneMatch === etag) return 'not-modified';
     const modifiedMs = lastModified ? Date.parse(lastModified) : NaN;

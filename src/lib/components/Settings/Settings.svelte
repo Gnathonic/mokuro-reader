@@ -15,6 +15,7 @@
   import About from './About.svelte';
   import QuickAccess from './QuickAccess.svelte';
   import AppearanceSettings from './AppearanceSettings.svelte';
+  import LocalOcrSettings from './LocalOcrSettings.svelte';
 
   let transitionParams = {
     x: 320,
@@ -93,6 +94,7 @@
       {/if}
       <Profiles {onClose} />
       <AnkiConnectSettings />
+      <LocalOcrSettings />
       <CatalogSettings />
       <MetadataSettings />
       <AppearanceSettings />

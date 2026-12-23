@@ -10,6 +10,9 @@ import type { SeriesIndexRecord } from '#lib/metadata/series-index.js';
 import type { CatalogIndexRecord } from '#lib/metadata/catalog-index.js';
 import type { CloudCover } from './cloud-covers';
 import Dexie, { type Table } from 'dexie';
+import { isBlankCover, mayBeBlankCover } from '#lib/catalog/blank-cover.js';
+import { coverPagePaths, pageOrderComparator } from '#lib/catalog/cover-page.js';
+import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
 import { generateThumbnail } from '#lib/catalog/thumbnails.js';
 import { browser } from '$app/env';
 import { progressTrackerStore } from '#lib/util/progress-tracker.js';
@@ -40,7 +43,15 @@ export class CatalogDexieV3 extends Dexie {
     declareMokuroSchema(this);
   }
 
-  async processThumbnails(batchSize: number = 5): Promise<void> {
+  /** Volumes whose blank cover could not be rebuilt: not tried again until the next page load. */
+  private stillBlank = new Set<string>();
+
+  /** `onCoverRebuilt`: a blank cover was rebuilt, so the cloud's copy may need it too. */
+  async processThumbnails(
+    batchSize: number = 5,
+    knownVolumes?: Record<string, VolumeMetadata>,
+    onCoverRebuilt?: (volumeUuid: string) => void
+  ): Promise<void> {
     const processId = 'thumbnail-generation';
 
     // Get volumes that need thumbnail generation/regeneration
@@ -53,14 +64,33 @@ export class CatalogDexieV3 extends Dexie {
     // Metadata-only rows are otherwise excluded: their images are not on this
     // device, so there is nothing to generate from and every pass would retry
     // them forever.
-    const volumesNeedingThumbnails = await this.volumes
-      .filter(
-        (vol) =>
-          (!!vol.thumbnail && !isRasterImageType(vol.thumbnail.type)) ||
-          (isVolumeInstalled(vol) &&
-            (!vol.thumbnail || !vol.thumbnail_width || !vol.thumbnail_height))
-      )
-      .primaryKeys();
+    // When the caller already has the in-memory `volumes` snapshot, filter it
+    // directly (0 IDB reads) instead of opening a full-table value cursor.
+    const needsThumbnailWork = (vol: VolumeMetadata): boolean =>
+      (!!vol.thumbnail && !isRasterImageType(vol.thumbnail.type)) ||
+      (isVolumeInstalled(vol) && (!vol.thumbnail || !vol.thumbnail_width || !vol.thumbnail_height));
+    // So does a blank cover (`blank-cover.ts`), of a size to be one here and
+    // confirmed from its bytes below. Not one fetched from the cloud onto a row
+    // without pages: fetched again it would be the same, and its stamp replaces
+    // it once the cloud's cover changes.
+    const mayNeedNewCover = (vol: VolumeMetadata): boolean =>
+      mayBeBlankCover(vol.thumbnail?.size) &&
+      !this.stillBlank.has(vol.volume_uuid) &&
+      (isVolumeInstalled(vol) ||
+        (vol.cover_size === undefined && vol.cover_modified === undefined));
+    const isCandidate = (vol: VolumeMetadata): boolean =>
+      needsThumbnailWork(vol) || mayNeedNewCover(vol);
+
+    const candidates = knownVolumes
+      ? Object.values(knownVolumes).filter(isCandidate)
+      : await this.volumes.filter(isCandidate).toArray();
+    const volumesNeedingThumbnails: string[] = [];
+    const blankCovers = new Set<string>();
+    for (const vol of candidates) {
+      const blank = mayNeedNewCover(vol) && (await isBlankCover(vol.thumbnail));
+      if (blank) blankCovers.add(vol.volume_uuid);
+      if (blank || needsThumbnailWork(vol)) volumesNeedingThumbnails.push(vol.volume_uuid);
+    }
 
     if (volumesNeedingThumbnails.length === 0) return;
 
@@ -83,6 +113,10 @@ export class CatalogDexieV3 extends Dexie {
         await Promise.all(
           batch.map(async (volumeUuid) => {
             try {
+              if (blankCovers.has(volumeUuid)) {
+                if (await this.replaceBlankCover(volumeUuid)) onCoverRebuilt?.(volumeUuid);
+                return;
+              }
               if (await this.repairThumbnailType(volumeUuid as string)) return;
               const files = await this.volume_files.get(volumeUuid as string);
               if (files && files.files) {
@@ -118,6 +152,51 @@ export class CatalogDexieV3 extends Dexie {
       // Remove process from tracker after a short delay
       setTimeout(() => progressTrackerStore.removeProcess(processId), 2000);
     }
+  }
+
+  /**
+   * Rebuild a blank cover from the volume's pages, or clear it where they are not
+   * on this device: the cover ladder then fetches one. Nothing is written when the
+   * new one is blank too, or when the row no longer holds the blank one. Returns
+   * true when a cover was rebuilt.
+   */
+  private async replaceBlankCover(volumeUuid: string): Promise<boolean> {
+    const vol = await this.volumes.get(volumeUuid);
+    const blank = vol?.thumbnail;
+    if (!vol || !blank || !(await isBlankCover(blank))) return false;
+
+    const installed = isVolumeInstalled(vol);
+    let cover: Pick<VolumeMetadata, 'thumbnail' | 'thumbnail_width' | 'thumbnail_height'> = {
+      thumbnail: undefined,
+      thumbnail_width: undefined,
+      thumbnail_height: undefined
+    };
+    if (installed) {
+      // Until it succeeds: a page that cannot be decoded throws out of here.
+      this.stillBlank.add(volumeUuid);
+      const [stored, ocr] = await Promise.all([
+        this.volume_files.get(volumeUuid),
+        this.volume_ocr.get(volumeUuid)
+      ]);
+      const files = stored?.files ?? {};
+      const pages = coverPagePaths(vol, files, pageOrderComparator(ocr?.pages ?? []));
+      // The import's choice: a page named as the cover, else the first.
+      const page = pages.find((path) => path.toLowerCase().includes('cover')) ?? pages[0];
+      if (page === undefined) return false;
+      const { file, width, height } = await generateThumbnail(files[page]);
+      if (await isBlankCover(file)) return false;
+      cover = { thumbnail: file, thumbnail_width: width, thumbnail_height: height };
+    }
+
+    const replaced = await this.transaction('rw', this.volumes, async () => {
+      const now = (await this.volumes.get(volumeUuid))?.thumbnail;
+      if (now?.size !== blank.size || now.lastModified !== blank.lastModified) return false;
+      await this.volumes.update(volumeUuid, cover);
+      return true;
+    });
+    this.stillBlank.delete(volumeUuid);
+    if (replaced) thumbnailCache.invalidate(volumeUuid);
+    return replaced && installed;
   }
 
   /**
@@ -163,12 +242,15 @@ export function getV3Database(): CatalogDexieV3 {
 }
 
 // Start thumbnail processing in the background
-export function startThumbnailProcessing(): void {
+export function startThumbnailProcessing(
+  getVolumesSnapshot?: () => Record<string, VolumeMetadata> | undefined,
+  onCoverRebuilt?: (volumeUuid: string) => void
+): void {
   if (!browser) return;
 
   const db = getV3Database();
   setTimeout(() => {
-    db.processThumbnails().catch((error) => {
+    db.processThumbnails(5, getVolumesSnapshot?.(), onCoverRebuilt).catch((error) => {
       console.error('Error in thumbnail processing:', error);
     });
   }, 1000);

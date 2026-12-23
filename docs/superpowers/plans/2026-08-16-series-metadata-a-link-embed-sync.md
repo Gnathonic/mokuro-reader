@@ -2837,9 +2837,9 @@ Expected: PASS.
 
     <div class="flex items-center gap-2 pt-2">
       <Input bind:value={idInput} placeholder="…or paste an AniList URL / ID" class="flex-1" />
-      <Button size="sm" color="light" onclick={linkById} disabled={loading || linking}
-        >Link by ID</Button
-      >
+      <Button size="sm" color="light" onclick={linkById} disabled={loading || linking}>
+        Link by ID
+      </Button>
     </div>
   </div>
 
@@ -3089,9 +3089,9 @@ Expected: FAIL — cannot resolve `../SeriesMetadataBar.svelte`.
         Update cloud sidecars
       </Button>
       {#if sidecarsStale}
-        <span class="text-xs text-amber-600 dark:text-amber-400"
-          >Cloud .mokuro files are out of date</span
-        >
+        <span class="text-xs text-amber-600 dark:text-amber-400">
+          Cloud .mokuro files are out of date
+        </span>
       {/if}
     {/if}
   </div>

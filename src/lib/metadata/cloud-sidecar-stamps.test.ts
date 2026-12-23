@@ -89,6 +89,32 @@ describe('groupSeriesSidecarFiles', () => {
     ];
     expect(groupSeriesSidecarFiles(files).size).toBe(0);
   });
+
+  it('only a file directly in the series folder is a sidecar: a page image in a subfolder is not a cover', () => {
+    const files = [
+      file('S/001.cbz', 100, '2026-01-01T00:00:00Z'),
+      file('S/Volume 2/001.webp', 200, '2026-01-02T00:00:00Z'),
+      file('S/Volume 2/001.mokuro', 200, '2026-01-02T00:00:00Z')
+    ];
+    expect(groupSeriesSidecarFiles(files).size).toBe(0);
+    expect(buildCloudSidecarStamps(files, 'S').size).toBe(0);
+    // Nor may a nested archive turn a primary sidecar into a layer file.
+    const dotted = [
+      file('S/extras/Vol 1.cbz', 1, '2026-01-01T00:00:00Z'),
+      file('S/Vol 1.5.mokuro', 1, '2026-01-01T00:00:00Z')
+    ];
+    expect([...groupSeriesSidecarFiles(dotted).values()][0]?.mokuro?.path).toBe('S/Vol 1.5.mokuro');
+  });
+
+  it('a folder whose NAME holds a slash (Google Drive allows it) keeps its sidecars', () => {
+    const files = [
+      file('Fate/Zero/V.cbz', 100, '2026-01-01T00:00:00Z'),
+      file('Fate/Zero/V.webp', 200, '2026-01-02T00:00:00Z'),
+      file('Fate/Zero/sub/V.webp', 300, '2026-01-02T00:00:00Z')
+    ];
+    const only = [...groupSeriesSidecarFiles(files, 'Fate/Zero').values()];
+    expect(only.map((g) => g.cover?.path)).toEqual(['Fate/Zero/V.webp']);
+  });
 });
 
 describe('buildCloudSidecarStamps', () => {

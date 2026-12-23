@@ -19,6 +19,7 @@ import {
   incrementPoolUsers,
   decrementPoolUsers
 } from './file-processing-pool';
+import { OCR_FILE_BYTES, UnpackedTooLargeError, gunzip } from './bounded-inflate';
 import { normalizeFilename } from './misc';
 import { requestPersistentStorage } from './upload';
 import {
@@ -30,6 +31,13 @@ import {
   isSystemFile
 } from '#lib/import/index.js';
 import type { DecompressedVolume } from '#lib/import/index.js';
+import { readArchive, storesBlobsFaithfully } from '#lib/import/archive-reader.js';
+import {
+  leaseScratchDirectory,
+  scratchFilesSupported,
+  type ScratchLease
+} from '#lib/import/archive-scratch.js';
+import { generateUUID } from './uuid';
 import { extractTitlesFromPath, generateDeterministicUUID } from './series-extraction';
 import { shouldReplaceDownloadedVolume } from './download-volume-repair';
 import { hasWritableNonServerProvider } from '#lib/metadata/series-backfill.js';
@@ -37,7 +45,13 @@ import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import { dropStrandedMetadataOnlyRow } from '#lib/catalog/stranded-rows.js';
 import { isMetadataOnly, needsDownload } from '#lib/catalog/volume-state.js';
 import { recordArchiveSize } from '#lib/catalog/archive-size.js';
-import { classifyMokuroSidecar, isCbzFile, stripFoldedSuffix } from './sync/syncable-file';
+import {
+  classifyMokuroSidecar,
+  isCbzFile,
+  isDirectlyInFolder,
+  isMokuroFile,
+  stripFoldedSuffix
+} from './sync/syncable-file';
 import { foldName, splitAtDots } from './names/fold';
 import { attachLayerToVolume, readLayerFile } from '#lib/reader/edit/layer-import.js';
 import { pullLayersForVolume } from '#lib/metadata/layer-sync.js';
@@ -68,7 +82,8 @@ interface SeriesQueueStatus {
 
 interface DecompressedEntry {
   filename: string;
-  data: ArrayBuffer;
+  /** The entry's bytes — or, for a page of an archive left on disk, a File pointing at them. */
+  data: ArrayBuffer | Blob;
   /**
    * Set on a `.mokuro`/`.mokuro.gz` fetched from the cloud LISTING beside the
    * archive (`downloadSidecarEntries`), never on an archive entry: where the
@@ -93,16 +108,19 @@ function isThumbnailSidecar(filename: string, basePath: string): boolean {
   return foldName(filename) === `${foldName(getBaseStem(basePath))}.webp`;
 }
 
+/** All packed OCR files of one volume, unpacked: its primary and the layers are held at once. */
+const VOLUME_OCR_BYTES = 2 * OCR_FILE_BYTES;
+
 async function parseMokuroGzEntry(
   entry: DecompressedEntry,
-  normalizedFilename: string
+  normalizedFilename: string,
+  limit: number
 ): Promise<File | null> {
   if (typeof DecompressionStream === 'undefined') {
     return null;
   }
 
-  const stream = new Blob([entry.data]).stream().pipeThrough(new DecompressionStream('gzip'));
-  const decompressedBlob = await new Response(stream).blob();
+  const decompressedBlob = await gunzip(new Blob([entry.data]), Math.min(limit, OCR_FILE_BYTES));
   const mokuroName = normalizedFilename.replace(/\.gz$/i, '');
   return new File([decompressedBlob], mokuroName, { type: 'application/json' });
 }
@@ -322,6 +340,37 @@ async function getProviderCredentials(provider: ProviderType, fileId: string): P
     : {};
 }
 
+/** The scratch file a downloaded archive is left in (`download-and-decompress`, `scratch`). */
+const SCRATCH_ARCHIVE = 'archive';
+
+/**
+ * The entries of a downloaded archive that was left on disk, in the shape the
+ * worker used to return them: pages as Files that point into the archive (or
+ * into scratch space of their own — `archive-reader.ts`), the small files a
+ * volume is made from besides (OCR, layers) as bytes.
+ * `release` lets go of what the page Files point at: after the volume is saved.
+ */
+async function entriesOfArchiveOnDisk(
+  archive: File
+): Promise<{ entries: DecompressedEntry[]; release: () => Promise<void> }> {
+  const reader = await readArchive(archive);
+  const pages: string[] = [];
+  const small: string[] = [];
+  for (const { filename } of reader.entries) {
+    if (isSystemFile(filename)) continue;
+    const extension = filename.toLowerCase().split('.').pop() || '';
+    if (isImageExtension(extension)) pages.push(filename);
+    // Not the archives inside it: a download installs one volume and never
+    // opens those, and they are no small files to hold in memory.
+    else if (isMokuroFile(filename)) small.push(filename);
+  }
+  const extracted = await reader.files(pages);
+  const entries: DecompressedEntry[] = [];
+  for (const [filename, data] of await reader.read(small)) entries.push({ filename, data });
+  for (const [filename, data] of extracted.files) entries.push({ filename, data });
+  return { entries, release: extracted.release };
+}
+
 /**
  * Convert worker decompressed entries to DecompressedVolume format
  * for use with the unified import system
@@ -338,6 +387,7 @@ async function entriesToDecompressedVolume(
   const imageFiles = new Map<string, File>();
   const nestedArchives: File[] = [];
   const layerFiles: Array<{ layerId: string; file: File }> = [];
+  let ocrBytesLeft = VOLUME_OCR_BYTES;
 
   for (const entry of entries) {
     // Skip system files (macOS metadata, etc.)
@@ -360,15 +410,18 @@ async function entriesToDecompressedVolume(
       let decoded: File | null;
       try {
         decoded = gz
-          ? await parseMokuroGzEntry(entry, normalizedFilename)
+          ? await parseMokuroGzEntry(entry, normalizedFilename, ocrBytesLeft)
           : new File([entry.data], normalizedFilename, { type: 'application/json' });
       } catch (error) {
-        // A layer that will not gunzip costs that layer, never the install.
-        if (!layer) throw error;
+        // A layer that will not gunzip costs that layer, never the install. One that
+        // unpacks past the limit refuses the archive: skipped, each further one
+        // would be unpacked up to the limit again.
+        if (!layer || error instanceof UnpackedTooLargeError) throw error;
         console.warn(`[Download] skipped OCR layer "${normalizedFilename}":`, error);
         continue;
       }
       if (!decoded) continue;
+      if (gz) ocrBytesLeft -= decoded.size;
       if (layer) {
         layerFiles.push({ layerId: layer.layerId, file: decoded });
       } else {
@@ -669,16 +722,13 @@ function findSidecarFiles(
     (placeholder as VolumeMetadata & { cloudPath?: string }).cloudPath ||
     `${placeholder.series_title}/${placeholder.volume_title}.cbz`;
   const cloudDir = normalizePathKey(dirname(cloudPath));
-  const seriesPrefix = `${normalizePathKey(placeholder.series_title)}/`;
+  const seriesDir = normalizePathKey(placeholder.series_title);
 
   const fallbackMatches = allFiles.filter((file) => {
     const filePathKey = normalizePathKey(file.path);
-    // Prefer the original cloud directory when available, then fall back to series title.
-    if (
-      cloudDir &&
-      !filePathKey.startsWith(`${cloudDir}/`) &&
-      !filePathKey.startsWith(seriesPrefix)
-    ) {
+    // Directly in the archive's own directory or the series folder: deeper, a
+    // namesake is a page image or another volume's file.
+    if (!isDirectlyInFolder(filePathKey, cloudDir) && !isDirectlyInFolder(filePathKey, seriesDir)) {
       return false;
     }
 
@@ -816,7 +866,16 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
     // Strategy 1: Worker handles download + decompress (Drive, WebDAV, MEGA)
     // Estimate memory requirement (download + decompress + processing overhead)
     // More accurate multiplier: compressed file + decompressed data + working memory
-    const memoryRequirement = Math.max(fileSize * 2.8, 50 * 1024 * 1024);
+    // Where the archive is left on disk (see `scratch` below) the worker holds a
+    // download's pieces only while writing them (WebDAV, MEGA), or the archive
+    // once (providers that receive it whole) — never its decompressed pages.
+    const onDisk = (await storesBlobsFaithfully()) && (await scratchFilesSupported());
+    const streamsToDisk = providerType === 'webdav' || providerType === 'mega';
+    const memoryRequirement = !onDisk
+      ? Math.max(fileSize * 2.8, 50 * 1024 * 1024)
+      : streamsToDisk
+        ? 64 * 1024 * 1024
+        : fileSize * 1.1 + 50 * 1024 * 1024;
 
     // Create worker metadata
     const workerMetadata: WorkerVolumeMetadata = {
@@ -827,6 +886,10 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
       driveModifiedTime: getCloudModifiedTime(item.volumeMetadata) ?? undefined,
       driveSize: getCloudSize(item.volumeMetadata) ?? undefined
     };
+
+    // Where the browser can import a file-backed archive by reference, the worker
+    // leaves the download on disk and nothing is decompressed into memory.
+    let scratch: ScratchLease | null = null;
 
     // Create worker task for download+decompress
     const task: WorkerTask = {
@@ -839,6 +902,9 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
       prepareData: async () => {
         // Get provider credentials (for MEGA, this creates a temporary share link)
         const credentials = await getProviderCredentials(providerType, item.cloudFileId);
+        if (onDisk) {
+          scratch = await leaseScratchDirectory(`download-${generateUUID()}`).catch(() => null);
+        }
 
         return {
           mode: 'download-and-decompress',
@@ -846,7 +912,13 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
           fileId: item.cloudFileId,
           fileName: item.volumeTitle + '.cbz',
           credentials,
-          metadata: workerMetadata
+          metadata: workerMetadata,
+          ...(scratch
+            ? {
+                scratch: { directory: scratch.directory, file: SCRATCH_ARCHIVE },
+                expectedSize: fileSize
+              }
+            : {})
         };
       },
       onProgress: (data) => {
@@ -857,19 +929,28 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
         });
       },
       onComplete: async (data, releaseMemory) => {
+        let releasePages: () => Promise<void> = async () => {};
         try {
           progressTrackerStore.updateProcess(processId, {
             progress: 95,
             status: 'Processing files...'
           });
 
+          let archiveEntries: DecompressedEntry[] = data.entries;
+          if (data.archiveOnDisk && scratch) {
+            const onDisk = await entriesOfArchiveOnDisk(await scratch.open(SCRATCH_ARCHIVE));
+            archiveEntries = onDisk.entries;
+            releasePages = onDisk.release;
+          }
+
           const sidecarEntries = await downloadSidecarEntries(item.volumeMetadata);
           const allEntries =
-            sidecarEntries.length > 0 ? [...data.entries, ...sidecarEntries] : data.entries;
+            sidecarEntries.length > 0 ? [...archiveEntries, ...sidecarEntries] : archiveEntries;
           console.log(
             '[Download Queue] Sidecar entries merged:',
             sidecarEntries.map((entry) => entry.filename)
           );
+          // Saved in here — only then may what the page Files point at go (the `finally`).
           await processVolumeData(allEntries, item.volumeMetadata, data.archiveSize);
 
           progressTrackerStore.updateProcess(processId, {
@@ -890,6 +971,8 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
             error instanceof Error ? error.message : 'Unknown error'
           );
         } finally {
+          await releasePages();
+          await scratch?.release();
           await cleanupProviderDownloadCredentials(provider.type, item.cloudFileId);
           releaseMemory();
           checkAndTerminatePool();
@@ -897,6 +980,7 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
       },
       onError: async (data) => {
         console.error(`Error downloading ${item.volumeTitle}:`, data.error);
+        await scratch?.release();
         await cleanupProviderDownloadCredentials(provider.type, item.cloudFileId);
         handleDownloadError(item, processId, data.error);
         checkAndTerminatePool();

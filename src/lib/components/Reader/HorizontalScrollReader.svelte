@@ -4,6 +4,7 @@
   import { settings, imageFilter, updateSetting } from '#lib/settings/index.js';
   import { matchFilesToPages } from '#lib/reader/image-cache.js';
   import { getCharCount } from '#lib/util/count-chars.js';
+  import { isVolumeComplete } from '#lib/util/volume-helpers.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import MangaPage from './MangaPage.svelte';
   import { ScrollAnimator, type ScrollOptions } from '#lib/reader/scroll-animator.js';
@@ -36,11 +37,13 @@
   import { PointerGestureTracker, zoomGestureConfig } from '#lib/reader/input/pointer-tracker.js';
   import { TapDiscriminator } from '#lib/reader/input/tap.js';
   import type { MotionGate } from '#lib/reader/input/motion-gate.js';
+  import { DeferredPlacement } from '#lib/reader/input/deferred-placement.js';
   import { PageWindow, seedPageWindow } from '#lib/reader/page-window.js';
   import { onMount, onDestroy, tick } from 'svelte';
 
   interface Props {
     pages: Page[];
+    pageAt?: (index: number) => Page;
     files: Record<string, File>;
     volume: VolumeMetadata;
     volumeSettings: VolumeSettings;
@@ -58,6 +61,7 @@
 
   let {
     pages,
+    pageAt,
     files,
     volume,
     volumeSettings,
@@ -177,27 +181,36 @@
     onSettled: handleZoomSettled
   });
 
+  /** The opening placement, one frame after mount (see onMount). */
+  const opening = new DeferredPlacement();
+
   /**
    * Interrupt choke points — see MotionGate for the contract. Notable here:
    * beforeNav resyncs the scroller because its state only updates via async
    * scroll events; without sync() the next scrollBy would animate from a
    * stale position and undo the zoom's final correction. It also clears
    * navIsKeyboard: a nav that interrupted a zoom realigns, so the next
-   * scroll event must not be misread as keyboard-driven.
+   * scroll event must not be misread as keyboard-driven. Every intent first
+   * runs a still-pending opening placement, so input that beats the strip's
+   * first frame acts on the placed view instead of being undone by it.
    */
   const motion: MotionGate = {
     beforeZoom() {
+      opening.flush();
       scroller?.stop();
       tracker.cancelPan();
     },
     beforeManualPan() {
+      opening.flush();
       if (zoomController.isActive) zoomController.finishNow();
       scroller?.stop();
     },
     beforeAnimatedScroll() {
+      opening.flush();
       if (zoomController.isActive) zoomController.finishNow();
     },
     beforeNav() {
+      opening.flush();
       if (!zoomController.isActive) return;
       zoomController.finishNow('nav');
       scroller?.sync();
@@ -260,7 +273,8 @@
     if (pageNum !== lastReportedPage) {
       lastReportedPage = pageNum;
       const { charCount } = getCharCount(pages, pageNum);
-      onPageChange(pageNum, charCount, pageNum >= pages.length);
+      // The last two pages, as a paged page turn counts it (`recordPagedPageView`).
+      onPageChange(pageNum, charCount, isVolumeComplete(pageNum, pages.length));
     }
 
     // Report how many pages are visible for the page counter display
@@ -675,7 +689,7 @@
     }
     outerDiv?.addEventListener('wheel', handleWheel, { passive: false });
     tracker.attach();
-    requestAnimationFrame(() => {
+    opening.schedule(() => {
       applyAlignment(1);
       // Use navigateToPage for pair centering on landscape mount — in place:
       // opening a volume or rotating into this reader is not a page turn
@@ -689,6 +703,7 @@
   });
 
   onDestroy(() => {
+    opening.cancel();
     scroller?.destroy();
     zoomController.destroy();
     pageWindow.detach();
@@ -756,7 +771,7 @@
             >
               {#if nearPages.has(i)}
                 <MangaPage
-                  {page}
+                  page={pageAt?.(i) ?? page}
                   src={indexedFiles[i]}
                   volumeUuid={volume.volume_uuid}
                   pageIndex={i}

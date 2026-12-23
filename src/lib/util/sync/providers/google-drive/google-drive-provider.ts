@@ -992,7 +992,8 @@ class GoogleDriveProvider implements SyncProvider {
       const data = await this.cloudCore.downloadFile({
         fileId,
         credentials: { accessToken: token },
-        onProgress: onProgress || (() => {}),
+        expectedSize: file.size && file.size > 0 ? file.size : undefined,
+        onProgress,
         refreshAuth: (stale) => this.refreshedWorkerCredentials(stale)
       });
       const blob = new Blob([data], { type: 'application/zip' });
@@ -1212,6 +1213,9 @@ class GoogleDriveProvider implements SyncProvider {
    * a blind recursive delete (Drive folder deletion is recursive). Emptiness
    * is checked with a live files.list query for the folder's children, NOT
    * the cached listing, which can lag behind a just-completed rename.
+   *
+   * To the trash, never files.delete: under `drive.file` that query leaves
+   * out files the app did not create, and they go with the folder.
    */
   async removeDirectoryIfEmpty(relativePath: string): Promise<void> {
     if (!this.isAuthenticated()) return;
@@ -1232,7 +1236,7 @@ class GoogleDriveProvider implements SyncProvider {
       );
       if (children.length > 0) return;
 
-      await driveApiClient.deleteFile(folder.id);
+      await driveApiClient.updateFileMetadata(folder.id, { trashed: true }, { fields: 'id' });
       console.log(`✅ Pruned empty series folder '${normalized}' from Google Drive`);
     } catch (error) {
       // Best-effort: an orphaned empty directory is harmless.
@@ -1241,7 +1245,8 @@ class GoogleDriveProvider implements SyncProvider {
   }
 
   /**
-   * Delete an entire series folder
+   * Remove an entire series folder, to Drive's trash (never files.delete: it
+   * may hold files the app cannot see, see removeDirectoryIfEmpty).
    */
   async deleteSeriesFolder(seriesTitle: string): Promise<void> {
     if (!this.isAuthenticated()) {
@@ -1274,10 +1279,10 @@ class GoogleDriveProvider implements SyncProvider {
         );
       }
 
-      // Delete the folder (this recursively deletes all contents)
-      await driveApiClient.deleteFile(folderId);
+      // The contents go to the trash with the folder.
+      await driveApiClient.updateFileMetadata(folderId, { trashed: true }, { fields: 'id' });
 
-      console.log(`✅ Deleted series folder '${seriesTitle}' from Google Drive`);
+      console.log(`✅ Moved series folder '${seriesTitle}' to Google Drive's trash`);
     } catch (error) {
       if (error instanceof ProviderError) {
         throw error;

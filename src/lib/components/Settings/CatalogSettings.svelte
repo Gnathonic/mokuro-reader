@@ -129,11 +129,11 @@
         {#if isCustom}
           <!-- Stack count -->
           <div class="mb-4">
-            <Label class="mb-2"
-              >Stack count: {$catalogSettings?.stackCount === 0
+            <Label class="mb-2">
+              Stack count: {$catalogSettings?.stackCount === 0
                 ? 'All'
-                : $catalogSettings?.stackCount}</Label
-            >
+                : $catalogSettings?.stackCount}
+            </Label>
             <Range
               min={0}
               max={10}
@@ -194,9 +194,9 @@
           <div class="rounded-lg bg-gray-50 p-3 dark:bg-gray-800" class:opacity-50={isAllVolumes}>
             <Label class="mb-2 text-xs text-gray-500 uppercase">Vertical</Label>
             <div class="mb-2">
-              <Label class="mb-1"
-                >Offset: {isAllVolumes ? 0 : ($catalogSettings?.verticalStep ?? 5)}%</Label
-              >
+              <Label class="mb-1">
+                Offset: {isAllVolumes ? 0 : ($catalogSettings?.verticalStep ?? 5)}%
+              </Label>
               <Range
                 min={0}
                 max={30}

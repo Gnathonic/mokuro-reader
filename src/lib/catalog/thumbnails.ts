@@ -1,4 +1,4 @@
-import Pica from 'pica';
+import { Pica } from 'pica';
 
 export interface ThumbnailResult {
   file: File;
@@ -13,8 +13,8 @@ type ResizeStrategy = 'default' | 'js-only' | 'prescale' | 'canvas-native';
 let currentStrategy: ResizeStrategy = 'default';
 
 // Pica instances - created lazily as needed
-let picaDefault: ReturnType<typeof Pica> | null = null;
-let picaJsOnly: ReturnType<typeof Pica> | null = null;
+let picaDefault: Pica | null = null;
+let picaJsOnly: Pica | null = null;
 
 // Safe canvas size limit for mobile (4 megapixels is conservative)
 const SAFE_CANVAS_PIXELS = 4_000_000;
@@ -25,14 +25,12 @@ function isMobileBrowser(): boolean {
   return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 }
 
-type PicaInstance = ReturnType<typeof Pica>;
-
-function getPicaDefault(): PicaInstance {
+function getPicaDefault(): Pica {
   if (!picaDefault) picaDefault = new Pica();
   return picaDefault;
 }
 
-function getPicaJsOnly(): PicaInstance {
+function getPicaJsOnly(): Pica {
   if (!picaJsOnly) picaJsOnly = new Pica({ features: ['js'] });
   return picaJsOnly;
 }
@@ -45,7 +43,7 @@ const PICA_OPTIONS = {
 };
 
 async function resizeWithPica(
-  pica: PicaInstance,
+  pica: Pica,
   srcCanvas: HTMLCanvasElement,
   destCanvas: HTMLCanvasElement,
   mimeType: string
@@ -54,12 +52,41 @@ async function resizeWithPica(
   return await pica.toBlob(destCanvas, mimeType, 0.85);
 }
 
+let warmed = false;
+
+/**
+ * Get the resizer ready before the first cover needs it. The first resize of a
+ * page load also starts the resizer's workers and compiles its WebAssembly —
+ * about a third of that first thumbnail — and an import knows a cover is coming
+ * well before it has the page to make it from. Once per page load; changes
+ * nothing about which strategy later calls use, and never fails.
+ */
+export function warmThumbnailer(): void {
+  if (warmed || currentStrategy !== 'default' || typeof document === 'undefined') return;
+  warmed = true;
+  try {
+    const from = document.createElement('canvas');
+    from.width = from.height = 64;
+    if (!from.getContext('2d', { willReadFrequently: true })) return;
+    const to = document.createElement('canvas');
+    to.width = to.height = 32;
+    void getPicaDefault()
+      .resize(from, to, PICA_OPTIONS)
+      .then(
+        () => {},
+        () => {}
+      );
+  } catch {
+    // Nothing depends on it.
+  }
+}
+
 function resizeWithCanvas(
   srcCanvas: HTMLCanvasElement,
   destCanvas: HTMLCanvasElement,
   mimeType: string
 ): Promise<Blob> {
-  const ctx = destCanvas.getContext('2d');
+  const ctx = destCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not get canvas context');
 
   // Enable image smoothing for better quality
@@ -88,7 +115,7 @@ function prescaleCanvas(srcCanvas: HTMLCanvasElement, maxPixels: number): HTMLCa
   scaled.width = newWidth;
   scaled.height = newHeight;
 
-  const ctx = scaled.getContext('2d');
+  const ctx = scaled.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not get canvas context');
 
   ctx.imageSmoothingEnabled = true;
@@ -118,7 +145,7 @@ export async function convertToWebP(thumbnailFile: File): Promise<Blob> {
   const canvas = document.createElement('canvas');
   canvas.width = img.width;
   canvas.height = img.height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not get canvas context');
   ctx.drawImage(img, 0, 0);
 
@@ -158,7 +185,7 @@ export async function generateThumbnail(
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = img.width;
   srcCanvas.height = img.height;
-  const srcCtx = srcCanvas.getContext('2d');
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
   if (!srcCtx) throw new Error('Could not get canvas context');
   srcCtx.drawImage(img, 0, 0);
 

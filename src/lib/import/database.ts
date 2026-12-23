@@ -109,8 +109,12 @@ export async function saveVolume(
   const { metadata, ocrData, fileData } = volume;
   const canonicalVolumeUuid = metadata.volumeUuid;
 
-  // Request persistent storage
-  await requestPersistentStorage();
+  // Ask, never wait: Firefox answers this request with a permission prompt, and
+  // the promise stays pending until the user responds — an awaited request left
+  // every Firefox import sitting at "Importing…" behind an unanswered doorhanger.
+  // (Each import entry point already asks from its user gesture; this is the
+  // backstop for callers that do not.)
+  void requestPersistentStorage();
 
   // Sort files by name for consistent ordering
   const sortedFiles = Object.fromEntries(

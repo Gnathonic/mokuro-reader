@@ -54,6 +54,33 @@ describe('LayerPicker', () => {
     await fireEvent.click(getByLabelText('New layer'));
     expect(onAction).toHaveBeenCalledWith('new', null);
   });
+
+  it('shows an Incomplete badge for running OCR layers and hides Primary when showPrimary is false', () => {
+    const { getByText, queryByText, queryByLabelText } = render(LayerPicker, {
+      props: {
+        layers: [
+          {
+            layer_id: 'ppocr-manga',
+            name: 'PP-OCR Manga',
+            kind: 'ocr' as const,
+            engine: 'ppocr-manga',
+            incomplete: true as const,
+            updated_at: 'x'
+          }
+        ],
+        current: 'ppocr-manga',
+        primaryName: 'mokuro',
+        showPrimary: false,
+        onSelect: vi.fn(),
+        onAction: vi.fn(),
+        onClose: vi.fn()
+      }
+    });
+    expect(getByText('PP-OCR Manga')).toBeTruthy();
+    expect(getByText('Incomplete')).toBeTruthy();
+    expect(queryByText('mokuro')).toBeNull();
+    expect(queryByLabelText('Promote layer PP-OCR Manga')).toBeNull();
+  });
 });
 
 describe('LayerPicker — a translation cannot become the primary', () => {

@@ -26,7 +26,7 @@ import { isVolumeOpen } from '#lib/util/hash-router.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { CloudFileMetadata, ProviderType } from './provider-interface';
 import { providerManager } from './provider-manager';
-import { isCbzFile } from './syncable-file';
+import { cbzStemOf } from './syncable-file';
 
 export interface CloudSpellingAdoption {
   /** The local series title, as the rows carry it. */
@@ -50,8 +50,10 @@ function cloudSeriesFolders(files: CloudFileMetadata[]): Map<string, Set<string>
   const folders = new Map<string, Set<string>>();
   for (const file of files) {
     const parts = file.path.replace(/^\/+|\/+$/g, '').split('/');
-    if (parts.length !== 2 || !parts[0] || !isCbzFile(parts[1])) continue;
-    const stem = normalizeVolumeTitleKey(parts[1].slice(0, -4));
+    if (parts.length !== 2 || !parts[0]) continue;
+    const spelled = cbzStemOf(parts[1]);
+    if (spelled === null) continue;
+    const stem = normalizeVolumeTitleKey(spelled);
     const stems = folders.get(parts[0]);
     if (stems) stems.add(stem);
     else folders.set(parts[0], new Set([stem]));

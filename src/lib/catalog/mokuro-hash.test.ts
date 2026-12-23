@@ -87,6 +87,9 @@ describe('layerStaysLocal', () => {
     ['previous-ocr', false, false, false],
     ['previous-ocr-2', false, false, false],
     ['original', false, true, true],
+    // Complete `ppocr-manga` layers go up to plain storage and bunko (if bunko
+    // doesn't already have one); incomplete runs stay local (tested below).
+    ['ppocr-manga', false, false, false],
     ['my-fixes', false, false, false],
     ['hayai-nova', false, false, false],
     ['curated-x', false, false, false],
@@ -120,6 +123,20 @@ describe('layerStaysLocal', () => {
     // An OCR layer no cloud vouches for is this device's own run.
     expect(layerStaysLocal({ ...hayai, cloud: undefined }, BUNKO_08)).toBe(false);
     expect(layerStaysLocal({ ...hayai, engine: undefined }, BUNKO_08)).toBe(false);
+  });
+
+  it('an incomplete in-browser OCR layer stays local everywhere until finished', () => {
+    const running = {
+      layer_id: 'ppocr-manga',
+      kind: 'ocr' as const,
+      engine: 'ppocr-manga',
+      incomplete: true,
+      updated_at: 't1'
+    };
+    expect(layerStaysLocal(running, PLAIN)).toBe(true);
+    expect(layerStaysLocal(running, BUNKO_08)).toBe(true);
+    expect(layerStaysLocal({ ...running, incomplete: undefined }, PLAIN)).toBe(false);
+    expect(layerStaysLocal({ ...running, incomplete: undefined }, BUNKO_08)).toBe(false);
   });
 
   it("a server's OCR pulled from bunko stays off that provider only, under a stale status too", () => {

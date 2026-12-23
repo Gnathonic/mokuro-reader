@@ -2,10 +2,13 @@
   import {
     describeImportOutcome,
     importFiles,
+    importsSettled,
     htmlDownloadProvider,
     getUploadParamsFromLocation,
-    parseHtmlDownloadRequest
+    parseHtmlDownloadRequest,
+    type HtmlDownloadResult
   } from '#lib/import/index.js';
+  import { isBlankCover } from '#lib/catalog/blank-cover.js';
   import { db } from '#lib/catalog/db.js';
   import { installedUuids, pickCoverTarget } from '#lib/import/cover-sidecar.js';
   import { importDeepLinkedArchive, localSeriesKeys } from '#lib/import/deep-link-import.js';
@@ -69,6 +72,10 @@
       console.warn('[HTML Download] Sidecar thumbnail is not a raster image; skipped');
       return;
     }
+    if (await isBlankCover(cover)) {
+      console.warn('[HTML Download] Sidecar thumbnail is blank; the cover made from pages stays');
+      return;
+    }
 
     // A file the browser cannot decode is no cover: leave the row without one,
     // so the thumbnail pass builds it from the first page instead.
@@ -121,8 +128,9 @@
       progress: 0
     });
 
+    let downloaded: HtmlDownloadResult | undefined;
     try {
-      const downloaded = await htmlDownloadProvider.download(request, (state) => {
+      downloaded = await htmlDownloadProvider.download(request, (state) => {
         progressTrackerStore.updateProcess(processId, {
           status: state.status,
           progress: state.progress
@@ -199,6 +207,11 @@
       setTimeout(() => {
         progressTrackerStore.removeProcess(processId);
       }, 5000);
+    } finally {
+      // The downloaded archive may sit in scratch space, and archives found
+      // inside it are imported from the queue after this import returns.
+      const dispose = downloaded?.dispose;
+      if (dispose) void importsSettled().then(dispose);
     }
   }
 

@@ -1100,7 +1100,8 @@ describe('a failed upload is never silent (Addendum B)', () => {
   });
 
   describe('a full account, which the worker can only name by kind or by message', () => {
-    const DRIVE_FULL = 'Google Drive storage is full — free up space or upgrade your plan';
+    const DRIVE_FULL =
+      'Google Drive storage is full — free up space (empty its trash too) or upgrade your plan';
 
     async function queuedOn(type: string, uuid: string) {
       const cloud = { type, uploadConcurrencyLimit: 2, supportsWorkerUpload: true } as never;

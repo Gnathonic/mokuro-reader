@@ -1,5 +1,6 @@
 import type { ImportNames } from './image-only-naming';
 import type { LinkSeriesGuard } from './series-file-import';
+import type { ParsedMokuro } from './processing';
 /**
  * Types for the unified import system
  *
@@ -76,6 +77,12 @@ export interface PairedSource {
   estimatedSize: number;
   /** Whether this is an image-only source (no mokuro found anywhere) */
   imageOnly: boolean;
+  /**
+   * Lets go of what is behind this source's File once its import has finished,
+   * whatever the outcome: a nested archive's File may point into scratch space
+   * (`archive-reader.ts`). Never throws.
+   */
+  dispose?: () => Promise<void>;
   /**
    * The import (one pick, drop or deep link) this source belongs to; archives
    * found inside it inherit it. "Skip all remaining" and a cancel apply to
@@ -171,6 +178,12 @@ export interface ExpectedPairingDetail {
 export interface DecompressedVolume {
   /** The mokuro file if found (null for image-only) */
   mokuroFile: File | null;
+  /**
+   * `mokuroFile`, already parsed by the caller (its missing-pages check needs
+   * the pages too): a volume's OCR is megabytes of JSON, and parsing it twice
+   * is most of what a small import costs. Read, never changed.
+   */
+  parsedMokuro?: ParsedMokuro;
   /** Optional thumbnail sidecar (e.g., Volume.webp) */
   thumbnailSidecar?: File | null;
   /** Map of relative path → File for all images */

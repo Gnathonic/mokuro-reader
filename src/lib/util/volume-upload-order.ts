@@ -91,6 +91,7 @@ export async function uploadVolumeFiles<A, S>(
   const before = layers.filter((layer) => !anchoredOnArchive(layer.layerId));
   const after = layers.filter((layer) => anchoredOnArchive(layer.layerId));
   const sent: LayerSidecar[] = [];
+  const retryAfterArchive: LayerSidecar[] = [];
 
   const sendPrimary = async (mokuro: VolumeSidecarBlobData) => {
     const primary = await upload.sidecar(mokuro);
@@ -105,7 +106,13 @@ export async function uploadVolumeFiles<A, S>(
       await upload.sidecar(layer);
     } catch (error) {
       if (!isLayerFileRefusal(error)) throw error;
-      console.debug(`[backup] the server refused ${layer.filename}; layer sync decides:`, error);
+      // 409 (e.g. bunko `no-volume` before the archive exists): retry once
+      // right after the archive lands instead of dropping it until next sync.
+      if ((error as { status?: unknown }).status === 409) {
+        retryAfterArchive.push(layer);
+      } else {
+        console.debug(`[backup] the server refused ${layer.filename}; layer sync decides:`, error);
+      }
       continue;
     }
     sent.push(layer);
@@ -120,10 +127,11 @@ export async function uploadVolumeFiles<A, S>(
   // Still required: its failure fails the backup, archive up or not.
   if (sidecars?.mokuro && primaryLast) await sendPrimary(sidecars.mokuro);
 
-  for (const layer of after) {
+  for (const layer of [...retryAfterArchive, ...after]) {
     try {
       await upload.sidecar(layer);
       sent.push(layer);
+      hooks.onSidecar?.();
     } catch (error) {
       if (isLayerFileRefusal(error)) {
         console.debug(`[backup] the server refused ${layer.filename}; layer sync decides:`, error);

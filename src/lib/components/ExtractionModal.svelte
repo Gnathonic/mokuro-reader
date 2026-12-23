@@ -104,9 +104,9 @@
     <h3 class="mb-5 text-lg font-normal text-gray-700 dark:text-gray-300">Extract Options</h3>
     <div class="mb-5 flex flex-col gap-4">
       <div class="flex items-center justify-between">
-        <span class="text-sm font-medium text-gray-700 dark:text-gray-300"
-          >Extract as CBZ (recommended)</span
-        >
+        <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+          Extract as CBZ (recommended)
+        </span>
         <Toggle
           checked={asCbz}
           onchange={(e) => updateAsCbz((e.target as HTMLInputElement)?.checked ?? false)}
@@ -114,9 +114,9 @@
       </div>
       {#if !singleVolume}
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-gray-700 dark:text-gray-300"
-            >Extract individual volumes (recommended)</span
-          >
+          <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+            Extract individual volumes (recommended)
+          </span>
           <Toggle
             checked={individualVolumes}
             onchange={(e) =>
@@ -127,9 +127,9 @@
 
       {#if singleVolume || individualVolumes}
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-gray-700 dark:text-gray-300"
-            >Include series title in filename</span
-          >
+          <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+            Include series title in filename
+          </span>
           <Toggle
             checked={includeSeriesTitle}
             onchange={(e) =>
@@ -139,9 +139,9 @@
       {/if}
 
       <div class="flex items-center justify-between">
-        <span class="text-sm font-medium text-gray-700 dark:text-gray-300"
-          >Export sidecars (.mokuro + .webp)</span
-        >
+        <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+          Export sidecars (.mokuro + .webp)
+        </span>
         <Toggle
           checked={includeSidecars}
           onchange={(e) => updateIncludeSidecars((e.target as HTMLInputElement)?.checked ?? false)}
@@ -150,9 +150,9 @@
 
       {#if includeSidecars}
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-gray-700 dark:text-gray-300"
-            >Embed thumbnail sidecar in archive</span
-          >
+          <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+            Embed thumbnail sidecar in archive
+          </span>
           <Toggle
             checked={embedSidecarsInArchive}
             onchange={(e) =>

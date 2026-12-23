@@ -162,7 +162,8 @@ test.describe('bunko bearer tokens (real server)', () => {
     await page.getByRole('button', { name: 'Connect to WebDAV' }).click();
     await expect.poll(() => storage(page, 'webdav_token'), { timeout: 20_000 }).not.toBeNull();
     const tok1 = (await storage(page, 'webdav_token'))!;
-    expect(await storage(page, 'webdav_password')).toBe(password); // kept (owner's choice)
+    // Kept (owner's choice). Stored once the server has accepted the login, after the token.
+    await expect.poll(() => storage(page, 'webdav_password'), { timeout: 20_000 }).toBe(password);
     expect(await storage(page, 'webdav_token_endpoint')).toBe(`${BUNKO}/login/api/token`);
 
     const issue = seen.find((s) => s.method === 'POST' && s.path === '/login/api/token');

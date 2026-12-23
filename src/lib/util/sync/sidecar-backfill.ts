@@ -1,8 +1,10 @@
 import { db } from '#lib/catalog/db.js';
+import { isBlankCover, mayBeBlankCover } from '#lib/catalog/blank-cover.js';
 import { activeAccountScope } from '#lib/catalog/cloud-cache-key.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { noteUploadedPrimarySidecar } from '#lib/catalog/mokuro-upload-record.js';
 import { sha256Hex } from '#lib/catalog/mokuro-hash.js';
+import { convertToWebP } from '#lib/catalog/thumbnails.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import {
   groupSeriesSidecarFiles,
@@ -19,8 +21,8 @@ import {
 import { downloadQueue } from '#lib/util/download-queue.js';
 import { cacheManager } from './cache-manager';
 import { uploadCacheEntry } from './cloud-cache-interface';
-import { cbzStemOf, isCbzFile, stripFoldedSuffix } from './syncable-file';
-import { compareCodePoints } from '#lib/util/names/fold.js';
+import { cbzStemOf, isCbzFile, isDirectlyInFolder, stripFoldedSuffix } from './syncable-file';
+import { compareCodePoints, foldName } from '#lib/util/names/fold.js';
 import { accountCanAddToSeries } from './account-capabilities';
 import type { CloudFileMetadata, ProviderType, SyncProvider } from './provider-interface';
 import { unifiedCloudManager } from './unified-cloud-manager';
@@ -35,6 +37,9 @@ import { unifiedCloudManager } from './unified-cloud-manager';
  * cover — so this module uploads the missing one(s), sourced from local data,
  * whenever the active provider's listing shows the volume's archive without
  * them.
+ *
+ * A listed cover that is BLANK (`catalog/blank-cover.ts`, #422) is a gap too, the
+ * one case where a listed file is written over: see {@link replaceBlankCover}.
  *
  * Three feeds, one check, one upload core:
  *
@@ -300,6 +305,16 @@ function wantsMokuroUpload(entry: SeriesSidecarFiles | undefined, volume: Volume
   return hasMokuroVersion(volume) && !entry?.mokuro;
 }
 
+/** A listed cover of a size to be a blank one: only its bytes can tell. */
+function mayBeBlankSidecar(cover: CloudFileMetadata | undefined): boolean {
+  return !!cover && foldName(cover.path).endsWith('.webp') && mayBeBlankCover(cover.size);
+}
+
+/** The row as this module may use it: a blank cover of its own is no cover to upload. */
+async function withoutBlankCover(volume: VolumeMetadata): Promise<VolumeMetadata> {
+  return (await isBlankCover(volume.thumbnail)) ? { ...volume, thumbnail: undefined } : volume;
+}
+
 /**
  * TRIGGER 1 — a volume just finished downloading/importing from the cloud.
  * Cheap and unconditional beyond the shared gate: the drain re-checks
@@ -461,7 +476,8 @@ export async function sweepInstalledVolumesForSidecarBackfill(
     };
 
     // LISTING-only gap set: every folder holding at least one archive whose
-    // sidecar group is missing a `.mokuro` or a cover. Whether a LOCAL row
+    // sidecar group is missing a `.mokuro` or a cover (or whose cover may be a
+    // blank one). Whether a LOCAL row
     // actually wants that sidecar (installed, has a mokuro version, has a
     // thumbnail) is a `db.volumes` question and is deliberately NOT asked
     // yet — this can only over-nominate a folder, never under-nominate one,
@@ -471,7 +487,7 @@ export async function sweepInstalledVolumesForSidecarBackfill(
       const groups = groupsFor(folderKey);
       for (const stem of stems) {
         const entry = groups.get(stem);
-        if (!entry?.mokuro || !entry?.cover) {
+        if (!entry?.mokuro || !entry?.cover || mayBeBlankSidecar(entry.cover)) {
           gapFolderKeys.add(folderKey);
           break;
         }
@@ -526,7 +542,7 @@ export async function sweepInstalledVolumesForSidecarBackfill(
 
       const entry = groupsFor(folderKey).get(volumeKey);
       const wantsMokuro = wantsMokuroUpload(entry, volume);
-      const wantsCover = !entry?.cover && !!volume.thumbnail;
+      const wantsCover = !!volume.thumbnail && (!entry?.cover || mayBeBlankSidecar(entry.cover));
       if (!wantsMokuro && !wantsCover) continue;
 
       pending.add(volume.volume_uuid);
@@ -768,8 +784,9 @@ async function backfillOneViaWorker(volumeUuid: string, provider: SyncProvider):
     key = attemptKey(volumeUuid);
     if (!key || attemptedThisSession.has(key)) return;
 
-    const volume = (await db.volumes.get(volumeUuid)) as VolumeMetadata | undefined;
-    if (!volume || !isVolumeInstalled(volume)) return;
+    const row = (await db.volumes.get(volumeUuid)) as VolumeMetadata | undefined;
+    if (!row || !isVolumeInstalled(row)) return;
+    const volume = await withoutBlankCover(row);
 
     // Eligibility from the cache AT DISPATCH TIME — a volume that converged
     // while earlier dispatches were in flight is skipped for free.
@@ -780,6 +797,11 @@ async function backfillOneViaWorker(volumeUuid: string, provider: SyncProvider):
     // point the volume is spoken for, so a same-volume import entry arriving
     // while the worker flies cannot double-upload.
     attemptedThisSession.add(key);
+
+    if (gap.suspectCover) {
+      await replaceBlankCover(volume, gap.suspectCover);
+      if (!gap.wantsMokuro || !stillWantsMokuro(volume, key)) return;
+    }
 
     // Dynamic imports keep the worker plumbing out of this module's static
     // graph (`file-processing-pool` pulls the `?worker` bundle;
@@ -926,6 +948,8 @@ interface SidecarGap {
   archiveStem: string;
   wantsMokuro: boolean;
   wantsCover: boolean;
+  /** The listed cover, when it may be a blank one and the row has a cover to put in its place. */
+  suspectCover?: CloudFileMetadata;
 }
 
 function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
@@ -941,6 +965,7 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   // R6 among several: the title's exact spelling, else the code-point-smallest.
   const archive = folderListing
     .filter((file) => {
+      if (!isDirectlyInFolder(file.path, folderTitle)) return false;
       const stem = cbzStemOf(basename(file.path));
       return stem !== null && normalizeVolumeTitleKey(stem) === volumeKey;
     })
@@ -952,10 +977,12 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   // No archive (or no folder): out of scope, silently — see the module doc.
   if (!archive) return null;
 
-  const entry = groupSeriesSidecarFiles(folderListing).get(volumeKey);
+  const entry = groupSeriesSidecarFiles(folderListing, folderTitle).get(volumeKey);
   const wantsMokuro = wantsMokuroUpload(entry, volume);
   const wantsCover = !entry?.cover && !!volume.thumbnail;
-  if (!wantsMokuro && !wantsCover) return null;
+  const suspectCover =
+    volume.thumbnail && mayBeBlankSidecar(entry?.cover) ? entry?.cover : undefined;
+  if (!wantsMokuro && !wantsCover && !suspectCover) return null;
 
   // The sidecar takes the ARCHIVE's exact stem, not the local title's
   // spelling: the two fold alike (that is how they matched) but can differ in
@@ -965,18 +992,56 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
     folderTitle,
     archiveStem: stripFoldedSuffix(archive.path, ['.cbz'])?.raw ?? archive.path,
     wantsMokuro,
-    wantsCover
+    wantsCover,
+    suspectCover
   };
 }
 
+/**
+ * Download a listed cover that may be a blank one and, when it is, write the volume's own
+ * over it: at the path it is LISTED at, so no second cover appears beside it, and only if
+ * everything that allowed it still does once the download is in. On the main thread: two
+ * requests, a few KB. Never throws; a failure waits for the next session.
+ */
+async function replaceBlankCover(volume: VolumeMetadata, listed: CloudFileMetadata): Promise<void> {
+  try {
+    const own = volume.thumbnail;
+    if (!own || !(await isBlankCover(await unifiedCloudManager.downloadFile(listed)))) return;
+    const cover = own.type === 'image/webp' ? own : await convertToWebP(own);
+    if (await isBlankCover(cover)) return;
+
+    const now = backfillReady() ? deriveSidecarGap(volume)?.suspectCover : undefined;
+    if (now?.fileId !== listed.fileId || now.size !== listed.size) return;
+    await unifiedCloudManager.blindUploadFile(now.path, cover);
+  } catch (error) {
+    console.debug(`[sidecar-backfill] could not replace the blank cover '${listed.path}':`, error);
+  }
+}
+
+/** After the cover's two requests: the same account, still allowed, the `.mokuro` still missing? */
+function stillWantsMokuro(volume: VolumeMetadata, key: string): boolean {
+  return (
+    backfillReady() &&
+    attemptKey(volume.volume_uuid) === key &&
+    !!deriveSidecarGap(volume)?.wantsMokuro
+  );
+}
+
 async function uploadMissingSidecars(feed: SidecarUploadFeed): Promise<void> {
-  const { volume } = feed;
+  const volume = await withoutBlankCover(feed.volume);
   const key = attemptKey(volume.volume_uuid);
   if (!key || attemptedThisSession.has(key)) return;
 
   const gap = deriveSidecarGap(volume);
   if (!gap) return;
   const { archiveStem, wantsMokuro, wantsCover } = gap;
+
+  if (gap.suspectCover) {
+    // Spoken for before the first request, like every upload below.
+    attemptedThisSession.add(key);
+    await replaceBlankCover(volume, gap.suspectCover);
+    if (!wantsMokuro || !stillWantsMokuro(volume, key)) return;
+  }
 
   // Serialize through the SAME builder the backup and export paths use
   // (`buildVolumeSidecarsFromData` → `buildPrimaryMokuroMetadata`): an image-only

@@ -439,6 +439,13 @@ describe('VolumeItem menu "Delete from cloud"', () => {
     expect(unifiedCloudManager.deleteFile).not.toHaveBeenCalled();
     expect(showSnackbar).toHaveBeenCalledWith('Deleted from cloud');
   });
+
+  it('wraps menu items in a <ul> so bare <li> elements do not render list bullets outside the popover', async () => {
+    const { item } = await openMenu();
+    const listItem = item.closest('li');
+    expect(listItem).not.toBeNull();
+    expect(listItem?.parentElement?.tagName).toBe('UL');
+  });
 });
 
 describe('VolumeItem archive size', () => {
@@ -852,5 +859,35 @@ describe('VolumeItem failed upload (grid)', () => {
   it('shows no mark when nothing failed', () => {
     const { container } = render(VolumeItem, { props: { volume: volume(), variant: 'grid' } });
     expect(container.querySelector('[data-testid="upload-failed"]')).toBeNull();
+  });
+});
+
+describe('VolumeItem list view open & image-only badge', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it('opens the volume in the reader when clicking a list-view row', async () => {
+    const { nav } = await import('#lib/util/hash-router.js');
+    const { getByText } = render(VolumeItem, {
+      props: { volume: volume(), variant: 'list' }
+    });
+    await fireEvent.click(getByText('Vol 1'));
+    expect(nav.toReader).toHaveBeenCalledWith('One Piece', 'uuid-1');
+  });
+
+  it('does not show the Image Only badge once locally OCR’d', () => {
+    const { queryByText } = render(VolumeItem, {
+      props: {
+        volume: volume({
+          mokuro_version: '',
+          character_count: 10,
+          ocr_maker: { engine: 'ppocr-manga' }
+        }),
+        variant: 'list'
+      }
+    });
+    expect(queryByText('Image Only')).toBeNull();
   });
 });

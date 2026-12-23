@@ -1,12 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-// This is a browser-first project with no `@types/node`; these two are Node
-// built-ins available at test RUNTIME (Vitest runs under Node) but unresolvable
-// by svelte-check's module resolution. Needed only to build ONE real gzipped
+// Node built-ins, available at test RUNTIME (Vitest runs under Node); their
+// types come with onnxruntime-web's dependencies. Needed only to build ONE real gzipped
 // `.mokuro.gz` fixture — jsdom's own `Blob` has no `.stream()`, which
 // `decodeMokuroSidecar`'s `.gz` branch needs; Node's `buffer.Blob` does.
-// @ts-expect-error no type declarations for node:zlib in this project
 import { gzipSync } from 'node:zlib';
-// @ts-expect-error no type declarations for node:buffer in this project
 import { Blob as NodeBlob, Buffer } from 'node:buffer';
 import { readable } from 'svelte/store';
 import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
@@ -498,6 +495,17 @@ describe('gap detection', () => {
     expect(writeSeriesFile).not.toHaveBeenCalled();
   });
 
+  it('an archive in a subfolder is not a volume: it gets no entry', async () => {
+    getCloudVolumesBySeries.mockReturnValue([
+      cloudFile('One Piece/extras/Volume 09.cbz', 555),
+      cloudFile('One Piece/extras/Volume 09.mokuro', 5)
+    ]);
+    refreshSeriesIndexForSeries.mockResolvedValue(seriesFile([]));
+    await backfillSeriesEntries('One Piece');
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(writeSeriesFile).not.toHaveBeenCalled();
+  });
+
   it('builds a zero-count image-only entry when the archive has no sidecar at all', async () => {
     getCloudVolumesBySeries.mockReturnValue([cloudFile('One Piece/Volume 02.cbz', 555)]);
     refreshSeriesIndexForSeries
@@ -599,7 +607,9 @@ describe('re-entrancy', () => {
 
 describe('settleSeriesBackfills (the rig driver)', () => {
   it('waits out every pass in flight, a pass started meanwhile included', async () => {
-    getCloudVolumesBySeries.mockReturnValue([cloudFile('One Piece/Volume 01.cbz', 100)]);
+    getCloudVolumesBySeries.mockImplementation((title: string) => [
+      cloudFile(`${title}/Volume 01.cbz`, 100)
+    ]);
     // Each pass's first index read is held; a pass that publishes reads it again.
     const indexes: Array<(file: SeriesFile) => void> = [];
     const held = () => new Promise<SeriesFile>((resolve) => indexes.push(resolve));

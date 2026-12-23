@@ -24,13 +24,25 @@ export type CloudCoreAuthRefresher = (
 export interface CloudCoreDownloadArgs {
   fileId: string;
   credentials: CloudCoreCredentials;
-  onProgress: (loaded: number, total: number) => void;
+  onProgress?: (loaded: number, total: number) => void;
   refreshAuth?: CloudCoreAuthRefresher;
   /**
    * The file's size as the server reported it just now (`DownloadOptions.knownSize`):
    * a core may skip its own size probe (WebDAV's HEAD).
    */
   expectedSize?: number;
+  /**
+   * Where a core that receives the file in pieces may put them instead of
+   * collecting them: `write(chunk, at)` with `at` the chunk's offset in the
+   * file (a restarted transfer writes over what it wrote before). A core that
+   * used it resolves with an EMPTY buffer. Cores that get the file in one
+   * piece ignore it and return the bytes as ever.
+   */
+  sink?: CloudCoreDownloadSink;
+}
+
+export interface CloudCoreDownloadSink {
+  write(chunk: Uint8Array, at: number): void;
 }
 
 export interface CloudCoreUploadArgs {

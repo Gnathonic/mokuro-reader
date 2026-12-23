@@ -4,6 +4,7 @@
   import type { TransitionConfig } from 'svelte/transition';
 
   import { get } from 'svelte/store';
+  import { SvelteMap } from 'svelte/reactivity';
   import { currentSeries, currentVolume, currentVolumeData } from '#lib/catalog/index.js';
   import PagedViewport from './PagedViewport.svelte';
   import { pagedZoom } from '#lib/reader/paged-zoom.js';
@@ -29,9 +30,17 @@
     type ScheduleSettingKey
   } from '#lib/settings/index.js';
   import { clamp, fireExstaticEvent, resetScrollPosition } from '#lib/util/index.js';
+  import { readerOverlaysVisible } from '#lib/util/progress-tracker.js';
   import RereadPromptModal from './RereadPromptModal.svelte';
   import PositionOfferBanner from './PositionOfferBanner.svelte';
+  import BrowserOcrOfferModal from './BrowserOcrOfferModal.svelte';
+  import BrowserOcrStatus from './BrowserOcrStatus.svelte';
   import LongPausePrompt from './LongPausePrompt.svelte';
+  import {
+    setActiveReadingVolume,
+    setBrowserOcrAnchor,
+    subscribeBrowserOcrPages
+  } from '#lib/browser-ocr/state.js';
   import { shouldOfferReread } from '#lib/metadata/reread.js';
   import { getSeriesMetadataForTitle } from '#lib/metadata/store.js';
   import { getSeriesReadingState } from '#lib/settings/series-data.js';
@@ -53,6 +62,8 @@
   } from '#lib/anki-connect/index.js';
   import { ankiUrlRefusal } from '#lib/anki-connect/url-trust.js';
   import { db } from '#lib/catalog/db.js';
+  import { listLayerMetas } from '#lib/catalog/layer-store.js';
+  import { liveQuery } from 'dexie';
   import { showSnackbar } from '#lib/util/index.js';
   import {
     BackwardStepSolid,
@@ -71,9 +82,9 @@
   import { miscSettings, updateMiscSetting } from '#lib/settings/misc.js';
   import type { Page } from '#lib/types/index.js';
   import {
-    layerSummaries,
     nextLayerId,
     primaryLayerName,
+    summarizeLayers,
     type LayerSummary
   } from '#lib/reader/edit/layer-list.js';
   import {
@@ -82,8 +93,8 @@
     persistLayerPageEdit
   } from '#lib/reader/edit/layers.js';
   import { pullOwnEditLayerBeforeEdit } from '#lib/metadata/layer-sync.js';
-  import { forksOnEdit } from '#lib/reader/edit/layer-kind.js';
-  import { EDIT_LAYER_ID } from '#lib/reader/edit/layer-names.js';
+  import { forksOnEdit, isTranslationLayer } from '#lib/reader/edit/layer-kind.js';
+  import { BROWSER_OCR_LAYER_ID, EDIT_LAYER_ID } from '#lib/reader/edit/layer-names.js';
   import { activeProviderStatus } from '#lib/util/sync/active-provider-status.js';
   import { canPublishCuratedVolume } from '#lib/util/sync/account-capabilities.js';
   import { layerNamePrompt, runLayerAction, type LayerAction } from './Layers/layer-actions';
@@ -97,6 +108,7 @@
   import VerticalScrollReader from './VerticalScrollReader.svelte';
   import HorizontalScrollReader from './HorizontalScrollReader.svelte';
   import { nav, navigateBack } from '#lib/util/hash-router.js';
+  import { claimEscape } from '#lib/util/escape-claim.js';
   import { onMount, onDestroy } from 'svelte';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
@@ -137,7 +149,15 @@
 
   let { volumeSettings: _volumeSettingsProp, overlaysVisible = $bindable(true) }: Props = $props();
 
+  $effect(() => {
+    readerOverlaysVisible.set(overlaysVisible);
+    return () => readerOverlaysVisible.set(true);
+  });
+
   let volume = $derived($currentVolume);
+  // A metadata write refreshes every volume object. Only changing books should
+  // tear down the layer query, in-flight page load or OCR subscriptions.
+  let volumeUuid = $derived(volume?.volume_uuid);
   let volumeData = $derived($currentVolumeData);
 
   // Re-read detection: once per opened volume, ask when this is the first LOCAL
@@ -302,7 +322,7 @@
       // Set page direction BEFORE the page changes (for animations)
       pageDirection = pageClamped > page ? 'forward' : 'backward';
 
-      recordPagedPageView(volume.volume_uuid, pageClamped, pages);
+      recordPagedPageView(volume.volume_uuid, pageClamped, statPages);
     }
   }
 
@@ -516,11 +536,8 @@
   }
 
   onMount(() => {
-    // Enter fullscreen on initial load if defaultFullscreen setting is enabled
     if ($settings.defaultFullscreen && !document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch((err) => {
-        console.error('Failed to enter fullscreen:', err);
-      });
+      void toggleFullScreen();
     }
 
     // Prevent scrollbars from appearing when in reader mode
@@ -582,7 +599,7 @@
   // Fire reader closed event when component is destroyed (navigating away)
   onDestroy(() => {
     if (volume) {
-      const { charCount, lineCount } = getCharCount(pages, page);
+      const { charCount, lineCount } = getCharCount(statPages, page);
 
       fireExstaticEvent('mokuro-reader:reader.closed', {
         title: volume.series_title,
@@ -602,12 +619,53 @@
   let pagesRevision = $state(0);
 
   // ---- OCR layers: which page set the reader shows ----
-  // The per-volume `ocrLayer` setting names an alternate layer; absent (or a
-  // layer this device does not have) means the primary row. Layer pages are
-  // loaded once per (volume, layer) and patched in place by the editor.
-  let displayedLayerId = $derived(
-    (volume && $volumes[volume.volume_uuid]?.settings?.ocrLayer) || null
-  );
+  // The per-volume `ocrLayer` setting names an alternate layer; absent means
+  // the primary row — except on image-only volumes with no primary OCR, where
+  // the reader automatically displays `ppocr-manga` (or the first OCR layer)
+  // so browser/bunko OCR layers work without touching the legacy primary.
+  let layers = $state<LayerSummary[]>([]);
+  let layersLoaded = $state(false);
+  $effect(() => {
+    const uuid = volumeUuid;
+    layers = [];
+    layersLoaded = false;
+    if (!uuid) return;
+    // Subscribe to Dexie's liveQuery directly so `layersLoaded` flips true
+    // only after IndexedDB actually returns rows (not on a readable's initial []).
+    const sub = liveQuery(() => listLayerMetas(db, uuid)).subscribe({
+      next: (rows) => {
+        layers = summarizeLayers(rows);
+        layersLoaded = true;
+      },
+      error: (error) => {
+        console.debug('[Reader] layer liveQuery failed:', error);
+        layers = [];
+        layersLoaded = true;
+      }
+    });
+    return () => sub.unsubscribe();
+  });
+
+  let hasPrimaryOcr = $derived.by(() => {
+    void pagesRevision;
+    if (!volume) return false;
+    if ((volume.mokuro_version ?? '').trim() !== '' || !!volume.ocr_edited_at) return true;
+    return (volumeData?.pages ?? []).some(
+      (p) => (p.blocks?.length ?? 0) > 0 || (p.version ?? '').trim() !== ''
+    );
+  });
+
+  let explicitLayerId = $derived((volumeUuid && $volumes[volumeUuid]?.settings?.ocrLayer) || null);
+  let autoLayerId = $derived.by(() => {
+    if (hasPrimaryOcr || explicitLayerId || layers.length === 0) return null;
+    return (
+      layers.find((l) => l.layer_id === BROWSER_OCR_LAYER_ID)?.layer_id ??
+      layers.find((l) => l.kind === 'ocr')?.layer_id ??
+      layers[0].layer_id
+    );
+  });
+  let displayedLayerId = $derived(explicitLayerId ?? autoLayerId);
+
   // $state.raw: deep reactivity would wrap every page in a Proxy, and the
   // editor hands those objects straight to IndexedDB, which cannot clone a
   // Proxy (DataCloneError on every layer save). The primary path's pages come
@@ -616,15 +674,11 @@
   /** A layer load is in flight: edit mode waits, so a session never opens
    * against the primary while the user has asked for a layer. */
   let layerLoading = $state(false);
-  // Plain variable on purpose: as $state, the write below would re-run this
-  // effect and its cleanup would cancel the load it had just started.
-  let loadedLayerKey: string | null = null;
+  let pendingLivePages = new Map<number, Page>();
   $effect(() => {
-    const uuid = volume?.volume_uuid;
+    const uuid = volumeUuid;
     const id = displayedLayerId;
-    const key = uuid && id ? `${uuid}:${id}` : null;
-    if (key === loadedLayerKey) return;
-    loadedLayerKey = key;
+    pendingLivePages = new Map();
     if (!uuid || !id) {
       layerPages = null;
       layerLoading = false;
@@ -635,7 +689,14 @@
     loadLayerPages(uuid, id)
       .then((p) => {
         if (cancelled) return;
+        if (p && pendingLivePages.size > 0) {
+          for (const [idx, page] of pendingLivePages) {
+            if (idx < p.length) p[idx] = page;
+          }
+          pendingLivePages.clear();
+        }
         layerPages = p; // null → primary (silent fallback, setting untouched)
+        if (p) pagesRevision++;
       })
       .catch(() => {
         if (!cancelled) layerPages = null;
@@ -647,27 +708,97 @@
       cancelled = true;
     };
   });
-  let layersStore = $derived(volume ? layerSummaries(volume.volume_uuid) : null);
-  let layers = $state<LayerSummary[]>([]);
-  $effect(() => {
-    const s = layersStore;
-    if (!s) {
-      layers = [];
-      return;
-    }
-    return s.subscribe((v) => (layers = v));
-  });
   /** The layer actually on screen (null when the setting names a missing layer). */
   let activeLayerId = $derived(layerPages ? displayedLayerId : null);
+  let activeLayerSummary = $derived(
+    activeLayerId ? (layers.find((l) => l.layer_id === activeLayerId) ?? null) : null
+  );
   /** The pre-edit snapshot is read-only: the user copies it to edit. */
   let editingBlocked = $derived(activeLayerId === ORIGINAL_LAYER_ID);
 
-  let pages = $derived.by(() => {
+  // The image order and geometry stay fixed during OCR. The raw array
+  // remains current for editing and export. Subscribe each mounted page to
+  // its own entry so incoming text doesn't invalidate the whole viewport.
+  let livePages = $derived.by(() => {
     void pagesRevision;
-    return layerPages ?? volumeData?.pages ?? [];
+    return activeLayerId === BROWSER_OCR_LAYER_ID && layerPages
+      ? new SvelteMap(layerPages.entries())
+      : null;
+  });
+  function pageAt(i: number) {
+    return livePages?.get(i) ?? pages[i];
+  }
+  let pages = $derived.by(() => {
+    if (livePages) return layerPages!;
+    void pagesRevision;
+    const src = layerPages ?? volumeData?.pages;
+    return src ? src.slice() : [];
+  });
+  /**
+   * Progress, reading stats and the character counter count from the primary
+   * when one exists (so switching to a translation or alternate layer never
+   * makes `charsRead` jump); on layer-only volumes with no primary OCR, count
+   * from the active non-translation layer.
+   */
+  let statPages = $derived.by(() => {
+    void pagesRevision;
+    if (
+      !hasPrimaryOcr &&
+      layerPages &&
+      (!activeLayerSummary || !isTranslationLayer(activeLayerSummary))
+    ) {
+      return livePages ? Array.from(livePages.values()) : layerPages.slice();
+    }
+    return volumeData?.pages ? volumeData.pages.slice() : [];
   });
   let page = $derived($progress?.[volume?.volume_uuid || 0] || 1);
   let index = $derived(page - 1);
+  let visiblePageIndices = $derived.by(() => {
+    if (!pages.length) return [];
+    if (
+      !$settings.continuousScroll &&
+      !useSinglePage &&
+      showSecondPage() &&
+      index + 1 < pages.length
+    ) {
+      return [index, index + 1];
+    }
+    return [index];
+  });
+
+  // Tell the universal OCR pool which volume is currently open so its pages
+  // are always prioritized ahead of other queued volumes.
+  $effect(() => {
+    const uuid = volumeUuid ?? null;
+    setActiveReadingVolume(uuid);
+    return () => {
+      if (uuid) setActiveReadingVolume(null);
+    };
+  });
+
+  // Feed the user's current 0-based page index into any running in-browser OCR
+  // queue so remaining pages reorder dynamically around where the user reads.
+  $effect(() => {
+    const uuid = volumeUuid;
+    if (!uuid) return;
+    setBrowserOcrAnchor(uuid, index);
+  });
+
+  // Live-patch pages in memory as in-browser OCR finishes each page so text
+  // boxes appear immediately without reloading images or leaving the page.
+  $effect(() => {
+    const uuid = volumeUuid;
+    if (!uuid) return;
+    return subscribeBrowserOcrPages(uuid, (ev) => {
+      if (displayedLayerId !== ev.layerId) return;
+      if (!layerLoading && layerPages && livePages && ev.pageIndex < layerPages.length) {
+        layerPages[ev.pageIndex] = ev.page;
+        livePages.set(ev.pageIndex, ev.page);
+      } else {
+        pendingLivePages.set(ev.pageIndex, ev.page);
+      }
+    });
+  });
 
   // Reading history: one `page` event per view, emitted when the view ends,
   // with its long-pause answer (if any) in the same transaction.
@@ -713,7 +844,7 @@
   }
   let pageHidden = $state(typeof document !== 'undefined' && document.visibilityState === 'hidden');
   let continuousRange = $state<ContinuousRange | null>(null);
-  let pageCharCumulative = $derived(buildPageCharCounts(pages).cumulative);
+  let pageCharCumulative = $derived(buildPageCharCounts(statPages).cumulative);
 
   // Set of missing page paths for checking if current page is a placeholder
   let missingPagePaths = $derived(new Set(volume?.missing_page_paths || []));
@@ -955,8 +1086,8 @@
   // (first value per volume) is not.
   let announcedLayerFor: { volume: string; layer: string | null } | null = null;
   $effect(() => {
-    const uuid = volume?.volume_uuid;
-    const layer = displayedLayerId;
+    const uuid = volumeUuid;
+    const layer = explicitLayerId;
     if (!uuid) return;
     if (announcedLayerFor?.volume !== uuid) {
       announcedLayerFor = { volume: uuid, layer };
@@ -974,7 +1105,7 @@
       showSnackbar('No OCR layers for this volume');
       return;
     }
-    void selectLayer(nextLayerId(activeLayerId, layers));
+    void selectLayer(nextLayerId(activeLayerId, layers, hasPrimaryOcr));
   }
 
   /**
@@ -998,6 +1129,12 @@
   // the reader; it reaches the session through this registration.
   onMount(() => registerBeforeLayerMutation(settleEditsBeforeLayerMutation));
 
+  // The OCR editor and the layer UI answer Escape themselves (`handleShortcuts`,
+  // the line editor, the name prompt's dialog); it must not leave the reader too.
+  onMount(() =>
+    claimEscape(() => editSession !== null || layerPickerOpen || $layerNamePrompt !== null)
+  );
+
   function runLayerActionFromReader(action: LayerAction, layerId: string | null) {
     if (!volume) return;
     const target = layerId ?? activeLayerId;
@@ -1015,7 +1152,7 @@
   // Leaving the volume or switching to a scroll mode ends the session
   // (saving whatever is pending).
   $effect(() => {
-    const uuid = volume?.volume_uuid;
+    const uuid = volumeUuid;
     const continuous = $settings.continuousScroll;
     const layer = activeLayerId;
     if (
@@ -1182,6 +1319,9 @@
     const currentIndex = index;
     const files = volumeData?.files;
     const pgs = pages;
+    // Off once this run is superseded (page turn, other volume, unmount): an
+    // image that finishes loading later belongs to a page no longer shown.
+    let live = true;
 
     if (files && pgs.length > 0 && currentIndex >= 0) {
       // Update cache first (non-blocking - preloads in background)
@@ -1195,7 +1335,7 @@
         // Not ready yet, get it async and update when ready
         cachedImageUrl1 = null;
         imageCache.getImage(currentIndex).then((url) => {
-          cachedImageUrl1 = url;
+          if (live) cachedImageUrl1 = url;
         });
       }
 
@@ -1207,7 +1347,7 @@
         } else {
           cachedImageUrl2 = null;
           imageCache.getImage(currentIndex + 1).then((url) => {
-            cachedImageUrl2 = url;
+            if (live) cachedImageUrl2 = url;
           });
         }
       } else {
@@ -1217,6 +1357,10 @@
       cachedImageUrl1 = null;
       cachedImageUrl2 = null;
     }
+
+    return () => {
+      live = false;
+    };
   });
 
   onDestroy(() => {
@@ -1318,8 +1462,8 @@
       ? `${page},${page + 1} / ${pages?.length}`
       : `${page} / ${pages?.length}`;
   });
-  let charCount = $derived($settings.charCount ? getCharCount(pages, page).charCount : 0);
-  let maxCharCount = $derived(getCharCount(pages).charCount);
+  let charCount = $derived($settings.charCount ? getCharCount(statPages, page).charCount : 0);
+  let maxCharCount = $derived(getCharCount(statPages).charCount);
   let charDisplay = $derived(`${charCount} / ${maxCharCount}`);
 
   let currentView = $derived(
@@ -1360,10 +1504,10 @@
     const mode = effectiveScrollMode === 'horizontal' ? 'horizontal' : 'vertical';
     continuousRange = { scope: rangeScopeKey(volume?.volume_uuid, mode), first, last };
   }
-  let totalLineCount = $derived(getCharCount(pages).lineCount);
+  let totalLineCount = $derived(getCharCount(statPages).lineCount);
   run(() => {
     if (volume) {
-      const { charCount, lineCount } = getCharCount(pages, page);
+      const { charCount, lineCount } = getCharCount(statPages, page);
 
       fireExstaticEvent('mokuro-reader:page.change', {
         title: volume.series_title,
@@ -1674,8 +1818,10 @@
   }
 
   // Callback for ContinuousReader page changes
-  function handleContinuousPageChange(newPage: number, charCount: number, isComplete: boolean) {
+  // The scroll readers count from the pages they show; progress counts from the primary.
+  function handleContinuousPageChange(newPage: number, _shownChars: number, isComplete: boolean) {
     if (!volume) return;
+    const { charCount } = getCharCount(statPages, newPage);
     updateProgress(volume.volume_uuid, newPage, charCount, isComplete, pages.length || undefined);
     activityTracker.recordActivity();
   }
@@ -1748,8 +1894,8 @@
     src1={imageCache.getFile(index)}
     src2={!useSinglePage ? imageCache.getFile(index + 1) : undefined}
     volumeUuid={volume.volume_uuid}
-    page1={pages[index]}
-    page2={!useSinglePage ? pages[index + 1] : undefined}
+    page1={pageAt(index)}
+    page2={!useSinglePage ? pageAt(index + 1) : undefined}
     page1Number={index + 1}
     page2Number={!useSinglePage ? index + 2 : undefined}
     visible={overlaysVisible}
@@ -1760,6 +1906,7 @@
     {layers}
     currentLayer={activeLayerId}
     primaryLayerName={primaryName}
+    showPrimaryLayer={hasPrimaryOcr}
     canPublishLayers={canPublishCuratedVolume($activeProviderStatus, volume)}
     layerStatus={$activeProviderStatus}
     onSelectLayer={selectLayer}
@@ -1847,13 +1994,24 @@
       pageCount={pages.length}
       currentPage={page}
     />
+    <BrowserOcrOfferModal
+      {volume}
+      {hasPrimaryOcr}
+      {layers}
+      {layersLoaded}
+      currentPageIndex={index}
+    />
+    <BrowserOcrStatus
+      volumeUuid={volume.volume_uuid}
+      {visiblePageIndices}
+      visible={overlaysVisible}
+    />
     <LongPausePrompt onAnswer={onPauseAnswer} />
   {/if}
   {#if notificationMessage}
     {#key notificationKey}
       <div
-        class="fixed top-5 left-1/2 z-20 -translate-x-1/2 rounded-lg bg-gray-900 px-4 py-2 text-white shadow-lg transition-opacity"
-        style="backdrop-filter: blur(8px); background-color: rgba(17, 24, 39, 0.9);"
+        class="fixed top-5 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-gray-600/60 bg-gray-900/90 px-4 py-2 text-white shadow-lg backdrop-blur-sm transition-opacity"
       >
         <p class="text-sm font-medium whitespace-nowrap">{notificationMessage}</p>
       </div>
@@ -1864,6 +2022,7 @@
       <VerticalScrollReader
         --page-filter={$pageFilter}
         {pages}
+        {pageAt}
         files={volumeData.files}
         {volume}
         {volumeSettings}
@@ -1879,6 +2038,7 @@
       <HorizontalScrollReader
         --page-filter={$pageFilter}
         {pages}
+        {pageAt}
         files={volumeData.files}
         {volume}
         {volumeSettings}
@@ -1942,7 +2102,7 @@
               {#if volumeData?.files}
                 {#if showSecondPage()}
                   <MangaPage
-                    page={pages[index + 1]}
+                    page={pageAt(index + 1)}
                     src={imageCache.getFile(index + 1)!}
                     cachedUrl={cachedImageUrl2}
                     volumeUuid={volume.volume_uuid}
@@ -1953,7 +2113,7 @@
                   />
                 {/if}
                 <MangaPage
-                  page={pages[index]}
+                  page={pageAt(index)}
                   src={imageCache.getFile(index)!}
                   cachedUrl={cachedImageUrl1}
                   volumeUuid={volume.volume_uuid}

@@ -4,6 +4,7 @@ import { normalizeVolumeTitleKey } from './series-key';
 import {
   cbzStemsOf,
   classifyMokuroSidecar,
+  isDirectlyInFolder,
   stripFoldedSuffix
 } from '#lib/util/sync/syncable-file.js';
 
@@ -65,6 +66,10 @@ function basename(path: string): string {
   return path.split('/').pop() ?? '';
 }
 
+function firstSegment(path: string): string {
+  return path.split('/').find(Boolean) ?? '';
+}
+
 /**
  * Group a folder's listing by folded volume title, keeping the raw
  * `CloudFileMetadata` (not just a derived stamp) — so a caller can capture ONE
@@ -74,14 +79,20 @@ function basename(path: string): string {
  * there is no second lookup to accidentally perform.
  *
  * `files` should already be scoped to the one series folder (e.g. the result
- * of `unifiedCloudManager.getCloudVolumesBySeries(folderTitle)`) — nothing
- * here re-checks the folder.
+ * of `unifiedCloudManager.getCloudVolumesBySeries(folderTitle)`). That listing
+ * reaches into subfolders; only files DIRECTLY in the folder are grouped, so a
+ * page image `<Series>/<Volume>/001.jpg` is never the cover of a volume titled
+ * `001`. Pass `folderTitle` when it is known: without it the folder is the
+ * path's first segment, which misses a Drive folder whose name holds a `/`.
  */
 export function groupSeriesSidecarFiles(
-  files: Iterable<CloudFileMetadata>
+  files: Iterable<CloudFileMetadata>,
+  folderTitle?: string
 ): Map<string, SeriesSidecarFiles> {
   const groups = new Map<string, SeriesSidecarFiles>();
-  const listed = [...files];
+  const listed = [...files].filter((file) =>
+    isDirectlyInFolder(file.path, folderTitle ?? firstSegment(file.path))
+  );
   const cbzStems = cbzStemsOf(listed.map((file) => basename(file.path)));
 
   for (const file of listed) {
@@ -150,9 +161,10 @@ export function stampFromSidecarFiles(files: SeriesSidecarFiles | undefined): Cl
  * by folded title. A volume with neither is simply absent from the map.
  */
 export function buildCloudSidecarStamps(
-  files: Iterable<CloudFileMetadata>
+  files: Iterable<CloudFileMetadata>,
+  folderTitle?: string
 ): Map<string, CloudSidecarStamp> {
-  const groups = groupSeriesSidecarFiles(files);
+  const groups = groupSeriesSidecarFiles(files, folderTitle);
   const stamps = new Map<string, CloudSidecarStamp>();
   for (const [key, group] of groups) {
     const stamp = stampFromSidecarFiles(group);

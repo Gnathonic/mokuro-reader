@@ -33,10 +33,16 @@ function phaseOf(error: unknown): string | undefined {
 
 /**
  * The final answer of a resumable session
- * (`fields=id,name,size,modifiedTime,version,parents`): the upload's receipt.
+ * (`fields=id,name,size,modifiedTime,version,parents,trashed`): the upload's
+ * receipt. A file made in the trash is a failed upload: its folder was trashed
+ * since the upload began (a series deleted or renamed), and a retry of the
+ * whole upload asks for the folder again.
  */
 function uploadResult(text: string): UploadFileResult {
   const result = JSON.parse(text);
+  if (result.trashed === true) {
+    throw new Error("its folder was moved to Google Drive's trash meanwhile");
+  }
   // Drive serializes `size` (and `version`, an int64) as strings in the file
   // resource.
   const size = Number(result.size);
@@ -182,7 +188,11 @@ function putFrom(
 
     xhr.onload = async () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(uploadResult(xhr.responseText));
+        try {
+          resolve(uploadResult(xhr.responseText));
+        } catch (error) {
+          reject(error);
+        }
       } else {
         reject(inPhase(driveRefusal(await driveHttpErrorFromXhr(xhr, 'Upload failed')), 'put'));
       }
@@ -195,32 +205,52 @@ function putFrom(
 }
 
 export const googleDriveCore: CloudProviderCore = {
-  async downloadFile({ fileId, credentials, onProgress, refreshAuth }): Promise<ArrayBuffer> {
+  async downloadFile({
+    fileId,
+    credentials,
+    onProgress,
+    expectedSize,
+    refreshAuth
+  }): Promise<ArrayBuffer> {
     const withToken = renewingToken(credentials, refreshAuth);
     // A worker's bases come in its credentials (see cloudTestCredentials).
     const api = __MOKURO_TEST_HOOKS__
       ? credentialBase(credentials, 'driveApi', driveApiBase())
       : driveApiBase();
 
+    // Only probe `?fields=size` when a caller actually wants progress AND
+    // didn't already supply the file's size from the listing. Google Drive's
+    // `?alt=media` responses are often chunked (event.lengthComputable = false),
+    // so skipping this when `onProgress` is absent avoids doubling HTTP
+    // round-trips on small JSON/sidecar/cover downloads while keeping accurate
+    // progress percentages on archive downloads.
     // Each request retries rate limits (429, or a 403 naming one) and 5xx
     // on its own; a full account or a real auth failure is not retried (an
     // expired token is renewed once, `renewingToken`).
-    const sizeResponse = await withToken((accessToken) =>
-      withDriveRetry(async () => {
-        const response = await fetch(`${api}/drive/v3/files/${fileId}?fields=size`, {
-          headers: {
-            Authorization: `Bearer ${accessToken}`
+    let knownSize = expectedSize && expectedSize > 0 ? expectedSize : 0;
+    if (onProgress && knownSize === 0) {
+      const sizeResponse = await withToken((accessToken) =>
+        withDriveRetry(async () => {
+          const response = await fetch(`${api}/drive/v3/files/${fileId}?fields=size`, {
+            headers: {
+              Authorization: `Bearer ${accessToken}`
+            }
+          });
+          if (!response.ok) {
+            throw driveRefusal(
+              await driveHttpErrorFromResponse(response, 'Failed to get file size')
+            );
           }
-        });
-        if (!response.ok) {
-          throw driveRefusal(await driveHttpErrorFromResponse(response, 'Failed to get file size'));
-        }
-        return response;
-      })
-    );
+          return response;
+        })
+      );
 
-    const sizeData = await sizeResponse.json();
-    const totalSize = parseInt(sizeData.size, 10);
+      const sizeData = await sizeResponse.json();
+      const parsed = parseInt(sizeData.size, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        knownSize = parsed;
+      }
+    }
 
     // A GET is idempotent: a rejected attempt is simply asked again.
     return await withToken((accessToken) =>
@@ -232,9 +262,15 @@ export const googleDriveCore: CloudProviderCore = {
             xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
             xhr.responseType = 'arraybuffer';
 
-            xhr.onprogress = (event) => {
-              onProgress(event.loaded, totalSize);
-            };
+            if (onProgress) {
+              xhr.onprogress = (event) => {
+                const totalSize =
+                  knownSize > 0 ? knownSize : event.lengthComputable ? event.total : 0;
+                if (totalSize > 0) {
+                  onProgress(event.loaded, totalSize);
+                }
+              };
+            }
 
             xhr.onerror = () => reject(new Error('Network error during download'));
             xhr.ontimeout = () => reject(new Error('Download timed out'));
@@ -291,9 +327,9 @@ export const googleDriveCore: CloudProviderCore = {
     // `fields` on the session-init URL selects what the FINAL upload response
     // returns: the server's own `modifiedTime` (and authoritative `size`), the
     // file's `version` (the receipt's revision) and where it now lives
-    // (`name`, `parents`) come back with the last PUT for free — no follow-up
-    // metadata request needed.
-    const responseFields = 'fields=id,name,size,modifiedTime,version,parents';
+    // (`name`, `parents`, `trashed`) come back with the last PUT for free — no
+    // follow-up metadata request needed.
+    const responseFields = 'fields=id,name,size,modifiedTime,version,parents,trashed';
     const upload = __MOKURO_TEST_HOOKS__
       ? credentialBase(credentials, 'driveUpload', driveUploadBase())
       : driveUploadBase();

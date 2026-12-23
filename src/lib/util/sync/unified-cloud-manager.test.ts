@@ -2282,6 +2282,100 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     expect(provider.deleteFile).toHaveBeenCalledTimes(4);
   });
 
+  describe('files in a subfolder of the series', () => {
+    const file = (path: string): CloudFileMetadata => ({
+      provider: 'mega',
+      fileId: path,
+      path,
+      modifiedTime: '',
+      size: 1
+    });
+
+    async function managerOver(files: CloudFileMetadata[]) {
+      const provider = {
+        type: 'mega',
+        getStatus: () => ({ isAuthenticated: true, isReadOnly: false }),
+        deleteFile: vi.fn(async (_file: CloudFileMetadata) => {}),
+        renameFile: vi.fn(async (f: CloudFileMetadata, path: string) => ({ ...f, path }))
+      };
+      getActiveProvider.mockReturnValue(provider);
+      getAllFiles.mockReturnValue(files);
+      getBySeries.mockImplementation((s: string) =>
+        files.filter((f) => f.path.startsWith(`${s}/`))
+      );
+      getCache.mockReturnValue({ removeById: vi.fn(), add: vi.fn() });
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      return { provider, unifiedCloudManager };
+    }
+    const touched = (fn: { mock: { calls: unknown[][] } }) =>
+      fn.mock.calls.map(([f]) => (f as CloudFileMetadata).path).sort();
+
+    // The device spells the volume `vol 1`, so only the folded match finds it;
+    // `S/Extras/Vol 1` sorts before `S/Vol 1`.
+    const files = [
+      file('S/Extras/Vol 1.cbz'),
+      file('S/Extras/Vol 1.webp'),
+      file('S/Extras/Vol 1.gcv.mokuro'),
+      file('S/Vol 1.cbz'),
+      file('S/Vol 1.webp')
+    ];
+
+    it.each(['vol 1', 'Vol 1'])('a delete of `%s` leaves them alone', async (title) => {
+      localVolumes.mockResolvedValue([
+        { volume_uuid: 'v1', series_title: 'S', volume_title: title }
+      ]);
+      layerRows.mockResolvedValue([stampedLayer('v1', 'gcv', files[2])]);
+      const { provider, unifiedCloudManager } = await managerOver(files);
+      await unifiedCloudManager.deleteManagedVolume('S', title);
+      expect(touched(provider.deleteFile)).toEqual(['S/Vol 1.cbz', 'S/Vol 1.webp']);
+    });
+
+    it.each(['vol 1', 'Vol 1'])('a rename of `%s` leaves them alone', async (title) => {
+      layerRows.mockResolvedValue([stampedLayer('v1', 'gcv', files[2])]);
+      localVolumes.mockResolvedValue([
+        { volume_uuid: 'v1', series_title: 'S', volume_title: title }
+      ]);
+      const { provider, unifiedCloudManager } = await managerOver(files);
+      await unifiedCloudManager.renameVolume('S', title, 'S', 'Vol 9');
+      expect(touched(provider.renameFile)).toEqual(['S/Vol 1.cbz', 'S/Vol 1.webp']);
+      expect(provider.deleteFile).not.toHaveBeenCalled();
+    });
+
+    it('a volume found only there is not backed up, and a delete of it touches nothing', async () => {
+      const { provider, unifiedCloudManager } = await managerOver(files.slice(0, 3));
+      expect(unifiedCloudManager.existsInCloud('S', 'Vol 1')).toBe(false);
+      await unifiedCloudManager.deleteManagedVolume('S', 'Vol 1');
+      expect(provider.deleteFile).not.toHaveBeenCalled();
+    });
+
+    it('no archive title of the series comes from there: series.json drops a deleted volume', async () => {
+      const { unifiedCloudManager } = await managerOver([files[0], file('S/Vol 2.cbz')]);
+      expect(unifiedCloudManager.cloudVolumeTitlesFor('S')).toEqual(new Set(['Vol 2']));
+    });
+
+    it('deleting the last volume removes series.json, whatever a subfolder holds', async () => {
+      // The newest one is not the series' own.
+      const nested = { ...file('S/Extras/series.json'), modifiedTime: '2099-01-01T00:00:00.000Z' };
+      const listing = [...files, file('S/series.json'), nested];
+      const { provider, unifiedCloudManager } = await managerOver(listing);
+      getCache.mockReturnValue({
+        removeById: vi.fn((id: string) => {
+          listing.splice(
+            listing.findIndex((f) => f.fileId === id),
+            1
+          );
+        }),
+        add: vi.fn()
+      });
+      await unifiedCloudManager.deleteManagedVolume('S', 'Vol 1');
+      expect(touched(provider.deleteFile)).toEqual([
+        'S/Vol 1.cbz',
+        'S/Vol 1.webp',
+        'S/series.json'
+      ]);
+    });
+  });
+
   describe('files that only LOOK like a layer of the volume', () => {
     const file = (fileId: string, path: string, size: number): CloudFileMetadata => ({
       provider: 'mega',
@@ -5094,8 +5188,8 @@ describe('folded lookups read a per-listing index, not the whole listing per cal
     expect(unifiedCloudManager.getCloudFile('one piece', 'Vol 1')).toBe(exactName);
     // No exact filename: the R6 pick among those folding alike (code points).
     expect(unifiedCloudManager.getCloudFile('one piece', 'VOL 1')).toBe(exactName);
-    // An archive deeper in the folder is still the folder's.
-    expect(unifiedCloudManager.getCloudFile('one piece', 'Vol 2')).toBe(nested);
+    // An archive deeper in the folder is no volume of the series.
+    expect(unifiedCloudManager.getCloudFile('one piece', 'Vol 2')).toBeNull();
     expect(getBySeries).not.toHaveBeenCalled();
   });
 

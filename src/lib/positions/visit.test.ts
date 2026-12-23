@@ -5,12 +5,16 @@ vi.mock('$app/env', () => ({ browser: true }));
 vi.mock('#lib/catalog/db.js', () => ({
   db: { volumes: { get: vi.fn().mockResolvedValue(undefined), bulkGet: vi.fn(async () => []) } }
 }));
+vi.mock('#lib/util/sync/cache-manager.js', () => ({ cacheManager: { getCache: () => null } }));
 
 import {
   VolumeData,
   adoptPosition,
   clearVolumes,
   initializeVolume,
+  jumpToPosition,
+  markVolumeAsComplete,
+  markVolumeAsUnread,
   registerCompletionListener,
   registerPositionListener,
   updateProgress,
@@ -21,6 +25,7 @@ import { liveView } from '#lib/reading-history/live-view.js';
 import { notifyEventsRecorded } from '#lib/reading-history/record.js';
 import { _resetHistoryTurns, loadHistoryTurns } from '#lib/reading-history/turns-store.js';
 import type { ReadingEvent } from '#lib/reading-history/types.js';
+import { unifiedSyncService } from '#lib/util/sync/unified-sync-service.js';
 import { _resetEscapesForTests, noteUploaded } from './escapes';
 import { reconcilePositions } from './positions-reconcile';
 import { noteReaderClosed, noteReaderOpened, openReader } from './reader-open';
@@ -208,6 +213,18 @@ describe('look-up visits (live)', () => {
     expect(record().chars).toBe(0);
     expect(record().lastProgressUpdate).toBe(new Date(0).toISOString());
     expect(ownChangedEntries(DEVICE)).toEqual({});
+  });
+
+  it('a look-up in a volume just marked read keeps the page from before the mark', async () => {
+    setRecord(40);
+    markVolumeAsComplete('v', LAST_PAGE, LAST_PAGE * 300);
+    const marked = record();
+    startVisit('v', clock);
+    await show(LAST_PAGE);
+    await show(90, READ);
+    await show(LAST_PAGE, QUICK);
+    expect(record()).toEqual(marked);
+    expect(record().beforeMark).toEqual({ progress: 40, chars: 12_000 });
   });
 
   it('a peek whose stamp was uploaded restores with newestUploaded + 1', async () => {
@@ -466,5 +483,122 @@ describe('look-up visits (live)', () => {
     await show(40, 1000);
     expect(notices).toEqual([]);
     expect(Date.parse(record().lastProgressUpdate)).toBe(peekStamp + 1);
+  });
+
+  describe('a finish or an un-read of another device, merged in during the visit', () => {
+    const EARLIER = new Date(START - 30 * 60_000).toISOString();
+    /** A sync brings the record another device had not uploaded yet. */
+    const mergeIn = (theirs: VolumeData) =>
+      volumesWithTrash.set(
+        (unifiedSyncService as any).mergeVolumeData(get(volumesWithTrash), { v: theirs })
+      );
+    /** What another device left behind at `EARLIER`. */
+    function elsewhere(act: () => void): VolumeData {
+      const here = get(volumesWithTrash);
+      vi.setSystemTime(Date.parse(EARLIER));
+      act();
+      const theirs = get(volumesWithTrash).v;
+      vi.setSystemTime(clock);
+      volumesWithTrash.set(here);
+      return theirs;
+    }
+
+    it.each([true, false])('stays when the visit comes home (peek uploaded: %s)', async (up) => {
+      updateProgress('v', 40, 12_000, false);
+      volumesWithTrash.set({ v: new VolumeData({ ...record(), lastProgressUpdate: OLD }) });
+      const finish = elsewhere(() => updateProgress('v', LAST_PAGE, 60_000, true));
+      const unread = elsewhere(() => markVolumeAsUnread('v'));
+      startVisit('v', clock);
+      await show(40);
+      await show(41, READ);
+      if (up) noteUploaded('v', Date.parse(record().lastProgressUpdate));
+      mergeIn(finish);
+      await show(40, QUICK);
+      expect(record()).toMatchObject({ progress: 40, completed: true, completedAt: EARLIER });
+      expect(Date.parse(record().lastProgressUpdate)).toBe(up ? START + READ + 1 : Date.parse(OLD));
+
+      await show(41, READ);
+      mergeIn(unread);
+      await show(40, QUICK);
+      expect(record()).toMatchObject({ progress: 40, completed: false, completedAt: undefined });
+      mergeIn(new VolumeData({ ...finish, lastProgressUpdate: OLD }));
+      expect(record().completed).toBe(false);
+    });
+
+    it('but a finish the visit made itself goes, also where it went up', async () => {
+      setRecord(40);
+      startVisit('v', clock);
+      await show(40);
+      await show(LAST_PAGE, READ);
+      const peek = new VolumeData(record());
+      noteUploaded('v', Date.parse(peek.lastProgressUpdate));
+      await show(40, QUICK);
+      await show(41, READ);
+      await show(40, QUICK);
+      mergeIn(peek);
+      expect(record()).toMatchObject({ progress: 40, completed: false, completedAt: undefined });
+    });
+
+    it('and the finish the visit found is not taken for its own on a second peek', async () => {
+      updateProgress('v', LAST_PAGE, 60_000, true);
+      const finish = new VolumeData({ ...record(), completedAt: OLD, lastProgressUpdate: OLD });
+      volumesWithTrash.set({ v: finish });
+      startVisit('v', clock);
+      await show(LAST_PAGE);
+      await show(LAST_PAGE - 1, QUICK);
+      await show(LAST_PAGE, QUICK);
+      expect(record()).toEqual(finish);
+      await show(LAST_PAGE - 1, READ);
+      const peek = Date.parse(record().lastProgressUpdate);
+      noteUploaded('v', peek);
+      await show(LAST_PAGE, QUICK);
+      expect(record()).toEqual(
+        new VolumeData({ ...finish, lastProgressUpdate: new Date(peek + 1).toISOString() })
+      );
+    });
+
+    it('nor is a finish that "Jump" guessed, or a "Jump" out of a finished volume', async () => {
+      setRecord(40);
+      const before = new VolumeData(record());
+      startVisit('v', clock);
+      await show(40);
+      jumpToPosition('v', LAST_PAGE, 60_000, true, Date.parse(EARLIER), LAST_PAGE + 1);
+      await show(LAST_PAGE, QUICK);
+      await show(40, QUICK);
+      expect(record()).toMatchObject({ progress: 40, completed: false, completedAt: undefined });
+      expect(record().lastProgressUpdate).toBe(before.lastProgressUpdate);
+
+      const finish = new VolumeData({
+        ...record(),
+        progress: LAST_PAGE,
+        completed: true,
+        completedAt: OLD,
+        finishClearedAt: undefined,
+        lastProgressUpdate: OLD
+      });
+      endVisit('v');
+      clock += 60 * 60_000;
+      vi.setSystemTime(clock);
+      volumesWithTrash.set({ v: finish });
+      startVisit('v', clock);
+      await show(LAST_PAGE);
+      jumpToPosition('v', 40, 12_000, false, Date.parse(EARLIER), LAST_PAGE + 1);
+      await show(40, QUICK);
+      await show(LAST_PAGE, QUICK);
+      expect(record()).toEqual(finish);
+    });
+
+    it('nor does an uploaded peek out-rank a finish still to come', async () => {
+      updateProgress('v', 40, 12_000, false);
+      volumesWithTrash.set({ v: new VolumeData({ ...record(), lastProgressUpdate: OLD }) });
+      const finish = elsewhere(() => updateProgress('v', LAST_PAGE, 60_000, true));
+      startVisit('v', clock);
+      await show(40);
+      await show(41, READ);
+      noteUploaded('v', Date.parse(record().lastProgressUpdate));
+      await show(40, QUICK);
+      mergeIn(finish);
+      expect(record()).toMatchObject({ progress: 40, completed: true, completedAt: EARLIER });
+    });
   });
 });

@@ -122,14 +122,14 @@
   {/each}
 
   {#if linked}
-    <Button size="xs" color="light" disabled={!editGate.allowed} onclick={() => (linkOpen = true)}
-      >Change</Button
-    >
+    <Button size="xs" color="light" disabled={!editGate.allowed} onclick={() => (linkOpen = true)}>
+      Change
+    </Button>
     <Button size="xs" color="light" disabled={!editGate.allowed} onclick={onUnlink}>Unlink</Button>
   {:else}
-    <Button size="xs" color="light" disabled={!editGate.allowed} onclick={() => (linkOpen = true)}
-      >Link…</Button
-    >
+    <Button size="xs" color="light" disabled={!editGate.allowed} onclick={() => (linkOpen = true)}>
+      Link…
+    </Button>
   {/if}
 
   <label class="ml-auto flex items-center gap-1">

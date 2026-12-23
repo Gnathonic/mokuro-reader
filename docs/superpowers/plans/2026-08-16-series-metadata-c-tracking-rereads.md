@@ -2368,14 +2368,18 @@ Expected: FAIL — component missing.
       size="xs"
       color="alternative"
       aria-label="Decrease read count"
-      onclick={() => setReadCount(-1)}>−</Button
+      onclick={() => setReadCount(-1)}
     >
+      −
+    </Button>
     <Button
       size="xs"
       color="alternative"
       aria-label="Increase read count"
-      onclick={() => setReadCount(1)}>+</Button
+      onclick={() => setReadCount(1)}
     >
+      +
+    </Button>
     <Button size="xs" color="alternative" onclick={confirmRestart} disabled={volumes.length === 0}>
       Restart series…
     </Button>
@@ -2477,9 +2481,9 @@ git commit -m "feat(series): tracking, read count and restart controls"
     <div class="flex flex-wrap items-center gap-3">
       {#if $anilistUser}
         {#key $anilistUser.name}
-          <span class="text-sm text-gray-700 dark:text-gray-300"
-            >Connected as {$anilistUser.name}</span
-          >
+          <span class="text-sm text-gray-700 dark:text-gray-300">
+            Connected as {$anilistUser.name}
+          </span>
         {/key}
         <Button size="xs" color="alternative" onclick={disconnect}>Disconnect</Button>
       {:else}

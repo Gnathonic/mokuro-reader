@@ -18,6 +18,7 @@
   import SeriesEditorModal from '#lib/components/Series/SeriesEditorModal.svelte';
   import AnkiFieldModal from '#lib/components/Reader/AnkiFieldModal.svelte';
   import ImportPreparingModal from '#lib/components/ImportPreparingModal.svelte';
+  import BrowserOcrResumeModal from '#lib/components/BrowserOcrResumeModal.svelte';
   import ProgressTracker from '#lib/components/ProgressTracker.svelte';
   import NightModeFilter from '#lib/components/NightModeFilter.svelte';
   import ThemeController from '#lib/components/ThemeController.svelte';
@@ -25,6 +26,7 @@
   import MigrationBlocker from '#lib/components/MigrationBlocker.svelte';
   import SwUpdateBanner from '#lib/components/SwUpdateBanner.svelte';
   import { initializeProviders } from '#lib/util/sync/init-providers.js';
+  import { queueSidecarBackfillForVolume } from '#lib/util/sync/sidecar-backfill.js';
   import { foregroundSync } from '#lib/util/sync/foreground-sync.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { initFileHandler } from '#lib/util/file-handler.js';
@@ -33,8 +35,11 @@
   import { initCatalogFileSync } from '#lib/metadata/catalog-file-sync.js';
   import { initSwUpdateDetection } from '#lib/util/sw-update.js';
   import { navigateBack, currentView } from '#lib/util/hash-router.js';
-  import { checkMigrationNeeded } from '#lib/catalog/migration/index.js';
+  import { escapeClaimed } from '#lib/util/escape-claim.js';
+  import { checkMigrationNeeded, hasCachedNoLegacyDb } from '#lib/catalog/migration/index.js';
   import { startThumbnailProcessing } from '#lib/catalog/db.js';
+  import { volumes as catalogVolumes } from '#lib/catalog/index.js';
+  import { sweepScratchFiles } from '#lib/import/archive-scratch.js';
   import { retirePreviousOcrLayers } from '#lib/catalog/retired-previous-ocr.js';
   import { fillSetAsideLayerVersions } from '#lib/catalog/set-aside-versions.js';
   import { historyDb } from '#lib/reading-history/history-db.js';
@@ -61,9 +66,10 @@
       .catch((error) => console.error('[interop] rig driver failed to load', error));
   }
 
-  // Migration state
+  // Migration state — skip the blocking loading gate synchronously on repeat
+  // boots once we've already confirmed no legacy 'mokuro' database exists.
   let migrationNeeded: 1 | 2 | null = $state(null);
-  let migrationChecked = $state(false);
+  let migrationChecked = $state(browser && hasCachedNoLegacyDb());
 
   interface Props {
     children?: import('svelte').Snippet;
@@ -102,6 +108,9 @@
   // Handle global Escape key for back navigation
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
+      // The view on screen has something of its own to close first
+      if (event.defaultPrevented || escapeClaimed()) return;
+
       // Don't interfere with Escape on inputs or textareas
       const target = event.target as HTMLElement;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
@@ -125,8 +134,9 @@
 
   // Initialize sync providers on app startup (non-blocking)
   onMount(async () => {
-    // Check if migration is needed first
-    if (browser) {
+    // Check if migration is needed first (skipped on repeat boots where we
+    // already confirmed no legacy v1/v2 'mokuro' DB exists).
+    if (browser && !migrationChecked) {
       try {
         migrationNeeded = await checkMigrationNeeded();
       } catch (error) {
@@ -143,8 +153,12 @@
     // One-time sweep of the removed experimental engines' API keys
     cleanupLegacyEngineCredentials();
 
-    // Start background thumbnail generation once startup checks are complete
-    startThumbnailProcessing();
+    // Start background thumbnail generation once startup checks are complete.
+    // Reuse the in-memory catalog volumes snapshot when already loaded to avoid
+    // a redundant full-table IDB value-cursor scan 1 second into startup.
+    startThumbnailProcessing(() => get(catalogVolumes), queueSidecarBackfillForVolume);
+    // Scratch space a closed or crashed tab left behind mid-import.
+    void sweepScratchFiles();
 
     // Reading history: create/refresh this device's facts. Never blocks start-up.
     touchDeviceRecord(
@@ -197,6 +211,22 @@
       .catch((error) => console.debug('[layers] previous-ocr cleanup skipped:', error))
       .then(() => fillSetAsideLayerVersions())
       .catch((error) => console.debug('[layers] set-aside version fill skipped:', error));
+
+    void import('#lib/browser-ocr/migrate.js')
+      .then(({ migrateLegacyBrowserOcr }) => migrateLegacyBrowserOcr())
+      .then((migrated) => {
+        if (migrated > 0) {
+          void import('#lib/metadata/layer-sync.js').then(({ scheduleLayerPush }) =>
+            scheduleLayerPush()
+          );
+        }
+      })
+      .catch((error) => console.debug('[Browser OCR] legacy migration skipped:', error))
+      .finally(() => {
+        void import('#lib/browser-ocr/resume.js')
+          .then(({ checkInterruptedBrowserOcr }) => checkInterruptedBrowserOcr())
+          .catch((error) => console.debug('[Browser OCR] resume check skipped:', error));
+      });
 
     // Prune expired cloud cover cache, fire-and-forget
     void import('#lib/catalog/cloud-covers.js')
@@ -259,6 +289,7 @@
     <SeriesEditorModal />
     <AnkiFieldModal />
     <ImportPreparingModal />
+    <BrowserOcrResumeModal />
     <ProgressTracker />
     <NightModeFilter />
     <ThemeController />

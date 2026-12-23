@@ -100,6 +100,34 @@ function getDownloadApi(sid: string, gateway?: string): any {
   return api;
 }
 
+/** In the Rubbish Bin, by this storage's own tree. A binned node still resolves by id. */
+function isBinned(storage: any, node: any): boolean {
+  for (let current = node; current; current = current.parent) {
+    if (current === storage.trash) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the SERVER now has `folder` in the Rubbish Bin. The worker's tree
+ * cannot say: it is loaded once and follows no server changes. A failed look
+ * is not a failed upload.
+ */
+async function serverHasBinned(storage: any, folder: any): Promise<boolean> {
+  try {
+    const response: any = await new Promise((resolve, reject) => {
+      storage.api.request({ a: 'f', c: 1, n: folder.nodeId }, (error: unknown, result: unknown) =>
+        error ? reject(error) : resolve(result)
+      );
+    });
+    const own = response?.f?.find((node: any) => node?.h === folder.nodeId);
+    return !!own?.p && own.p === storage.trash?.nodeId;
+  } catch (error) {
+    console.warn('Worker: could not check where the MEGA upload landed:', error);
+    return false;
+  }
+}
+
 /**
  * Resolve the series folder to upload into.
  *
@@ -107,7 +135,8 @@ function getDownloadApi(sid: string, gateway?: string): any {
  * and passes its node id here. Parallel upload workers must NEVER mkdir the series folder:
  * each worker has its own Storage tree, so concurrent mkdir creates duplicate series
  * folders. We resolve the folder by id, reloading once if our cached tree predates its
- * creation, and only fall back to name-based creation when no id was supplied.
+ * creation, and only fall back to name-based creation when no id was supplied or the
+ * folder is gone (deleted, or in the Rubbish Bin) since.
  */
 export async function resolveSeriesUploadFolder(
   storage: any,
@@ -116,16 +145,16 @@ export async function resolveSeriesUploadFolder(
 ): Promise<any> {
   if (seriesFolderNodeId) {
     let folder = storage.files?.[seriesFolderNodeId];
-    if (!folder) {
+    if (!folder || isBinned(storage, folder)) {
       await storage.reload(true);
       folder = storage.files?.[seriesFolderNodeId];
     }
-    if (folder) return folder;
-    // Id was provided but didn't resolve even after a reload — fall through rather than
-    // failing the upload outright.
+    if (folder && !isBinned(storage, folder)) return folder;
+    // Id was provided but names no live folder even after a reload — fall through rather
+    // than failing the upload outright.
   }
 
-  // Legacy fallback (only when no id was provided): find by name, create if missing.
+  // Fallback (no id, or its folder is gone): find by name, create if missing.
   let mokuroFolder = storage.root?.children?.find(
     (child: any) => child.name === 'mokuro-reader' && child.directory
   );
@@ -225,7 +254,7 @@ async function attachMegaThumbnail(fileNode: any, blob: Blob): Promise<void> {
 }
 
 export const megaCore: CloudProviderCore = {
-  async downloadFile({ credentials, onProgress }): Promise<ArrayBuffer> {
+  async downloadFile({ credentials, onProgress, sink }): Promise<ArrayBuffer> {
     const sid = requireCredentialString(credentials, 'sid', 'MEGA session id');
     const nodeId = requireCredentialString(credentials, 'nodeId', 'MEGA node id');
     const fileKey = requireCredentialString(credentials, 'fileKey', 'MEGA file key');
@@ -244,14 +273,32 @@ export const megaCore: CloudProviderCore = {
 
         const stream = file.download({});
         const chunks: Uint8Array[] = [];
+        // The stream delivers the file in order: with a sink, each piece goes
+        // to its offset and nothing is kept here.
+        let received = 0;
 
         stream.on('data', (chunk: Uint8Array) => {
-          chunks.push(chunk);
+          if (sink) {
+            try {
+              sink.write(chunk, received);
+            } catch (error) {
+              stream.destroy?.();
+              reject(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+          } else {
+            chunks.push(chunk);
+          }
+          received += chunk.byteLength;
         });
         stream.on('progress', (p: { bytesLoaded: number; bytesTotal: number }) => {
-          onProgress(p.bytesLoaded, p.bytesTotal);
+          onProgress?.(p.bytesLoaded, p.bytesTotal);
         });
         stream.on('end', async () => {
+          if (sink) {
+            resolve(new ArrayBuffer(0));
+            return;
+          }
           try {
             const blob = new Blob(chunks as BlobPart[]);
             const buffer = await blob.arrayBuffer();
@@ -347,6 +394,12 @@ export const megaCore: CloudProviderCore = {
 
       if (!uploadedFileId) {
         throw new Error('MEGA upload succeeded but did not return file ID');
+      }
+
+      // The series was deleted or renamed meanwhile: MEGA still took the file, into the bin.
+      // Never report that as a backup; a retry asks for the folder again.
+      if (await serverHasBinned(storage, seriesFolder)) {
+        throw new Error(`the folder '${seriesTitle}' was moved to the Rubbish Bin meanwhile`);
       }
 
       // Give image files a thumbnail so MEGA's file browser previews them without opening.

@@ -26,6 +26,7 @@ export interface LayerSummary {
   name: string;
   kind: VolumeOcrLayerKind;
   engine?: string;
+  incomplete?: true;
   updated_at: string;
   /** The provider the layer was last synced with: a cloud vouches for it (`forksOnEdit`). */
   cloud?: { provider: string };
@@ -44,6 +45,7 @@ export function summarizeLayers(rows: VolumeOcrLayer[]): LayerSummary[] {
       name: layerDisplayName(row),
       kind: row.kind,
       ...(row.engine ? { engine: row.engine } : {}),
+      ...(row.incomplete ? { incomplete: true } : {}),
       updated_at: row.updated_at,
       ...(row.cloud ? { cloud: { provider: row.cloud.provider } } : {})
     }));
@@ -64,22 +66,34 @@ export function layerSummaries(volumeUuid: string): Readable<LayerSummary[]> {
 
 /**
  * The layer the `L` hotkey moves to: Primary (null) → each layer in list
- * order → Primary again. A displayed id that is no longer listed (deleted
- * under us) restarts the cycle; with no layers at all it stays on Primary.
+ * order → Primary again. When `includePrimary` is false (an image-only volume
+ * with no primary OCR), cycles strictly through `layers`. A displayed id that
+ * is no longer listed (deleted under us) restarts the cycle; with no layers at
+ * all it stays on Primary.
  */
-export function nextLayerId(current: string | null, layers: LayerSummary[]): string | null {
+export function nextLayerId(
+  current: string | null,
+  layers: LayerSummary[],
+  includePrimary = true
+): string | null {
   if (layers.length === 0) return null;
   if (current === null) return layers[0].layer_id;
   const i = layers.findIndex((l) => l.layer_id === current);
   if (i === -1) return layers[0].layer_id;
-  return i + 1 < layers.length ? layers[i + 1].layer_id : null;
+  if (i + 1 < layers.length) return layers[i + 1].layer_id;
+  return includePrimary ? null : layers[0].layer_id;
 }
 
 /** The reverse of {@link nextLayerId}: Primary ← each layer ← Primary. */
-export function prevLayerId(current: string | null, layers: LayerSummary[]): string | null {
+export function prevLayerId(
+  current: string | null,
+  layers: LayerSummary[],
+  includePrimary = true
+): string | null {
   if (layers.length === 0) return null;
   if (current === null) return layers[layers.length - 1].layer_id;
   const i = layers.findIndex((l) => l.layer_id === current);
   if (i === -1) return layers[layers.length - 1].layer_id;
-  return i > 0 ? layers[i - 1].layer_id : null;
+  if (i > 0) return layers[i - 1].layer_id;
+  return includePrimary ? null : layers[layers.length - 1].layer_id;
 }

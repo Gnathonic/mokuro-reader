@@ -1366,6 +1366,27 @@ describe('goals.json', () => {
   });
 });
 
+describe('a mark across the volume merge', () => {
+  const marked = {
+    progress: 100,
+    chars: 10_000,
+    completed: true,
+    beforeMark: { progress: 40, chars: 4000 },
+    lastProgressUpdate: '2026-03-01T00:00:00.000Z'
+  };
+  const turned = { progress: 30, chars: 3000, lastProgressUpdate: '2026-04-01T00:00:00.000Z' };
+  const merge = (local: object, cloud: object) =>
+    svc.mergeVolumeData({ 'vol-1': local }, { 'vol-1': cloud })['vol-1'].beforeMark;
+
+  it('the page before it travels with the record that wins', () => {
+    const older = { ...turned, lastProgressUpdate: '2026-02-01T00:00:00.000Z' };
+    expect(merge(older, marked)).toEqual(marked.beforeMark);
+    expect(merge(marked, older)).toEqual(marked.beforeMark);
+    expect(merge(marked, turned)).toBeUndefined();
+    expect(merge(turned, marked)).toBeUndefined();
+  });
+});
+
 describe('completedAt across the volume merge', () => {
   const STAMP = '2026-03-01T00:00:00.000Z';
 

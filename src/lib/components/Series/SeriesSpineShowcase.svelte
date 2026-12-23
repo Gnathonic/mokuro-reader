@@ -663,8 +663,10 @@
       size="xs"
       color="alternative"
       disabled={!editGate.allowed}
-      onclick={() => setSeriesOffset(0)}>Reset</Button
+      onclick={() => setSeriesOffset(0)}
     >
+      Reset
+    </Button>
     <Button
       size="xs"
       color="alternative"

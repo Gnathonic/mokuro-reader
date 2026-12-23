@@ -16,8 +16,10 @@ export interface Series {
   volumes: VolumeMetadata[];
 }
 
+const displayTitleCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 function sortByDisplayTitle(a: Series, b: Series) {
-  return a.displayTitle.localeCompare(b.displayTitle, undefined, { sensitivity: 'base' });
+  return displayTitleCollator.compare(a.displayTitle, b.displayTitle);
 }
 
 /**

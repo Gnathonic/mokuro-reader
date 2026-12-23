@@ -285,3 +285,75 @@ jobs:
           name: rig-${{ matrix.target.name }}-${{ matrix.leg.name }}
           path: bunko/target/interop/rig/
           if-no-files-found: ignore
+
+  # Backward-compatibility smoke against the published stable mokuro-bunko
+  # release binary (e.g. v0.7.12), independent of the 0.8 nightly rig above.
+  # Exercises real bearer-token login, listing, download, upload, revocation,
+  # and password-change handling via `e2e/bunko-tokens.spec.ts`.
+  bunko-release:
+    name: Published Bunko compat (${{ vars.BUNKO_RELEASE_TAG || 'v0.7.12' }})
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUNKO_RELEASE_TAG: ${{ vars.BUNKO_RELEASE_TAG || 'v0.7.12' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download published mokuro-bunko binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p bunko-release
+          gh release download "$BUNKO_RELEASE_TAG" -R Gnathonic/mokuro-bunko -D bunko-release \
+            -p 'mokuro-bunko-*-linux-x64.tar.gz' -p 'SHA256SUMS'
+          tarball=$(ls bunko-release/mokuro-bunko-*-linux-x64.tar.gz)
+          (cd bunko-release && grep "$(basename "$tarball")" SHA256SUMS | sha256sum -c -)
+          tar -xzf "$tarball" -C bunko-release
+          bin=$(find bunko-release -maxdepth 3 -type f -name mokuro-bunko | head -n 1)
+          test -n "$bin"
+          chmod +x "$bin"
+          echo "BUNKO_BIN=$PWD/$bin" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies and Chromium
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Start throwaway published mokuro-bunko and run token/WebDAV E2E
+        run: |
+          data_dir=$(mktemp -d)
+          cfg="$data_dir/config.yaml"
+          pw_file="$data_dir/pw.txt"
+          printf 'e2e-bunko-release-pw' > "$pw_file"
+          cat > "$cfg" <<EOF
+          storage:
+            base_path: $data_dir
+          ocr:
+            backend: skip
+          EOF
+          node scripts/seed-bunko-tokens-library.mjs "$data_dir/library"
+          "$BUNKO_BIN" -c "$cfg" admin add-user reader --role uploader --password "$(cat "$pw_file")"
+          "$BUNKO_BIN" -c "$cfg" serve --host 127.0.0.1 --port 5197 --ocr skip > "$data_dir/bunko.log" 2>&1 &
+          bunko_pid=$!
+          trap 'kill "$bunko_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 60); do
+            if curl -sf http://127.0.0.1:5197/api/health > /dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:5197/api/health
+          E2E_BUNKO_URL=http://127.0.0.1:5197 \
+          E2E_BUNKO_USER=reader \
+          E2E_BUNKO_PW_FILE="$pw_file" \
+          E2E_BUNKO_DB="$data_dir/mokuro.db" \
+            npx playwright test e2e/bunko-tokens.spec.ts

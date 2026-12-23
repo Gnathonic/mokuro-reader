@@ -13,5 +13,7 @@
   "include": ["src", "vite.config.ts"],
   // The service worker runs in a worker scope, not a window: it is not part of
   // this program (SvelteKit warns until it is excluded).
-  "exclude": ["src/service-worker.js"]
+  // bunko-web is wasm-bindgen output, prebuilt in mokuro-bunko: its imports
+  // resolve to the generated .d.ts beside it.
+  "exclude": ["src/service-worker.js", "src/lib/browser-ocr/bunko-web/*.js"]
 }

@@ -59,7 +59,22 @@ function basenameOf(path: string): string {
 }
 
 /**
- * Every predicate here reads names by their fold (fold v2, `$lib/util/names/fold`):
+ * Is `path` a file DIRECTLY in `folder`? A volume's archive and sidecars sit
+ * beside each other in the series folder; anything deeper (a page image in
+ * `<Series>/<Volume>/`) is no volume's file, whatever its name. Asked against
+ * the folder rather than by counting segments: a Google Drive folder name may
+ * itself hold a `/`. `folder` is spelled as the listing spells it
+ * (`resolveCloudFolderTitle`): two spellings a case-sensitive store lists side
+ * by side are two folders here, so a delete in one never reaches the other.
+ */
+export function isDirectlyInFolder(path: string, folder: string): boolean {
+  const trimmed = path.replace(/^\/+|\/+$/g, '');
+  const prefix = `${folder.replace(/^\/+|\/+$/g, '')}/`;
+  return trimmed.startsWith(prefix) && !trimmed.slice(prefix.length).includes('/');
+}
+
+/**
+ * Every predicate here reads names by their fold (fold v2, `#lib/util/names/fold`):
  * the library is case-insensitive and case-preserving on every host and store,
  * so `VOL 1.CBZ`, `Vol 1.cb\u{200B}z` and `Vol 1.cbz` are one name to the
  * reader exactly as they are one entry to Bunko (sidecar names rule 2, R1-R2,

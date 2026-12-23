@@ -1,0 +1,15 @@
+{
+  "about": "Prebuilt from mokuro-bunko's crates/bunko-web (see its README: cargo build --profile web, wasm-bindgen --target web; assets/ctc-steps.onnx). Never edit by hand: rebuild in bunko and copy, then update this file.",
+  "bunko_commit": "7a53edd124bc3e830c11f33ad4a57ad5d82ae65e",
+  "wasm_bindgen": "0.2.130",
+  "sha256": {
+    "bunko_web.d.ts": "071372031b77cc804bcf6167a5fbed56f7aac336be3f614e3f099d577edf2f32",
+    "bunko_web.js": "325713d68a7e08d37ccc9bd69f3fe3f0c109da490100e6d11ba3292adc3a6f7d",
+    "bunko_web_bg.wasm": "6859aa9b991d1ed7e875f4ac101ddce0319c6efe316ff45da25af264b05dcf2a",
+    "bunko_web_bg.wasm.d.ts": "7296acef2e2d18f316ccc8ab02f7438c5614cb9ae8276495b30e9a97849b6cce",
+    "ctc-steps.onnx": "8b46908d002a1a12064f4b31f94432fd5c04b486962c18a10404fae6d05a39a3"
+  },
+  "build": "RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Ctarget-feature=-reference-types,-multivalue\" cargo build -Zbuild-std=std,panic_abort --locked -p bunko-web --profile web --target wasm32-unknown-unknown",
+  "rustc": "1.99.1",
+  "target_note": "Build std and the crate without reference types to avoid WebKit crashes in externref table writes on iOS."
+}

@@ -2,7 +2,7 @@
 export type { MigrationProgressCallback, MigrationProgress, MigrationPhase } from './types';
 
 // Detection
-export { checkMigrationNeeded, deleteOldDatabase } from './detection';
+export { checkMigrationNeeded, deleteOldDatabase, hasCachedNoLegacyDb } from './detection';
 
 // Migration
 export {

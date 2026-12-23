@@ -13,7 +13,6 @@
   import UploadModal from './UploadModal.svelte';
   import Icon from '#lib/assets/icon.webp';
   import { showSnackbar } from '#lib/util/index.js';
-  import { tokenManager } from '#lib/util/sync/providers/google-drive/index.js';
   import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
   import { unifiedProviderState } from '#lib/util/sync/unified-provider-state.js';
 
@@ -62,21 +61,32 @@
     return () => clearInterval(interval);
   });
 
-  // Google Drive specific: Update token minutes every 10 seconds when authenticated
+  // Google Drive specific: Update token minutes every 10 seconds when authenticated.
+  // Lazy-import `tokenManager` so non-Drive users don't pull Google Drive into the root bundle.
   $effect(() => {
     if (!isGoogleDrive || !providerState.isAuthenticated) {
       tokenMinutesLeft = null;
       return;
     }
 
-    const updateTokenTime = () => {
-      tokenMinutesLeft = tokenManager.getExpiryMinutes();
+    let cancelled = false;
+    let interval: ReturnType<typeof setInterval> | undefined;
+
+    void import('#lib/util/sync/providers/google-drive/token-manager.js').then(
+      ({ tokenManager }) => {
+        if (cancelled) return;
+        const updateTokenTime = () => {
+          tokenMinutesLeft = tokenManager.getExpiryMinutes();
+        };
+        updateTokenTime(); // Initial update
+        interval = setInterval(updateTokenTime, 10000); // Update every 10 seconds
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      if (interval) clearInterval(interval);
     };
-
-    updateTokenTime(); // Initial update
-    const interval = setInterval(updateTokenTime, 10000); // Update every 10 seconds
-
-    return () => clearInterval(interval);
   });
 
   // Define event handlers
@@ -122,7 +132,11 @@
   // the auth backend is in use).
   function handleTokenRefresh() {
     if (isGoogleDrive && providerState.isAuthenticated) {
-      tokenManager.reconnect();
+      void import('#lib/util/sync/providers/google-drive/token-manager.js').then(
+        ({ tokenManager }) => {
+          tokenManager.reconnect();
+        }
+      );
       showSnackbar(`Refreshing ${providerDisplayName} session...`);
     }
   }
@@ -248,5 +262,9 @@
   </Navbar>
 </div>
 
-<Settings bind:open={settingsOpen} />
-<UploadModal bind:open={uploadModalOpen} />
+{#if settingsOpen}
+  <Settings bind:open={settingsOpen} />
+{/if}
+{#if uploadModalOpen}
+  <UploadModal bind:open={uploadModalOpen} />
+{/if}

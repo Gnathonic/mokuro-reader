@@ -372,9 +372,14 @@ async function cardVolume(volumeId: string): Promise<VolumeMetadata | null> {
     );
     return { ...row, ...fields };
   };
-  const row = await db.volumes.get(volumeId);
-  if (row) return decorated(row);
+  // ONE read of the table answers both questions (is there a row by this id,
+  // and which placeholders do the rows leave). Two reads, a `get` and then
+  // this, let a row the app materializes between them (the cover service's
+  // batch, ~100 ms after the catalog first shows the volume) be missed by the
+  // first and shadow the placeholder in the second: no volume at all.
   const rows = await db.volumes.toArray();
+  const row = rows.find((r) => r.volume_uuid === volumeId);
+  if (row) return decorated(row);
   const placeholders = generatePlaceholders(files, rows, indexMap);
   // Listed before its series index arrived (in the background, after a
   // listing): the card then carried the id its path gives, the index's since.

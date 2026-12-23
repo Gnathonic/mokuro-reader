@@ -5,6 +5,9 @@ const port = Number(process.env.E2E_PORT ?? 5173);
 
 export default defineConfig({
   testDir: 'e2e',
+  // The import framework has its own config (`playwright.import.config.ts`): its
+  // specs own a browser and a profile each, and its support tests are Vitest's.
+  testIgnore: 'import/**',
   // Generous per test: import, sync and reader flows run several seconds each,
   // and a loaded machine (16 workers on one dev server, or other work) can
   // triple that. A real failure still fails — just later.

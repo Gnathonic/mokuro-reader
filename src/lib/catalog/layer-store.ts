@@ -113,7 +113,10 @@ export function updateLayerMeta(
   volumeUuid: string,
   layerId: string,
   changes: Partial<
-    Pick<VolumeOcrLayer, 'name' | 'cloud' | 'kind' | 'engine' | 'named_by_user' | 'mokuro_version'>
+    Pick<
+      VolumeOcrLayer,
+      'name' | 'cloud' | 'kind' | 'engine' | 'named_by_user' | 'mokuro_version' | 'paused'
+    >
   >
 ): Promise<number> {
   return metaTable(db).update([volumeUuid, layerId], changes);

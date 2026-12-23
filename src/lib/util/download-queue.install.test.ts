@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { OCR_FILE_BYTES } from './bounded-inflate';
 
 /**
  * The install step of a download: what lands on the row once the archive is
@@ -335,6 +336,23 @@ describe('OCR layers riding a downloaded archive', () => {
     expect(decompressed.layerFiles).toBeUndefined();
   });
 
+  it('does not hold any number of packed layers in memory', async () => {
+    vi.mocked(processVolume).mockClear();
+    const packed = await new Response(
+      new Blob([new Uint8Array(OCR_FILE_BYTES * 0.8)])
+        .stream()
+        .pipeThrough(new CompressionStream('gzip'))
+    ).arrayBuffer();
+    const layers = ['gcv', 'tr-en', 'tr-de'].map((id) => ({
+      filename: `Vol 1.${id}.mokuro.gz`,
+      data: packed
+    }));
+    await expect(processVolumeData(layers as never, placeholder(), 10)).rejects.toThrow(
+      /unpacks to more than/
+    );
+    expect(processVolume).not.toHaveBeenCalled();
+  }, 60_000);
+
   it('hands the primary to the import, attaches the embedded layers after the save, then pulls the listed ones', async () => {
     vi.mocked(processVolume).mockResolvedValue(processed());
     attachLayerToVolume.mockClear();
@@ -376,6 +394,20 @@ describe('the primary sidecar an install records its hash against', () => {
     const p = processed();
     return { ...p, metadata: { ...p.metadata, mokuroSha256: 'a'.repeat(64) } };
   }
+
+  it('a sidecar that unpacks to more than any OCR file fails the install, saving nothing', async () => {
+    const module = 'node:zlib';
+    const { gzipSync } = await import(/* @vite-ignore */ module);
+    const data = new Uint8Array(gzipSync(new Uint8Array(OCR_FILE_BYTES + 1), { level: 1 })).buffer;
+    await expect(
+      processVolumeData(
+        [{ filename: 'Vol 1.mokuro.gz', data, cloudSidecar: sidecarAt }] as never,
+        placeholder(),
+        10
+      )
+    ).rejects.toThrow(/unpacks to more than/i);
+    expect(saveVolume).not.toHaveBeenCalled();
+  }, 30_000);
 
   it('the listed sidecar beats the archive’s embedded copy, and the save learns where it is stored', async () => {
     vi.mocked(processVolume).mockResolvedValue(withHash());

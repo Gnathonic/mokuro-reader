@@ -5,7 +5,8 @@
  * This module contains pure logic without Worker-specific code.
  */
 
-import { BlobReader, ZipReader, Uint8ArrayWriter, configure } from '@zip.js/zip.js';
+import { BlobReader, ZipReader, configure, type FileEntry } from '@zip.js/zip.js';
+import { readEntryWithZipJs } from './archive-limits';
 import { isSystemFile, isImageExtension, isMokuroExtension } from './types';
 
 // Configure zip.js to not use web workers in Node.js environments
@@ -95,6 +96,42 @@ function isThumbnailSidecarPath(path: string, pathPrefix: string): boolean {
 }
 
 /**
+ * Which entries of an archive are the pages of which volume.
+ *
+ * Names only: the entries themselves become Files without passing through
+ * memory (`archive-reader.ts`). A page is an image under the volume's prefix
+ * that is not a system file and not the volume's own thumbnail sidecar.
+ *
+ * @param filenames - Every entry path of the archive
+ * @param volumes - Volume definitions with path prefixes
+ * @returns volumeId → (entry path → path inside the volume)
+ */
+export function planVolumeEntries(
+  filenames: Iterable<string>,
+  volumes: VolumeExtractDef[]
+): Map<string, Map<string, string>> {
+  const plan = new Map<string, Map<string, string>>();
+  const prefixOf = new Map<string, string>();
+  const volumePrefixes = new Map<string, string>();
+  for (const volume of volumes) {
+    plan.set(volume.id, new Map());
+    prefixOf.set(volume.id, volume.pathPrefix);
+    volumePrefixes.set(volume.pathPrefix, volume.id);
+  }
+  for (const filename of filenames) {
+    if (isSystemFile(filename)) continue;
+    const volumeId = matchFileToVolume(filename, volumePrefixes);
+    if (!volumeId) continue;
+    const ext = filename.split('.').pop()?.toLowerCase() || '';
+    if (!isImageExtension(ext)) continue;
+    const prefix = prefixOf.get(volumeId) ?? '';
+    if (isThumbnailSidecarPath(filename, prefix)) continue;
+    plan.get(volumeId)!.set(filename, getRelativePath(filename, prefix));
+  }
+  return plan;
+}
+
+/**
  * Calculate relative path for a file within a volume
  *
  * @param filename - Full filename from archive
@@ -175,11 +212,10 @@ export async function extractArchiveByVolumes(
     const results = await Promise.all(
       batch.map(async ({ entry, volumeId }) => {
         try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
+          const data = await readEntryWithZipJs(entry as FileEntry);
           return {
             filename: entry.filename,
-            data: uint8Array.buffer as ArrayBuffer,
+            data,
             volumeId
           };
         } catch (err) {
@@ -317,17 +353,15 @@ export async function decompressArchive(
             // List all files, but only extract content for filtered ones
             const shouldExtract = shouldExtractContent(entry.filename);
             if (shouldExtract) {
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
-              return { filename: entry.filename, data: uint8Array.buffer as ArrayBuffer };
+              const data = await readEntryWithZipJs(entry as FileEntry);
+              return { filename: entry.filename, data };
             } else {
               // Return entry with empty data (just for listing)
               return { filename: entry.filename, data: new ArrayBuffer(0) };
             }
           } else if (shouldExtractContent(entry.filename)) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
-            return { filename: entry.filename, data: uint8Array.buffer as ArrayBuffer };
+            const data = await readEntryWithZipJs(entry as FileEntry);
+            return { filename: entry.filename, data };
           } else if (listOnly) {
             return { filename: entry.filename, data: new ArrayBuffer(0) };
           }

@@ -1,23 +1,43 @@
 # Changelog
 
-## [Unreleased]
-
-### Added
-
-- Local Folder: see the OCR queue of a mokuro-bunko that manages the folder, and leave
-  series.json and catalog.json to it (mokuro-bunko needs 0.8)
-
-### Changed
-
-- Server OCR status is read per series, and only while its series page is open: far
-  less data, and no more freezes on a long queue (mokuro-bunko needs 0.8)
-- Server OCR says "starting", "soon" and "finishing"
-- Finished server OCR arrives by listing only its series, not the whole library
+## [1.12.3] - 2026-12-23
 
 ### Fixed
 
-- Server OCR of an image-only volume installs the same way however it arrives: a
-  later rename keeps its provenance, and the series renames as one
+- New covers no longer come out black on some Firefox-based browsers (#422, @BalderSKY)
+
+## [1.12.2] - 2026-12-13
+
+### Fixed
+
+- Local OCR uses less memory on iPhone and iPad to prevent crashes when starting a volume
+- Local OCR updates only the page it finishes. Images and text on other pages stay in place, so you can keep using dictionary and selection tools while OCR runs
+
+## [1.12.1] - 2026-12-13
+
+### Fixed
+
+- Volumes open again on iPhone when “Open reader in fullscreen” is enabled
+
+## [1.12.0] - 2026-12-13
+
+### Added
+
+- Run OCR on image-only manga in your browser (#153, @brianhvo02)
+- Use Page Up, Page Down, or Space to scroll through pages larger than the screen (#283, @jakobnator)
+- Edit a volume's completion date (#304, @kos-mos-cow-bunkle)
+- Support for seeing OCR ETAs on all volumes with Mokuro-Bunko 0.8 (coming soon)
+
+### Changed
+
+- The library opens faster and covers appear sooner
+- ZIP and CBZ files import faster and use less memory
+- OCR layers show which engine created them
+
+### Fixed
+
+- Revisiting a finished volume keeps it marked as read with its original date (#304, @kos-mos-cow-bunkle)
+- Series can be renamed after image-only volumes receive server OCR
 
 ## [1.11.0] - 2026-11-07
 

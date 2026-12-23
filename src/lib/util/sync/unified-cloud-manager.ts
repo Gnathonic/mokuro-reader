@@ -90,6 +90,7 @@ import {
   cbzStemsOf,
   classifyMokuroSidecar,
   isCbzFile,
+  isDirectlyInFolder,
   isMokuroFile,
   layerOwnerArchive,
   splitLayerSidecarName,
@@ -161,6 +162,9 @@ interface VolumeLayerFile {
  * layer-shaped file whose stem folds to the LOCAL title is that volume's,
  * unless the listing says its whole base is another volume's primary
  * (`<Volume>.<id>.cbz` listed).
+ *
+ * `folderFiles` are the files DIRECTLY in the series folder (`filesInFolder`):
+ * names are compared by basename, so a subfolder's would read as this one's.
  */
 function layerFilesOfVolume(
   folderFiles: CloudFileMetadata[],
@@ -286,7 +290,7 @@ interface ListingFolderIndex {
   foldedFolders: Map<string, string[]>;
   /**
    * `<folded folder>\n<folded volume>` → every listed `.cbz` folding onto that
-   * pair, at any depth, in listing order. The records themselves, so a folded
+   * pair, directly in the folder, in listing order. The records themselves, so a folded
    * HIT is answered from here too (`getCloudFile`), not by a series filter.
    */
   foldedArchives: Map<string, CloudFileMetadata[]>;
@@ -428,51 +432,60 @@ class UnifiedCloudManager {
     return this.listingWork.size > 0;
   }
 
+  // Lazily memoized derived store so every subscriber (VolumeItem, BackupButton,
+  // SeriesView, catalog, etc.) shares ONE O(files) mapping pass instead of
+  // cloning the entire cloud file map once per mounted component, without
+  // touching `cacheManager.allFiles` at module import time.
+  private cloudFilesStore: Readable<Map<string, CloudVolumeWithProvider[]>> | null = null;
+
   /**
    * Store containing cloud volumes from the current provider
    * Returns Map<seriesTitle, CloudVolumeWithProvider[]> for efficient series-based operations
    * Delegates to cacheManager and adds provider field to each file
    */
   get cloudFiles(): Readable<Map<string, CloudVolumeWithProvider[]>> {
-    return derived(
-      cacheManager.allFiles,
-      ($filesMap) => {
-        const provider = this.getActiveProvider();
-        if (!provider) return new Map();
+    if (!this.cloudFilesStore) {
+      this.cloudFilesStore = derived(
+        cacheManager.allFiles,
+        ($filesMap) => {
+          const provider = this.getActiveProvider();
+          if (!provider) return new Map();
 
-        // Reading history (`history/<device>/…`) is not part of the catalog.
-        // Leaving it out — and handing back the SAME map when nothing else
-        // changed — matters: the catalog re-derives every placeholder whenever
-        // this map's identity changes, and a history upload lands in the
-        // listing cache on every sync. The signature is content, not array
-        // identity: caches update their per-folder arrays in place.
-        let signature = provider.type;
-        for (const [seriesTitle, files] of $filesMap.entries()) {
-          if (seriesTitle === HISTORY_FOLDER) continue;
-          signature += `\n${seriesTitle}`;
-          for (const f of files) {
-            signature += `\t${f.fileId}|${f.path}|${f.modifiedTime}|${f.size}|${f.description ?? ''}`;
+          // Reading history (`history/<device>/…`) is not part of the catalog.
+          // Leaving it out — and handing back the SAME map when nothing else
+          // changed — matters: the catalog re-derives every placeholder whenever
+          // this map's identity changes, and a history upload lands in the
+          // listing cache on every sync. The signature is content, not array
+          // identity: caches update their per-folder arrays in place.
+          let signature = provider.type;
+          for (const [seriesTitle, files] of $filesMap.entries()) {
+            if (seriesTitle === HISTORY_FOLDER) continue;
+            signature += `\n${seriesTitle}`;
+            for (const f of files) {
+              signature += `\t${f.fileId}|${f.path}|${f.modifiedTime}|${f.size}|${f.description ?? ''}`;
+            }
           }
-        }
-        if (this.lastCloudFiles?.signature === signature) return this.lastCloudFiles.map;
+          if (this.lastCloudFiles?.signature === signature) return this.lastCloudFiles.map;
 
-        // Add provider field to each file in the map
-        const resultMap = new Map<string, CloudVolumeWithProvider[]>();
-        for (const [seriesTitle, files] of $filesMap.entries()) {
-          if (seriesTitle === HISTORY_FOLDER) continue;
-          resultMap.set(
-            seriesTitle,
-            files.map((file) => ({
-              ...file,
-              provider: provider.type
-            }))
-          );
-        }
-        this.lastCloudFiles = { signature, map: resultMap };
-        return resultMap;
-      },
-      new Map()
-    );
+          // Add provider field to each file in the map
+          const resultMap = new Map<string, CloudVolumeWithProvider[]>();
+          for (const [seriesTitle, files] of $filesMap.entries()) {
+            if (seriesTitle === HISTORY_FOLDER) continue;
+            resultMap.set(
+              seriesTitle,
+              files.map((file) => ({
+                ...file,
+                provider: provider.type
+              }))
+            );
+          }
+          this.lastCloudFiles = { signature, map: resultMap };
+          return resultMap;
+        },
+        new Map()
+      );
+    }
+    return this.cloudFilesStore;
   }
 
   private lastCloudFiles: {
@@ -671,6 +684,18 @@ class UnifiedCloudManager {
    */
   getCloudVolumesBySeries(seriesTitle: string): CloudFileMetadata[] {
     return cacheManager.getBySeries(seriesTitle) as CloudFileMetadata[];
+  }
+
+  /**
+   * The files DIRECTLY in a series folder, as the cloud spells it.
+   * {@link getCloudVolumesBySeries} answers with everything below the folder;
+   * whatever pairs files with a volume by NAME must read this instead, or a
+   * delete or rename reaches a namesake in a subfolder.
+   */
+  private filesInFolder(folderTitle: string): CloudFileMetadata[] {
+    return this.getCloudVolumesBySeries(folderTitle).filter((file) =>
+      isDirectlyInFolder(file.path, folderTitle)
+    );
   }
 
   /**
@@ -901,10 +926,7 @@ class UnifiedCloudManager {
       // under: a caller holding the local spelling of a decomposed folder must
       // still find the sidecar it is cleaning up after.
       const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-      const stillHasArchive = this.getCloudVolumesBySeries(folderTitle).some((file) =>
-        isCbzFile(normalizeCloudPath(file.path))
-      );
-      if (stillHasArchive) return;
+      if (this.cloudVolumeTitles(folderTitle).size > 0) return;
 
       // A server that compiles `series.json` refuses a client DELETE of it and
       // retires the orphan itself; only the local cache is ours to drop.
@@ -945,6 +967,10 @@ class UnifiedCloudManager {
    * alone, so it answers "is anything backed up?" and "is that path taken?".
    * Anything that deletes or moves must go through
    * `getSweepableCloudFilesForVolume` instead.
+   *
+   * Only files directly in the series folder match by fold; the exact match is
+   * on the whole path, so it reaches deeper only for a title that itself holds
+   * a `/` (a legacy backup).
    */
   getManagedCloudFilesForVolume(seriesTitle: string, volumeTitle: string): CloudFileMetadata[] {
     return this.volumeCloudFiles(seriesTitle, volumeTitle).files;
@@ -978,7 +1004,7 @@ class UnifiedCloudManager {
     volumeTitle: string
   ): { files: CloudFileMetadata[]; layers: VolumeLayerFile[] } {
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-    const files = this.getCloudVolumesBySeries(folderTitle);
+    const files = this.filesInFolder(folderTitle);
     const folderPath = normalizeCloudPath(folderTitle);
     const basePath = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
     const providerType = this.getActiveProvider()?.type;
@@ -987,7 +1013,7 @@ class UnifiedCloudManager {
     const key = normalizeVolumeTitleKey(volumeTitle);
     const archives = files.filter((file) => {
       const path = normalizeCloudPath(file.path);
-      if (!isCbzFile(path) || foldName(parentOfPath(path)) !== foldName(folderPath)) return false;
+      if (!isCbzFile(path)) return false;
       return (
         stripManagedFileExtension(path) === basePath ||
         (!!key && normalizeVolumeTitleKey(cbzStemOf(basenameOfPath(path)) ?? '') === key)
@@ -1005,16 +1031,14 @@ class UnifiedCloudManager {
     if (archiveName !== undefined) {
       const archive = (exactArchive ??
         archives.find((f) => basenameOfPath(f.path) === archiveName))!;
-      const dir = parentOfPath(normalizeCloudPath(archive.path));
-      const inDir = files.filter((file) => parentOfPath(normalizeCloudPath(file.path)) === dir);
       const folder = new FolderNames([
-        ...inDir.map((file) => basenameOfPath(file.path)),
+        ...files.map((file) => basenameOfPath(file.path)),
         ...foreign
       ]);
       const owned = new Map(folder.volumeFiles(archiveName).map(({ name, file }) => [name, file]));
       const out: CloudFileMetadata[] = [];
       const layers: VolumeLayerFile[] = [];
-      for (const file of inDir) {
+      for (const file of files) {
         const name = basenameOfPath(file.path);
         // Every listed copy of the archive itself (a store may list two).
         if (name === archiveName) {
@@ -1041,7 +1065,9 @@ class UnifiedCloudManager {
       files: [...group, ...localLayers.map((l) => l.file)],
       layers: localLayers
     });
-    const exact = files.filter(
+    // The whole path, so a title that itself holds a `/` (a legacy backup) is
+    // found where it lies, below the series folder.
+    const exact = this.getCloudVolumesBySeries(folderTitle).filter(
       (file) =>
         notForeign(file) && stripManagedFileExtension(normalizeCloudPath(file.path)) === basePath
     );
@@ -1667,8 +1693,9 @@ class UnifiedCloudManager {
       // names no volume: placed by the folder's archives — or, with its
       // archive unlisted, by the LOCAL title — as the per-volume rename places
       // it, it is its volume's, never a cloud-only one.
+      const directFiles = this.filesInFolder(oldFolderTitle);
       const knownLayerFiles = new Set(
-        volumes.flatMap((v) => layerFilesOfVolume(existingFiles, v.volumeTitle).map((l) => l.file))
+        volumes.flatMap((v) => layerFilesOfVolume(directFiles, v.volumeTitle).map((l) => l.file))
       );
       const cloudOnlyBases = [
         ...new Set(
@@ -1809,7 +1836,7 @@ class UnifiedCloudManager {
    * linger in the cache until the next full fetch.
    */
   private getCloudSeriesFile(seriesTitle: string): CloudFileMetadata | undefined {
-    const candidates = this.getCloudVolumesBySeries(seriesTitle).filter((file) =>
+    const candidates = this.filesInFolder(seriesTitle).filter((file) =>
       isSeriesFilePath(file.path)
     );
     return candidates.reduce<CloudFileMetadata | undefined>(
@@ -1924,10 +1951,10 @@ class UnifiedCloudManager {
     return best;
   }
 
-  /** Volume titles the cloud listing shows as `.cbz` archives in a series folder. */
+  /** Volume titles the cloud listing shows as `.cbz` archives DIRECTLY in a series folder. */
   private cloudVolumeTitles(seriesTitle: string): Set<string> {
     const titles = new Set<string>();
-    for (const file of this.getCloudVolumesBySeries(seriesTitle)) {
+    for (const file of this.filesInFolder(seriesTitle)) {
       const path = normalizeCloudPath(file.path);
       const stem = cbzStemOf(path.split('/').pop() ?? '');
       if (stem !== null) titles.add(stem);
@@ -2029,9 +2056,8 @@ class UnifiedCloudManager {
         if (!folders) foldedFolders.set(folderKey, [parts[0]]);
         else if (!folders.includes(parts[0])) folders.push(parts[0]);
       }
-      if (isCbzFile(path)) {
-        const base = stripManagedFileExtension(path);
-        const name = base.slice(base.lastIndexOf('/') + 1);
+      if (parts.length === 2 && isCbzFile(parts[1])) {
+        const name = stripManagedFileExtension(parts[1]);
         const archiveKey = `${folderKey}\n${normalizeVolumeTitleKey(name)}`;
         const archives = foldedArchives.get(archiveKey);
         if (archives) archives.push(file);
@@ -2287,7 +2313,10 @@ class UnifiedCloudManager {
     // on every write, not just a backfill-triggered one — an ordinary install
     // or fact edit is exactly where an INSTALLED row picks up its own
     // `mokuro_size`/`cover_size` stamps (see `buildSeriesFile`).
-    const cloudSidecarStamps = buildCloudSidecarStamps(this.getCloudVolumesBySeries(folderTitle));
+    const cloudSidecarStamps = buildCloudSidecarStamps(
+      this.getCloudVolumesBySeries(folderTitle),
+      folderTitle
+    );
 
     return { folderTitle, folderKey, meta, localVolumes, cloudTitles, cloudSidecarStamps };
   }

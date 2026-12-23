@@ -1,3 +1,4 @@
+import { inflate } from '#lib/util/bounded-inflate.js';
 import { legacyDeviceFor } from './paths';
 import type {
   EventPayload,
@@ -153,6 +154,9 @@ export async function encodeSegment(
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+/** Unpacked. An event is some 50 bytes, so this is over a million page views in one month. */
+const MAX_SEGMENT_BYTES = 64 * 2 ** 20;
+
 export async function decodeSegment(
   bytes: Uint8Array
 ): Promise<{ header: SegmentHeader; events: ReadingEvent[] }> {
@@ -160,10 +164,8 @@ export async function decodeSegment(
   try {
     // Copied into an ArrayBuffer-backed view: the DOM types refuse a view that
     // may sit on a SharedArrayBuffer as a BlobPart.
-    const stream = new Blob([new Uint8Array(bytes)])
-      .stream()
-      .pipeThrough(new DecompressionStream('deflate-raw'));
-    parsed = JSON.parse(await new Response(stream).text());
+    const json = await inflate(new Blob([new Uint8Array(bytes)]), 'deflate-raw', MAX_SEGMENT_BYTES);
+    parsed = JSON.parse(await json.text());
   } catch (error) {
     throw new SegmentFormatError(`unreadable segment: ${String(error)}`);
   }

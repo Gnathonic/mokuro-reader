@@ -17,3 +17,5 @@ yarn.lock
 
 # Bunko's contract files, vendored byte for byte (scripts/vendor-contract.mjs)
 src/lib/interop/contract/
+# Prebuilt by mokuro-bunko (src/lib/browser-ocr/bunko-web/SOURCE.json): byte-for-byte
+/src/lib/browser-ocr/bunko-web/

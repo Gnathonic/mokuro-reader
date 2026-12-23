@@ -11,13 +11,9 @@
  * itself: the repository check would flag it otherwise.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-// @ts-expect-error no type declarations for node:child_process in this project
 import { spawnSync } from 'node:child_process';
-// @ts-expect-error no type declarations for node:fs in this project
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-// @ts-expect-error no type declarations for node:os in this project
 import { tmpdir } from 'node:os';
-// @ts-expect-error no type declarations for node:path in this project
 import { dirname, join } from 'node:path';
 
 // The one Node global read here (the project carries no `@types/node`).

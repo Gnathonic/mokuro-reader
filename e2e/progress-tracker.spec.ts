@@ -363,6 +363,119 @@ test.describe('progress tracker', () => {
     expect(errors).toEqual([]);
   });
 
+  test('the reading-speed page counts and lists the volumes the tracker lists as completed', async ({
+    page
+  }) => {
+    // The stats page asked only for the `completed` flag, so a volume finished
+    // and then paged back in, or finished and restarted, was on the tracker's
+    // list and missing from the stats; and its table dropped every finished
+    // volume without a usable speed.
+    const errors = watchConsole(page);
+    await gotoApp(page);
+
+    // Minutes ago, so every completion falls in the tracker's default period.
+    const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const read = (minutes: number, chars: number) => ({
+      chars,
+      legacyStats: { time_ms: minutes * 60_000, chars, before: 1 }
+    });
+    const finished = (at: number) => ({
+      progress: 180,
+      completed: true,
+      completedAt: ago(at),
+      lastProgressUpdate: ago(at)
+    });
+    const records: Record<string, Record<string, unknown>> = {
+      Flagged: { ...finished(10), ...read(100, 10_000) },
+      'Paged back': {
+        ...read(100, 20_000),
+        progress: 44,
+        completedAt: ago(20),
+        lastProgressUpdate: ago(5)
+      },
+      'Last page': { ...read(100, 30_000), progress: 180, lastProgressUpdate: ago(30) },
+      'Second to last': { ...read(100, 30_000), progress: 179, lastProgressUpdate: ago(35) },
+      Restarted: {
+        progress: 0,
+        lastProgressUpdate: ago(5),
+        legacyStats: { time_ms: 100 * 60_000, chars: 20_000, before: 1 },
+        archivedReads: [
+          { at: Date.now(), pages: 180, chars: 20_000, completed: true, completedAt: ago(40) }
+        ]
+      },
+      'Image only': {
+        ...finished(50),
+        legacyStats: { time_ms: 30 * 60_000, chars: 0, before: 1 }
+      },
+      'Marked read': { ...finished(60), ...read(0, 5000) },
+      'Too fast': { ...finished(70), ...read(2, 9000) },
+      'Half read': { ...read(100, 5000), progress: 44, lastProgressUpdate: ago(5) }
+    };
+    const titles = Object.keys(records);
+    await seedVolumes(
+      page,
+      titles.map((title) => ({ uuid: `both-${title}`, series: 'Both Views', title }))
+    );
+    await seedReadingState(
+      page,
+      Object.fromEntries(
+        titles.map((title) => [
+          `both-${title}`,
+          {
+            ...records[title],
+            series_uuid: 'both-views',
+            series_title: 'Both Views',
+            volume_title: title
+          }
+        ])
+      )
+    );
+    const completed = titles.filter((title) => title !== 'Half read').sort();
+
+    await gotoApp(page);
+    await goHash(page, '#/progress-tracker');
+    const cards = page
+      .getByRole('heading', { name: 'Completed Volumes', exact: true })
+      .locator('xpath=../..')
+      .locator('.volume-card');
+    await expect(cards).toHaveCount(completed.length);
+    const trackerText = (await cards.allInnerTexts()).join('\n');
+    for (const title of completed) expect(trackerText).toContain(title);
+    expect(trackerText).not.toContain('Half read');
+
+    await goHash(page, '#/reading-speed');
+    const card = page.getByText('Volumes Completed', { exact: true }).locator('..');
+    await expect(card).toContainText(`${completed.length}`);
+    await expect(card).toContainText('(5 tracked)');
+
+    const table = page
+      .getByRole('heading', { name: 'Completed Volumes', exact: true })
+      .locator('..')
+      .getByRole('table');
+    const listed = async () =>
+      (await table.locator('tbody tr td:nth-child(2)').allInnerTexts()).map((t) => t.trim());
+    await expect.poll(async () => (await listed()).sort()).toEqual(completed);
+
+    // No usable speed: a dash and why, never a number.
+    const row = (title: string) => table.locator('tbody tr', { hasText: title });
+    await expect(row('Image only')).toContainText('No characters recorded');
+    await expect(row('Marked read')).toContainText('No reading time recorded');
+    await expect(row('Too fast')).toContainText('Too fast to count');
+    await expect(row('Too fast')).not.toContainText('cpm');
+    await expect(row('Paged back')).toContainText('200 cpm');
+
+    // They stay below the known speeds whichever way the column is sorted.
+    const noSpeed = ['Image only', 'Marked read', 'Too fast'];
+    const speedHeader = table.getByRole('columnheader', { name: /Speed/ });
+    for (const first of ['Last page', 'Flagged']) {
+      await speedHeader.click();
+      await expect.poll(async () => (await listed())[0]).toBe(first);
+      expect((await listed()).slice(-3).sort()).toEqual(noSpeed);
+    }
+
+    expect(errors).toEqual([]);
+  });
+
   test('completedAt survives a reload and serializes into the sync shape', async ({ page }) => {
     // The old implementation side-wrote this key behind the volumes store's
     // back and it was stripped by the very next write, so nothing survived a
