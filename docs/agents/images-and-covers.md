@@ -21,7 +21,8 @@ archive imports stored thumbnail sidecars untyped — under a raster label, any
 explicit non-raster type never), page object URLs are minted from a
 raster-labelled view (`displayableImageBlob`, for pages stored untyped by older
 builds), and `processThumbnails` re-types or drops any stored thumbnail whose
-type is not raster.
+type is not raster. Every path that makes an Anki card gets its metadata from
+`withVolumeCover` (`src/lib/anki-connect/volume-cover.ts`), or `{cover}` is empty there.
 
 ### Cloud covers
 

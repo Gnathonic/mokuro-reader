@@ -16,6 +16,7 @@
   import type { LayerSummary } from '#lib/reader/edit/layer-list.js';
   import type { LayerAction } from './Layers/layer-actions';
   import type { VolumeMetadata } from '#lib/anki-connect/index.js';
+  import { withVolumeCover } from '#lib/anki-connect/volume-cover.js';
   import { showTextBoxPicker } from './text-box-picker';
   import type { Page } from '#lib/types/index.js';
   import { onDestroy } from 'svelte';
@@ -125,17 +126,18 @@
   }
 
   async function onUpdateCard(src: File | undefined, page?: Page, pageNumber?: number) {
+    open = false;
     if ($settings.ankiConnectSettings.enabled && src && page) {
+      const metadata = await withVolumeCover(volumeUuid, volumeMetadata);
       // Show text box picker first, then dispatch to create/update based on cardMode
       showTextBoxPicker(
         URL.createObjectURL(displayableImageBlob(src)),
         page,
         ankiTags,
-        volumeMetadata,
+        metadata,
         pageNumber
       );
     }
-    open = false;
   }
 
   function toggleMenu() {

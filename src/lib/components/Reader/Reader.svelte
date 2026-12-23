@@ -56,11 +56,10 @@
     getLastCardInfo,
     getCardAgeInMin,
     extractFieldValues,
-    getModelConfig,
-    coverImageDataUrl,
-    type VolumeMetadata
+    getModelConfig
   } from '#lib/anki-connect/index.js';
   import { ankiUrlRefusal } from '#lib/anki-connect/url-trust.js';
+  import { withVolumeCover } from '#lib/anki-connect/volume-cover.js';
   import { db } from '#lib/catalog/db.js';
   import { listLayerMetas } from '#lib/catalog/layer-store.js';
   import { liveQuery } from 'dexie';
@@ -1562,21 +1561,11 @@
   async function handleContextMenuAddToAnki(selection: string) {
     if (!contextMenuData || !volume) return;
 
-    const volumeMetadata: VolumeMetadata = {
+    // Load cover image for {cover} template support
+    const volumeMetadata = await withVolumeCover(volume.volume_uuid, {
       seriesTitle: volume.series_title,
       volumeTitle: volume.volume_title
-    };
-
-    // Load cover image for {cover} template support
-    try {
-      const dbVolume = await db.volumes.get(volume.volume_uuid);
-      const coverImage = await coverImageDataUrl(dbVolume?.thumbnail);
-      if (coverImage) {
-        volumeMetadata.coverImage = coverImage;
-      }
-    } catch {
-      // Continue without cover image
-    }
+    });
 
     // Use pre-captured image URL (captured at right-click time for reliability)
     const url = contextMenuData.imageUrl;

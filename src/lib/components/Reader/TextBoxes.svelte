@@ -13,11 +13,10 @@
     getCardAgeInMin,
     extractFieldValues,
     getModelConfig,
-    coverImageDataUrl,
     type VolumeMetadata
   } from '#lib/anki-connect/index.js';
   import { ankiUrlRefusal } from '#lib/anki-connect/url-trust.js';
-  import { db } from '#lib/catalog/db.js';
+  import { withVolumeCover } from '#lib/anki-connect/volume-cover.js';
   import {
     layoutLines,
     getDefaultMeasurer,
@@ -214,20 +213,6 @@
     seriesTitle: $volumes[volumeUuid]?.series_title,
     volumeTitle: $volumes[volumeUuid]?.volume_title
   });
-
-  // Load volume cover image from DB and add to metadata
-  async function getMetadataWithCover(): Promise<VolumeMetadata> {
-    try {
-      const dbVolume = await db.volumes.get(volumeUuid);
-      const coverImage = await coverImageDataUrl(dbVolume?.thumbnail);
-      if (coverImage) {
-        return { ...volumeMetadata, coverImage };
-      }
-    } catch {
-      // Fall through to return metadata without cover
-    }
-    return volumeMetadata;
-  }
 
   // Track adjusted font sizes for each textbox
   let adjustedFontSizes = $state<Map<number, string>>(new Map());
@@ -512,7 +497,7 @@
     const pageNumber = pageIndex != null ? pageIndex + 1 : $volumes[volumeUuid]?.progress || 1;
 
     // Load cover image for {cover} template support
-    const metadataWithCover = await getMetadataWithCover();
+    const metadataWithCover = await withVolumeCover(volumeUuid, volumeMetadata);
 
     if (cardMode === 'update') {
       // An unconfirmed URL answers nothing: the retries below would read that
