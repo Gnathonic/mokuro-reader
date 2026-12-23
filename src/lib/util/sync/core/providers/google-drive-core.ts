@@ -33,10 +33,16 @@ function phaseOf(error: unknown): string | undefined {
 
 /**
  * The final answer of a resumable session
- * (`fields=id,name,size,modifiedTime,version,parents`): the upload's receipt.
+ * (`fields=id,name,size,modifiedTime,version,parents,trashed`): the upload's
+ * receipt. A file made in the trash is a failed upload: its folder was trashed
+ * since the upload began (a series deleted or renamed), and a retry of the
+ * whole upload asks for the folder again.
  */
 function uploadResult(text: string): UploadFileResult {
   const result = JSON.parse(text);
+  if (result.trashed === true) {
+    throw new Error("its folder was moved to Google Drive's trash meanwhile");
+  }
   // Drive serializes `size` (and `version`, an int64) as strings in the file
   // resource.
   const size = Number(result.size);
@@ -182,7 +188,11 @@ function putFrom(
 
     xhr.onload = async () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(uploadResult(xhr.responseText));
+        try {
+          resolve(uploadResult(xhr.responseText));
+        } catch (error) {
+          reject(error);
+        }
       } else {
         reject(inPhase(driveRefusal(await driveHttpErrorFromXhr(xhr, 'Upload failed')), 'put'));
       }
@@ -317,9 +327,9 @@ export const googleDriveCore: CloudProviderCore = {
     // `fields` on the session-init URL selects what the FINAL upload response
     // returns: the server's own `modifiedTime` (and authoritative `size`), the
     // file's `version` (the receipt's revision) and where it now lives
-    // (`name`, `parents`) come back with the last PUT for free — no follow-up
-    // metadata request needed.
-    const responseFields = 'fields=id,name,size,modifiedTime,version,parents';
+    // (`name`, `parents`, `trashed`) come back with the last PUT for free — no
+    // follow-up metadata request needed.
+    const responseFields = 'fields=id,name,size,modifiedTime,version,parents,trashed';
     const upload = __MOKURO_TEST_HOOKS__
       ? credentialBase(credentials, 'driveUpload', driveUploadBase())
       : driveUploadBase();

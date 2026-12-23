@@ -9,6 +9,8 @@ vi.mock('../../cache-manager', () => ({
 import { MegaProvider } from './mega-provider';
 import { folderDeduplicator } from '../../folder-deduplicator';
 import { CLIENT_SID, FakeMegaServer } from './mega-fake-server';
+import { megaCore } from '../../core/providers/mega-core';
+import { getUploadWorkerCredentials } from '../../../upload-worker-credentials';
 
 // Duplicate `mokuro-reader` roots on MEGA, reproduced against REAL megajs over
 // a fake MEGA backend (mega-fake-server.ts): the library's own request, sc
@@ -591,5 +593,104 @@ describe('T9 (V4): an sc batch is sanitized in order, as megajs applies it', () 
     const volumes = await provider.listCloudVolumes(true);
     expect(volumes.map((f) => f.path).sort()).toEqual(['Ippo/Ippo 01.cbz', 'volume-data.json']);
     expect(volumes.find((f) => f.path === 'volume-data.json')?.fileId).toBe(kept);
+  });
+});
+
+describe('removing a series folder: the Rubbish Bin, never a permanent delete', () => {
+  /** Names of what sits directly in the account's Rubbish Bin, and in `folder` there. */
+  async function binned(folder?: string): Promise<string[]> {
+    const { trash } = await server.freshStorage();
+    const holder = folder ? trash.children?.find((c: any) => c.name === folder) : trash;
+    return (holder?.children ?? []).map((c: any) => c.name).sort();
+  }
+
+  it("deleteSeriesFolder keeps the user's own files recoverable, and a new backup gets a live folder", async () => {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    await other.put('mokuro-reader/Ippo/my notes.txt');
+    const provider = await restoredProvider();
+
+    await provider.deleteSeriesFolder('Ippo');
+
+    expect(await binned()).toEqual(['Ippo']);
+    expect(await binned('Ippo')).toEqual(['Ippo 01.cbz', 'my notes.txt']);
+    expect(await listed(provider)).toEqual([]);
+
+    await provider.uploadFile('Ippo/Ippo 02.cbz', bytes());
+    expect((await server.tree()).paths()).toEqual([
+      'mokuro-reader',
+      'mokuro-reader/Ippo',
+      'mokuro-reader/Ippo/Ippo 02.cbz'
+    ]);
+    expect(await binned('Ippo')).toEqual(['Ippo 01.cbz', 'my notes.txt']);
+  });
+
+  it('removeDirectoryIfEmpty bins the emptied folder', async () => {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const provider = await restoredProvider();
+    const [file] = await provider.listCloudVolumes(true);
+    await provider.renameFile(file, 'Hajime/Ippo 01.cbz');
+
+    await provider.removeDirectoryIfEmpty('Ippo');
+
+    expect(await binned()).toEqual(['Ippo']);
+    expect(await listed(provider)).toEqual(['Hajime/Ippo 01.cbz']);
+  });
+
+  // A backup as the queue sends it: credentials from the main thread, then the
+  // upload worker with its own MEGA session and tree (one per `sid`).
+  let workers = 0;
+  function uploadWorker(provider: MegaProvider) {
+    const sid = `upload-worker-${++workers}`;
+    return {
+      credentials: async (seriesTitle: string) => {
+        const target = await getUploadWorkerCredentials(provider, seriesTitle);
+        const session = { ...JSON.parse(target.megaSession), sid };
+        return { ...target, megaSession: JSON.stringify(session) };
+      },
+      upload: (seriesTitle: string, filename: string, credentials: Record<string, unknown>) =>
+        megaCore.uploadFile({ seriesTitle, filename, blob: new Blob(['payload']), credentials })
+    };
+  }
+
+  it('a backup after a series delete, in the same session, goes to a live folder', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
+    await server.flush();
+
+    await provider.deleteSeriesFolder('Ippo');
+    await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+    expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 02.cbz');
+    expect(await binned('Ippo')).toEqual(['Ippo 01.cbz']);
+  });
+
+  it('an upload whose folder was binned before it started goes to a live folder', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    const credentials = await worker.credentials('Ippo');
+    await provider.deleteSeriesFolder('Ippo');
+
+    await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+
+    expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 01.cbz');
+    expect(await binned('Ippo')).toEqual([]);
+  });
+
+  it('an upload that landed in the bin (the worker tree is older) fails, never reported as backed up', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
+    await server.flush();
+    const credentials = await worker.credentials('Ippo');
+    await provider.deleteSeriesFolder('Ippo');
+
+    await expect(worker.upload('Ippo', 'Ippo 02.cbz', credentials)).rejects.toThrow(/Rubbish Bin/);
+
+    // The retry asks for the folder again and lands.
+    await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+    expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 02.cbz');
   });
 });

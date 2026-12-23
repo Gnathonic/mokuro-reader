@@ -205,6 +205,22 @@ fails the rig as the user would miss it.
   folder, where Drive keeps them for 30 days. Recoverable from the trash, but
   not a "never deletes files" promise. Bunko's merge (below) has the same
   blind spot and does the same; both sides document it (owner decision, 0.8).
+  The same holds for every other folder removal (`removeDirectoryIfEmpty` after
+  a rename or move, `deleteSeriesFolder`): Drive's trash, MEGA's Rubbish Bin
+  (`moveToRubbishBin`), and OneDrive's recycle bin, where a Graph DELETE puts
+  it. Never `files.delete` or `node.delete(true)` on a folder. WebDAV and a
+  local folder give the app no trash to use: deleting a series there is
+  permanent unless the server keeps its own, unlisted files included.
+- **A trashed folder still takes uploads**, by its id and without an error
+  (MEGA; assumed of Drive), so no folder id outlives the upload it was
+  resolved for: `prepareSeriesUploadTarget` shares only a preparation that is
+  still running. A folder trashed while an upload is on its way fails that
+  upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
+  "backed up"; MEGA's worker first falls back to the folder's name when its
+  tree already shows the id in the bin. Trashed files still count against the
+  account, and the storage-full wording says so.
+- **Restored from Drive's trash:** when the change feed reports only the
+  folder, its files stay missing until the next full listing.
 - **Bunko merges, the reader steps aside.** Before each pass
   (`runDeduplication`, `mega-cache.ts` / `drive-files-cache.ts`) the cache
   re-reads the marker (`refreshCloudBunkoMarker`) and skips the pass while
