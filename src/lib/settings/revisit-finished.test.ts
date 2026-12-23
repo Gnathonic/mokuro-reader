@@ -20,7 +20,9 @@ import {
   VolumeData,
   clearVolumes,
   markVolumeAsComplete,
+  adoptPosition,
   registerCompletionListener,
+  reopenGrownVolume,
   updateProgress,
   volumes,
   volumesWithTrash
@@ -306,5 +308,66 @@ describe('#304 the explicit un-read still un-reads', () => {
     expect(record.completed).toBe(false);
     expect(record.progress).toBe(0);
     expect(record.completedAt).toBeUndefined();
+  });
+});
+
+describe('a folder that was still being filled when its last page was read', () => {
+  const record = () => get(volumesWithTrash).v;
+  const finishAt = (page: number, pageCount: number) =>
+    updateProgress('v', page, 0, true, pageCount, { mayGrow: true });
+
+  it('is not finished once it has more pages, and says so to other devices', () => {
+    finishAt(5, 5);
+    reopenGrownVolume('v', 5);
+    expect(record().completed).toBe(true);
+    vi.setSystemTime(REVISIT + 30 * 86_400_000);
+    // As a device reads it that got the record by sync.
+    volumesWithTrash.set({ v: VolumeData.fromJSON(JSON.stringify(record())) });
+
+    reopenGrownVolume('v', 40);
+    expect(record()).toMatchObject({ completed: false, progress: 5 });
+    expect(record().completedAt).toBeUndefined();
+    // Newer than the finish, and than nothing else: nobody read on here.
+    expect(Date.parse(record().lastProgressUpdate)).toBe(REVISIT + 1);
+  });
+
+  it('is finished for good, and dated, at its real end', () => {
+    const finished = vi.fn();
+    const stop = registerCompletionListener(finished);
+    finishAt(5, 5);
+    reopenGrownVolume('v', 40);
+    const end = REVISIT + 86_400_000;
+    vi.setSystemTime(end);
+    updateProgress('v', 6, 0, false, 40, { mayGrow: true });
+    finishAt(40, 40);
+    reopenGrownVolume('v', 40);
+    expect(record()).toMatchObject({
+      completed: true,
+      completedAt: new Date(end).toISOString()
+    });
+    expect(finished).toHaveBeenCalledTimes(2);
+    if (typeof stop === 'function') stop();
+  });
+
+  it('says nothing about any other volume, or one another device finished', () => {
+    updateProgress('v', 5, 0, true, 5);
+    expect(JSON.stringify(record())).not.toContain('finishedPages');
+    reopenGrownVolume('v', 40);
+    expect(record().completed).toBe(true);
+
+    clearVolumes();
+    finishAt(5, 5);
+    adoptPosition('v', 40, 0, true, REVISIT + 1000);
+    reopenGrownVolume('v', 40);
+    expect(record().completed).toBe(true);
+  });
+
+  it('stays finished when the user marks it as read', () => {
+    finishAt(5, 5);
+    markVolumeAsComplete('v', 5);
+    updateProgress('v', 4, 0, false, 5);
+    markVolumeAsComplete('v', 5);
+    reopenGrownVolume('v', 40);
+    expect(record().completed).toBe(true);
   });
 });

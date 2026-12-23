@@ -26,6 +26,22 @@ export type LibraryMutation<V> = (library: CacheLibrary<V>) => CacheLibrary<V>;
 
 const NO_PAGE_FOLDERS: PageFolderMap = new Map();
 
+/** The scope of a listing of the root's direct children. No folder has an empty name. */
+export const ROOT_SCOPE = '';
+
+/** A listing under way, and the updates made since it was asked. */
+interface OpenListing<V> {
+  /** Counts up: of two listings the one with the higher number was asked later. */
+  asked: number;
+  at: number;
+  updates: LibraryMutation<V>[];
+}
+
+/** One that covers a single folder, or {@link ROOT_SCOPE}. */
+interface OpenPartial<V> extends OpenListing<V> {
+  scope: string;
+}
+
 function onFiles<V>(fn: FilesMutation<V>): LibraryMutation<V> {
   return (library) => ({ ...library, files: fn(library.files) });
 }
@@ -96,12 +112,15 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
   private published: Writable<CacheLibrary<V>>;
   private filesView: Readable<Map<string, V>>;
   private listed = false;
+  private arrived = 0;
+  private lastAskedAt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private revisionToken: object = {};
-  /** The listing a fetch has open, and the updates made since it began. */
-  private listing: { updates: LibraryMutation<V>[] } | null = null;
-  /** The scoped listings open ({@link beginPartialListing}), each with its updates since. */
-  private partials = new Set<{ updates: LibraryMutation<V>[] }>();
+  private asked = 0;
+  /** The whole listing a fetch has open. */
+  private listing: OpenListing<V> | null = null;
+  /** The scoped listings open ({@link beginPartialListing}). */
+  private partials = new Set<OpenPartial<V>>();
 
   constructor(initial: Map<string, V> = new Map()) {
     this.state = { files: initial, pageFolders: NO_PAGE_FOLDERS };
@@ -131,6 +150,16 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
    */
   hasListing(): boolean {
     return this.listed;
+  }
+
+  /** See {@link ListingStore.listingsArrived}. */
+  listingsArrived(): number {
+    return this.arrived;
+  }
+
+  /** See {@link ListingStore.listedAt}. */
+  listedAt(): number {
+    return this.listed ? this.lastAskedAt : 0;
   }
 
   /** The page folders half of {@link read}. */
@@ -214,6 +243,10 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
   updateLibrary(fn: LibraryMutation<V>, replay: LibraryMutation<V> = fn): void {
     this.listing?.updates.push(replay);
     for (const partial of this.partials) partial.updates.push(replay);
+    this.apply(fn);
+  }
+
+  private apply(fn: LibraryMutation<V>): void {
     const next = fn(this.state);
     if (next === this.state) return;
     this.state = next;
@@ -238,6 +271,7 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
    */
   set(map: Map<string, V>, pageFolders: PageFolderMap = NO_PAGE_FOLDERS): void {
     this.listed = true;
+    this.noteArrival();
     this.replace({ files: map, pageFolders });
   }
 
@@ -277,7 +311,7 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
     preview(map: Map<string, V>, pageFolders?: PageFolderMap): CacheLibrary<V>;
     abandon(): void;
   } {
-    const listing = { updates: [] as LibraryMutation<V>[] };
+    const listing: OpenListing<V> = { asked: ++this.asked, at: Date.now(), updates: [] };
     this.listing = listing;
     const preview = (files: Map<string, V>, pageFolders: PageFolderMap = NO_PAGE_FOLDERS) =>
       listing.updates.reduce<CacheLibrary<V>>((acc, fn) => fn(acc), { files, pageFolders });
@@ -296,28 +330,41 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
   }
 
   /**
-   * Open a SCOPED listing: one folder listed again on its own (a finished OCR
-   * job's series, `unifiedCloudManager.refreshSeriesFolder`), whose entries
-   * then replace that folder's. Like {@link beginListing}, a write this app
-   * makes while the folder is listed may be missing from what the listing
-   * saw, so every {@link update} meanwhile is recorded, and `finish` hands
-   * back the replacement with them replayed on top — for the caller to apply
-   * through {@link updateLibrary}.
+   * Open a SCOPED listing: one folder, or the root's direct children
+   * ({@link ROOT_SCOPE}), listed again on its own, whose entries then replace the
+   * ones held. Like {@link beginListing}, a write this app makes while it is
+   * listed may be missing from what the listing saw, so every {@link update}
+   * meanwhile is recorded, and `install` replays them on top.
+   *
+   * Another scoped listing's answer is recorded only where the two can disagree
+   * (the same folder, or either of them the root), and only by a listing that
+   * was asked BEFORE it: of two answers the one asked later counts, whichever
+   * arrives last. Recorded everywhere, each answer would carry all the earlier
+   * ones, and the work would double with every folder of a refresh.
    *
    * A {@link set} meanwhile (a whole-account install, a `clear()` at sign-out)
-   * supersedes it: `finish` then answers null and nothing is applied.
+   * supersedes it: `install` then answers false and nothing is applied.
    */
-  beginPartialListing(): {
-    finish(fn: LibraryMutation<V>): LibraryMutation<V> | null;
+  beginPartialListing(scope: string): {
+    install(fn: LibraryMutation<V>): boolean;
     abandon(): void;
   } {
-    const partial = { updates: [] as LibraryMutation<V>[] };
+    const partial: OpenPartial<V> = { scope, asked: ++this.asked, at: Date.now(), updates: [] };
     this.partials.add(partial);
     return {
-      finish: (fn) => {
-        if (!this.partials.delete(partial)) return null;
+      install: (fn) => {
+        if (!this.partials.delete(partial)) return false;
         const since = partial.updates;
-        return (library) => since.reduce((acc, u) => u(acc), fn(library));
+        const answer: LibraryMutation<V> = (library) =>
+          since.reduce((acc, update) => update(acc), fn(library));
+        if (this.listing && this.listing.asked < partial.asked) this.listing.updates.push(answer);
+        for (const other of this.partials) {
+          const overlaps =
+            other.scope === scope || other.scope === ROOT_SCOPE || scope === ROOT_SCOPE;
+          if (overlaps && other.asked < partial.asked) other.updates.push(answer);
+        }
+        this.apply(answer);
+        return true;
       },
       abandon: () => {
         this.partials.delete(partial);
@@ -327,15 +374,26 @@ export class CoalescedCacheStore<V> implements ListingStore<V> {
 
   /**
    * Publish a pending emission NOW; a no-op when nothing is pending (so it
-   * never spends a Map identity for nothing). For the one caller that
-   * finishes a fetch WITHOUT installing a new map — Drive's
-   * `sameCacheMap` identity-preservation skip — but whose subscribers may
-   * still be owed mutations that were riding the timer.
+   * never spends a Map identity for nothing). For a fetch that finishes
+   * WITHOUT installing a new map ({@link confirm}: Drive's `sameCacheMap`
+   * identity-preservation skip), but whose subscribers may still be owed
+   * mutations that were riding the timer.
    */
   flush(): void {
     if (this.timer === null) return;
     this.cancelPending();
     this.published.set(this.state);
+  }
+
+  /** A whole listing arrived that says what the state says already: {@link flush}, and count it. */
+  confirm(): void {
+    this.noteArrival();
+    this.flush();
+  }
+
+  private noteArrival(): void {
+    this.arrived++;
+    this.lastAskedAt = this.listing?.at ?? Date.now();
   }
 
   /** Whether a coalesced emission is armed — teardown tests pin this. */

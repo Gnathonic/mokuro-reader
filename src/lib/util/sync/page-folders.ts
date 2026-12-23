@@ -43,7 +43,7 @@ const JUNK_FOLDERS = new Set([
 ]);
 
 /** Known junk: never a series with volumes, never a volume, whatever is beside it. */
-function isJunkFolder(name: string): boolean {
+export function isJunkFolder(name: string): boolean {
   const lower = name.toLowerCase();
   // `.Trash-1000`: one per user on a removable drive.
   return JUNK_FOLDERS.has(lower) || /^\.trash-\d+$/.test(lower);
@@ -234,21 +234,28 @@ export function evidenceBeside(
  * Does a direct subfolder of a series belong in `SeriesListing.otherFolders`:
  * would deleting the series folder whole take a file nobody was told about?
  * `inside`: its files, relative to it; undefined = this provider did not look.
- * Junk and folders seen to be empty do not count, so that they do not cost a
- * library without page folders its one-request series delete.
+ * Known junk and folders seen to be empty do not count, so that they do not cost
+ * a library without page folders its one-request series delete. A name that only
+ * looks hidden does: ".hack 02" without its `.mokuro` may be a scan.
  */
 export function isOtherFolder(
   name: string,
   inside: Iterable<string> | undefined,
   recognised: FolderRecognition
 ): boolean {
-  if (isIgnoredName(name) || recognised === 'pages') return false;
+  if (isJunkFolder(name) || recognised === 'pages') return false;
   if (inside === undefined) return recognised !== 'nested';
   const files = [...inside]
     .map((path) => path.split('/'))
-    .filter((segments) => !segments.some(isIgnoredName))
-    .map((segments) => segments[segments.length - 1]);
+    .filter((segments) => !segments.slice(0, -1).some(isJunkFolder))
+    .map((segments) => segments[segments.length - 1])
+    .filter((file) => !isSystemFile(file));
   return files.length > 0 && !files.some(isArchiveName);
+}
+
+/** `.DS_Store`, and the `._001.jpg` a Mac leaves beside `001.jpg`; not a page called `.001.jpg`. */
+function isSystemFile(name: string): boolean {
+  return name.startsWith('._') || (isHiddenName(name) && !isImageName(name.slice(1)));
 }
 
 /**

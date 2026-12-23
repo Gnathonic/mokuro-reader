@@ -180,21 +180,24 @@ included; whatever pairs files with a volume by name takes only the direct ones
 (`isDirectlyInFolder`, `syncable-file.ts`): the sidecar grouping
 (`groupSeriesSidecarFiles`), a delete or rename
 (`getManagedCloudFilesForVolume`, layer files too), `getCloudFile`, the archive
-titles `series.json` is pruned to (`cloudVolumeTitles`), layer sync's own-archive
+titles `series.json` is pruned to (`archiveTitles`), layer sync's own-archive
 pick (`archiveSpellingsOf`), the sidecars a download takes (`findSidecarFiles`),
 and the archives both backfills work from. A page image
 `<Series>/<Volume>/001.jpg` is no cover, and an archive in a subfolder is no
 backup. Ask against the folder, not by
 counting segments: a Drive folder name may hold a `/`. The one exact match that
 reaches deeper is the full path of a legacy title that itself holds a `/`.
+Which volume a sidecar belongs to is asked of `volumeStemsOf(files, pageFolders)`, never of
+the archives alone: the text of the page folder `Vol 1.5` is no layer of `Vol 1`.
 **Google Drive caveat:** its cache builds a path from the IMMEDIATE parent only
-(`placeFile`), so a subfolder's files are listed as a series named after the
-subfolder, `<Volume>/001.jpg`. They stay out of their own series, but every folder
-of one name is ONE series by path, wherever it sits: a subfolder named like a
-series pairs with that series' volumes, and same-named subfolders of two series
-(`A/Volume 01/`, `B/Volume 01/`) pair with each other, so one delete or rename
-takes the files of both. Only a path built from the folder ancestry would tell
-them apart.
+(`placeFile`, `drive-tree.ts`), so a subfolder's files are listed as a series named
+after the subfolder. Libraries grouped into folders (`Group/Series/Vol 1.cbz`) have
+their cards by that name, so this stays. It means that every folder of one name is
+ONE series by path, wherever it sits: a subfolder named like a series pairs with
+that series' volumes, and same-named subfolders of two series pair with each other,
+so one delete or rename takes the files of both. Around page folders the path is
+built from the whole ancestry instead (`filedUnder`): in a series that holds one,
+and in a subfolder named like such a series.
 
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 

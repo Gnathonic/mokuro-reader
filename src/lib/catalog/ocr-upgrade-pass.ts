@@ -9,6 +9,7 @@ import { showSnackbar } from '#lib/util/snackbar.js';
 import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import type {
   CloudFileMetadata,
+  PageFolder,
   ProviderType,
   SyncProvider
 } from '#lib/util/sync/provider-interface.js';
@@ -146,6 +147,12 @@ function folderFilesFromCache(providerType: ProviderType, seriesKey: string): Cl
   });
 }
 
+/** Its page folders: the text of `Vol 1.5/` is no layer of `Vol 1`. */
+function pageFoldersFromCache(providerType: ProviderType, seriesKey: string): PageFolder[] {
+  const folders = cacheManager.getCache(providerType)?.listing?.getPageFolders() ?? [];
+  return folders.filter((folder) => normalizeSeriesKey(folder.path.split('/')[0]) === seriesKey);
+}
+
 interface UpgradeTask {
   row: VolumeMetadata;
   entryHash: string;
@@ -187,7 +194,9 @@ async function planSeries(
   if (rows.length === 0) return [];
 
   const sidecars = groupSeriesSidecarFiles(
-    request.files ?? folderFilesFromCache(providerType, key)
+    request.files ?? folderFilesFromCache(providerType, key),
+    undefined,
+    pageFoldersFromCache(providerType, key)
   );
   const tasks: UpgradeTask[] = [];
   for (const row of rows) {

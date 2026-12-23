@@ -1,3 +1,4 @@
+import { writable } from 'svelte/store';
 import type {
   CloudFileMetadata,
   LibraryProvider,
@@ -103,6 +104,13 @@ function noPages(provider: SyncProvider): PageAccess {
 }
 
 /**
+ * The provider whose sign-in form a "Sign in" in the reader asked for. The cloud
+ * page shows a session that needs attention with nothing but "Log out", and that
+ * would delete the pages kept here.
+ */
+export const signInAsked = writable<ProviderType | null>(null);
+
+/**
  * "Sign in" on a page that waits, for every provider. Call it inside the click:
  * a permission prompt or a popup needs it. A provider without `reauthenticate`
  * (MEGA, which never stores the password, and WebDAV) signs in with a form, so
@@ -110,7 +118,10 @@ function noPages(provider: SyncProvider): PageAccess {
  */
 export async function reconnectProvider(provider: SyncProvider): Promise<void> {
   const openCloudPage = async () => (await import('#lib/util/hash-router.js')).nav.toCloud();
-  if (!provider.reauthenticate) return openCloudPage();
+  if (!provider.reauthenticate) {
+    signInAsked.set(provider.type);
+    return openCloudPage();
+  }
   try {
     await provider.reauthenticate();
     // A waiting page source resumes on the status store, which has to be told.

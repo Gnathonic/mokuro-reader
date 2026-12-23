@@ -56,6 +56,7 @@ import { uploadCacheEntry } from '#lib/util/sync/cloud-cache-interface.js';
 import {
   ProviderError,
   type CloudFileMetadata,
+  type PageFolder,
   type ProviderStatus,
   type ProviderType,
   type SyncProvider
@@ -63,12 +64,18 @@ import {
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import { freshGateStatus, refreshGates } from '#lib/util/sync/identity-gates.js';
 import {
-  cbzStemsOf,
   classifyMokuroSidecar,
   isCbzFile,
   layerOwnerArchive,
-  layerSidecarName
+  layerSidecarName,
+  volumeStemsOf
 } from '#lib/util/sync/syncable-file.js';
+import {
+  pageFolderOfVolume,
+  pageFolderTitle,
+  pageFolderUsing
+} from '#lib/util/sync/page-folder-guard.js';
+import { streamOf } from '#lib/catalog/stream-scope.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { isoToEpochSeconds } from './cloud-sidecar-stamps';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
@@ -104,6 +111,10 @@ import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
  * - A layer deleted here whose cloud copy could not be removed at the time
  *   leaves a pending-delete tombstone (see `PendingLayerDelete`): its file is
  *   never pulled back, and is deleted by the first listing that can.
+ * - A volume the cloud holds as a PAGE FOLDER alone has its layers beside the
+ *   folder: they are pulled once the volume is installed, and nothing is ever
+ *   pushed for it. No layer file a page folder uses is deleted from here, with
+ *   an archive beside it or not (`docs/agents/ocr-layers.md`).
  */
 
 export const MAX_CONCURRENT_LAYER_TRANSFERS = 4;
@@ -116,11 +127,52 @@ function basename(path: string): string {
   return normalizeCloudPath(path).split('/').pop() ?? '';
 }
 
-/** A listed layer file, resolved against the archives of its own folder. */
+/** The page folders of the listing, by series folder. */
+type PageFoldersBySeries = ReadonlyMap<string, readonly PageFolder[]>;
+
+/** The page folders the active listing shows; `series` limits it to one folder. */
+function listedPageFolders(providerType: ProviderType, series?: string): PageFoldersBySeries {
+  const bySeries = new Map<string, PageFolder[]>();
+  const listing = cacheManager.getCache(providerType)?.listing;
+  for (const folder of listing?.getPageFolders(series) ?? []) {
+    const title = folder.path.split('/')[0];
+    const group = bySeries.get(title);
+    if (group) group.push(folder);
+    else bySeries.set(title, [folder]);
+  }
+  return bySeries;
+}
+
+/** Does a page folder use this layer file? Then no path here may delete it. */
+function pageFolderUses(providerType: ProviderType, file: CloudFileMetadata): boolean {
+  const series = normalizeCloudPath(file.path).split('/')[0];
+  const pageFolders = listedPageFolders(providerType, series).get(series);
+  if (!pageFolders) return false;
+  const beside = cacheManager.getCache(providerType)?.getBySeries?.(series) ?? [];
+  return pageFolderUsing(file.path, beside, pageFolders) !== null;
+}
+
+/**
+ * Would layer `layerId` of `stem` be the main text of a page folder? Layer `5`
+ * of the archive `Vol 1` and the text of the folder `Vol 1.5` have one name.
+ */
+function namesAPageFolder(
+  providerType: ProviderType,
+  folderTitle: string,
+  stem: string,
+  layerId: string
+): boolean {
+  const pageFolders = listedPageFolders(providerType, folderTitle).get(folderTitle);
+  return !!pageFolders && pageFolderOfVolume(pageFolders, `${stem}.${layerId}`) !== null;
+}
+
+/** A listed layer file, resolved against the volumes of its own folder. */
 export interface ListedLayerFile {
   folderTitle: string;
-  /** The volume title as the archive spells it (`Vol 1` of `Vol 1.cbz`). */
+  /** The volume title as the archive, or its page folder, spells it (`Vol 1` of `Vol 1.cbz`). */
   stem: string;
+  /** The volume is a page folder and has no archive. */
+  folderOnly?: true;
   layerId: string;
   gz: boolean;
   file: CloudFileMetadata;
@@ -134,14 +186,16 @@ export interface ListedLayerFile {
 }
 
 /**
- * Every layer file in a listing, classified per folder by archive presence
- * (see `classifyMokuroSidecar`). Files nested deeper than `<Series>/<file>`
- * are not a volume's sidecars. When both `.mokuro` and `.mokuro.gz` exist for
- * one layer the plain file wins the READ; the entry still carries both as
- * `copies`, which is what every delete works from.
+ * Every layer file in a listing, classified per folder by the volumes in it:
+ * its archives, then its page folders (see `classifyMokuroSidecar`). Files
+ * nested deeper than `<Series>/<file>` are not a volume's sidecars. When both
+ * `.mokuro` and `.mokuro.gz` exist for one layer the plain file wins the READ;
+ * the entry still carries both as `copies`, which is what every delete works
+ * from.
  */
 export function collectLayerFiles(
-  cloudFilesMap: Map<string, CloudFileMetadata[]>
+  cloudFilesMap: Map<string, CloudFileMetadata[]>,
+  pageFolders: PageFoldersBySeries = new Map()
 ): ListedLayerFile[] {
   const out: ListedLayerFile[] = [];
   for (const files of cloudFilesMap.values()) {
@@ -155,16 +209,19 @@ export function collectLayerFiles(
         .filter(isCbzFile)
         .map((name) => name.slice(0, -4))
     );
-    const cbzStems = cbzStemsOf(oneDeep.map((f) => basename(f.path)));
+    const folders = pageFolders.get(folderTitle) ?? [];
+    const volumeStems = volumeStemsOf(oneDeep, folders);
+    const folderSpellings = folders.map(pageFolderTitle);
     const seen = new Map<string, ListedLayerFile>();
     for (const file of oneDeep) {
-      const cls = classifyMokuroSidecar(basename(file.path), cbzStems);
+      const cls = classifyMokuroSidecar(basename(file.path), volumeStems);
       if (cls.kind !== 'layer') continue;
       // ONE owner per layer file, the same one `unified-cloud-manager.ts`
       // sweeps it with: the archive spelled exactly like the stem, else the
       // naturalSort-first of those that fold alike (rule v1 #6) — never the
       // archive the listing happened to return last.
-      const stem = layerOwnerArchive(cls.stem, archiveSpellings) ?? cls.stem;
+      const archive = layerOwnerArchive(cls.stem, archiveSpellings);
+      const stem = archive ?? layerOwnerArchive(cls.stem, folderSpellings) ?? cls.stem;
       const key = `${stem}\u0000${cls.layerId}`;
       const existing = seen.get(key);
       const copies = [...(existing?.copies ?? []), { file, gz: cls.gz }];
@@ -175,6 +232,7 @@ export function collectLayerFiles(
       seen.set(key, {
         folderTitle,
         stem,
+        ...(archive === undefined && folders.length > 0 ? { folderOnly: true as const } : {}),
         layerId: cls.layerId,
         gz: cls.gz,
         file,
@@ -715,22 +773,48 @@ function archiveSpellingsOf(files: CloudFileMetadata[]): string[] {
   return out;
 }
 
+/** The volume a row is among those of its folder: its archive, else its page folder. */
+function ownVolumeOfRow(
+  volumeTitle: string,
+  archives: string[],
+  pageFolders: readonly PageFolder[] = []
+): string | undefined {
+  return (
+    ownArchiveOfRow(volumeTitle, archives) ??
+    ownArchiveOfRow(volumeTitle, pageFolders.map(pageFolderTitle))
+  );
+}
+
 /**
- * A row's own archive stem in a cached listing (`ownArchiveOfRow` over the
+ * A row's own volume stem in a cached listing (`ownVolumeOfRow` over the
  * folder that folds to the row's series), or undefined when the listing shows
- * no archive for it — an unloaded or stale cache shows nothing for every file.
+ * none — an unloaded or stale cache shows nothing for every file.
  */
-function ownArchiveInListing(
+function ownVolumeInListing(
   listing: Map<string, CloudFileMetadata[]>,
+  pageFolders: PageFoldersBySeries,
   row: Pick<VolumeMetadata, 'series_title' | 'volume_title'>
 ): string | undefined {
   const seriesKey = normalizeSeriesKey(row.series_title);
-  for (const [folder, files] of listing) {
+  for (const folder of new Set([...listing.keys(), ...pageFolders.keys()])) {
     if (normalizeSeriesKey(folder) !== seriesKey) continue;
-    const own = ownArchiveOfRow(row.volume_title, archiveSpellingsOf(files));
+    const own = ownVolumeOfRow(
+      row.volume_title,
+      archiveSpellingsOf(listing.get(folder) ?? []),
+      pageFolders.get(folder)
+    );
     if (own !== undefined) return own;
   }
   return undefined;
+}
+
+/**
+ * May this row take the layers beside it? Not while the volume is only read
+ * from the cloud: a stream shows the main text, and its layers arrive when it
+ * is installed (`pullLayersForVolume`).
+ */
+function takesLayers(row: VolumeMetadata, listed: ListedLayerFile): boolean {
+  return isVolumeInstalled(row) || (!listed.folderOnly && streamOf(row) === null);
 }
 
 /**
@@ -1060,6 +1144,7 @@ async function pushOne(
   gzSiblings: CloudFileMetadata[] = [],
   account?: string
 ): Promise<boolean> {
+  if (namesAPageFolder(provider.type, folderTitle, stem, planned.layer_id)) return false;
   try {
     // The plan carries metadata only — it is drawn up for a whole listing, and
     // holding every pushable layer's pages until its turn in the pool would be
@@ -1166,6 +1251,7 @@ type Transfer =
 async function planFolder(
   folderTitle: string,
   files: CloudFileMetadata[],
+  pageFolders: readonly PageFolder[],
   layerFiles: ListedLayerFile[],
   providerType: ProviderType,
   gate: PushGate,
@@ -1206,23 +1292,22 @@ async function planFolder(
   // that fold alike are two volumes on one local row: the other spelling's
   // layers are neither pulled onto this row nor deleted with its tombstones,
   // so a deleted layer cannot come back carrying the other archive's text.
-  const ownArchives = new Map<string, string | undefined>();
-  const rowByArchive = new Map<string, VolumeMetadata>();
+  const rowByVolume = new Map<string, VolumeMetadata>();
   for (const row of rows.values()) {
-    const own = ownArchiveOfRow(row.volume_title, archives);
-    ownArchives.set(row.volume_uuid, own);
-    if (own !== undefined) rowByArchive.set(own, row);
+    const own = ownVolumeOfRow(row.volume_title, archives, pageFolders);
+    if (own !== undefined) rowByVolume.set(own, row);
   }
   const listedByRow = new Map<string, Map<string, ListedLayerFile>>();
   for (const listed of layerFiles) {
-    const row = rowByArchive.get(listed.stem);
+    const row = rowByVolume.get(listed.stem);
     if (!row) continue;
     let perRow = listedByRow.get(row.volume_uuid);
     if (!perRow) listedByRow.set(row.volume_uuid, (perRow = new Map()));
     perRow.set(listed.layerId, listed);
   }
   for (const row of rows.values()) {
-    const archiveStem = ownArchives.get(row.volume_uuid);
+    // Only an archive is pushed beside: a page folder alone gets nothing.
+    const archiveStem = ownArchiveOfRow(row.volume_title, archives);
     const local = localByVolume.get(row.volume_uuid) ?? [];
     await refileKnownEngineRows(local);
     const localById = new Map(local.map((l) => [l.layer_id, l]));
@@ -1247,6 +1332,7 @@ async function planFolder(
       if (tombstoned.has(layerId)) {
         // Deleted here: never pulled back; removed as soon as the cloud allows
         // (and only a file this device could have pushed: `canDeleteLayer`).
+        // A file a page folder uses stays (`deleteOneCopy`), and so the tombstone.
         if (
           canDeleteLayer(gate, layerId, {
             volumeUuid: row.volume_uuid,
@@ -1258,6 +1344,7 @@ async function planFolder(
         }
         continue;
       }
+      if (!takesLayers(row, file)) continue;
       const existing = localById.get(layerId);
       if (keepsLocalEdits(existing, gate.target)) continue;
       if (layerNeedsPull(existing, file.file, providerType, gate.account)) {
@@ -1320,7 +1407,8 @@ async function runSync(
   const pendingDeletes = pendingDeletesFor(providerType, gate.account);
   const volumesWithLayers = await listVolumeUuidsWithLayers(db);
 
-  const layerFiles = collectLayerFiles(cloudFilesMap);
+  const pageFolders = listedPageFolders(providerType);
+  const layerFiles = collectLayerFiles(cloudFilesMap, pageFolders);
   // Nothing listed, nothing local, no tombstone: every folder skips, unread.
   const index: LocalSeriesIndex =
     layerFiles.length === 0 && volumesWithLayers.size === 0 && pendingDeletes.size === 0
@@ -1343,6 +1431,7 @@ async function runSync(
         ...(await planFolder(
           folderTitle,
           files,
+          pageFolders.get(folderTitle) ?? [],
           byFolder.get(folderTitle) ?? [],
           providerType,
           gate,
@@ -1588,11 +1677,13 @@ export async function pullLayersForVolume(
     if (!provider || provider.type !== providerType) return 0;
     const listing = listingFromCache(providerType);
     const seriesKey = normalizeSeriesKey(row.series_title);
-    const own = ownArchiveInListing(listing, row);
-    const mine = collectLayerFiles(listing).filter(
+    const pageFolders = listedPageFolders(providerType);
+    const own = ownVolumeInListing(listing, pageFolders, row);
+    const mine = collectLayerFiles(listing, pageFolders).filter(
       (l) =>
         normalizeSeriesKey(l.folderTitle) === seriesKey &&
         l.stem === own &&
+        takesLayers(row, l) &&
         (!only || only.includes(l.layerId))
     );
     // Read once for the whole volume, not per layer: it parses the pending
@@ -1727,18 +1818,22 @@ export async function importFetchedLayers(
  * account, the request failed, no listing to consult) — the caller must leave
  * a tombstone. `'kept-shared'`: the listed file is somebody else's by what the
  * layer is (`layerIdStaysLocal` — the shared `curated`, an `edit` the server
- * shares, a case merge's `curated-<n>`) and is never deleted from here; the tombstone
- * only hides it on this device.
+ * shares, a case merge's `curated-<n>`), or a page folder uses it, and is never
+ * deleted from here; the tombstone only hides it on this device.
  */
 export type CloudLayerDeleteOutcome = 'gone' | 'unconfirmed' | 'kept-shared';
 
-/** One copy's delete: gone, refused by the server (403), or failed otherwise. */
+/**
+ * One copy's delete: gone, refused (the server's 403, or a page folder uses the
+ * file), or failed otherwise.
+ */
 type CopyDeleteOutcome = 'gone' | 'refused' | 'failed';
 
 async function deleteOneCopy(
   provider: SyncProvider,
   file: CloudFileMetadata
 ): Promise<CopyDeleteOutcome> {
+  if (pageFolderUses(provider.type, file)) return 'refused';
   try {
     await provider.deleteFile(file);
     cacheManager.getCache(provider.type)?.removeById?.(file.fileId);
@@ -1800,18 +1895,19 @@ function locateVolumeInListing(
 
 /**
  * The listed file(s) of one layer of a volume, if the listing shows any — of
- * the row's OWN archive: a same-id layer of an archive that merely folds alike
- * is another volume's file.
+ * the row's OWN volume: a same-id layer of one that merely folds alike is
+ * another volume's file.
  */
 function listedLayerOf(
   listing: Map<string, CloudFileMetadata[]>,
+  pageFolders: PageFoldersBySeries,
   row: Pick<VolumeMetadata, 'series_title' | 'volume_title'>,
   layerId: string
 ): ListedLayerFile | undefined {
   const seriesKey = normalizeSeriesKey(row.series_title);
-  const own = ownArchiveInListing(listing, row);
+  const own = ownVolumeInListing(listing, pageFolders, row);
   if (own === undefined) return undefined;
-  return collectLayerFiles(listing).find(
+  return collectLayerFiles(listing, pageFolders).find(
     (l) =>
       normalizeSeriesKey(l.folderTitle) === seriesKey && l.stem === own && l.layerId === layerId
   );
@@ -1843,11 +1939,16 @@ export async function deleteLayerFileInCloud(
     // ACTIVE account's own overlay, not the copy this row was synced with.
     if (syncedForOtherAccount(layer, personalLayerAccount(status))) return 'unconfirmed';
     const listing = listingFromCache(provider.type);
-    const listed = listedLayerOf(listing, row, layer.layer_id);
+    const pageFolders = listedPageFolders(provider.type);
+    const listed = listedLayerOf(listing, pageFolders, row, layer.layer_id);
     if (!listed) {
       // "Not listed" is only proof from a cache that covers this volume — an
       // unloaded or stale cache shows nothing for every file.
-      return locateVolumeInListing(listing, row) ? 'gone' : 'unconfirmed';
+      return ownVolumeInListing(listing, pageFolders, row) ? 'gone' : 'unconfirmed';
+    }
+    // The volume's page folder is read with it, by everyone: it stays.
+    if (listed.copies.some((copy) => pageFolderUses(provider.type, copy.file))) {
+      return 'kept-shared';
     }
     const gate = pushGateOf(provider);
     if (!canDeleteLayer(gate, layer.layer_id)) {
@@ -1960,7 +2061,14 @@ export async function listedCuratedLayerFile(
     const provider = providerManager.getActiveProvider();
     const row = await db.volumes.get(volumeUuid);
     if (!provider || !row) return null;
-    return listedLayerOf(listingFromCache(provider.type), row, CURATED_LAYER_ID)?.file ?? null;
+    return (
+      listedLayerOf(
+        listingFromCache(provider.type),
+        listedPageFolders(provider.type),
+        row,
+        CURATED_LAYER_ID
+      )?.file ?? null
+    );
   } catch {
     return null;
   }
@@ -1992,8 +2100,12 @@ export async function publishCuratedLayer(volumeUuid: string): Promise<CuratedPu
     if (!row || !edit) return 'failed';
     if (!canPublishHere(provider.getStatus(), row.series_title, row.volume_title)) return 'refused';
     const listing = listingFromCache(provider.type);
+    // Beside its archive only: nothing is pushed for a page folder alone.
     const place = locateVolumeInListing(listing, row);
     if (!place) return 'failed';
+    if (namesAPageFolder(provider.type, place.folderTitle, place.stem, CURATED_LAYER_ID)) {
+      return 'failed';
+    }
     const { totalChars } = buildPageCharCounts(edit.pages);
     const baseSeal = await editBaseSeal(db, row);
     const meta = buildLayerMokuroMetadata(row, edit, totalChars, { baseSeal });
@@ -2024,7 +2136,10 @@ export async function publishCuratedLayer(volumeUuid: string): Promise<CuratedPu
     await syncLayerCharCounts(volumeUuid);
     clearPendingLayerDelete(volumeUuid, CURATED_LAYER_ID);
     // An engine's `.gz` of the layer would sit shadowed behind the plain file.
-    await removeGzSiblings(provider, gzCopiesOf(listedLayerOf(listing, row, CURATED_LAYER_ID)));
+    await removeGzSiblings(
+      provider,
+      gzCopiesOf(listedLayerOf(listing, listedPageFolders(provider.type), row, CURATED_LAYER_ID))
+    );
     return 'published';
   } catch (error) {
     if (isPermissionRefusal(error)) return 'refused';
@@ -2089,9 +2204,10 @@ export async function unpublishCuratedLayer(volumeUuid: string): Promise<Curated
       outcome = tombstone();
     } else {
       const listing = listingFromCache(provider.type);
-      const listed = listedLayerOf(listing, row, CURATED_LAYER_ID);
+      const pageFolders = listedPageFolders(provider.type);
+      const listed = listedLayerOf(listing, pageFolders, row, CURATED_LAYER_ID);
       if (!listed) {
-        outcome = locateVolumeInListing(listing, row) ? 'gone' : tombstone();
+        outcome = ownVolumeInListing(listing, pageFolders, row) ? 'gone' : tombstone();
       } else {
         file = stampOf(listed.file);
         const deleted = await deleteListedLayerCopies(provider, listed);

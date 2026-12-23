@@ -6,13 +6,31 @@ import type {
   CloudFileMetadata,
   DriveFileMetadata,
   FileStamp,
+  LibraryListing,
+  ListLibraryOptions,
   LogoutOptions,
   LogoutResult,
+  PageAccess,
+  PageFolder,
+  RootListing,
+  SeriesListing,
   StorageQuota,
   UploadFileResult
 } from '../../provider-interface';
 import { isLoginCancelled, LOGIN_CANCELLED, ProviderError } from '../../provider-interface';
-import { isCbzFile, isSidecarFile, isRootConfigFile, isSyncableFile } from '../../syncable-file';
+import {
+  foldFolderName,
+  isCbzFile,
+  isDirectlyInFolder,
+  isRootConfigFile,
+  isSidecarFile,
+  isSyncableFile
+} from '../../syncable-file';
+import { reconnectProvider } from '../../library-access';
+import { PAGE_FOLDER_CODE, pageFolderRefusal } from '../../page-folder-guard';
+import { isImageName } from '../../page-folders';
+import { getImageMimeType } from '#lib/import/types.js';
+import { drivePages } from './drive-pages';
 import { isHistoryFileName } from '#lib/reading-history/paths.js';
 import { driveHistoryPath } from './drive-history-path';
 import { tokenManager } from '#lib/util/sync/providers/google-drive/token-manager.js';
@@ -130,6 +148,7 @@ class GoogleDriveProvider implements SyncProvider {
   readonly supportsWorkerUpload = true;
   readonly uploadConcurrencyLimit = 4;
   readonly downloadConcurrencyLimit = 4;
+  readonly pages: PageAccess = { ...drivePages, reconnect: () => void reconnectProvider(this) };
 
   private readerFolderId: string | null = null;
   private initializePromise: Promise<void> | null = null;
@@ -389,8 +408,9 @@ class GoogleDriveProvider implements SyncProvider {
 
   // CONTROL FILES (cloud-direct Bunko marker, queue)
 
-  /** Forget everything `readControlFile` learned (logout, account change). */
+  /** Forget everything learned about one account's folders (logout, account change). */
   private resetControlFileState(): void {
+    this.quickReaderIds = null;
     this.controlRoots = null;
     this.controlCache.clear();
   }
@@ -690,6 +710,58 @@ class GoogleDriveProvider implements SyncProvider {
     }
   }
 
+  async listLibrary(opts?: ListLibraryOptions): Promise<LibraryListing> {
+    if (!this.isAuthenticated()) {
+      throw new ProviderError('Not authenticated', 'google-drive', 'NOT_AUTHENTICATED', true);
+    }
+    await this.ensureInitialized();
+    try {
+      return await driveFilesCache.listLibrary(opts);
+    } catch (error) {
+      throw new ProviderError(
+        `Failed to list cloud volumes: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        'google-drive',
+        'LIST_FAILED',
+        false,
+        true
+      );
+    }
+  }
+
+  async listSeriesFolder(series: string): Promise<SeriesListing> {
+    const readers = await this.ownReaderFolderIds();
+    if (readers.length === 0) return { files: [], pageFolders: [], otherFolders: [] };
+    return driveFilesCache.listSeriesFolder(series.replace(/^\/+|\/+$/g, ''), readers);
+  }
+
+  async listRoot(): Promise<RootListing> {
+    const readers = await this.ownReaderFolderIds();
+    return readers.length === 0 ? { files: [], folders: [] } : driveFilesCache.listRoot(readers);
+  }
+
+  private async ownReaderFolderIds(): Promise<string[]> {
+    if (!this.isAuthenticated()) {
+      throw new ProviderError('Not authenticated', 'google-drive', 'NOT_AUTHENTICATED', true);
+    }
+    return this.quickReaderFolderIds();
+  }
+
+  /** The page folders of one series, as listed. */
+  private pageFoldersIn(series: string): PageFolder[] {
+    const key = foldFolderName(series);
+    return (driveFilesCache.listing?.getPageFolders() ?? []).filter(
+      ({ path }) => foldFolderName(path.split('/')[0]) === key
+    );
+  }
+
+  /** The listed page folder this path lies in. */
+  private pageFolderAround(path: string): PageFolder | undefined {
+    const folded = foldFolderName(path.replace(/^\/+|\/+$/g, ''));
+    return this.pageFoldersIn(path.split('/')[0]).find((folder) =>
+      folded.startsWith(`${foldFolderName(folder.path)}/`)
+    );
+  }
+
   /**
    * One upload and its receipt — nothing more. It used to end with a
    * whole-account refetch (13+ `files.list` pages on a 12,500-file library)
@@ -722,15 +794,14 @@ class GoogleDriveProvider implements SyncProvider {
 
       // Determine MIME type from extension
       const lowerFileName = fileName.toLowerCase();
+      // The listing leaves images out by the type stored with them.
       const mimeType = lowerFileName.endsWith('.json')
         ? 'application/json'
-        : lowerFileName.endsWith('.webp')
-          ? 'image/webp'
-          : lowerFileName.endsWith('.jpg') || lowerFileName.endsWith('.jpeg')
-            ? 'image/jpeg'
-            : lowerFileName.endsWith('.events')
-              ? 'application/octet-stream'
-              : 'application/x-cbz';
+        : isImageName(fileName)
+          ? getImageMimeType(fileName.slice(fileName.lastIndexOf('.') + 1))
+          : lowerFileName.endsWith('.events')
+            ? 'application/octet-stream'
+            : 'application/x-cbz';
 
       // Ensure folder structure exists
       const rootFolderId = await this.ensureReaderFolder();
@@ -742,6 +813,9 @@ class GoogleDriveProvider implements SyncProvider {
 
       // Find existing file for replacement
       const existingFileId = await findFile(fileName, targetFolderId);
+      if (existingFileId && this.pageFolderAround(path)) {
+        throw new ProviderError(`'${path}' is there already`, 'google-drive', 'TARGET_EXISTS');
+      }
 
       // Upload (create or update) via shared provider core.
       const token = await this.getAccessToken();
@@ -783,6 +857,7 @@ class GoogleDriveProvider implements SyncProvider {
       // A full drive keeps its own code and message (the transports throw
       // the storage-full error), for the UI to show as is.
       if (isQuotaExceededError(error)) throw error;
+      if (error instanceof ProviderError && error.code === 'TARGET_EXISTS') throw error;
       throw new ProviderError(
         `Failed to upload file: ${error instanceof Error ? error.message : 'Unknown error'}`,
         'google-drive',
@@ -1005,6 +1080,7 @@ class GoogleDriveProvider implements SyncProvider {
     if (!this.isAuthenticated()) {
       throw new ProviderError('Not authenticated', 'google-drive', 'NOT_AUTHENTICATED', true);
     }
+    if (this.pageFolderAround(file.path)) throw pageFolderRefusal.deleteFolder(this);
 
     // Ensure API is initialized before using it
     await this.ensureInitialized();
@@ -1050,6 +1126,7 @@ class GoogleDriveProvider implements SyncProvider {
     if (file.path === normalizedNewPath) {
       return file as DriveFileMetadata;
     }
+    if (this.pageFolderAround(file.path)) throw pageFolderRefusal.renameVolume(this);
 
     try {
       const pathParts = normalizedNewPath.split('/');
@@ -1132,6 +1209,9 @@ class GoogleDriveProvider implements SyncProvider {
     if (normalizedOldPath === normalizedNewPath) {
       return driveFilesCache.getDriveFilesBySeries(normalizedOldPath);
     }
+    if (this.pageFoldersIn(normalizedOldPath.split('/')[0]).length > 0) {
+      throw pageFolderRefusal.renameSeries(this);
+    }
 
     try {
       const existingFiles = driveFilesCache.getDriveFilesBySeries(normalizedOldPath);
@@ -1208,6 +1288,9 @@ class GoogleDriveProvider implements SyncProvider {
 
     const normalized = relativePath.replace(/^\/+|\/+$/g, '');
     if (!normalized) return;
+    // One without pages yet is an upload that has begun.
+    const [series] = normalized.split('/');
+    if (this.pageFoldersIn(series).some(({ path }) => path === normalized)) return;
 
     try {
       await this.ensureInitialized();
@@ -1239,6 +1322,17 @@ class GoogleDriveProvider implements SyncProvider {
       throw new ProviderError('Not authenticated', 'google-drive', 'NOT_AUTHENTICATED', true);
     }
 
+    // The folder takes its page folders to the trash, which nobody asked for.
+    // Never `FOLDER_DELETE_REFUSED`: that has the listed files deleted one by one,
+    // and with them the `.mokuro` beside a page folder.
+    if (this.pageFoldersIn(seriesTitle).length > 0) {
+      throw new ProviderError(
+        `This series has page folders in ${this.name}. Delete the folder there.`,
+        'google-drive',
+        PAGE_FOLDER_CODE
+      );
+    }
+
     // Ensure API is initialized before using it
     await this.ensureInitialized();
 
@@ -1251,8 +1345,9 @@ class GoogleDriveProvider implements SyncProvider {
         return; // Nothing to delete
       }
 
-      // Get folder ID from the first file's parentId
-      const folderId = seriesFiles[0].parentId;
+      // Only a file directly in the folder names it: one that lies deeper names a
+      // subfolder.
+      const folderId = seriesFiles.find((f) => isDirectlyInFolder(f.path, seriesTitle))?.parentId;
 
       if (!folderId) {
         // No parent ID stored - fall back to individual file deletion

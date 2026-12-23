@@ -100,6 +100,9 @@
     db.volume_ocr.clear();
     db.volume_files.clear();
     clearAllLayers(db);
+    void import('#lib/reader/pages/index.js')
+      .then(({ dropAllStreamedPages }) => dropAllStreamedPages())
+      .catch((error) => console.warn('Streamed pages could not be cleared:', error));
   }
 
   function onClear() {

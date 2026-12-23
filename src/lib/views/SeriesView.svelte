@@ -36,12 +36,24 @@
   import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
   import { openSeries } from '#lib/metadata/series-open.js';
   import { resolveDisplayTitle } from '#lib/metadata/display-title.js';
-  import { isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
+  import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
   import { sortVolumes } from '#lib/catalog/sort-volumes.js';
   import { isVolumeComplete } from '#lib/util/volume-helpers.js';
   import { isIndexedPlaceholder } from '#lib/catalog/placeholders.js';
-  import { deleteSeriesFromCloudByTitle, promptSeriesRemoval } from '#lib/catalog/series-delete.js';
+  import {
+    deleteSeriesFromCloudByTitle,
+    pageFoldersStayNote,
+    promptSeriesRemoval
+  } from '#lib/catalog/series-delete.js';
   import { getCloudFileId } from '#lib/util/cloud-fields.js';
+  import {
+    backUpAsPageFolders,
+    isInCloudAsPages,
+    isDownloadable,
+    listedPageFolders,
+    pageFoldersOfSeries
+  } from '#lib/util/page-folder-controls.js';
+  import { pageFolderUsing } from '#lib/util/sync/page-folder-guard.js';
   import type { VolumeMetadata } from '#lib/types/index.js';
   import { downloadQueue } from '#lib/util/download-queue.js';
 
@@ -265,16 +277,20 @@
   // Rows kept for their history whose pages are gone. They stay in `manga` —
   // they are real volumes with real stats — but they are downloadable, not
   // readable, and nothing may try to read their files. Only the ones the
-  // catalog could match to a cloud file are counted as "available": a volume
+  // catalog could match to a cloud copy are counted as "available": a volume
   // whose backup is gone too has nowhere to download from, and counting it
   // would promise a "Download all" that silently does nothing.
-  let notInstalled = $derived(manga.filter((vol) => needsDownload(vol) && !!getCloudFileId(vol)));
+  let notInstalled = $derived(manga.filter(isDownloadable));
 
   // Where the rows whose pages are gone are DRAWN (display only — they keep their data,
   // their progress and every action they had).
   let volumeSections = $derived(partitionSeriesVolumes(manga));
   let listedVolumes = $derived(volumeSections.listed);
   let sectionVolumes = $derived(volumeSections.absent);
+  // A cloud-only series without one archive: nothing the reader may delete.
+  let onlyPageFolders = $derived(
+    placeholders.length > 0 && placeholders.every((v) => v.cloudPageFolder && !getCloudFileId(v))
+  );
   // The header counts what the section is offering: the absent rows it holds
   // plus the cloud-only placeholders.
   let cloudSectionCount = $derived(placeholders.length + sectionVolumes.length);
@@ -361,7 +377,8 @@
   // section built from a cached cloud id nothing can act on.
   // Declared here because it reads `hasAnyProvider`, which the provider block above sets up.
   let showCloudSection = $derived(sectionVolumes.length > 0 || placeholders.length > 0);
-  let isCloudReady = $derived(hasAnyProvider && cacheHasLoaded);
+  // A library may hold page folders and not one file beside them.
+  let isCloudReady = $derived(hasAnyProvider && (cacheHasLoaded || $listedPageFolders.size > 0));
 
   // Check if current provider is WebDAV and in read-only mode
   let isReadOnlyMode = $derived(
@@ -390,12 +407,18 @@
   // Use $effect to manually compute these values when cloudFiles changes
   let allBackedUp = $state(false);
   let anyBackedUp = $state(false);
+  // An archive in the cloud: the only kind of backup a delete from here takes.
+  let anyArchive = $state(false);
+  // Installed volumes the cloud does not hold as pages yet.
+  let toBackUpAsPages = $state.raw<VolumeMetadata[]>([]);
 
   $effect(() => {
     // This effect runs whenever cloudFiles changes
     if (!manga || manga.length === 0) {
       allBackedUp = false;
       anyBackedUp = false;
+      anyArchive = false;
+      toBackUpAsPages = [];
       return;
     }
 
@@ -405,11 +428,17 @@
     // instead of being re-uploaded on every click. `cloudFiles` is read for the
     // dependency only — the selector reads the cache that store is derived from.
     void cloudFiles;
-    const backedUp = (vol: VolumeMetadata) =>
+    const pageFolders = $listedPageFolders;
+    const hasArchive = (vol: VolumeMetadata) =>
       unifiedCloudManager.existsInCloud(vol.series_title, vol.volume_title);
+    const asPages = (vol: VolumeMetadata) =>
+      vol.cloudPageFolder !== undefined || isInCloudAsPages(vol, pageFolders);
+    const backedUp = (vol: VolumeMetadata) => hasArchive(vol) || asPages(vol);
 
     allBackedUp = manga.every(backedUp);
     anyBackedUp = manga.some(backedUp);
+    anyArchive = manga.some(hasArchive);
+    toBackUpAsPages = manga.filter((vol) => isVolumeInstalled(vol) && !asPages(vol));
 
     console.log(
       '[Series Page] Backup status computed - allBackedUp:',
@@ -436,7 +465,12 @@
       return;
     }
 
-    promptConfirmation(`Delete ${seriesTitle} from ${providerDisplayName}?`, async () => {
+    const pageFolders = pageFoldersOfSeries(seriesTitle);
+    const stay =
+      pageFolders.length > 0
+        ? ` ${pageFoldersStayNote(pageFolders.length, providerDisplayName)}`
+        : '';
+    promptConfirmation(`Delete ${seriesTitle} from ${providerDisplayName}?${stay}`, async () => {
       await deleteSeriesFromCloudByTitle(seriesTitle, allVolumes ?? []);
     });
   }
@@ -490,7 +524,8 @@
       // Metadata-only rows have no pages to upload.
       (vol) =>
         isVolumeInstalled(vol) &&
-        !unifiedCloudManager.existsInCloud(vol.series_title, vol.volume_title)
+        !unifiedCloudManager.existsInCloud(vol.series_title, vol.volume_title) &&
+        !isInCloudAsPages(vol)
     );
 
     if (volumesToBackup.length === 0) {
@@ -568,7 +603,12 @@
       }
     }
 
-    return duplicates;
+    // A second `.mokuro` or cover of a page folder stays: which of the two the
+    // folder is read with is not for the reader to decide.
+    const folders = pageFoldersOfSeries(seriesTitle, $listedPageFolders);
+    return folders.length === 0
+      ? duplicates
+      : duplicates.filter((file) => !pageFolderUsing(file.path, cloudFilesForSeries, folders));
   });
 
   let hasDuplicates = $derived(duplicateCloudFiles.length > 0);
@@ -735,7 +775,16 @@
         <DotsVerticalOutline class="h-5 w-5" />
       </Button>
       <Dropdown simple triggeredBy="#series-menu" placement="bottom-end">
-        {#if isCloudReady && anyBackedUp && !isReadOnlyMode}
+        {#if isCloudReady && toBackUpAsPages.length > 0 && !isReadOnlyMode}
+          <DropdownItem
+            onclick={() => backUpAsPageFolders(toBackUpAsPages)}
+            class="flex w-full items-center text-gray-700 dark:text-gray-200"
+          >
+            <CloudArrowUpOutline class="me-2 h-5 w-5 flex-shrink-0" />
+            <span class="flex-1 text-left">Back up as page folders</span>
+          </DropdownItem>
+        {/if}
+        {#if isCloudReady && anyArchive && !isReadOnlyMode}
           <DropdownItem
             onclick={onDeleteFromCloud}
             class="flex w-full items-center text-red-500 hover:!text-red-500 dark:hover:!text-red-500"
@@ -907,20 +956,22 @@
         {/if}
       </Button>
 
-      <Button id="placeholder-series-menu" color="light" class="!min-w-0 !p-2.5">
-        <DotsVerticalOutline class="h-5 w-5" />
-      </Button>
-      <Dropdown simple triggeredBy="#placeholder-series-menu" placement="bottom-end">
-        {#if hasAnyProvider && !isReadOnlyMode}
-          <DropdownItem
-            onclick={onDeleteFromCloud}
-            class="flex w-full items-center text-red-500 hover:!text-red-500 dark:hover:!text-red-500"
-          >
-            <TrashBinSolid class="me-2 h-5 w-5 flex-shrink-0" />
-            <span class="flex-1 text-left">Delete from {providerDisplayName}</span>
-          </DropdownItem>
-        {/if}
-      </Dropdown>
+      {#if !onlyPageFolders}
+        <Button id="placeholder-series-menu" color="light" class="!min-w-0 !p-2.5">
+          <DotsVerticalOutline class="h-5 w-5" />
+        </Button>
+        <Dropdown simple triggeredBy="#placeholder-series-menu" placement="bottom-end">
+          {#if hasAnyProvider && !isReadOnlyMode}
+            <DropdownItem
+              onclick={onDeleteFromCloud}
+              class="flex w-full items-center text-red-500 hover:!text-red-500 dark:hover:!text-red-500"
+            >
+              <TrashBinSolid class="me-2 h-5 w-5 flex-shrink-0" />
+              <span class="flex-1 text-left">Delete from {providerDisplayName}</span>
+            </DropdownItem>
+          {/if}
+        </Dropdown>
+      {/if}
     </div>
 
     <!-- Volume List/Grid -->

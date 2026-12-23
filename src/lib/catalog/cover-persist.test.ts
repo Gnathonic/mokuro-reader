@@ -732,3 +732,20 @@ describe('a cached cover rewritten in place', () => {
     expect(replaceCoverKeysSpy).not.toHaveBeenCalled();
   });
 });
+
+describe('a drain that finds an empty queue', () => {
+  it('does not keep the next cover from being written', async () => {
+    await addRow();
+    // The queue is emptied between the cover and the drain it had scheduled.
+    installCover('v-1', coverResult());
+    _resetCoverPersistForTests();
+    await Promise.resolve();
+
+    const update = vi.spyOn(db.volumes, 'update');
+    installCover('v-1', coverResult());
+    // Not through `flushPendingCoverPersists`: with a drain that never ends, that
+    // loops without a break and hangs the run instead of failing it.
+    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    update.mockRestore();
+  });
+});

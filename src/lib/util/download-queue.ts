@@ -8,12 +8,14 @@ import { driveApiClient } from './sync/providers/google-drive/api-client';
 import { driveFilesCache } from './sync/providers/google-drive/drive-files-cache';
 import { unifiedCloudManager } from './sync/unified-cloud-manager';
 import {
+  cloudBasePath,
+  downloadSourceOf,
   getCloudFileId,
   getCloudProvider,
   getCloudSize,
   getCloudModifiedTime
 } from './cloud-fields';
-import type { ProviderType } from './sync/provider-interface';
+import type { PageFolder, ProviderType } from './sync/provider-interface';
 import {
   getFileProcessingPool,
   incrementPoolUsers,
@@ -38,7 +40,8 @@ import {
 } from '#lib/import/archive-scratch.js';
 import { generateUUID } from './uuid';
 import { extractTitlesFromPath, generateDeterministicUUID } from './series-extraction';
-import { shouldReplaceDownloadedVolume } from './download-volume-repair';
+import { shouldReplaceDownloadedVolume, uuidToInstallUnder } from './download-volume-repair';
+import { showSnackbar } from './snackbar';
 import { hasWritableNonServerProvider } from '#lib/metadata/series-backfill.js';
 import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import { dropStrandedMetadataOnlyRow } from '#lib/catalog/stranded-rows.js';
@@ -60,14 +63,31 @@ import type { SavedVolumeData } from '#lib/import/database.js';
 import type { MokuroCloudAttestation } from '#lib/catalog/mokuro-hash.js';
 import { isoToEpochSeconds } from '#lib/metadata/cloud-sidecar-stamps.js';
 
-export interface QueueItem {
+interface QueuedVolume {
   volumeUuid: string;
-  cloudFileId: string;
   cloudProvider: ProviderType;
   seriesTitle: string;
   volumeTitle: string;
   volumeMetadata: VolumeMetadata;
   status: 'queued' | 'downloading';
+}
+
+/** Installed from its `.cbz`, or page by page from its page folder. */
+export type QueueItem =
+  | (QueuedVolume & { source: 'archive'; cloudFileId: string })
+  | (QueuedVolume & { source: 'folder'; cloudFileId?: undefined });
+
+type ArchiveItem = Extract<QueueItem, { source: 'archive' }>;
+
+const processIdOf = (item: Pick<QueueItem, 'cloudFileId' | 'volumeUuid'>) =>
+  `download-${item.cloudFileId ?? item.volumeUuid}`;
+
+/** The id of the row this volume's download has in the progress tracker. */
+export function downloadProcessId(volume: VolumeMetadata): string {
+  return processIdOf({
+    cloudFileId: getCloudFileId(volume) ?? undefined,
+    volumeUuid: volume.volume_uuid
+  } as QueueItem);
 }
 
 interface SeriesQueueStatus {
@@ -150,21 +170,28 @@ export function queueVolume(volume: VolumeMetadata): void {
   // Idempotent, so the per-volume repeat during a series queue is harmless.
   void requestPersistentStorage();
 
+  const source = downloadSourceOf(volume);
   const cloudFileId = getCloudFileId(volume);
-  const cloudProvider = getCloudProvider(volume);
+  const cloudProvider =
+    getCloudProvider(volume) ?? volume.cloudPageFolder?.provider ?? volume.stream?.provider;
 
   // Both flavours of not-installed volume are downloadable: a cloud-only
   // placeholder, and a metadata-only row whose files were removed here.
-  if (!needsDownload(volume) || !cloudFileId || !cloudProvider) {
-    console.warn('Can only queue not-installed volumes with cloud file IDs');
+  if (!needsDownload(volume) || !source || !cloudProvider) {
+    console.warn('Can only queue not-installed volumes that the cloud has');
     return;
   }
 
   const queue = get(queueStore);
 
-  // Check for duplicates by volumeUuid or cloudFileId
+  // Check for duplicates by volumeUuid or cloudFileId. A page folder has no file
+  // id, and its volume gets another uuid when it is opened while it waits here.
   const isDuplicate = queue.some(
-    (item) => item.volumeUuid === volume.volume_uuid || item.cloudFileId === cloudFileId
+    (item) =>
+      item.volumeUuid === volume.volume_uuid ||
+      (cloudFileId
+        ? item.cloudFileId === cloudFileId
+        : cloudBasePath(item.volumeMetadata) === cloudBasePath(volume))
   );
 
   if (isDuplicate) {
@@ -172,15 +199,17 @@ export function queueVolume(volume: VolumeMetadata): void {
     return;
   }
 
-  const queueItem: QueueItem = {
+  const queued: QueuedVolume = {
     volumeUuid: volume.volume_uuid,
-    cloudFileId,
     cloudProvider,
     seriesTitle: volume.series_title,
     volumeTitle: volume.volume_title,
     volumeMetadata: volume,
     status: 'queued'
   };
+  const queueItem: QueueItem = cloudFileId
+    ? { ...queued, source: 'archive', cloudFileId }
+    : { ...queued, source: 'folder' };
 
   queueStore.update((q) => [...q, queueItem]);
 
@@ -192,10 +221,7 @@ export function queueVolume(volume: VolumeMetadata): void {
  * Add multiple volumes from a series to the queue
  */
 export function queueSeriesVolumes(volumes: VolumeMetadata[]): void {
-  const placeholders = volumes.filter((v) => {
-    const cloudFileId = getCloudFileId(v);
-    return needsDownload(v) && cloudFileId;
-  });
+  const placeholders = volumes.filter((v) => downloadSourceOf(v) !== null);
 
   if (placeholders.length === 0) {
     console.warn('No downloadable volumes to queue');
@@ -491,7 +517,15 @@ export async function processVolumeData(
 
   // Convert entries to DecompressedVolume format
   const decompressedVolume = await entriesToDecompressedVolume(entries, basePath);
+  await installVolume(decompressedVolume, placeholder, { archiveBytes });
+}
 
+/** Save a volume that is here whole. `folder`: the page folder it came from; else an archive. */
+async function installVolume(
+  decompressedVolume: DecompressedVolume,
+  placeholder: VolumeMetadata,
+  { archiveBytes, folder }: { archiveBytes?: number; folder?: PageFolder }
+): Promise<void> {
   // Use unified import system to process the volume
   // This handles missing pages, image-only volumes, placeholder generation, etc.
   const processedVolume = await processVolume(decompressedVolume);
@@ -526,6 +560,24 @@ export async function processVolumeData(
     processedVolume.ocrData.volume_uuid = placeholder.volume_uuid;
     processedVolume.fileData.volume_uuid = placeholder.volume_uuid;
   }
+  if (folder) {
+    if (processedVolume.metadata.missingPages) {
+      throw new Error('Some pages of this volume could not be read.');
+    }
+    // As the cloud spells them: by these the catalog knows the folder as its copy.
+    const [series, title] = folder.path.split('/');
+    processedVolume.metadata.series = series;
+    processedVolume.metadata.volume = title;
+  }
+
+  const { uuid, installed } = await uuidToInstallUnder(
+    placeholder,
+    processedVolume.metadata.volumeUuid,
+    folder && { folder, hasText: !isImageOnly }
+  );
+  processedVolume.metadata.volumeUuid = uuid;
+  processedVolume.ocrData.volume_uuid = uuid;
+  processedVolume.fileData.volume_uuid = uuid;
 
   const [existingVolume, existingOcr, existingFiles] = await Promise.all([
     db.volumes.get(processedVolume.metadata.volumeUuid),
@@ -535,6 +587,8 @@ export async function processVolumeData(
 
   let saved: SavedVolumeData | undefined;
   if (
+    // An install that came by another way meanwhile is left alone.
+    !installed &&
     shouldReplaceDownloadedVolume(
       existingVolume,
       existingOcr,
@@ -565,8 +619,8 @@ export async function processVolumeData(
   }
 
   // Update cloud file description if folder name doesn't match series title
-  const cloudFileId = getCloudFileId(placeholder);
-  const cloudProvider = getCloudProvider(placeholder);
+  const cloudFileId = folder ? null : getCloudFileId(placeholder);
+  const cloudProvider = folder?.provider ?? getCloudProvider(placeholder);
 
   if (cloudFileId && cloudProvider) {
     try {
@@ -614,7 +668,8 @@ export async function processVolumeData(
   // generated — so the import feed uploads them immediately, with no Dexie
   // re-read, gated on this download's provider still being the active one.
   // Fire-and-forget by contract: never throws, never delays this import.
-  if (saved && cloudProvider) {
+  // (Nothing is ever uploaded beside a page folder for its own sake.)
+  if (saved && cloudProvider && !folder) {
     queueSidecarBackfillFromImport(saved, cloudProvider);
   }
   // Safety net for whatever the import feed declined (provider switched
@@ -623,7 +678,7 @@ export async function processVolumeData(
   // everything from the provider cache. A volume the import feed already
   // handled no-ops here at the attempted-set check — or, across sessions, at
   // the cache the upload itself updated — without touching the database.
-  queueSidecarBackfillForVolume(processedVolume.metadata.volumeUuid);
+  if (!folder) queueSidecarBackfillForVolume(processedVolume.metadata.volumeUuid);
 
   // OCR layers: the ones that travelled INSIDE the archive attach now, and the
   // ones listed beside it in the cloud (`<title>.<id>.mokuro`, e.g. a bunko
@@ -653,8 +708,9 @@ export async function processVolumeData(
   // makes a batch install of one series coalesce into ~one PUT instead of one
   // per volume. Gated so read-only providers and servers that compile
   // series.json themselves are never written to; the write re-checks its own
-  // gates at fire time.
-  if (hasWritableNonServerProvider()) {
+  // gates at fire time. A page folder alone is never a reason to write the file
+  // (`docs/agents/series-json.md`).
+  if (!folder && hasWritableNonServerProvider()) {
     scheduleSeriesFileWrite(placeholder.series_title);
   }
 }
@@ -790,7 +846,16 @@ function handleDownloadError(item: QueueItem, processId: string, errorMessage: s
     status: `Error: ${errorMessage}`
   });
   queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
-  setTimeout(() => progressTrackerStore.removeProcess(processId), 3000);
+  removeProcessLater(processId);
+}
+
+/** Unless the volume is downloading again by then: its row has the same id. */
+function removeProcessLater(processId: string): void {
+  setTimeout(() => {
+    if (!get(queueStore).some((item) => processIdOf(item) === processId)) {
+      progressTrackerStore.removeProcess(processId);
+    }
+  }, 3000);
 }
 
 /**
@@ -829,7 +894,7 @@ async function cleanupProviderDownloadCredentials(
  * - WebDAV: Workers download with Basic Auth and decompress
  * - MEGA: Workers download from share link via MEGA API and decompress
  */
-async function processDownload(item: QueueItem, processId: string): Promise<void> {
+async function processDownload(item: ArchiveItem, processId: string): Promise<void> {
   const provider = unifiedCloudManager.getActiveProvider();
 
   if (!provider) {
@@ -1071,6 +1136,55 @@ async function processDownload(item: QueueItem, processId: string): Promise<void
 }
 
 /**
+ * Install a volume from its page folder. The pages come through the reader's own
+ * page limiter and page cache, on the main thread; no worker is involved.
+ */
+async function processFolderDownload(
+  item: Extract<QueueItem, { source: 'folder' }>,
+  processId: string
+): Promise<void> {
+  try {
+    const provider = unifiedCloudManager.getActiveProvider();
+    if (!provider) throw new Error('No cloud provider authenticated');
+    const { downloadPageFolder } = await import('./page-folder-download');
+    const downloaded = await downloadPageFolder(provider, item.volumeMetadata, (done, total) =>
+      progressTrackerStore.updateProcess(processId, {
+        progress: (done / total) * 90,
+        status: `Downloading... ${done} of ${total} pages`
+      })
+    );
+    progressTrackerStore.updateProcess(processId, {
+      progress: 95,
+      status: 'Processing files...'
+    });
+    await installVolume(downloaded.volume, item.volumeMetadata, { folder: downloaded.folder });
+    // Not before: until the save the kept pages are all a next try would have.
+    await downloaded.endStream();
+    progressTrackerStore.updateProcess(processId, { progress: 100, status: 'Download complete' });
+    queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
+    removeProcessLater(processId);
+  } catch (error) {
+    console.error(`Failed to download the pages of ${item.volumeTitle}:`, error);
+    const message = messageOf(error);
+    handleDownloadError(item, processId, message);
+    // The row is folded away, and what to do next is in the message.
+    showSnackbar(`${item.volumeTitle}: ${message}`, 8000);
+  } finally {
+    checkAndTerminatePool();
+    processQueue();
+  }
+}
+
+function messageOf(error: unknown): string {
+  // Dexie wraps what ended a transaction.
+  const { name, inner } = (error ?? {}) as { name?: string; inner?: { name?: string } };
+  if (name === 'QuotaExceededError' || inner?.name === 'QuotaExceededError') {
+    return 'Not enough space on this device.';
+  }
+  return error instanceof Error ? error.message : 'Unknown error';
+}
+
+/**
  * Process the queue - unified download handling for all providers
  * Processes items one at a time to preserve queue ordering
  * When a download completes, processQueue() is called again to start the next item
@@ -1094,7 +1208,13 @@ async function processQueue(): Promise<void> {
   // This prevents race conditions where multiple processQueue() calls interleave
   // and process the same item using stale snapshots
   const queue = get(queueStore);
-  const queuedItems = queue.filter((item) => item.status === 'queued');
+  // One page folder at a time, beside the archives: it calls here when it ends.
+  const folderRuns = queue.some(
+    (item) => item.source === 'folder' && item.status === 'downloading'
+  );
+  const queuedItems = queue.filter(
+    (item) => item.status === 'queued' && !(folderRuns && item.source === 'folder')
+  );
 
   // Process only the FIRST queued item to preserve ordering
   // When it completes, it will call processQueue() again to process the next item
@@ -1116,7 +1236,7 @@ async function processQueue(): Promise<void> {
     q.map((i) => (i.volumeUuid === item.volumeUuid ? { ...i, status: 'downloading' as const } : i))
   );
 
-  const processId = `download-${item.cloudFileId}`;
+  const processId = processIdOf(item);
 
   // Add progress tracker
   progressTrackerStore.addProcess({
@@ -1128,7 +1248,8 @@ async function processQueue(): Promise<void> {
 
   // Start download - process one at a time to preserve queue ordering
   // When this completes, onComplete will call processQueue() to start the next item
-  processDownload(item, processId);
+  if (item.source === 'folder') void processFolderDownload(item, processId);
+  else processDownload(item, processId);
 }
 
 // Export the store for reactive subscriptions

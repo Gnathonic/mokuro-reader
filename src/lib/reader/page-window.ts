@@ -42,6 +42,38 @@ export function seedPageWindow(center: number, count: number, radius = 2): Set<n
   return near;
 }
 
+/** The near pages in the order a page source should get them: closest to the page read first. */
+export function nearestFirst(near: Iterable<number>, center: number): number[] {
+  return [...near].sort((a, b) => Math.abs(a - center) - Math.abs(b - center) || a - b);
+}
+
+/**
+ * Run `change`, which gives pages of a strip another length, and scroll by what
+ * that moved `page` (its reading-start `edge`), so the page being read stays
+ * where it is. The strips set `overflow-anchor: none`: the browser will not do it.
+ * `change` has to update the DOM before it returns.
+ *
+ * Returns how far off the page still is: WebKit scrolls to whole pixels only.
+ * Hand it to the next call as `off`, or the rests of many changes add up.
+ */
+export function keepInPlace(
+  container: HTMLElement,
+  page: Element | null | undefined,
+  edge: 'top' | 'left' | 'right',
+  change: () => void,
+  off = 0
+): number {
+  const at = () => page!.getBoundingClientRect()[edge];
+  const wanted = page ? at() - off : 0;
+  change();
+  if (!page) return 0;
+  const moved = at() - wanted;
+  if (moved === 0) return 0;
+  if (edge === 'top') container.scrollTop += moved;
+  else container.scrollLeft += moved;
+  return at() - wanted;
+}
+
 export class PageWindow {
   private observer: IntersectionObserver | null = null;
   private near: Set<number>;

@@ -383,6 +383,13 @@ layer with no local record is filed by inferring its kind from the id alone:
 (`gcv`, `hayai`, `paddle-manga`, `ppocr-manga`, `ppocr-web`, `mokuro-fp16`, `mokuro`) is
 `ocr`, anything else is a manual `edit`.
 
+Beside a page folder (`streaming.md`): an installed volume pulls its layers with
+the folder's name as stem when it has no archive; a streamed one pulls none. Only
+a volume with an archive pushes or publishes, and never to a name that is a page
+folder's main text (layer `5` of `Vol 1`, folder `Vol 1.5`). A layer file a page
+folder uses is never deleted (`deleteOneCopy`): a delete here answers
+`'kept-shared'` and the tombstone hides it on this device.
+
 A pulled file must plausibly be a layer OF THAT VOLUME: the volume's page
 count, or FEWER pages that each name one of the volume's images in order — a
 bunko engine run omits the pages its engine crashed on, and

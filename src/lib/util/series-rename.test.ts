@@ -214,6 +214,30 @@ describe('Series rename cloud propagation', () => {
     await expect(executeRenameSeries('Old Series', '', 'series-1')).rejects.toThrow();
   });
 
+  it.each(['PAGE_FOLDER', 'LISTING_FAILED'])(
+    'a refusal over a page folder (%s) keeps its own words and changes nothing here',
+    async (code) => {
+      const { db } = await import('#lib/catalog/db.js');
+      const { get } = await import('svelte/store');
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      const { ProviderError } = await import('#lib/util/sync/provider-interface.js');
+      const row = { volume_uuid: 'vol-1', series_uuid: 's', series_title: 'Old Series' };
+      vi.mocked(db.volumes.where).mockReturnValue({
+        toArray: vi.fn().mockResolvedValue([{ ...row, volume_title: 'V1' }])
+      } as any);
+      vi.mocked(get).mockReturnValue({});
+      vi.mocked(unifiedCloudManager.renameSeries).mockRejectedValueOnce(
+        new ProviderError('Said for the user.', 'webdav', code)
+      );
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await expect(executeRenameSeries('Old Series', 'New Series')).rejects.toThrow(
+        'Said for the user.'
+      );
+      expect(db.volumes.update).not.toHaveBeenCalled();
+      vi.mocked(console.error).mockRestore();
+    }
+  );
+
   it('moves the series metadata record to the new title after a successful rename', async () => {
     const { db } = await import('#lib/catalog/db.js');
     const { get } = await import('svelte/store');

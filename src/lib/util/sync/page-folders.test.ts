@@ -279,8 +279,18 @@ describe('isOtherFolder: what a series delete must not take with it', () => {
     expect(isOtherFolder('Box', undefined, 'nested')).toBe(false);
     expect(isOtherFolder('Empty', [], 'hidden')).toBe(false);
     expect(isOtherFolder('OnlyJunk', ['@eaDir/x.jpg', '.DS_Store'], 'hidden')).toBe(false);
-    for (const junk of ['@eaDir', '_ocr', '.thumbs', '__MACOSX']) {
+    for (const junk of ['@eaDir', '_ocr', '.trash', '__MACOSX']) {
       expect(isOtherFolder(junk, ['x.json'], 'hidden')).toBe(false);
     }
+  });
+
+  it('is a folder whose name only looks hidden: ".hack 02" without its .mokuro', () => {
+    expect(isOtherFolder('.hack 02', ['001.jpg'], 'hidden')).toBe(true);
+    expect(isOtherFolder('@Home', ['ch1/001.jpg'], 'hidden')).toBe(true);
+    expect(isOtherFolder('.hack 02', undefined, 'hidden')).toBe(true);
+    expect(isOtherFolder('Raw', ['.old/001.jpg'], 'hidden')).toBe(true);
+    expect(isOtherFolder('Raw', ['.001.jpg'], 'hidden')).toBe(true);
+    // What a Mac leaves beside every file on a foreign disk.
+    expect(isOtherFolder('Raw', ['._001.jpg'], 'hidden')).toBe(false);
   });
 });

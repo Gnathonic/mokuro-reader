@@ -2,9 +2,11 @@ import { writable, get } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { WorkerTask } from './worker-pool';
 import { getBackupUiBridge } from './backup-ui';
+import { SIDECAR_LISTING_MAX_AGE_MS } from './sync/listing-refresh';
 import { unifiedCloudManager } from './sync/unified-cloud-manager';
 import type {
   BackupProviderType,
+  PageFolder,
   ProviderStatus,
   ServerOcrQueued,
   SyncProvider
@@ -47,6 +49,9 @@ import {
 import { clearUploadFailure, recordUploadFailure } from './upload-failures';
 import { isStorageFullFailure, storageFullMessage } from './sync/core/storage-full';
 import { getUploadWorkerCredentials, prepareSeriesUploadTarget } from './upload-worker-credentials';
+import { cacheManager } from './sync/cache-manager';
+import { isBackedUpAsPages, uploadMissingSidecars } from './page-folder-upload';
+import { pageFolderTitle } from './sync/page-folder-guard';
 
 export interface SidecarOptions {
   includeSidecars: boolean;
@@ -337,6 +342,50 @@ export function queueVolumeForExport(
   processQueue();
 }
 
+/** The provider's page folders, as listed; none in a library of archives. */
+function pageFoldersOf(provider: SyncProvider | null, series?: string): PageFolder[] {
+  return (provider && cacheManager.getCache(provider.type)?.listing?.getPageFolders(series)) || [];
+}
+
+/**
+ * May the worker send this volume's sidecars, replacing those in the cloud as it
+ * always does? Not where a page folder may use them: the volume's own, or one
+ * whose files can be spelled like this volume's (`Vol 1` and `Vol 1.5`: the text of
+ * one reads as a layer of the other). Those that are not listed yet are then sent
+ * from here, before the archive; layer sync sees to the layers. Throws when the
+ * series cannot be listed: nothing goes up unchecked.
+ */
+async function workerSendsSidecars(
+  provider: SyncProvider,
+  item: BackupQueueItem
+): Promise<boolean> {
+  if (!item.sidecarOptions.includeSidecars) return false;
+  const { seriesTitle: series, volumeTitle: stem, volumeUuid } = item;
+  // Before the first listing, or after one that failed, nobody knows of any page folder.
+  const listing = cacheManager.getCache(provider.type)?.listing;
+  if (!listing) return true;
+  if (listing.hasListing()) {
+    await unifiedCloudManager.lookForPageFolders(provider, series);
+    if (pageFoldersOf(provider).length === 0) return true;
+  }
+  const fresh = await unifiedCloudManager.refreshListingFor([series], {
+    maxAgeMs: SIDECAR_LISTING_MAX_AGE_MS
+  });
+  if (!fresh) {
+    throw new Error(`Could not check the folder in ${provider.name}. Nothing was uploaded.`);
+  }
+  const pageFolders = pageFoldersOf(provider, series);
+  const own = `${normalizeVolumeTitleKey(stem)}.`;
+  const sharesNames = pageFolders.some((folder) => {
+    const other = `${normalizeVolumeTitleKey(pageFolderTitle(folder))}.`;
+    return other.startsWith(own) || own.startsWith(other);
+  });
+  if (!sharesNames) return true;
+  const files = unifiedCloudManager.getCloudVolumesBySeries(series);
+  await uploadMissingSidecars(provider, { volumeUuid, series, stem }, { files, pageFolders });
+  return false;
+}
+
 /** What a series backup request did: volumes now in the queue, and those skipped as closed. */
 export interface SeriesBackupQueued {
   /** Volumes this call added to the queue. */
@@ -354,7 +403,8 @@ function volumeCount(n: number): string {
  * Add multiple volumes to the backup queue. The queue gives the request's ONE
  * notice itself ("Added N", plus what it skipped): the snackbar has a single
  * slot, so a caller's own "Added N" shown after it erased the skip notice.
- * `alreadyBackedUp` is the caller's count of volumes it left out as backed up.
+ * `alreadyBackedUp` is the caller's count of volumes it left out as backed up;
+ * volumes the cloud holds as page folders are left out here.
  */
 export function queueSeriesVolumesForBackup(
   volumes: VolumeMetadata[],
@@ -381,6 +431,18 @@ export function queueSeriesVolumesForBackup(
     console.info('Skipping backup: this account cannot add files on this server');
     getBackupUiBridge().notify(CANNOT_ADD_FILES_MESSAGE);
     return nothing;
+  }
+
+  const inPages = volumes.filter(
+    (volume) => isVolumeInstalled(volume) && isBackedUpAsPages(volume, targetProvider)
+  );
+  if (inPages.length > 0) {
+    if (inPages.length === volumes.length) {
+      getBackupUiBridge().notify('All volumes already backed up');
+      return nothing;
+    }
+    alreadyBackedUp += inPages.length;
+    volumes = volumes.filter((volume) => !inPages.includes(volume));
   }
 
   // bunko 0.8: the volumes of series another account owns are skipped, with
@@ -627,8 +689,9 @@ async function writeSeriesIndexesForRun(): Promise<void> {
 
 /**
  * The end of a backup run: replace the optimistic cache entries with the
- * server's real listing, publish this run's `series.json` files against it, and
- * only THEN let the index refresh read them back.
+ * server's real listing (of the run's series alone, where the library holds page
+ * folders and the provider can do that), publish this run's `series.json` files
+ * against it, and only THEN let the index refresh read them back.
  *
  * The order matters. The refresh downloads every sidecar whose listing stamp
  * differs from the cached record, so running it on the pre-write listing races
@@ -638,10 +701,22 @@ async function writeSeriesIndexesForRun(): Promise<void> {
  */
 export async function finishBackupRun(): Promise<void> {
   closedSeriesSkippedThisRun.clear();
-  await unifiedCloudManager.fetchAllCloudVolumes({ refreshIndexes: false });
-  // That fetch IS the whole-account listing the metadata writers need. Stamping
-  // it makes them reuse it, instead of every run paying for a second one.
-  markListingFresh();
+  if (
+    pageFoldersOf(unifiedCloudManager.getActiveProvider()).length > 0 &&
+    unifiedCloudManager.refreshesSeriesAlone()
+  ) {
+    // Not stamped fresh as a whole: the metadata writers share these answers.
+    if (!(await unifiedCloudManager.refreshListingFor([...seriesNeedingIndexWrite]))) {
+      // Stale: write nothing from it. What this run owes stays for the next one.
+      console.warn('[Backup Queue] The listing could not be refreshed; no metadata written');
+      return;
+    }
+  } else {
+    await unifiedCloudManager.fetchAllCloudVolumes({ refreshIndexes: false });
+    // That fetch IS the whole-account listing the metadata writers need. Stamping
+    // it makes them reuse it, instead of every run paying for a second one.
+    markListingFresh();
+  }
   await writeSeriesIndexesForRun();
   // The run may have created or removed whole series folders, which is exactly
   // what the root catalog lists. One write for the whole run — and none at all
@@ -860,7 +935,9 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
               isExport &&
               item.sidecarOptions.includeSidecars &&
               item.sidecarOptions.embedSidecarsInArchive,
-            includeSidecars: item.sidecarOptions.includeSidecars
+            includeSidecars: isExport
+              ? item.sidecarOptions.includeSidecars
+              : await workerSendsSidecars(provider!, item)
           };
         }
 
@@ -877,6 +954,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         // The pool has already rejected a cancelled task; this only keeps its
         // late `prepareData` from asking a logged-out provider for credentials.
         if (cancelledSinceStart()) throw new Error('Upload cancelled');
+        const includeSidecars = await workerSendsSidecars(provider!, item);
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);
 
         return {
@@ -890,7 +968,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
           // Cloud uploads store OCR metadata as a separate sidecar file.
           embedMokuroInArchive: false,
           downloadFilename: `${item.volumeTitle}.cbz`,
-          includeSidecars: item.sidecarOptions.includeSidecars,
+          includeSidecars,
           // bunko: the editor's `original` snapshot stays local, and the `edit`
           // layer wherever the server would share it (`layerStaysLocal`).
           serverCompilesMetadata: status?.serverCompilesMetadata === true,
@@ -990,7 +1068,6 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
               }
             );
 
-            const { cacheManager } = await import('./sync/cache-manager');
             const cache = cacheManager.getCache(provider!.type);
             if (cache?.add) {
               // Server mtime when the upload response carried one; otherwise a
@@ -1101,7 +1178,6 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
             throw new Error('Backup worker did not return cloud file ID');
           }
 
-          const { cacheManager } = await import('./sync/cache-manager');
           const cache = cacheManager.getCache(provider!.type);
           const addToCache = (
             path: string,

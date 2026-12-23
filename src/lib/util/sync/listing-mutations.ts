@@ -1,4 +1,9 @@
-import type { CacheLibrary, CoalescedCacheStore, LibraryMutation } from './coalesced-cache-store';
+import {
+  ROOT_SCOPE,
+  type CacheLibrary,
+  type CoalescedCacheStore,
+  type LibraryMutation
+} from './coalesced-cache-store';
 import { groupPageFolders, samePageFolders, type PageFolderMap } from './page-folders';
 import type { CloudFileMetadata, PageFolder, RootListing } from './provider-interface';
 
@@ -184,7 +189,9 @@ export function replaceFolderInStore<T extends CloudFileMetadata>(
   list: () => Promise<FolderEntries<T>>
 ): Promise<boolean> {
   if (!folder) return Promise.resolve(false);
-  return replaceInStore(store, loaded, async () => replaceSeriesMutation(folder, await list()));
+  return replaceInStore(store, loaded, folder, async () =>
+    replaceSeriesMutation(folder, await list())
+  );
 }
 
 /** `CloudCache.replaceRootEntries` over a cache's store, by the same rule. */
@@ -193,21 +200,19 @@ export function replaceRootInStore<T extends CloudFileMetadata>(
   loaded: boolean,
   list: () => Promise<RootListing & { files: T[] }>
 ): Promise<boolean> {
-  return replaceInStore(store, loaded, async () => replaceRootMutation(await list()));
+  return replaceInStore(store, loaded, ROOT_SCOPE, async () => replaceRootMutation(await list()));
 }
 
 async function replaceInStore<T>(
   store: CoalescedCacheStore<T[]>,
   loaded: boolean,
+  scope: string,
   list: () => Promise<LibraryMutation<T[]>>
 ): Promise<boolean> {
   if (!loaded) return false;
-  const partial = store.beginPartialListing();
+  const partial = store.beginPartialListing(scope);
   try {
-    const replace = partial.finish(await list());
-    if (!replace) return false;
-    store.updateLibrary(replace);
-    return true;
+    return partial.install(await list());
   } finally {
     partial.abandon();
   }

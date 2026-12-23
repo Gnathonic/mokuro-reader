@@ -116,6 +116,7 @@ type VolumeDataJSON = {
   completed?: boolean;
   /** ISO stamp of the moment this volume was first finished. See the class field. */
   completedAt?: string;
+  finishedPages?: number;
   timeReadInMinutes?: number;
   settings?: VolumeSettings;
   lastProgressUpdate?: string;
@@ -155,6 +156,12 @@ export class VolumeData implements VolumeDataJSON {
    * "not finished", which is what `completed` and the page count are for.
    */
   completedAt?: string;
+  /**
+   * How many pages the volume had when it was finished. Only for a page folder
+   * without a `.mokuro`, which may still be uploading: with more pages than
+   * this it was not finished ({@link reopenGrownVolume}).
+   */
+  finishedPages?: number;
   timeReadInMinutes: number;
   settings: VolumeSettings;
   lastProgressUpdate: string;
@@ -186,6 +193,7 @@ export class VolumeData implements VolumeDataJSON {
       typeof data.completedAt === 'string' && !Number.isNaN(Date.parse(data.completedAt))
         ? data.completedAt
         : undefined;
+    if (Number.isInteger(data.finishedPages)) this.finishedPages = data.finishedPages;
     this.timeReadInMinutes =
       typeof data.timeReadInMinutes === 'number' ? data.timeReadInMinutes : 0;
     this.lastProgressUpdate = data.lastProgressUpdate || new Date(0).toISOString();
@@ -249,6 +257,7 @@ export class VolumeData implements VolumeDataJSON {
     if (this.chars > 0) result.chars = this.chars;
     if (this.completed) result.completed = this.completed;
     if (this.completedAt) result.completedAt = this.completedAt;
+    if (this.finishedPages) result.finishedPages = this.finishedPages;
     if (this.timeReadInMinutes > 0) result.timeReadInMinutes = this.timeReadInMinutes;
 
     // Only include lastProgressUpdate if it's not epoch
@@ -846,7 +855,9 @@ export function updateProgress(
   progress: number,
   chars?: number,
   completed = false,
-  pageCount?: number
+  pageCount?: number,
+  /** The folder may still be filled: its end now need not be the volume's. */
+  { mayGrow = false } = {}
 ) {
   let becameCompleted = false;
   let moved = false;
@@ -966,6 +977,7 @@ export function updateProgress(
          * into the current goal period. A first finish is a new completion.
          */
         completedAt: newCompletion ? nowIso : currentVolume.completedAt,
+        finishedPages: completed ? (mayGrow ? pageCount : undefined) : currentVolume.finishedPages,
         lastProgressUpdate: nowIso
       })
     };
@@ -974,6 +986,32 @@ export function updateProgress(
   if (moved) notifyPosition(volume);
   if (becameCompleted) announceCompletion(volume);
 }
+
+/**
+ * The volume is open and has `pageCount` pages. When it was finished with fewer
+ * (a folder that was still uploading), it was not finished, and the date of that
+ * goes too. No page was turned: the stamp moves just past the finish it takes
+ * back, so that reading done on any device since still wins the merge.
+ */
+export function reopenGrownVolume(volume: string, pageCount: number): void {
+  const { completed, finishedPages } = get(_volumesInternal)[volume] ?? {};
+  if (!completed || !finishedPages || pageCount <= finishedPages) return;
+  _volumesInternal.update((prev) => ({
+    ...prev,
+    [volume]: new VolumeData({
+      ...prev[volume],
+      completed: false,
+      completedAt: undefined,
+      lastProgressUpdate: new Date(
+        (Date.parse(prev[volume].lastProgressUpdate) || 0) + 1
+      ).toISOString()
+    })
+  }));
+}
+
+/** A finish another device reports, beyond the pages this one finished with, is of the whole. */
+const finishedPagesAfter = (current: VolumeData, page: number, completed?: boolean) =>
+  completed && page > (current.finishedPages ?? 0) ? undefined : current.finishedPages;
 
 /**
  * Put a position back as it was, with the given stamp (look-up visits: the
@@ -1037,6 +1075,7 @@ export function jumpToPosition(
         completedAt: completed
           ? (current.completedAt ?? new Date(readAt).toISOString())
           : current.completedAt,
+        finishedPages: finishedPagesAfter(current, progress, completed),
         lastProgressUpdate: nowIso
       })
     };
@@ -1078,6 +1117,7 @@ export function adoptPosition(
           completed === true
             ? (current.completedAt ?? new Date(setAt).toISOString())
             : current.completedAt,
+        finishedPages: finishedPagesAfter(current, page, completed),
         lastProgressUpdate: new Date(setAt).toISOString()
       })
     };

@@ -10,6 +10,8 @@ root-config allowlist as `volume-data.json`/`profiles.json`
 (`isRootConfigFile` in `syncable-file.ts`) — every provider lists, caches and
 syncs it the same way — but for writes it is one of the two best-effort
 compiled files, along with `series.json` (see Best-effort writes below).
+A series of page folders alone is listed in it, but is never a reason to write it
+(`series-json.md`).
 
 ### Root `goals.json`
 
@@ -71,6 +73,7 @@ Rules:
 | Shelf alignment (`spine_offset`, per-volume `offset`)              | `<Series>/series.json` (index fields)     | local wins, else the published value   |
 | Primary OCR identity (`mokuro_sha256`)                             | `<Series>/series.json` (index field)      | rides with its file's `mokuro_*` stamp |
 | Volume completion date (`completedAt`)                             | `volume-data.json` (volume uuid keys)     | rides the whole-entry volume merge     |
+| Pages at completion (`finishedPages`, page folders without text)   | `volume-data.json` (volume uuid keys)     | rides the whole-entry volume merge     |
 | Reading goals, custom goals, closed-period snapshots               | `goals.json`                              | `lastUpdated` per key; snapshots union |
 | Per-volume reading deadlines                                       | `goals.json` → `volumeDeadlines`          | `lastUpdated` per volume uuid          |
 | Idle cutoff (automatic / manual override, `k`), long-pause default | `volume-data.json` → `tracking` section   | `lastUpdated` per key                  |

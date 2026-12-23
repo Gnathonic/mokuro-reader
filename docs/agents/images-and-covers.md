@@ -33,7 +33,10 @@ onto the row when the volume is metadata-only AND read, `coverBelongsOnRow`) →
 whose recorded stamp is stale against the listing is fetched again (stampless rows wait for the
 14-day expiry); a rewrite at the same key reaches cards already showing it
 (`replaceCoverKeys`). A cover sidecar is a file DIRECTLY in the series folder, never a page
-image in a subfolder (`cloud-sync.md`). The
+image in a subfolder (`cloud-sync.md`). A volume's key in `cloud_covers` is `coverCachePath(vol)`: its
+archive's path, or its page folder's without one; never `vol.cloudPath` alone. A page folder that was
+never opened gets its listed cover and nothing else: no row, no `.mokuro`, no `series.json` write. With no
+cover listed, `coverFromFirstPage(uuid, page)` makes one from page 1 of a streamed volume. The
 write queue (`cover-persist.ts`) routes by the same predicate. Never fetch or write a cover
 from anywhere else. Synced-progress rows are minted after every progress sync
 (`resolveSyncedProgress`), never from a view mount.

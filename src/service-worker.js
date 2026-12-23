@@ -29,6 +29,21 @@ const ASSETS = [
   ...assets.map((file) => resolve(file.path)) // everything in `static`
 ].filter((path) => !bypassesWorker(path));
 
+/**
+ * A same-origin request whose answer must not be stored here, asked for that way
+ * by whoever makes it. The reader can be served from the origin of the library
+ * itself; every page, cover and `.mokuro` would then be kept in `CACHE`, outside
+ * any budget and across a sign-out. Such a request is not handled at all.
+ *
+ * Not so a navigation or a file of the app: a reload asks for them with
+ * `no-cache`, and offline they must still come from the cache.
+ */
+function mustNotBeStored(request, pathname) {
+  if (request.headers.has('authorization')) return true;
+  if (request.mode === 'navigate' || ASSETS.includes(pathname)) return false;
+  return request.cache === 'no-store' || request.cache === 'no-cache';
+}
+
 self.addEventListener('install', (event) => {
   // Create a new cache and add all files to it
   async function addFilesToCache() {
@@ -90,6 +105,7 @@ self.addEventListener('fetch', (event) => {
 
   // The auth API and the OAuth callback: not through the worker at all.
   if (url.origin === self.location.origin && bypassesWorker(url.pathname)) return;
+  if (url.origin === self.location.origin && mustNotBeStored(event.request, url.pathname)) return;
 
   async function respond() {
     const cache = await caches.open(CACHE);

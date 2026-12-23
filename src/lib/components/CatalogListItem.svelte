@@ -133,7 +133,17 @@
   // `cloud_covers`. Left as it was — making the list layout a fetch trigger is a
   // behaviour change, not a refactor.
   const coverClaims = createCoverClaims({
-    claims: () => (liveVolume ? [{ ...liveVolume, cloudPath: coverPath }] : [])
+    claims: () =>
+      liveVolume
+        ? [
+            {
+              ...liveVolume,
+              cloudPath: coverPath,
+              cloudPageFolder: volume?.cloudPageFolder,
+              stream: volume?.stream
+            }
+          ]
+        : []
   });
 
   /** Row cover first, resolver cover second. */

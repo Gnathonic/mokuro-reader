@@ -1,17 +1,20 @@
 /**
- * A 503 that names its wait (`Retry-After`) says "not now" about a request the
- * server did NOT apply: mokuro-bunko's lease fence while it confirms its claim
- * on the storage, a read of a file that changed behind its index, or any
- * WebDAV server shedding load. Every WebDAV request the reader sends honours
- * such a wait when it is short — at most `RETRY_AFTER_MAX_MS`, at most
- * `RETRY_AFTER_MAX_RETRIES` times per request. A 503 naming no wait, or a
- * longer one, keeps each path's own behaviour.
+ * A 503 or 429 that names its wait (`Retry-After`) says "not now" about a
+ * request the server did NOT apply: mokuro-bunko's lease fence while it
+ * confirms its claim on the storage, a read of a file that changed behind its
+ * index, or any WebDAV server or proxy shedding load. Every WebDAV request the
+ * reader sends honours such a wait when it is short — at most
+ * `RETRY_AFTER_MAX_MS`, at most `RETRY_AFTER_MAX_RETRIES` times per request.
+ * One naming no wait, or a longer one, keeps each path's own behaviour. A
+ * walked library is hundreds of listings: one refusal must not lose them all.
  *
  * Worker-safe: no `$app` imports.
  */
 
 import type { WebDAVClient } from 'webdav';
 
+/** The answers that say "not now" about a request that was not applied. */
+const BUSY = new Set([503, 429]);
 /** A longer wait is a server down for a while: not worth holding a request open. */
 export const RETRY_AFTER_MAX_MS = 30_000;
 /** A floor for `0` or a date already past: never re-send at once to a server that just said no. */
@@ -19,7 +22,7 @@ export const RETRY_AFTER_MIN_MS = 1_000;
 export const RETRY_AFTER_MAX_RETRIES = 2;
 
 /**
- * The wait a response asks for, in ms: only a 503, only a readable
+ * The wait a response asks for, in ms: only a 503 or 429, only a readable
  * `Retry-After` (delay-seconds, or an HTTP-date — RFC 9110 allows both and
  * generic servers and proxies send dates), only up to `RETRY_AFTER_MAX_MS`.
  * Null otherwise. Deliberately not the Drive/OneDrive `parseRetryAfterMs`
@@ -31,7 +34,7 @@ export function retryAfterDelayMs(
   value: string | null | undefined,
   now: number = Date.now()
 ): number | null {
-  if (status !== 503 || typeof value !== 'string') return null;
+  if (status === undefined || !BUSY.has(status) || typeof value !== 'string') return null;
   const text = value.trim();
   let ms: number;
   if (/^\d+$/.test(text)) {
@@ -107,7 +110,7 @@ export function isReplayableBody(body: unknown): boolean {
 
 export interface RetryAfterOptions {
   signal?: AbortSignal | null;
-  /** False for a request whose body cannot be sent twice: no 503 retry. */
+  /** False for a request whose body cannot be sent twice: no retry after a wait. */
   replayable?: boolean;
   /**
    * A 401: true when the caller replaced the credentials and the request
@@ -118,11 +121,11 @@ export interface RetryAfterOptions {
 
 /**
  * Run a request that throws on failure (`webdav` client calls, XHR uploads),
- * re-running it after a short server-named 503 wait, at most
+ * re-running it after a short server-named wait, at most
  * `RETRY_AFTER_MAX_RETRIES` times, and after one 401 re-issue — in either
- * order. An abort during the wait throws the 503 it was waiting out: that is
+ * order. An abort during the wait throws the refusal it was waiting out: that is
  * the server's answer (login's timeout must not read as "unreachable").
- * Re-running a MOVE or COPY is safe here: a 503 means the server did not apply
+ * Re-running a MOVE or COPY is safe here: the refusal means the server did not apply
  * it, and a server that did anyway fails the second one (source gone, or
  * `overwrite: false` against the copy) — never a double move or copy.
  */
@@ -155,7 +158,7 @@ export async function withRetryAfter<T>(
 }
 
 /**
- * `fetch` that sends a request again after a short server-named 503 wait (at
+ * `fetch` that sends a request again after a short server-named wait (at
  * most `RETRY_AFTER_MAX_RETRIES` times) and, given `onUnauthorized`, once with
  * the headers it returns after a 401. The last response is returned as is —
  * also when an abort ends a wait. A body that cannot be re-read (a stream) is
@@ -220,9 +223,9 @@ function signalOf(args: unknown[]): AbortSignal | null {
 }
 
 /**
- * Wrap a `webdav` client so every request method honours a short 503 wait
+ * Wrap a `webdav` client so every request method honours a short wait
  * (`withRetryAfter`). `onUnauthorized` gets the Authorization the refused
- * attempt sent. A `putFileContents` 503 is retried only with a body that can
+ * attempt sent. A refused `putFileContents` is retried only with a body that can
  * be read again.
  */
 export function wrapWebdavClient(

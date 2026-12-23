@@ -103,6 +103,14 @@ export interface ListingStore<V> {
   }>;
   /** Has a whole-library listing been installed? True within that listing's own emission. */
   hasListing(): boolean;
+  /**
+   * How many whole listings have arrived. A cache keeps the error of one that
+   * failed to itself: a caller that must not go on without a new one compares
+   * this before and after.
+   */
+  listingsArrived(): number;
+  /** When the last whole listing that arrived was asked for; 0 = there is none. */
+  listedAt(): number;
   /** By its exact path; never lags the state, like `get()`. */
   getPageFolder(path: string): PageFolder | null;
   /** Every page folder, or those of one series folder. */

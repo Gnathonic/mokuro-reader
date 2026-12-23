@@ -477,8 +477,8 @@ export interface SeriesListing extends LibraryListing {
   /**
    * Names of the direct subfolders that hold a file neither `files` nor
    * `pageFolders` tells about: never delete over them. Decided by
-   * `isOtherFolder` (`page-folders.ts`) alone: junk (`@eaDir`, `_ocr`, a dotted
-   * name) and folders seen to be empty are not in here.
+   * `isOtherFolder` (`page-folders.ts`) alone: known junk (`@eaDir`, `_ocr`) and
+   * folders seen to be empty are not in here.
    */
   otherFolders: string[];
 }
@@ -912,6 +912,19 @@ export interface SyncProvider extends Partial<LibraryProvider> {
    * Optional: Trigger provider-specific re-authentication flow.
    */
   reauthenticate?(): Promise<void>;
+
+  /**
+   * Optional (WebDAV, MEGA): signing in at the app's start got no answer. Nothing
+   * is wrong with what is stored, and nobody is signed in.
+   */
+  readonly sessionPending?: boolean;
+
+  /**
+   * Optional: sign in once more while {@link sessionPending}, one attempt at a
+   * time. Resolves either way. Call `resumeSession` of `init-providers.ts`, which
+   * also does what follows a sign-in.
+   */
+  resumeSession?(): Promise<void>;
 
   /**
    * Optional Google Drive picker integration.

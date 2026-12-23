@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PageWindow, seedPageWindow } from './page-window';
+import { PageWindow, keepInPlace, nearestFirst, seedPageWindow } from './page-window';
 
 type Callback = (entries: Partial<IntersectionObserverEntry>[]) => void;
 
@@ -100,5 +100,90 @@ describe('PageWindow', () => {
       els()
     );
     expect(seen).toEqual([[0, 1, 2, 3, 4]]);
+  });
+});
+
+describe('nearestFirst', () => {
+  it('orders the near pages by their distance to the page read', () => {
+    expect(nearestFirst(new Set([3, 4, 5, 6, 7]), 5)).toEqual([5, 4, 6, 3, 7]);
+    expect(nearestFirst(new Set([0, 1, 2]), 0)).toEqual([0, 1, 2]);
+    expect(nearestFirst(new Set(), 3)).toEqual([]);
+  });
+});
+
+describe('keepInPlace', () => {
+  /** A strip of pages along one axis, laid out from `lengths` and the scroll position. */
+  function strip(axis: 'y' | 'x', lengths: number[], rtl = false) {
+    const container = document.createElement('div');
+    const pages = lengths.map((_, index) => {
+      const page = document.createElement('div');
+      page.getBoundingClientRect = () => {
+        const before = lengths.slice(0, index).reduce((sum, length) => sum + length, 0);
+        if (axis === 'y') {
+          const top = before - container.scrollTop;
+          return new DOMRect(0, top, 100, lengths[index]);
+        }
+        // Right to left the first page is rightmost and scrolling on is negative.
+        const start = rtl ? 1000 - before - lengths[index] : before;
+        return new DOMRect(start - container.scrollLeft, 0, lengths[index], 100);
+      };
+      return page;
+    });
+    return { container, pages };
+  }
+
+  it.each([
+    ['top', 'y', false, 250],
+    ['left', 'x', false, 250],
+    ['right', 'x', true, -250]
+  ] as const)(
+    'keeps the %s of the page read when the ones before it change',
+    (edge, axis, rtl, at) => {
+      const lengths = [100, 100, 100, 100];
+      const { container, pages } = strip(axis, lengths, rtl);
+      if (axis === 'y') container.scrollTop = at;
+      else container.scrollLeft = at;
+      const before = pages[2].getBoundingClientRect()[edge];
+
+      keepInPlace(container, pages[2], edge, () => {
+        lengths[0] = 180;
+        lengths[1] = 70;
+        lengths[2] = 140;
+        lengths[3] = 300;
+      });
+      expect(pages[2].getBoundingClientRect()[edge]).toBe(before);
+      expect(axis === 'y' ? container.scrollTop : container.scrollLeft).toBe(at + (rtl ? -50 : 50));
+    }
+  );
+
+  it('makes up for whole-pixel scrolling the next time', () => {
+    const lengths = [100, 100];
+    const { container, pages } = strip('y', lengths);
+    let top = 60;
+    Object.defineProperty(container, 'scrollTop', {
+      get: () => top,
+      set: (value: number) => {
+        top = Math.trunc(value);
+      }
+    });
+    const before = pages[1].getBoundingClientRect().top;
+    let off = 0;
+    for (let i = 0; i < 20; i++) {
+      off = keepInPlace(container, pages[1], 'top', () => (lengths[0] += 1.7), off);
+      expect(pages[1].getBoundingClientRect().top - before).toBeCloseTo(off);
+      expect(Math.abs(off)).toBeLessThan(1);
+    }
+  });
+
+  it('scrolls nothing when only pages behind it change, or it is not there', () => {
+    const lengths = [100, 100, 100];
+    const { container, pages } = strip('y', lengths);
+    container.scrollTop = 120;
+    keepInPlace(container, pages[1], 'top', () => (lengths[2] = 500));
+    expect(container.scrollTop).toBe(120);
+    const change = vi.fn();
+    keepInPlace(container, undefined, 'top', change);
+    expect(change).toHaveBeenCalledOnce();
+    expect(container.scrollTop).toBe(120);
   });
 });

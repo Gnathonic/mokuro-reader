@@ -1,0 +1,95 @@
+import { decodeMokuroSidecar } from '#lib/catalog/cloud-ocr-upgrade.js';
+import { db } from '#lib/catalog/db.js';
+import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
+import { parseMokuroFile } from '#lib/import/processing.js';
+import { groupSeriesSidecarFiles } from '#lib/metadata/cloud-sidecar-stamps.js';
+import { getSeriesIndex } from '#lib/metadata/series-index.js';
+import { normalizeSeriesKey, normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
+import { matchPages } from '#lib/reader/pages/match-pages.js';
+import { withStallTimer } from '#lib/reader/pages/page-fetch.js';
+import type { Page } from '#lib/types/index.js';
+import { libraryOf } from './library-access';
+import { pageFolderTitle } from './page-folder-guard';
+import type { CloudFileMetadata, PageFolder, SyncProvider } from './provider-interface';
+import { isUploadUnfinished } from './unfinished-uploads';
+
+type NamedPage = Pick<Page, 'img_path'>;
+
+/** `listPages` cannot say that bytes arrive. */
+const LISTING_MS = 60_000;
+const SIDECAR_MS = 20_000;
+/**
+ * Images do not compress: an archive is about as large as its pages together.
+ * A folder with less than this share of it lacks some.
+ */
+const LEAST_SHARE = 0.9;
+
+/**
+ * Does the page folder hold every page of the volume its archive holds, so that
+ * the archive may go? `unknown`: nothing says how many pages there are. Rejects
+ * when the folder or the text beside it cannot be read.
+ *
+ * Another device, or a sign-in ago this one, may have stopped in the middle of
+ * the upload, and no listing shows that. What the archive holds is only told by
+ * the volume's text, else by its installed copy; a volume without text also by
+ * its entry in `series.json` and by its size.
+ */
+export async function holdsEveryPage(
+  provider: SyncProvider,
+  folder: PageFolder,
+  archive: CloudFileMetadata,
+  listing: { files: CloudFileMetadata[]; pageFolders: PageFolder[] },
+  volumeUuid?: string
+): Promise<'yes' | 'no' | 'unknown'> {
+  if (isUploadUnfinished(provider, folder.path)) return 'no';
+  const pages = await withStallTimer(provider.type, undefined, LISTING_MS, (signal) =>
+    libraryOf(provider).pages.listPages(folder, { signal })
+  );
+  if (pages.length === 0) return 'no';
+
+  const text = await readText(provider, folder, listing);
+  const local = await installedPages(volumeUuid);
+  // A page the installed copy lacks is still a page of the volume.
+  for (const known of [text, local]) {
+    if (known && matchPages(pages, known).missing.length > 0) return 'no';
+  }
+  if (text) return 'yes';
+
+  const [series] = folder.path.split('/');
+  const key = normalizeVolumeTitleKey(pageFolderTitle(folder));
+  const entry = (await getSeriesIndex(normalizeSeriesKey(series)))?.file.volumes.find(
+    (volume) => normalizeVolumeTitleKey(volume.volume_title) === key
+  );
+  if (entry && entry.page_count > pages.length) return 'no';
+  const bytes = pages.reduce((sum, page) => sum + page.size, 0);
+  if (bytes < archive.size * LEAST_SHARE) return 'no';
+  return local || entry?.page_count ? 'yes' : 'unknown';
+}
+
+/** The pages the `.mokuro` beside the folder names; null without one. */
+async function readText(
+  provider: SyncProvider,
+  folder: PageFolder,
+  { files, pageFolders }: { files: CloudFileMetadata[]; pageFolders: PageFolder[] }
+): Promise<NamedPage[] | null> {
+  const [series] = folder.path.split('/');
+  const { mokuro } =
+    groupSeriesSidecarFiles(files, series, pageFolders).get(
+      normalizeVolumeTitleKey(pageFolderTitle(folder))
+    ) ?? {};
+  if (!mokuro) return null;
+  const blob = await withStallTimer(provider.type, undefined, SIDECAR_MS, (_, onBytes) =>
+    provider.downloadFile(mokuro, onBytes)
+  );
+  const file = await decodeMokuroSidecar(mokuro.path, blob);
+  const { pages } = file ? await parseMokuroFile(file) : { pages: [] };
+  if (!pages?.length) throw new Error(`No pages in ${mokuro.path}`);
+  return pages;
+}
+
+async function installedPages(volumeUuid: string | undefined): Promise<NamedPage[] | null> {
+  const row = volumeUuid ? await db.volumes.get(volumeUuid) : undefined;
+  if (!row || !isVolumeInstalled(row)) return null;
+  const pages = (await db.volume_ocr.get(row.volume_uuid))?.pages;
+  return pages?.length ? pages : null;
+}

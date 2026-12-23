@@ -25,6 +25,8 @@
   import { isFilesystemProviderSupported } from '#lib/util/sync/providers/filesystem/feature-detect.js';
   import { PROVIDER_LABELS } from '#lib/util/sync/provider-display.js';
   import { isLoginCancelled } from '#lib/util/sync/provider-interface.js';
+  import { isInCloudAsPages } from '#lib/util/page-folder-controls.js';
+  import { signInAsked } from '#lib/util/sync/library-access.js';
   import { reconcileMissingMetadataFiles } from '#lib/metadata/series-file-sync.js';
   import { backendAuthEnabled } from '#lib/util/sync/providers/google-drive/auth-backend.js';
   import { parseCloudLinkPrefill, type CloudLinkPrefill } from '#lib/util/link-safety.js';
@@ -80,8 +82,16 @@
     currentProvider === 'webdav' && webdavNeedsAttention && !webdavAuth
   );
 
+  // "Sign in" in the reader: these two sign in with a form, which the connected
+  // provider UI does not have.
+  let signInWithForm = $derived(
+    (currentProvider === 'webdav' || currentProvider === 'mega') &&
+      $signInAsked === currentProvider &&
+      !!$providerStatusStore.providers[currentProvider]?.needsAttention
+  );
+
   // Show the connected provider UI only for a usable session.
-  let hasAnyProvider = $derived(currentProvider !== null && !webdavNeedsReLogin);
+  let hasAnyProvider = $derived(currentProvider !== null && !webdavNeedsReLogin && !signInWithForm);
 
   // Sync/Backup/Profile actions are pointless while the session is unusable —
   // mirror the webdav read-only gate for the two reconnect states.
@@ -151,7 +161,15 @@
   // Auto-open the (pre-filled) form when a session needs re-login, so the
   // password field is right there instead of behind a collapsed row.
   $effect(() => {
-    if (webdavNeedsReLogin) webdavFormOpen = true;
+    if (webdavNeedsReLogin || (signInWithForm && currentProvider === 'webdav')) {
+      webdavFormOpen = true;
+    }
+  });
+  $effect(() => {
+    if (!signInWithForm || currentProvider !== 'mega') return;
+    megaNeedsReLogin = true;
+    document.getElementById('mega-login-form')?.classList.remove('hidden');
+    megaEmail ||= providerManager.getProviderInstance('mega')?.getLastUsername?.() ?? '';
   });
 
   // Storage quota state
@@ -619,6 +637,42 @@
     }
   }
 
+  // "Refresh file list": the only way to list a library again by hand, for files
+  // that were added past the app. Its own flag keeps the buttons where they are.
+  let refreshingList = $state(false);
+
+  /** When Drive last listed: it publishes nothing for a listing that found nothing new. */
+  async function driveListedAt(): Promise<number | null> {
+    if (currentProvider !== 'google-drive') return null;
+    const { driveFilesCache } =
+      await import('#lib/util/sync/providers/google-drive/drive-files-cache.js');
+    return driveFilesCache.getLastFetchTime();
+  }
+
+  async function refreshFileList() {
+    refreshingList = true;
+    // A listing that failed keeps its error to itself, and publishes nothing.
+    let emissions = 0;
+    const stop = cacheManager.library.subscribe(() => emissions++);
+    const before = emissions;
+    try {
+      const driveBefore = await driveListedAt();
+      await unifiedCloudManager.fetchAllCloudVolumes({ lookAgain: true });
+      const listed = emissions > before || (await driveListedAt()) !== driveBefore;
+      showSnackbar(
+        listed
+          ? 'File list refreshed'
+          : 'Could not refresh the file list. Check your connection and try again.'
+      );
+    } catch (error) {
+      console.error('Refreshing the file list failed:', error);
+      showSnackbar('Could not refresh the file list. Check your connection and try again.');
+    } finally {
+      stop();
+      refreshingList = false;
+    }
+  }
+
   // WebDAV handlers
   async function handleWebDAVLogin() {
     webdavLoading = true;
@@ -695,7 +749,8 @@
     const volumesToBackup = allVolumes.filter(
       (vol) =>
         isVolumeInstalled(vol) &&
-        !unifiedCloudManager.existsInCloud(vol.series_title, vol.volume_title)
+        !unifiedCloudManager.existsInCloud(vol.series_title, vol.volume_title) &&
+        !isInCloudAsPages(vol)
     );
 
     const skippedCount = allVolumes.length - volumesToBackup.length;
@@ -880,7 +935,7 @@
                 {/if}
               </div>
             {/if}
-            {#if webdavNeedsReLogin}
+            {#if webdavNeedsReLogin || signInWithForm}
               <p class="mb-3 text-sm text-amber-400">
                 Your WebDAV session needs attention — re-enter your password to sign in again.
               </p>
@@ -1149,7 +1204,7 @@
               </div>
             {/if}
 
-            {#if cacheIsFetching}
+            {#if cacheIsFetching && !refreshingList}
               <!-- Loading state while cache is being populated -->
               <div class="flex items-center justify-center gap-3 py-4">
                 <Spinner size="6" />
@@ -1159,19 +1214,26 @@
               <!-- Sync read progress button -->
               <Button
                 color="dark"
+                disabled={refreshingList}
                 onclick={currentProvider === 'google-drive' ? performSync : handleProviderSync}
               >
                 Sync read progress
               </Button>
 
+              {@render refreshButton()}
+
               <!-- Backup all series button -->
               <Button
                 color="purple"
+                disabled={refreshingList}
                 onclick={() =>
                   promptConfirmation('Backup all series to cloud storage?', backupAllSeries)}
               >
                 Backup all series to cloud
               </Button>
+            {:else if currentProvider === 'webdav' && webdavIsReadOnly}
+              <!-- Reading the list needs no permission to write. -->
+              {@render refreshButton()}
             {/if}
 
             <!-- Storage quota section -->
@@ -1231,6 +1293,19 @@
     {/if}
   {/if}
 </div>
+
+{#snippet refreshButton()}
+  <Button
+    color="alternative"
+    disabled={refreshingList}
+    title="Look for files that were added or removed outside this app"
+    onclick={refreshFileList}
+  >
+    {#key refreshingList}
+      <span>{refreshingList ? 'Refreshing file list…' : 'Refresh file list'}</span>
+    {/key}
+  </Button>
+{/snippet}
 
 <!-- Google Drive: the confirmed "Sign out everywhere" (a revoke of the whole Google grant). -->
 <Modal bind:open={signOutEverywhereOpen} size="xs" outsideclose title="Sign out everywhere?">

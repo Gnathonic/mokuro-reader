@@ -4,6 +4,7 @@
 
 import { db } from '#lib/catalog/db.js';
 import { accountCanAddToSeries } from '#lib/util/sync/account-capabilities.js';
+import { PAGE_FOLDER_CODE } from '#lib/util/sync/page-folder-guard.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
 import { isImageExtension } from '#lib/import/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
@@ -130,6 +131,8 @@ async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File):
       coverWebP
     );
   } catch (error) {
+    // The page folder's own cover stays in the cloud; this one is saved here.
+    if (error instanceof ProviderError && error.code === PAGE_FOLDER_CODE) return;
     // A server that records series owners (bunko 0.8) refused this one file —
     // a volume another account uploaded: the cover is saved on this device,
     // which is what the user changed. Anywhere else a refusal may mean the
@@ -298,6 +301,8 @@ export function updateVolumeStats(
         ...(updates.completed === true &&
           !currentVolume.completedAt && { completedAt: new Date().toISOString() }),
         ...(updates.completed === false && { completedAt: undefined }),
+        // The user's word, however many pages come later.
+        ...(updates.completed === true && !currentVolume.completed && { finishedPages: undefined }),
         ...(completedAtEdit !== undefined &&
           updates.completed !== false && {
             completedAt: completedAtEdit

@@ -10,14 +10,21 @@ import { updateProgress } from '#lib/settings/volume-data.js';
 import { getCharCount } from '#lib/util/count-chars.js';
 import { activityTracker } from '#lib/util/activity-tracker.js';
 
-export function recordPagedPageView(volumeUuid: string, page: number, pages: Page[]): void {
+export function recordPagedPageView(
+  volumeUuid: string,
+  page: number,
+  pages: Page[],
+  /** As `updateProgress` takes it: more pages may come to this volume. */
+  { mayGrow = false } = {}
+): void {
   const { charCount } = getCharCount(pages, page);
   updateProgress(
     volumeUuid,
     page,
     charCount,
     page === pages.length || page === pages.length - 1,
-    pages.length
+    pages.length,
+    ...(mayGrow ? [{ mayGrow }] : [])
   );
   // Record activity for auto-timer and auto-sync
   activityTracker.recordActivity();

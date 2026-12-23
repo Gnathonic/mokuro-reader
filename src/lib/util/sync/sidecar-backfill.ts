@@ -21,7 +21,12 @@ import { cacheManager } from './cache-manager';
 import { uploadCacheEntry } from './cloud-cache-interface';
 import { isCbzFile, isDirectlyInFolder } from './syncable-file';
 import { accountCanAddToSeries } from './account-capabilities';
-import type { CloudFileMetadata, ProviderType, SyncProvider } from './provider-interface';
+import type {
+  CloudFileMetadata,
+  PageFolder,
+  ProviderType,
+  SyncProvider
+} from './provider-interface';
 import { unifiedCloudManager } from './unified-cloud-manager';
 
 /**
@@ -445,6 +450,11 @@ export async function sweepInstalledVolumesForSidecarBackfill(
       }
     }
     if (folderFiles.size === 0) return;
+    const folderPageFolders = new Map<string, PageFolder[]>();
+    for (const folder of listedPageFolders()) {
+      const folderKey = normalizeVolumeTitleKey(folder.path.split('/')[0]);
+      folderPageFolders.set(folderKey, [...(folderPageFolders.get(folderKey) ?? []), folder]);
+    }
 
     // Sidecar groups are derived lazily per folder — a library where every
     // folder is converged pays one archive-stem lookup per volume and nothing
@@ -453,7 +463,11 @@ export async function sweepInstalledVolumesForSidecarBackfill(
     const groupsFor = (folderKey: string): Map<string, SeriesSidecarFiles> => {
       let groups = folderGroups.get(folderKey);
       if (!groups) {
-        groups = groupSeriesSidecarFiles(folderFiles.get(folderKey) ?? []);
+        groups = groupSeriesSidecarFiles(
+          folderFiles.get(folderKey) ?? [],
+          undefined,
+          folderPageFolders.get(folderKey)
+        );
         folderGroups.set(folderKey, groups);
       }
       return groups;
@@ -927,6 +941,17 @@ interface SidecarGap {
   wantsCover: boolean;
 }
 
+/**
+ * The listed page folders, of one series or all. They never make a gap (a
+ * volume without an archive gets nothing from here); they only say whose a
+ * sidecar is.
+ */
+function listedPageFolders(folderTitle?: string): PageFolder[] {
+  const provider = unifiedCloudManager.getActiveProvider();
+  if (!provider) return [];
+  return cacheManager.getCache(provider.type)?.listing?.getPageFolders(folderTitle) ?? [];
+}
+
 function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   // The folder the CLOUD spells this series with, then its files — resolved
   // the same way every writer resolves it, so the sidecar lands beside the
@@ -945,7 +970,8 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   // No archive (or no folder): out of scope, silently — see the module doc.
   if (!archive) return null;
 
-  const entry = groupSeriesSidecarFiles(folderListing, folderTitle).get(volumeKey);
+  const pageFolders = listedPageFolders(folderTitle);
+  const entry = groupSeriesSidecarFiles(folderListing, folderTitle, pageFolders).get(volumeKey);
   const wantsMokuro = wantsMokuroUpload(entry, volume);
   const wantsCover = !entry?.cover && !!volume.thumbnail;
   if (!wantsMokuro && !wantsCover) return null;

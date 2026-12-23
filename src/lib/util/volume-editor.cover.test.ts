@@ -103,3 +103,13 @@ describe('a volume cover on a server that records series owners', () => {
     await expect(updateVolumeCover('v1', image())).rejects.toThrow('offline');
   });
 });
+
+describe('a volume cover beside a page folder', () => {
+  it('stays on this device: the folder keeps the cover it has, and nothing failed', async () => {
+    uploadFile.mockRejectedValueOnce(
+      new ProviderError('A page folder uses this file', 'webdav', 'PAGE_FOLDER')
+    );
+    await expect(updateVolumeCover('v1', image())).resolves.toBeUndefined();
+    expect(volumes.update).toHaveBeenCalledTimes(1);
+  });
+});

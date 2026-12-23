@@ -55,7 +55,8 @@ min`); `released` at once; rank epoch desc, claimed_at asc, instance_id asc.
   `instance_id` names a fresh holder with `series_queue`, the highest `rev`
   wins, a lower `rev` and torn JSON keep the last good copy. Over a bunko
   server the virtual file carries `live` and is trusted as is; a 404 for a
-  series the listing holds marks that server v1 for the session and hands it
+  series the listing holds an archive of (page folders alone have no queue
+  file) marks that server v1 for the session and hands it
   to its root-file `QueuePoller`. Cards read `seriesQueueStore` (one slice per
   series, set only when what they show changed) before the v1 statuses
   (`pendingStatusFor`). Completions (a job gone, a newer `done` entry) run
@@ -64,8 +65,8 @@ min`); `released` at once; rank epoch desc, claimed_at asc, instance_id asc.
   10 s, ≥ 60 s apart, one in flight, retried at +60/+120/+240 s while
   neither `series.json` nor a finished volume's sidecar moved.
   `unifiedCloudManager.refreshSeriesFolder(S)` lists ONLY S (Drive: the
-  change feed when `changeFeedUsable()`, else `listFolder`; others
-  `listFolder`) and swaps only the cached entries under `S/`
+  change feed when `changeFeedUsable()`, else `listSeriesFolder`; others
+  `listSeriesFolder`) and swaps only the cached entries under `S/`
   (`CloudCache.replaceFolderEntries`, which replays writes made meanwhile,
   `CoalescedCacheStore.beginPartialListing`), then
   `refreshSeriesIndexForSeries(S)`; then the upgrade pass and

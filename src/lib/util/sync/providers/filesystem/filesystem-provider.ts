@@ -8,9 +8,27 @@ import type {
   StorageQuota,
   UploadPayload,
   UploadFileResult,
-  ControlFileResult
+  ControlFileResult,
+  LibraryListing,
+  PageAccess,
+  PageAccessFailure,
+  PageFile,
+  PageFolder,
+  RootListing,
+  SeriesListing
 } from '../../provider-interface';
-import { ProviderError } from '../../provider-interface';
+import { PageAccessError, ProviderError } from '../../provider-interface';
+import { PAGE_CONCURRENCY, reconnectProvider } from '../../library-access';
+import {
+  candidateOf,
+  evidenceInside,
+  isPagePath,
+  pagesOf,
+  recogniseTree,
+  withoutPageImages
+} from '../../page-folders';
+import { abortable, otherFoldersOf, throwIfAborted } from '../../core/page-request';
+import { readImageSize } from '#lib/import/image-size.js';
 import {
   ControlNodeCache,
   controlReadKey,
@@ -25,6 +43,12 @@ import { isFilesystemProviderSupported } from './feature-detect';
 import { saveRootHandle, loadRootHandle, clearRootHandle } from './handle-store';
 import { splitPathSegments, isSyncableFile, getBasename, getParentPath } from './filesystem-paths';
 
+/** Every file and folder below a directory: names only, nothing opened. */
+interface FolderTree {
+  files: { path: string; fileHandle: FileSystemFileHandle }[];
+  folders: string[];
+}
+
 export class FilesystemProvider implements SyncProvider {
   readonly type = 'filesystem' as const;
   readonly name = 'Local Folder';
@@ -37,6 +61,13 @@ export class FilesystemProvider implements SyncProvider {
   private hasStoredHandle = false;
   private initPromise: Promise<void>;
   private controlCache = new ControlNodeCache();
+
+  readonly pages: PageAccess = {
+    concurrency: PAGE_CONCURRENCY.filesystem,
+    listPages: (folder, opts) => this.listPages(folder, opts?.signal),
+    readPage: (_folder, page, opts) => this.readPage(page, opts?.signal),
+    reconnect: () => void reconnectProvider(this)
+  };
 
   constructor() {
     if (browser && isFilesystemProviderSupported()) {
@@ -320,14 +351,22 @@ export class FilesystemProvider implements SyncProvider {
     return parent.getFileHandle(filename, { create: options.create });
   }
 
+  /** The listed files below `startDir`; paths start with `startPrefix`. */
   private async listDirectoryTree(
     startDir: FileSystemDirectoryHandle,
     startPrefix: string
   ): Promise<CloudFileMetadata[]> {
-    // Collect syncable (path, fileHandle) pairs with bounded-concurrency
-    // directory traversal, then resolve `fileHandle.getFile()` in parallel
-    // batches instead of N sequential IPC round-trips.
-    const pendingFiles: Array<{ path: string; fileHandle: FileSystemFileHandle }> = [];
+    const { files } = await this.readTree(startDir, startPrefix, isSyncableFile);
+    return this.describeFiles(files);
+  }
+
+  /** `wanted`: which files to keep a handle of. */
+  private async readTree(
+    startDir: FileSystemDirectoryHandle,
+    startPrefix: string,
+    wanted: (path: string) => boolean = () => true
+  ): Promise<FolderTree> {
+    const tree: FolderTree = { files: [], folders: startPrefix ? [startPrefix] : [] };
     const dirQueue: Array<{ dir: FileSystemDirectoryHandle; prefix: string }> = [
       { dir: startDir, prefix: startPrefix }
     ];
@@ -348,12 +387,10 @@ export class FilesystemProvider implements SyncProvider {
             for await (const entry of dir.values()) {
               const entryPath = prefix ? `${prefix}/${entry.name}` : entry.name;
               if (entry.kind === 'directory') {
+                tree.folders.push(entryPath);
                 dirQueue.push({ dir: entry as FileSystemDirectoryHandle, prefix: entryPath });
-              } else if (entry.kind === 'file' && isSyncableFile(entryPath)) {
-                pendingFiles.push({
-                  path: entryPath,
-                  fileHandle: entry as FileSystemFileHandle
-                });
+              } else if (entry.kind === 'file' && wanted(entryPath)) {
+                tree.files.push({ path: entryPath, fileHandle: entry as FileSystemFileHandle });
               }
             }
           })()
@@ -376,29 +413,21 @@ export class FilesystemProvider implements SyncProvider {
       };
       pump();
     });
+    return tree;
+  }
 
-    const FILE_CONCURRENCY = 16;
-    const results: CloudFileMetadata[] = new Array(pendingFiles.length);
-    let nextIdx = 0;
-
-    const worker = async () => {
-      while (nextIdx < pendingFiles.length) {
-        const i = nextIdx++;
-        const { path, fileHandle } = pendingFiles[i];
-        const file = await fileHandle.getFile();
-        results[i] = {
-          provider: 'filesystem',
-          fileId: path,
-          path,
-          modifiedTime: new Date(file.lastModified).toISOString(),
-          size: file.size
-        };
-      }
-    };
-
-    const workerCount = Math.min(FILE_CONCURRENCY, pendingFiles.length);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    return results;
+  /** A `getFile()` for each, a few at a time instead of one round trip after another. */
+  private describeFiles(files: FolderTree['files']): Promise<CloudFileMetadata[]> {
+    return inParallel(files, async ({ path, fileHandle }) => {
+      const file = await fileHandle.getFile();
+      return {
+        provider: 'filesystem',
+        fileId: path,
+        path,
+        modifiedTime: new Date(file.lastModified).toISOString(),
+        size: file.size
+      };
+    });
   }
 
   async listCloudVolumes(): Promise<CloudFileMetadata[]> {
@@ -409,6 +438,140 @@ export class FilesystemProvider implements SyncProvider {
       return results;
     } catch (error) {
       throw this.toProviderError(error, 'List', '');
+    }
+  }
+
+  /**
+   * Reads every name on every listing and stores no verdict: the account scope
+   * is only the picked folder's name, which two libraries can share. Files are
+   * opened for their size and date, so the pages of page folders are not.
+   */
+  async listLibrary(): Promise<LibraryListing> {
+    try {
+      const { files, pageFolders } = await this.recognised(
+        await this.readTree(this.requireRoot(), '')
+      );
+      console.log(
+        `✅ Listed ${files.length} files and ${pageFolders.length} page folders from filesystem provider`
+      );
+      return { files, pageFolders };
+    } catch (error) {
+      throw this.toProviderError(error, 'List', '');
+    }
+  }
+
+  async listSeriesFolder(series: string): Promise<SeriesListing> {
+    const start = splitPathSegments(series).join('/');
+    if (!start) throw new ProviderError('No series folder named', 'filesystem', 'INVALID_PATH');
+    let dir: FileSystemDirectoryHandle;
+    try {
+      dir = await this.resolveDirectoryHandle(start, { create: false });
+    } catch (error) {
+      if ((error as { name?: string })?.name === 'NotFoundError') {
+        return { files: [], pageFolders: [], otherFolders: [] };
+      }
+      throw this.toProviderError(error, 'List', start);
+    }
+    try {
+      const tree = await this.readTree(dir, start);
+      const { files, pageFolders, verdicts } = await this.recognised(tree);
+      const paths = tree.files.map(({ path }) => path);
+      return {
+        files,
+        pageFolders,
+        otherFolders: otherFoldersOf(start, paths, (path) => verdicts.get(path))
+      };
+    } catch (error) {
+      throw this.toProviderError(error, 'List', start);
+    }
+  }
+
+  async listRoot(): Promise<RootListing> {
+    try {
+      const files: FolderTree['files'] = [];
+      const folders: string[] = [];
+      for await (const entry of this.requireRoot().values()) {
+        if (entry.kind === 'directory') folders.push(entry.name);
+        else if (isSyncableFile(entry.name)) {
+          files.push({ path: entry.name, fileHandle: entry as FileSystemFileHandle });
+        }
+      }
+      return { files: await this.describeFiles(files), folders };
+    } catch (error) {
+      throw this.toProviderError(error, 'List', '');
+    }
+  }
+
+  private async recognised({ files, folders }: FolderTree) {
+    const paths = files.map(({ path }) => path);
+    const verdicts = recogniseTree(paths, folders);
+    const withPages = new Set<string>();
+    for (const path of paths) {
+      const folder = candidateOf(path);
+      if (folder && isPagePath(path.slice(folder.length + 1))) withPages.add(folder);
+    }
+    const pageFolders = [...verdicts]
+      .filter(([, verdict]) => verdict === 'pages')
+      .map(([path]): PageFolder => ({
+        provider: 'filesystem',
+        folderId: path,
+        path,
+        ...(withPages.has(path) ? {} : { empty: true as const })
+      }));
+    const listed = withoutPageImages(files, new Set(pageFolders.map(({ path }) => path))).filter(
+      ({ path }) => isSyncableFile(path)
+    );
+    return { files: await this.describeFiles(listed), pageFolders, verdicts };
+  }
+
+  /**
+   * Sizes in pixels too, from the first bytes of every page: the files are
+   * here, and an image-only volume then needs no layout after the first one.
+   */
+  private async listPages({ folderId }: PageFolder, signal?: AbortSignal): Promise<PageFile[]> {
+    throwIfAborted(signal);
+    const list = async () => {
+      const dir = await this.resolveDirectoryHandle(folderId, { create: false });
+      const { files } = await this.readTree(dir, '');
+      const handles = new Map(files.map(({ path, fileHandle }) => [path, fileHandle]));
+      if (evidenceInside(handles.keys()).archiveInside) {
+        throw new PageAccessError('This folder holds archives', 'filesystem', 'nested');
+      }
+      const pages = pagesOf([...handles.keys()].map((name) => ({ name, id: name, size: 0 })));
+      return inParallel(pages, async ({ name }): Promise<PageFile> => {
+        throwIfAborted(signal);
+        const file = await handles.get(name)!.getFile();
+        const size = await readImageSize(file);
+        return {
+          name,
+          id: `${folderId}/${name}`,
+          size: file.size,
+          modifiedTime: new Date(file.lastModified).toISOString(),
+          ...(size ? { width: size.width, height: size.height } : {})
+        };
+      });
+    };
+    return this.pageRequest(list, signal);
+  }
+
+  private async readPage({ id }: PageFile, signal?: AbortSignal): Promise<Blob> {
+    throwIfAborted(signal);
+    const read = async () => (await this.resolveFileHandle(id, { create: false })).getFile();
+    return this.pageRequest(read, signal);
+  }
+
+  private async pageRequest<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    try {
+      return await abortable(signal, work());
+    } catch (error) {
+      throwIfAborted(signal);
+      if (error instanceof PageAccessError) throw error;
+      const reason: PageAccessFailure = isAbsentEntry(error)
+        ? 'gone'
+        : this.toProviderError(error, 'Read', 'page').isAuthError
+          ? 'sign-in'
+          : 'server';
+      throw new PageAccessError(`Local folder: ${reason}`, 'filesystem', reason);
     }
   }
 
@@ -813,6 +976,20 @@ export const filesystemProvider = new FilesystemProvider();
 import { cacheManager } from '../../cache-manager';
 import { filesystemCache } from './filesystem-cache';
 cacheManager.registerCache('filesystem', filesystemCache);
+
+/** `work` for every item, 16 at a time; the results in the items' order. */
+async function inParallel<T, R>(items: T[], work: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await work(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(16, items.length) }, worker));
+  return results;
+}
 
 /** No entry of that name, or one of the other kind: either way, not there. */
 function isAbsentEntry(error: unknown): boolean {

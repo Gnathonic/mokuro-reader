@@ -215,12 +215,42 @@ async function handleAuthError(
 }
 
 /**
+ * Drive refused `sentWith` for a request made outside this client (a page read
+ * by `fetch`): the auth path every call here takes, once. `renewed` = another
+ * token is held now, send the request again; `later` = no renewal right now;
+ * `sign-in` = only the user can bring the session back, and has been asked.
+ */
+export async function recoverFromRefusedToken(
+  status: number,
+  sentWith: string
+): Promise<'renewed' | 'later' | 'sign-in'> {
+  const renewal = await tokenManager.renewRejectedToken(sentWith);
+  if (renewal.kind === 'renewed') return 'renewed';
+  if (renewal.kind === 'transient') return 'later';
+  // The auth backend has put up its Reconnect already.
+  if (backendAuthEnabled()) return 'sign-in';
+  const error: unknown = await handleAuthError(status, true, sentWith).catch((e) => e);
+  // A sign-in that finished meanwhile brought another token.
+  return error instanceof DriveApiError && error.staleToken ? 'renewed' : 'sign-in';
+}
+
+/**
  * Did this failure already go down the auth path (re-auth started, or the
  * token cleared)? A caller with a fallback request must not send it: it would
  * fail the same way and start the re-auth a second time.
  */
 export function isDriveAuthFailure(error: unknown): boolean {
   return (error as { kind?: unknown } | null)?.kind === 'auth';
+}
+
+export interface ListFilesOptions {
+  /** Entries per request; 1000, Drive's most, unless a few are enough. */
+  pageSize?: number;
+  /**
+   * Told after every request what the walk holds so far, and whether there is
+   * more. True = that is enough: the rest is not asked for.
+   */
+  afterPage?: (files: DriveFile[], more: boolean) => boolean;
 }
 
 class DriveApiClient {
@@ -350,7 +380,11 @@ class DriveApiClient {
     }
   }
 
-  async listFiles(query: string, fields = 'files(id, name, mimeType)'): Promise<DriveFile[]> {
+  async listFiles(
+    query: string,
+    fields = 'files(id, name, mimeType)',
+    options: ListFilesOptions = {}
+  ): Promise<DriveFile[]> {
     return this.handleApiCall(async (request) => {
       const allFiles: DriveFile[] = [];
       let pageToken: string | undefined = undefined;
@@ -362,7 +396,7 @@ class DriveApiClient {
           gapi.client.drive.files.list({
             q: query,
             fields: `nextPageToken, ${fields}`,
-            pageSize: 1000,
+            pageSize: options.pageSize ?? 1000,
             pageToken
           })
         );
@@ -372,6 +406,7 @@ class DriveApiClient {
         }
 
         pageToken = result.nextPageToken;
+        if (options.afterPage?.(allFiles, !!pageToken)) break;
       } while (pageToken);
 
       return allFiles;

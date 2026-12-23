@@ -154,6 +154,10 @@
     startThumbnailProcessing(() => get(catalogVolumes));
     // Scratch space a closed or crashed tab left behind mid-import.
     void sweepScratchFiles();
+    // Streamed pages: expiry, and what an interrupted sign-out left to delete.
+    void import('#lib/reader/pages/index.js')
+      .then(({ startPageUpkeep }) => startPageUpkeep())
+      .catch((error) => console.debug('[pages] upkeep skipped:', error));
 
     // Reading history: create/refresh this device's facts. Never blocks start-up.
     touchDeviceRecord(

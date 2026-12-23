@@ -115,6 +115,16 @@ describe('groupSeriesSidecarFiles', () => {
     const only = [...groupSeriesSidecarFiles(files, 'Fate/Zero').values()];
     expect(only.map((g) => g.cover?.path)).toEqual(['Fate/Zero/V.webp']);
   });
+
+  it('gives the text of a page folder to it, not to the archive it could be a layer of', () => {
+    const files = [
+      file('S/Vol 1.cbz', 1, '2026-01-01T00:00:00Z'),
+      file('S/Vol 1.5.mokuro', 5, '2026-01-01T00:00:00Z')
+    ];
+    const pageFolder = { provider: 'webdav' as const, folderId: 'f', path: 'S/Vol 1.5' };
+    expect(groupSeriesSidecarFiles(files, 'S', [pageFolder]).get('vol 1.5')?.mokuro).toBe(files[1]);
+    expect(groupSeriesSidecarFiles(files, 'S').has('vol 1.5')).toBe(false);
+  });
 });
 
 describe('buildCloudSidecarStamps', () => {

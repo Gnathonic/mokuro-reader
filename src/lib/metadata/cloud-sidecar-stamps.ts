@@ -1,10 +1,10 @@
-import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
+import type { CloudFileMetadata, PageFolder } from '#lib/util/sync/provider-interface.js';
 import { isArchiveSize, type CloudSidecarStamp } from './series-file';
 import { normalizeVolumeTitleKey } from './series-key';
 import {
-  cbzStemsOf,
   classifyMokuroSidecar,
-  isDirectlyInFolder
+  isDirectlyInFolder,
+  volumeStemsOf
 } from '#lib/util/sync/syncable-file.js';
 
 /**
@@ -82,16 +82,20 @@ function firstSegment(path: string): string {
  * page image `<Series>/<Volume>/001.jpg` is never the cover of a volume titled
  * `001`. Pass `folderTitle` when it is known: without it the folder is the
  * path's first segment, which misses a Drive folder whose name holds a `/`.
+ *
+ * `pageFolders`: those of the same series folder. Without them the text of a
+ * page folder `Vol 1.5` beside an archive `Vol 1` is taken for a layer.
  */
 export function groupSeriesSidecarFiles(
   files: Iterable<CloudFileMetadata>,
-  folderTitle?: string
+  folderTitle?: string,
+  pageFolders: Iterable<PageFolder> = []
 ): Map<string, SeriesSidecarFiles> {
   const groups = new Map<string, SeriesSidecarFiles>();
   const listed = [...files].filter((file) =>
     isDirectlyInFolder(file.path, folderTitle ?? firstSegment(file.path))
   );
-  const cbzStems = cbzStemsOf(listed.map((file) => basename(file.path)));
+  const volumeStems = volumeStemsOf(listed, pageFolders);
 
   for (const file of listed) {
     const name = basename(file.path);
@@ -100,7 +104,7 @@ export function groupSeriesSidecarFiles(
 
     // An OCR layer file (`<title>.<id>.mokuro`) is not the volume's primary
     // sidecar and must not stamp (or shadow) it — `layer-sync.ts` owns those.
-    if (classifyMokuroSidecar(name, cbzStems).kind === 'layer') continue;
+    if (classifyMokuroSidecar(name, volumeStems).kind === 'layer') continue;
 
     if (/\.mokuro\.gz$/i.test(name)) {
       stem = name.slice(0, -'.mokuro.gz'.length);
@@ -166,9 +170,10 @@ export function stampFromSidecarFiles(files: SeriesSidecarFiles | undefined): Cl
  */
 export function buildCloudSidecarStamps(
   files: Iterable<CloudFileMetadata>,
-  folderTitle?: string
+  folderTitle?: string,
+  pageFolders: Iterable<PageFolder> = []
 ): Map<string, CloudSidecarStamp> {
-  const groups = groupSeriesSidecarFiles(files, folderTitle);
+  const groups = groupSeriesSidecarFiles(files, folderTitle, pageFolders);
   const stamps = new Map<string, CloudSidecarStamp>();
   for (const [key, group] of groups) {
     const stamp = stampFromSidecarFiles(group);
