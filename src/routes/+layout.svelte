@@ -26,6 +26,7 @@
   import MigrationBlocker from '#lib/components/MigrationBlocker.svelte';
   import SwUpdateBanner from '#lib/components/SwUpdateBanner.svelte';
   import { initializeProviders } from '#lib/util/sync/init-providers.js';
+  import { queueSidecarBackfillForVolume } from '#lib/util/sync/sidecar-backfill.js';
   import { foregroundSync } from '#lib/util/sync/foreground-sync.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { initFileHandler } from '#lib/util/file-handler.js';
@@ -151,7 +152,7 @@
     // Start background thumbnail generation once startup checks are complete.
     // Reuse the in-memory catalog volumes snapshot when already loaded to avoid
     // a redundant full-table IDB value-cursor scan 1 second into startup.
-    startThumbnailProcessing(() => get(catalogVolumes));
+    startThumbnailProcessing(() => get(catalogVolumes), queueSidecarBackfillForVolume);
     // Scratch space a closed or crashed tab left behind mid-import.
     void sweepScratchFiles();
 

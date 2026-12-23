@@ -1,13 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import Dexie from 'dexie';
+import { countIdbOps } from './__tests__/idb-op-counter';
+import { NOT_BLANK, blankCoverBytes } from './__fixtures__/blank-covers';
 
-const generateThumbnail = vi.fn(async () => ({
+const generateThumbnail = vi.fn(async (_page: File) => ({
   file: new File(['thumb'], 'thumb.webp', { type: 'image/webp' }),
   width: 210,
   height: 297
 }));
-vi.mock('#lib/catalog/thumbnails.js', () => ({ generateThumbnail: () => generateThumbnail() }));
+vi.mock('#lib/catalog/thumbnails.js', () => ({
+  generateThumbnail: (page: File) => generateThumbnail(page)
+}));
+const invalidate = vi.hoisted(() => vi.fn());
+vi.mock('#lib/catalog/thumbnail-cache.js', () => ({ thumbnailCache: { invalidate } }));
 vi.mock('#lib/util/progress-tracker.js', () => ({
   progressTrackerStore: { addProcess: vi.fn(), updateProcess: vi.fn(), removeProcess: vi.fn() }
 }));
@@ -190,6 +196,147 @@ describe('processThumbnails', () => {
 
     await db.processThumbnails();
 
+    expect(generateThumbnail).not.toHaveBeenCalled();
+  });
+});
+
+// #422: a browser that read its canvases back as zeros stored a transparent
+// picture as the cover, with every field set, so nothing ever replaced it.
+describe('processThumbnails: a blank cover', () => {
+  const blank = () =>
+    new File([blankCoverBytes()], 'thumbnail_001.webp', { type: 'image/webp', lastModified: 1 });
+  const blankRow = (overrides: Record<string, unknown> = {}) =>
+    row({ thumbnail: blank(), thumbnail_width: 246, thumbnail_height: 350, ...overrides });
+  const page = (name: string) => new File([name], name, { type: 'image/jpeg' });
+
+  async function given(
+    volume: Record<string, unknown>,
+    files?: string[],
+    ocrPages?: string[]
+  ): Promise<CatalogDexieV3> {
+    db = new CatalogDexieV3(DB_NAME);
+    await db.open();
+    await db.volumes.add(volume as never);
+    if (files) {
+      await db.volume_files.add({
+        volume_uuid: 'uuid-1',
+        files: Object.fromEntries(files.map((name) => [name, page(name)]))
+      });
+    }
+    if (ocrPages) {
+      await db.volume_ocr.add({
+        volume_uuid: 'uuid-1',
+        pages: ocrPages.map((img_path) => ({ img_path, blocks: [] }))
+      } as never);
+    }
+    return db;
+  }
+  const snapshot = async () => {
+    const rows = await db!.volumes.toArray();
+    return Object.fromEntries(rows.map((vol) => [vol.volume_uuid, vol]));
+  };
+  const pageUsed = () => generateThumbnail.mock.calls.at(-1)?.[0].name;
+
+  it.each(['the in-memory rows', 'the table'])(
+    'is rebuilt from the pages of an installed volume, found in %s',
+    async (source) => {
+      const db = await given(blankRow(), ['001.jpg', '002.jpg'], ['001.jpg', '002.jpg']);
+      const rebuilt = vi.fn();
+
+      await db.processThumbnails(5, source === 'the table' ? undefined : await snapshot(), rebuilt);
+
+      const stored = (await db.volumes.get('uuid-1'))!;
+      expect(await stored.thumbnail!.text()).toBe('thumb');
+      expect([stored.thumbnail_width, stored.thumbnail_height]).toEqual([210, 297]);
+      expect(pageUsed()).toBe('001.jpg');
+      expect(invalidate).toHaveBeenCalledWith('uuid-1');
+      expect(rebuilt.mock.calls).toEqual([['uuid-1']]);
+    }
+  );
+
+  it('takes the first page in OCR order, never the stand-in of a missing one', async () => {
+    const db = await given(
+      blankRow({ missing_pages: 1, missing_page_paths: ['p9.jpg'] }),
+      ['p1.jpg', 'p2.jpg', 'p9.jpg'],
+      ['p9.jpg', 'p2.jpg', 'p1.jpg']
+    );
+    await db.processThumbnails();
+    expect(pageUsed()).toBe('p2.jpg');
+  });
+
+  it('takes the page named "cover", as the import did', async () => {
+    const db = await given(blankRow(), ['001.jpg', 'z_Cover.jpg'], ['001.jpg', 'z_Cover.jpg']);
+    await db.processThumbnails();
+    expect(pageUsed()).toBe('z_Cover.jpg');
+  });
+
+  it('is left as it is when the rebuilt one is blank too, and not tried again', async () => {
+    const db = await given(blankRow(), ['001.jpg']);
+    generateThumbnail.mockResolvedValueOnce({ file: blank(), width: 9, height: 9 });
+    const rebuilt = vi.fn();
+
+    await db.processThumbnails(5, undefined, rebuilt);
+    await db.processThumbnails(5, undefined, rebuilt);
+
+    expect(generateThumbnail).toHaveBeenCalledTimes(1);
+    expect((await db.volumes.get('uuid-1'))!.thumbnail_width).toBe(246);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(rebuilt).not.toHaveBeenCalled();
+  });
+
+  it('never replaces a cover chosen while the rebuild ran', async () => {
+    const db = await given(blankRow(), ['001.jpg']);
+    generateThumbnail.mockImplementationOnce(async () => {
+      await db.volumes.update('uuid-1', { thumbnail: new File(['chosen'], 'chosen.webp') });
+      return { file: new File(['thumb'], 'thumb.webp'), width: 210, height: 297 };
+    });
+
+    await db.processThumbnails();
+
+    expect(await (await db.volumes.get('uuid-1'))!.thumbnail!.text()).toBe('chosen');
+  });
+
+  it('is cleared from a volume not on this device, for the cover ladder to fill', async () => {
+    const db = await given(blankRow({ metadata_only: true }));
+    const rebuilt = vi.fn();
+
+    await db.processThumbnails(5, undefined, rebuilt);
+
+    const stored = (await db.volumes.get('uuid-1'))!;
+    expect(stored.thumbnail).toBeUndefined();
+    expect(stored.thumbnail_width).toBeUndefined();
+    expect(stored.metadata_only).toBe(true);
+    expect(invalidate).toHaveBeenCalledWith('uuid-1');
+    expect(generateThumbnail).not.toHaveBeenCalled();
+    expect(rebuilt).not.toHaveBeenCalled();
+  });
+
+  // Fetched from the cloud as it is: cleared, it would come straight back. The
+  // stamp is what replaces it once the cloud's cover changes.
+  it.each([{ cover_size: 268 }, { cover_modified: 1_700_000_000 }])(
+    'stays on such a volume when it carries the stamp of the cloud cover: %o',
+    async (stamp) => {
+      const db = await given(blankRow({ metadata_only: true, ...stamp }));
+      await db.processThumbnails();
+      expect((await db.volumes.get('uuid-1'))!.thumbnail?.size).toBe(268);
+    }
+  );
+
+  it('costs a healthy library no database read, small covers included', async () => {
+    const small = Object.values(NOT_BLANK).map((bytes, i) =>
+      row({
+        volume_uuid: `small-${i}`,
+        thumbnail: new File([bytes()], 'cover.webp', { type: 'image/webp' }),
+        thumbnail_width: 246,
+        thumbnail_height: 350
+      })
+    );
+    const db = await given(small[0]);
+    const known = Object.fromEntries(small.map((vol) => [vol.volume_uuid, vol]));
+
+    const counts = await countIdbOps(() => db.processThumbnails(5, known as never));
+
+    expect(counts['transactions'] ?? 0).toBe(0);
     expect(generateThumbnail).not.toHaveBeenCalled();
   });
 });

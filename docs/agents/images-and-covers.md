@@ -23,6 +23,15 @@ raster-labelled view (`displayableImageBlob`, for pages stored untyped by older
 builds), and `processThumbnails` re-types or drops any stored thumbnail whose
 type is not raster.
 
+### Canvases that are read back
+
+A page canvas an image is drawn on and then read from (`toBlob`, `toDataURL`, `getImageData`,
+or as the source of a resize) asks for `{ willReadFrequently: true }` on its FIRST
+`getContext('2d')`; a later call's options are ignored. Some Firefox-based browsers read an
+accelerated canvas back as zeros, which made every generated cover black (#422; measured with
+`getImageData`, inferred for the encoders). `e2e/cover-readback.spec.ts` runs the import, the
+cover crops and the Anki card under that fault, modelled.
+
 ### Cloud covers
 
 `requestCover(vol)` (`src/lib/catalog/cover-service.ts`) is the only way anything obtains a
@@ -37,3 +46,20 @@ image in a subfolder (`cloud-sync.md`). The
 write queue (`cover-persist.ts`) routes by the same predicate. Never fetch or write a cover
 from anywhere else. Synced-progress rows are minted after every progress sync
 (`resolveSyncedProgress`), never from a view mount.
+
+### Blank covers
+
+Where a browser's canvases read back as zero, every cover made on one was stored as a
+transparent WebP, and uploaded (#422). `src/lib/catalog/blank-cover.ts` is the one test for it:
+from the file's bytes, never through a canvas, the very thing that fails there.
+`mayBeBlankCover(size)` first, so an ordinary cover is never read or downloaded to be checked. A
+blank cover counts as no cover: an import or a deep link drops a blank sidecar for a cover from
+the pages, and the sidecar backfill never uploads one. `processThumbnails` rebuilds one from the
+page the import would take, never a placeholder (`coverPagePaths`), or, on a row without pages,
+clears it for the ladder above; a rebuild that is blank again writes nothing and waits for the
+next page load.
+
+The sidecar backfill writes over a blank cover in the cloud, at the path it is LISTED at, from
+an installed volume with a good one: the only listed file it ever replaces, on plain storage
+only, never where the server compiles metadata. A cover the user changes is uploaded beside the
+LISTED archive, not under the local spelling of the titles (`cloud-sync.md`, duplicate folders).

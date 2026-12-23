@@ -5,11 +5,11 @@ import {
   getHistoryTurns,
   historyTurns
 } from '#lib/reading-history/turns-store.js';
-import { unionTurns } from '#lib/util/sync/volume-record-merge.js';
+import { clearedAtOf, unionTurns } from '#lib/util/sync/volume-record-merge.js';
 import { settings as globalSettings } from './settings';
 import { db } from '#lib/catalog/db.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
-import { hasFreshPassSince } from '#lib/util/volume-helpers.js';
+import { hasFreshPassSince, isVolumeComplete } from '#lib/util/volume-helpers.js';
 import { SERIES_SECTION_KEY } from './series-data';
 import { TRACKING_SECTION_KEY } from './tracking-data';
 import { recordEvent } from '#lib/reading-history/record.js';
@@ -140,6 +140,8 @@ type VolumeDataJSON = {
   completed?: boolean;
   /** ISO stamp of the moment this volume was first finished. See the class field. */
   completedAt?: string;
+  /** ISO stamp: every finish up to then is taken back. See the class field. */
+  finishClearedAt?: string;
   timeReadInMinutes?: number;
   settings?: VolumeSettings;
   lastProgressUpdate?: string;
@@ -180,6 +182,18 @@ export class VolumeData implements VolumeDataJSON {
    * "not finished", which is what `completed` and the page count are for.
    */
   completedAt?: string;
+  /**
+   * Every finish up to this time was taken back, or may have been by an older
+   * client. It lets the sync merge tell a record that knows of no finish from
+   * one that was un-read (`mergeFinish`, #304): only a later finish is carried
+   * over. Whatever takes a finish back sets it to now, any other move of an
+   * unfinished record writes `clearedAtOf`, and reaching the end drops it.
+   *
+   * On a finished record, before `completedAt`: the finish is borrowed from
+   * another copy, and goes again if that turns out to be un-read. Equal to it:
+   * the date is a guess, from a position alone.
+   */
+  finishClearedAt?: string;
   timeReadInMinutes: number;
   settings: VolumeSettings;
   lastProgressUpdate: string;
@@ -211,6 +225,10 @@ export class VolumeData implements VolumeDataJSON {
     this.completedAt =
       typeof data.completedAt === 'string' && !Number.isNaN(Date.parse(data.completedAt))
         ? data.completedAt
+        : undefined;
+    this.finishClearedAt =
+      typeof data.finishClearedAt === 'string' && !Number.isNaN(Date.parse(data.finishClearedAt))
+        ? data.finishClearedAt
         : undefined;
     this.timeReadInMinutes =
       typeof data.timeReadInMinutes === 'number' ? data.timeReadInMinutes : 0;
@@ -276,6 +294,8 @@ export class VolumeData implements VolumeDataJSON {
     if (this.chars > 0) result.chars = this.chars;
     if (this.completed) result.completed = this.completed;
     if (this.completedAt) result.completedAt = this.completedAt;
+    // The epoch too: it says "none taken back", which a missing one does not.
+    if (this.finishClearedAt) result.finishClearedAt = this.finishClearedAt;
     if (this.timeReadInMinutes > 0) result.timeReadInMinutes = this.timeReadInMinutes;
 
     // Only include lastProgressUpdate if it's not epoch
@@ -836,9 +856,38 @@ function startedFreshPassSince(
  */
 export const FINISH_SETTLE_MS = VISIT_GAP_MS;
 
-function finishSettled(completedAt: string | undefined, now: number): boolean {
-  const at = completedAt ? Date.parse(completedAt) : NaN;
-  return Number.isNaN(at) || now - at >= FINISH_SETTLE_MS;
+/**
+ * Does leaving the page of `record` take its finish back? One of its own that
+ * has not settled: yes. One taken over from another device (`finishClearedAt`):
+ * only from the volume's end, for anywhere else it was not reached here.
+ */
+function takesFinishBack(record: VolumeData, now: number, pageCount?: number): boolean {
+  if (!record.completed || !record.completedAt) return false;
+  const reachedHere =
+    !record.finishClearedAt || (!!pageCount && isVolumeComplete(record.progress, pageCount));
+  return reachedHere && now - Date.parse(record.completedAt) < FINISH_SETTLE_MS;
+}
+
+/**
+ * The finish after moving to a position another device reached at `readAt`. One
+ * the record holds stays. Before the end it is borrowed from here on, until that
+ * device's own record tells (`mergeFinish`): it may have un-read the volume.
+ * Where the end is unknown (`completed` undefined, a closed volume) nothing
+ * changes. The volume's end finishes it, but the date is a guess, marked by an
+ * equal `finishClearedAt`: such a finish is never carried over to another record.
+ */
+function finishByPosition(current: VolumeData, completed: boolean | undefined, readAt: number) {
+  if (!completed) {
+    const borrows = completed === false && current.completed;
+    // Without a date no other record could take it back.
+    if (borrows && !current.completedAt) {
+      return { completed: false, finishClearedAt: new Date(0).toISOString() };
+    }
+    return { finishClearedAt: borrows ? new Date(0).toISOString() : clearedAtOf(current) };
+  }
+  if (current.completedAt) return { completed, finishClearedAt: undefined };
+  const guess = new Date(readAt).toISOString();
+  return { completed, completedAt: guess, finishClearedAt: guess };
 }
 
 /**
@@ -863,8 +912,8 @@ function finishSettled(completedAt: string | undefined, now: number): boolean {
  * un-reads (Mark as unread, Restart series, forget), which return the page to
  * 0, end a finish otherwise.
  *
- * A finish holds once it has settled (`FINISH_SETTLE_MS`). Paging back within
- * minutes of reaching the end takes the finish back, as it always did: the
+ * A finish holds once it has settled (`FINISH_SETTLE_MS`). Paging back
+ * within minutes of reaching the end takes the finish back, as it always did: the
  * end reached by a slip of the slider, or by a look-up visit that may still be
  * restored (its held completion is then never announced). It keeps its date
  * either way, and only a fresh pass re-dates it.
@@ -913,11 +962,12 @@ export function updateProgress(
 
     // Paged back in a finished volume: still finished unless a re-read is under
     // way. Page 0 is the explicit un-read (`markVolumeAsUnread`).
+    const takenBack = !completed && takesFinishBack(currentVolume, Date.parse(nowIso), pageCount);
     const keepsFinish =
       !completed &&
       currentVolume.completed &&
       progress > 0 &&
-      finishSettled(currentVolume.completedAt, Date.parse(nowIso)) &&
+      !takenBack &&
       !(
         pageCount &&
         startedFreshPassSince(volume, currentVolume, currentVolume.completedAt, pageCount, false)
@@ -997,6 +1047,11 @@ export function updateProgress(
          * into the current goal period. A first finish is a new completion.
          */
         completedAt: newCompletion ? nowIso : currentVolume.completedAt,
+        finishClearedAt: completed
+          ? undefined
+          : currentVolume.completed && !finished
+            ? nowIso
+            : clearedAtOf(currentVolume),
         beforeMark: mark
           ? (currentVolume.beforeMark ?? { ...currentVolume, unread: !completed })
           : undefined,
@@ -1017,7 +1072,10 @@ export function updateProgress(
  */
 export function restoreVolumePosition(
   volume: string,
-  snapshot: Pick<VolumeData, 'progress' | 'chars' | 'completed' | 'completedAt' | 'beforeMark'>,
+  snapshot: Pick<
+    VolumeData,
+    'progress' | 'chars' | 'completed' | 'completedAt' | 'finishClearedAt' | 'beforeMark'
+  >,
   stamp: number,
   options: { announce: boolean }
 ): boolean {
@@ -1034,6 +1092,7 @@ export function restoreVolumePosition(
         chars: snapshot.chars,
         completed: snapshot.completed,
         completedAt: snapshot.completedAt,
+        finishClearedAt: snapshot.finishClearedAt,
         beforeMark: snapshot.beforeMark,
         lastProgressUpdate: new Date(stamp).toISOString()
       })
@@ -1049,7 +1108,8 @@ export function restoreVolumePosition(
  * The "Jump" answer to a cross-device position offer (phase 2c): move to the
  * page another device stopped on. A user action, so it carries a fresh stamp
  * and wins the next merge — but it is not reading: no page view, and no
- * completion notice (a `completed` it brings along is only recorded).
+ * completion notice (a `completed` it brings along is only recorded). It takes
+ * a finish back only where paging back would (`pageCount` as there).
  */
 export function jumpToPosition(
   volume: string,
@@ -1057,21 +1117,22 @@ export function jumpToPosition(
   chars: number,
   completed: boolean,
   /** When that reading happened: a completion it brings is dated then, not now. */
-  readAt: number = Date.now()
+  readAt: number = Date.now(),
+  pageCount?: number
 ) {
   _volumesInternal.update((prev) => {
     const current = prev[volume] || new VolumeData();
     const nowIso = new Date().toISOString();
+    const takenBack = !completed && takesFinishBack(current, Date.parse(nowIso), pageCount);
     return {
       ...prev,
       [volume]: new VolumeData({
         ...current,
         progress,
         chars,
-        completed,
-        completedAt: completed
-          ? (current.completedAt ?? new Date(readAt).toISOString())
-          : current.completedAt,
+        ...(takenBack
+          ? { completed: false, finishClearedAt: nowIso }
+          : finishByPosition(current, completed, readAt)),
         beforeMark: undefined,
         lastProgressUpdate: nowIso
       })
@@ -1091,7 +1152,7 @@ export function adoptPosition(
   volume: string,
   page: number,
   chars: number,
-  /** undefined = keep the local flag (the page count was unknown). */
+  /** Whether that is the volume's end; undefined = unknown. Either way a finish stays. */
   completed: boolean | undefined,
   setAt: number
 ): boolean {
@@ -1102,18 +1163,13 @@ export function adoptPosition(
     const stamp = Date.parse(current.lastProgressUpdate);
     if (!(setAt > (Number.isNaN(stamp) ? 0 : stamp))) return prev;
     adopted = true;
-    const nextCompleted = completed ?? current.completed;
     return {
       ...prev,
       [volume]: new VolumeData({
         ...current,
         progress: page,
         chars,
-        completed: nextCompleted,
-        completedAt:
-          completed === true
-            ? (current.completedAt ?? new Date(setAt).toISOString())
-            : current.completedAt,
+        ...finishByPosition(current, completed, setAt),
         beforeMark: undefined,
         lastProgressUpdate: new Date(setAt).toISOString()
       })
@@ -1170,6 +1226,7 @@ export function applyMissedRestart(volume: string, readThrough: number) {
         chars: 0,
         completed: false,
         completedAt: undefined,
+        finishClearedAt: new Date(now).toISOString(),
         beforeMark: undefined,
         lastProgressUpdate: new Date(now).toISOString()
       })
@@ -1202,10 +1259,15 @@ export function markVolumeAsUnread(volumeUuid: string) {
   settlePositionOffers(volumeUuid, 0);
   _volumesInternal.update((prev) => {
     const current = prev[volumeUuid];
-    if (!current?.completedAt) return prev;
+    if (!current || current.deletedOn) return prev;
     return {
       ...prev,
-      [volumeUuid]: new VolumeData({ ...current, completedAt: undefined })
+      [volumeUuid]: new VolumeData({
+        ...current,
+        completedAt: undefined,
+        // Also where no finish is known here: another device may hold one.
+        finishClearedAt: new Date().toISOString()
+      })
     };
   });
 }
@@ -1252,6 +1314,7 @@ export function archiveAndResetVolumes(volumeUuids: string[]) {
         chars: 0,
         completed: false,
         completedAt: undefined,
+        finishClearedAt: nowIso,
         beforeMark: undefined,
         lastProgressUpdate: nowIso
       });
