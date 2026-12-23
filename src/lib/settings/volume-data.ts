@@ -829,14 +829,15 @@ function startedFreshPassSince(
 export const FINISH_SETTLE_MS = VISIT_GAP_MS;
 
 /**
- * Does leaving the page of `record` take its finish back? Only from the end:
- * anywhere else the finish came from another device. Without a page count, one
- * that is the record's own (no `finishClearedAt`) was reached here.
+ * Does leaving the page of `record` take its finish back? One of its own that
+ * has not settled: yes. One taken over from another device (`finishClearedAt`):
+ * only from the volume's end, for anywhere else it was not reached here.
  */
 function takesFinishBack(record: VolumeData, now: number, pageCount?: number): boolean {
   if (!record.completed || !record.completedAt) return false;
-  const atEnd = pageCount ? isVolumeComplete(record.progress, pageCount) : !record.finishClearedAt;
-  return atEnd && now - Date.parse(record.completedAt) < FINISH_SETTLE_MS;
+  const reachedHere =
+    !record.finishClearedAt || (!!pageCount && isVolumeComplete(record.progress, pageCount));
+  return reachedHere && now - Date.parse(record.completedAt) < FINISH_SETTLE_MS;
 }
 
 /**
@@ -850,6 +851,10 @@ function takesFinishBack(record: VolumeData, now: number, pageCount?: number): b
 function finishByPosition(current: VolumeData, completed: boolean | undefined, readAt: number) {
   if (!completed) {
     const borrows = completed === false && current.completed;
+    // Without a date no other record could take it back.
+    if (borrows && !current.completedAt) {
+      return { completed: false, finishClearedAt: new Date(0).toISOString() };
+    }
     return { finishClearedAt: borrows ? new Date(0).toISOString() : clearedAtOf(current) };
   }
   if (current.completedAt) return { completed, finishClearedAt: undefined };
@@ -879,8 +884,8 @@ function finishByPosition(current: VolumeData, completed: boolean | undefined, r
  * un-reads (Mark as unread, Restart series, forget), which return the page to
  * 0, end a finish otherwise.
  *
- * A finish holds once it has settled (`FINISH_SETTLE_MS`). Paging back from the
- * end within minutes of reaching it takes the finish back, as it always did: the
+ * A finish holds once it has settled (`FINISH_SETTLE_MS`). Paging back
+ * within minutes of reaching the end takes the finish back, as it always did: the
  * end reached by a slip of the slider, or by a look-up visit that may still be
  * restored (its held completion is then never announced). It keeps its date
  * either way, and only a fresh pass re-dates it.

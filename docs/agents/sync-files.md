@@ -165,9 +165,10 @@ to `forgotAt` is taken over.
   a rule per pair let three devices overwrite each other until the next page turn.
 - The fields of a finish are listed in `FINISH_FIELDS`: a field that belongs to
   it goes there, and is carried over or dropped with it.
-- Adopting a position never drops a finish. In a closed volume, where the page
+- Adopting a position never drops a dated finish. In a closed volume, where the page
   count is unknown, a finish of the device's own stays its own. Jump and a page
-  turn take one back only from the volume's end, within `FINISH_SETTLE_MS` of it.
+  turn take one back within `FINISH_SETTLE_MS` of it, a borrowed or guessed one
+  only from the volume's end.
 - Older clients carry no field, so beside one an un-read can still be undone:
   their copy of a taken-over finish wins a tie with the record that dropped it,
   and they cannot say that they un-read a volume once a newer record replaced

@@ -220,6 +220,23 @@ describe('what was taken back stays so', () => {
     expect(jumped).toMatchObject({ completed: false, completedAt: iso(10) });
   });
 
+  it('also a finish without a date, where another device moved to the page read since', () => {
+    const undated = new VolumeData({ ...finished, completedAt: undefined } as object);
+    const readAgain = turn(unread(undated, 20), 25, 20);
+    const jumped = on(undated, 40, () => jumpToPosition('v', 20, 200, false, at(25), PAGES));
+    const readOn = turn(adopt(undated, readAgain, false), 40, 21);
+    for (const elsewhere of [jumped, readOn]) {
+      expect(merge(elsewhere, readAgain)).toMatchObject(NONE);
+    }
+  });
+
+  it('by reading on after a mark made by mistake and the page set back', () => {
+    const marked = on(synced, 60, () => markVolumeAsComplete('v', PAGES, 2000));
+    const setBack = on(marked, 61, () => updateVolumeStats('v', { progress: 40, chars: 400 }));
+    expect(turn(setBack, 62, 41)).toMatchObject({ completed: false, progress: 41, chars: 410 });
+    expect(merge(turn(setBack, 62, 41), marked)).toMatchObject({ completed: false });
+  });
+
   it('also where "Jump" followed the volume to its end, and then the un-read back', () => {
     const jump = (record: Copy, minute: number, to: VolumeData) =>
       on(record, minute, () => {
