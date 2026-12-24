@@ -13,7 +13,12 @@ const { provider, uploadFile, volumes, listing } = vi.hoisted(() => {
   const state = { status: {} as Record<string, unknown> };
   return {
     /** What the cloud listing answers for the volume: its archive, and its folder's spelling. */
-    listing: { archive: null as { path: string } | null, folder: null as string | null },
+    listing: {
+      archive: null as { path: string } | null,
+      folder: null as string | null,
+      /** The archive is another volume's: its name only folds like the title. */
+      isAnothers: false
+    },
     provider: {
       type: 'webdav',
       state,
@@ -46,6 +51,8 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
   unifiedCloudManager: {
     getActiveProvider: () => provider,
     getCloudFile: () => listing.archive,
+    getSweepableCloudFilesForVolume: async () =>
+      listing.archive && !listing.isAnothers ? [{ path: listing.archive.path }] : [],
     resolveCloudFolderTitle: (title: string) => listing.folder ?? title,
     uploadFile
   }
@@ -61,6 +68,7 @@ beforeEach(() => {
   provider.state.status = { canAddFiles: true };
   listing.archive = null;
   listing.folder = null;
+  listing.isAnothers = false;
 });
 
 // On a case-sensitive server `Admin Series/` beside the listed `admin series/`
@@ -72,6 +80,14 @@ describe('where a volume cover goes', () => {
     listing.folder = 'admin series';
     await updateVolumeCover('v1', image());
     expect(uploadFile).toHaveBeenCalledWith('admin series/VOLUME 1.webp', expect.any(Blob));
+  });
+
+  it('not beside an archive of another volume whose name only folds alike', async () => {
+    listing.archive = { path: 'Admin Series/volume 1.cbz' };
+    listing.isAnothers = true;
+    await updateVolumeCover('v1', image());
+    expect(volumes.update).toHaveBeenCalledTimes(1);
+    expect(uploadFile).not.toHaveBeenCalled();
   });
 
   it('with no archive listed, into the folder a backup would use', async () => {
