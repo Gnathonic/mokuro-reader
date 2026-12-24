@@ -17,15 +17,23 @@ vi.mock('#lib/util/sync/provider-manager.js', () => ({
 const cacheAdd = vi.fn();
 const cacheRemove = vi.fn();
 let cachedFiles: CloudFileMetadata[] = [];
-vi.mock('#lib/util/sync/cache-manager.js', () => ({
-  cacheManager: {
-    getCache: () => ({
-      add: cacheAdd,
-      removeById: cacheRemove,
-      getAllFiles: () => cachedFiles
-    })
-  }
-}));
+// The real unified-cloud-manager reads this listing: which folder is a row's own is its answer.
+vi.mock('#lib/util/sync/cache-manager.js', async () => {
+  const { writable } = await import('svelte/store');
+  return {
+    cacheManager: {
+      getCache: () => ({
+        add: cacheAdd,
+        removeById: cacheRemove,
+        getAllFiles: () => cachedFiles
+      }),
+      getAllFiles: () => cachedFiles,
+      getBySeries: (title: string) => cachedFiles.filter((f) => f.path.startsWith(`${title}/`)),
+      revision: () => null,
+      allFiles: writable(new Map())
+    }
+  };
+});
 
 import { db } from '#lib/catalog/db.js';
 import { forksOnEdit } from '#lib/reader/edit/layer-kind.js';
@@ -1505,6 +1513,115 @@ describe('pending layer deletes (no resurrection)', () => {
       expect(await userDeletes()).toBe('gone');
       expect(deleteFile.mock.calls.map(([f]) => f.path)).toEqual([layerPath]);
     });
+  });
+});
+
+// Case-sensitive storage can also hold two FOLDERS of one fold, each with a
+// `Vol 1` of its own. A row belongs to the folder its backups go to.
+describe('two folders that fold alike (case-sensitive storage)', () => {
+  const PAIRS: Array<[string, string]> = [
+    ['STRASSE', 'Straße'],
+    ['ガンダム'.normalize('NFD'), 'ガンダム'.normalize('NFC')],
+    ['ONE PIECE', 'One Piece']
+  ];
+  const cases = PAIRS.flatMap(([a, b]) => [
+    { folders: [a, b], own: a, other: b },
+    { folders: [a, b], own: b, other: a }
+  ]);
+
+  /** `Vol 1` in each folder with a `fix` layer of its own, whose text is the folder's name. */
+  function listTwins(folders: string[]): Map<string, CloudFileMetadata[]> {
+    cachedFiles = folders.flatMap((folder, i) => [
+      cloudFile(`${folder}/Vol 1.cbz`),
+      cloudFile(`${folder}/Vol 1.fix.mokuro`, { size: 60 + i })
+    ]);
+    downloadFile.mockImplementation(
+      async (file: CloudFileMetadata) => new Blob([mokuroJson(file.path.split('/')[0])])
+    );
+    return listing(...cachedFiles);
+  }
+
+  async function seedRowOf(series_title: string, volume_uuid = 'v1') {
+    await seedRow('Vol 1', volume_uuid);
+    await db.volumes.update(volume_uuid, { series_title });
+  }
+
+  const layerText = async (uuid = 'v1') =>
+    (await getLayerWithPages(db, uuid, 'fix'))?.pages[0].blocks[0].lines[0];
+
+  it.each(cases)('$own takes the layers of its own folder only', async ({ folders, own }) => {
+    await seedRowOf(own);
+    const files = listTwins(folders);
+    for (let run = 0; run < 3; run++) await syncLayersFromListing(files, 'webdav');
+    expect(downloadFile.mock.calls.map(([file]) => file.path)).toEqual([`${own}/Vol 1.fix.mokuro`]);
+    expect(await layerText()).toBe(own);
+  });
+
+  it.each(cases)('$own after its download: the same', async ({ folders, own }) => {
+    await seedRowOf(own);
+    listTwins(folders);
+    expect(await pullLayersForVolume('v1', 'webdav')).toBe(1);
+    expect(await layerText()).toBe(own);
+  });
+
+  it.each(PAIRS)('%s and %s both on this device: each has its own', async (...folders) => {
+    await seedRowOf(folders[0], 'v1');
+    await seedRowOf(folders[1], 'v2');
+    await syncLayersFromListing(listTwins(folders), 'webdav');
+    expect([await layerText('v1'), await layerText('v2')]).toEqual(folders);
+  });
+
+  it.each(cases)('$own: an edit goes to its own folder only', async ({ folders, own }) => {
+    await seedRowOf(own);
+    const files = listTwins(folders);
+    await syncLayersFromListing(files, 'webdav');
+    downloadFile.mockClear();
+    await putLayerWithPages(db, {
+      ...(await getLayerWithPages(db, 'v1', 'fix'))!,
+      updated_at: new Date(Date.now() + 1000).toISOString()
+    });
+    await syncLayersFromListing(files, 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual([`${own}/Vol 1.fix.mokuro`]);
+    expect(downloadFile).not.toHaveBeenCalled();
+  });
+
+  it.each(cases)('$own: a delete takes its own copy only', async ({ folders, own }) => {
+    await seedRowOf(own);
+    const files = listTwins(folders);
+    await syncLayersFromListing(files, 'webdav');
+    expect(await deleteCloudLayerFile('v1', 'fix')).toBe('gone');
+    expect(deleteFile.mock.calls.map(([file]) => file.path)).toEqual([`${own}/Vol 1.fix.mokuro`]);
+  });
+
+  it.each(cases)('$own: a delete still pending is not undone by the other', async (c) => {
+    await seedRowOf(c.own);
+    await syncLayersFromListing(listTwins(c.folders), 'webdav');
+    getActiveProvider.mockReturnValue(null);
+    expect(await deleteCloudLayerFile('v1', 'fix')).toBe('unconfirmed');
+    await deleteLayerRows(db, 'v1', 'fix');
+    getActiveProvider.mockReturnValue(provider());
+    readOnly = true;
+    downloadFile.mockClear();
+
+    // The other folder lists no such layer, which says nothing about this one.
+    cachedFiles = cachedFiles.filter((f) => f.path !== `${c.other}/Vol 1.fix.mokuro`);
+    for (let run = 0; run < 2; run++) {
+      await syncLayersFromListing(listing(...cachedFiles), 'webdav');
+    }
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(await layerText()).toBeUndefined();
+  });
+
+  it('spelled like neither, a row has the folder its backups go to', async () => {
+    const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+    await seedRowOf('straße');
+    for (const folders of [
+      ['STRASSE', 'Straße'],
+      ['Straße', 'STRASSE']
+    ]) {
+      await syncLayersFromListing(listTwins(folders), 'webdav');
+      expect(await layerText()).toBe(unifiedCloudManager.resolveCloudFolderTitle('straße'));
+    }
   });
 });
 

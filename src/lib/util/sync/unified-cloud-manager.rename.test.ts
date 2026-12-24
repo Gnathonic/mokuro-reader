@@ -130,6 +130,8 @@ interface Library {
   losePut(): void;
   /** Local Folder: copying the archive works, removing the old one fails once. */
   lockArchive(): Promise<void>;
+  /** Local Folder: the next copy to a name ending in `suffix` stops once the empty file is there. */
+  stopCopy(suffix: string): Promise<void>;
 }
 
 const KINDS = [
@@ -264,7 +266,10 @@ function cloudLibrary(kind: Kind, files: [string, string][]): Library {
       }
       if (
         (type === 'mega' && nodes.some((n) => n !== node && foldName(n.path) === foldName(path))) ||
-        (type === 'google-drive' && cache.getAll(path).some((f) => f.fileId !== file.fileId))
+        (type === 'google-drive' &&
+          cache
+            .getAll(path)
+            .some((f) => f.fileId !== file.fileId && f.path.split('/')[0] === path.split('/')[0]))
       ) {
         throw targetExists(path);
       }
@@ -289,7 +294,8 @@ function cloudLibrary(kind: Kind, files: [string, string][]): Library {
     },
     failWrite: writes.failWrite,
     losePut: () => (losesPut = true),
-    lockArchive: () => Promise.reject(new Error('Local Folder only'))
+    lockArchive: () => Promise.reject(new Error('Local Folder only')),
+    stopCopy: () => Promise.reject(new Error('Local Folder only'))
   };
 }
 
@@ -330,6 +336,16 @@ async function folderLibrary(insensitive: boolean, files: [string, string][]): P
         const error = new Error('The file is locked');
         error.name = 'NoModificationAllowedError';
         throw error;
+      };
+    },
+    async stopCopy(suffix) {
+      const series = await root.getDirectoryHandle('S');
+      const open = series.getFileHandle.bind(series);
+      series.getFileHandle = async (name, opts) => {
+        const handle = await open(name, opts);
+        if (!opts?.create || !name.endsWith(suffix)) return handle;
+        series.getFileHandle = open;
+        throw new Error('The disk is full');
       };
     }
   };
@@ -783,6 +799,220 @@ describe('a rename that stopped half-way, tried again', () => {
       expect(await lib.contents()).toEqual({
         ...complete('Vol 2'),
         'S/Vol 2.mokuro': main('replaced since')
+      });
+    }
+  );
+});
+
+describe('a copy that stopped in a Local Folder, tried again', () => {
+  const FOLDERS = ['filesystem', 'filesystem, case-insensitive'] as const;
+
+  it.each(
+    FOLDERS.flatMap((kind) =>
+      ['.mokuro', '.gcv.mokuro', '.webp', '.cbz'].map((suffix) => [suffix, kind] as const)
+    )
+  )('the empty %s at the new name takes nobody’s place (%s)', async (suffix, kind) => {
+    const lib = await library(kind, volume('S/Vol 1'));
+    installed({ v: 'Vol 1' });
+    const rename = async () => (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v');
+    await lib.stopCopy(`Vol 2${suffix}`);
+    await expect(rename()).rejects.toThrow('disk is full');
+    expect((await lib.contents())[`S/Vol 2${suffix}`]).toBe('');
+    await rename();
+    expect(await lib.contents()).toEqual({
+      ...volume('S/Vol 2', 'S/Vol 1'),
+      'S/Vol 2.mokuro': fresh('v', 'Vol 2')
+    });
+  });
+
+  it.each(['.gcv.mokuro', '.webp', '.cbz'])(
+    'nor does an empty %s in another spelling of the volume’s own name',
+    async (suffix) => {
+      const lib = await library('filesystem', volume('S/Vol 1'));
+      installed({ v: 'Vol 1' });
+      const rename = async () => (await manager()).renameVolume('S', 'Vol 1', 'S', 'vol 1', 'v');
+      await lib.stopCopy(`vol 1${suffix}`);
+      await expect(rename()).rejects.toThrow('disk is full');
+      await rename();
+      expect(await lib.contents()).toEqual({
+        ...volume('S/vol 1', 'S/Vol 1'),
+        'S/vol 1.mokuro': fresh('v', 'vol 1')
+      });
+    }
+  );
+
+  it.each(FOLDERS)('a volume without OCR is not asked about its own archive (%s)', async (kind) => {
+    const lib = await library(kind, { 'S/Vol 1.cbz': 'archive', 'S/Vol 1.webp': 'cover' });
+    const rename = async () => (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2');
+    await lib.stopCopy('.cbz');
+    await expect(rename()).rejects.toThrow('disk is full');
+    await rename();
+    expect(await lib.contents()).toEqual({ 'S/Vol 2.cbz': 'archive', 'S/Vol 2.webp': 'cover' });
+  });
+});
+
+/** A volume's files with a main that names the volume `uuid`, as a real one does. */
+function volumeOf(uuid: string, base: string, name = base): Record<string, string> {
+  return {
+    ...volume(base, name),
+    [`${base}.mokuro`]: JSON.stringify({ volume_uuid: uuid, pages: [name] })
+  };
+}
+
+describe('a retry beside a backup only case or whitespace tells apart from the old title', () => {
+  const rename = async (from: string, overwrite = false) =>
+    (await manager()).renameVolume('S', from, 'S', 'Vol 9', 'v', { overwrite });
+  const moved = (from: string) => ({
+    ...volume('S/Vol 9', `S/${from}`),
+    'S/Vol 9.mokuro': fresh('v', 'Vol 9')
+  });
+  const SIBLINGS: [string, string, Kind[]][] = [
+    ['Straße', 'STRASSE', CASE_SENSITIVE],
+    ['Vol 1', 'vol 1', CASE_SENSITIVE],
+    ['Vol 1', 'Vol  1', [...KINDS]]
+  ];
+  const cases = SIBLINGS.flatMap(([title, sibling, kinds]) =>
+    kinds.map((kind) => [title, sibling, kind] as const)
+  );
+
+  it.each(cases)(
+    '%s beside %s: that backup is left alone, unasked (%s)',
+    async (title, sibling, kind) => {
+      const other = volumeOf('w', `S/${sibling}`, 'another volume');
+      const { [`S/${sibling}.mokuro`]: _main, ...imageOnly } = other;
+      // The old main is still there, or gone; the other volume has OCR, or none.
+      for (const left of [{ [`S/${title}.mokuro`]: `main of S/${title}` }, {}]) {
+        for (const theirs of [other, imageOnly]) {
+          for (const overwrite of [false, true]) {
+            const lib = await library(kind, { ...theirs, ...moved(title), ...left });
+            installed({ v: title });
+            await rename(title, overwrite);
+            expect(await lib.contents()).toEqual({ ...theirs, ...moved(title) });
+          }
+        }
+      }
+    }
+  );
+
+  it.each(cases)(
+    '%s beside %s, a volume that never had an archive in the cloud (%s)',
+    async (title, sibling, kind) => {
+      const other = volumeOf('w', `S/${sibling}`, 'another volume');
+      const files = { ...other, 'S/Vol 9.mokuro': fresh('v', 'Vol 9') };
+      const lib = await library(kind, files);
+      installed({ v: title });
+      await rename(title);
+      expect(await lib.contents()).toEqual(files);
+    }
+  );
+
+  it.each(CASE_SENSITIVE)(
+    'nor does its main replace the newer one of an edited volume (%s)',
+    async (kind) => {
+      const newer = (title: string) =>
+        JSON.stringify({ title: 'S', volume: title, volume_uuid: 'v', pages: ['newer'] });
+      // The volume's own old main is there still, or gone.
+      const oldMain: Record<string, string>[] = [{ 'S/Vol 1.mokuro': newer('Vol 1') }, {}];
+      for (const left of oldMain) {
+        const files = {
+          ...volumeOf('w', 'S/VOL 1', 'another volume'),
+          ...left,
+          ...volume('S/Vol 9', 'S/Vol 1'),
+          'S/Vol 9.mokuro': newer('Vol 9')
+        };
+        const lib = await library(kind, files);
+        installed({ v: 'Vol 1' });
+        const { sha256Hex } = await import('#lib/catalog/mokuro-hash.js');
+        Object.assign(rows.volumes[0], {
+          ocr_edited_at: '2026-10-01T00:00:00.000Z',
+          updated_ocr_sha256: await sha256Hex(new Blob([newer('Vol 9')]))
+        });
+        await rename('Vol 1');
+        expect(await lib.contents()).toEqual(files);
+      }
+    }
+  );
+
+  // The PUT, the layer, the cover, the archive, the stale main's delete.
+  it.each(KINDS.flatMap((kind) => [1, 2, 3, 4].map((n) => [n, kind] as const)))(
+    'its own backup in another spelling still moves: write %i fails (%s)',
+    async (n, kind) => {
+      for (const spelled of ['VOL 1', 'Vol  1']) {
+        const lib = await library(kind, volumeOf('v', `S/${spelled}`));
+        installed({ v: 'Vol 1' });
+        lib.failWrite(n);
+        await expect(rename('Vol 1')).rejects.toThrow('502');
+        await rename('Vol 1');
+        expect(await lib.contents()).toEqual(moved(spelled));
+      }
+    }
+  );
+});
+
+describe('a retry with a main of another volume at the new name in another spelling', () => {
+  it.each(CASE_SENSITIVE)('knows its own, listed first or last (%s)', async (kind) => {
+    const own = {
+      ...volume('S/Vol 2', 'S/Vol 1'),
+      'S/Vol 2.mokuro': fresh('v', 'Vol 2'),
+      'S/Vol 1.mokuro': 'main of S/Vol 1'
+    };
+    const whole = volumeOf('w', 'S/vol 2', 'another volume');
+    const { 'S/vol 2.cbz': _archive, ...sidecars } = whole;
+    for (const other of [whole, sidecars]) {
+      for (const files of [
+        { ...other, ...own },
+        { ...own, ...other }
+      ]) {
+        for (const overwrite of [false, true]) {
+          const lib = await library(kind, files);
+          installed({ v: 'Vol 1' });
+          await (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v', { overwrite });
+          const { 'S/Vol 1.mokuro': _stale, ...rest } = files;
+          expect(await lib.contents()).toEqual(rest);
+        }
+      }
+    }
+  });
+});
+
+it.each(CASE_SENSITIVE)(
+  'a retry writes its main onto its own, not onto another spelled like the new title (%s)',
+  async (kind) => {
+    const files = {
+      'S/Vol 2.mokuro': JSON.stringify({ volume_uuid: 'w' }),
+      'S/vol 2.mokuro': 'the main uploaded before',
+      'S/Vol 1.mokuro': 'main'
+    };
+    const lib = await library(kind, files);
+    installed({ v: 'Vol 1' });
+    const { sha256Hex } = await import('#lib/catalog/mokuro-hash.js');
+    const uploaded = new Blob([files['S/vol 2.mokuro']]);
+    Object.assign(rows.volumes[0], {
+      mokuro_sha256: await sha256Hex(uploaded),
+      mokuro_sha256_cloud: { provider: kind.split(',')[0], size: uploaded.size }
+    });
+    await (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v');
+    expect(await lib.contents()).toEqual({
+      'S/Vol 2.mokuro': files['S/Vol 2.mokuro'],
+      'S/vol 2.mokuro': fresh('v', 'Vol 2')
+    });
+  }
+);
+
+describe('a new spelling for a volume whose backup differs from its title in whitespace', () => {
+  // The PUT, the layer, the cover, the archive, the stale main's delete.
+  it.each(KINDS.flatMap((kind) => [0, 1, 2, 3, 4].map((n) => [n, kind] as const)))(
+    'write %i fails: the retry moves the rest (%s)',
+    async (n, kind) => {
+      const lib = await library(kind, volumeOf('v', 'S/VOL  1'));
+      installed({ v: 'VOL 1' });
+      const rename = async () => (await manager()).renameVolume('S', 'VOL 1', 'S', 'vol 1', 'v');
+      lib.failWrite(n);
+      await expect(rename()).rejects.toThrow('502');
+      await rename();
+      expect(await lib.contents()).toEqual({
+        ...volume('S/vol 1', 'S/VOL  1'),
+        'S/vol 1.mokuro': fresh('v', 'vol 1')
       });
     }
   );

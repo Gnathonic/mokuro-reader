@@ -392,6 +392,9 @@ export class FilesystemProvider implements SyncProvider {
         const i = nextIdx++;
         const { path, fileHandle } = pendingFiles[i];
         const file = await fileHandle.getFile();
+        // A new file has its name before its bytes: an empty one is a write that
+        // stopped (disk full, tab closed), and nothing is there yet.
+        if (file.size === 0) continue;
         results[i] = {
           provider: 'filesystem',
           fileId: path,
@@ -404,7 +407,7 @@ export class FilesystemProvider implements SyncProvider {
 
     const workerCount = Math.min(FILE_CONCURRENCY, pendingFiles.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    return results;
+    return results.filter(Boolean);
   }
 
   async listCloudVolumes(): Promise<CloudFileMetadata[]> {
@@ -642,7 +645,8 @@ export class FilesystemProvider implements SyncProvider {
       // Guard against clobbering an unrelated file already at the destination.
       // A same-size occupant is treated as a prior partial-retry artifact
       // (copy succeeded, source-delete didn't) and is safe to overwrite —
-      // mirrors WebDAV's exists()+size-match convergence check.
+      // mirrors WebDAV's exists()+size-match convergence check. So is an empty
+      // one: a copy that stopped before its bytes were in.
       let existingDestFile: File | null = null;
       try {
         const existingDestHandle = await this.resolveFileHandle(normalizedNewPath, {
@@ -669,7 +673,7 @@ export class FilesystemProvider implements SyncProvider {
           };
         }
       }
-      if (existingDestFile && existingDestFile.size !== sourceFile.size) {
+      if (existingDestFile?.size && existingDestFile.size !== sourceFile.size) {
         throw new ProviderError(
           `Destination '${normalizedNewPath}' already exists and does not match the source`,
           'filesystem',

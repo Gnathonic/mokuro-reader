@@ -42,6 +42,7 @@ vi.mock('#lib/util/sync/providers/google-drive/drive-files-cache.js', () => ({
     setReaderFolderId: vi.fn(),
     pickReaderFolder: vi.fn(async () => ({ id: null, topLevelKnown: true })),
     getDriveFilesBySeries: vi.fn(() => []),
+    getAll: vi.fn(() => []),
     removeById: vi.fn(),
     clear: vi.fn(),
     // The whole-account refetch an upload must not perform — the upload
@@ -615,6 +616,49 @@ describe('google drive folder lookup and unicode form', () => {
     expect(id).toBe('exact-folder');
     // One query, not two: the fallback is for a miss, not for every upload.
     expect(vi.mocked(driveApiClient.listFiles).mock.calls).toHaveLength(1);
+  });
+});
+
+describe('renameFile beside a second folder whose name folds alike', () => {
+  const cover = (path: string, parentId: string) => ({
+    provider: 'google-drive' as const,
+    fileId: `${path} in ${parentId}`,
+    path,
+    modifiedTime: '2026-01-01T00:00:00.000Z',
+    size: 5,
+    parentId
+  });
+  const source = cover('S/Vol 1.webp', 'folder-S');
+
+  beforeEach(() => {
+    vi.mocked(driveFilesCache.getReaderFolderId).mockResolvedValue('reader-root');
+    vi.mocked(driveApiClient.listFiles).mockImplementation(async (query: string) =>
+      query.startsWith("name='S'")
+        ? [{ id: 'folder-S', name: 'S', mimeType: FOLDER_MIME, parents: ['reader-root'] }]
+        : []
+    );
+  });
+
+  it('a file of the new name in the other folder is not in the way', async () => {
+    vi.mocked(driveFilesCache.getAll).mockReturnValueOnce([cover('s/Vol 2.webp', 'folder-s')]);
+    const renamed = await googleDriveProvider.renameFile(source, 'S/Vol 2.webp');
+    expect(renamed.path).toBe('S/Vol 2.webp');
+    expect(driveApiClient.updateFileMetadata).toHaveBeenCalledExactlyOnceWith(
+      source.fileId,
+      { name: 'Vol 2.webp' },
+      expect.anything()
+    );
+  });
+
+  it('another spelling of the new name in the folder itself is', async () => {
+    vi.mocked(driveFilesCache.getAll).mockReturnValueOnce([
+      cover('s/Vol 2.webp', 'folder-s'),
+      cover('S/VOL 2.webp', 'folder-S')
+    ]);
+    await expect(googleDriveProvider.renameFile(source, 'S/Vol 2.webp')).rejects.toMatchObject({
+      code: 'TARGET_EXISTS'
+    });
+    expect(driveApiClient.updateFileMetadata).not.toHaveBeenCalled();
   });
 });
 

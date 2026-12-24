@@ -147,19 +147,6 @@ function folderFilesFromCache(providerType: ProviderType, seriesKey: string): Cl
   });
 }
 
-/**
- * Is the folder with the series key `key` the one the rows of `seriesTitle` are
- * backed up to (`resolveCloudFolderTitle`)? A store can list two folders of one
- * fold (`STRASSE` and `Straße`), each with its own OCR for a `Vol 1`: a row takes
- * it from its own folder only, or every pass would put in the one of the folder
- * it looked at last. A title no listed folder resolves for is taken as it is.
- */
-function isFolderOf(seriesTitle: string, key: string): boolean {
-  const own = unifiedCloudManager.resolveCloudFolderTitle(seriesTitle);
-  if (normalizeSeriesKey(own) === key) return true;
-  return unifiedCloudManager.getCloudVolumesBySeries(own).length === 0;
-}
-
 interface UpgradeTask {
   row: VolumeMetadata;
   entryHash: string;
@@ -196,9 +183,12 @@ async function planSeries(
   }
 
   // `request.title` is the FOLDER's spelling: paired with the rows by the name
-  // fold, as the series backfill and layer sync pair them.
+  // fold, as the series backfill and layer sync pair them, and with those of its
+  // own only. By the series key, which the cached index has one record for.
   const rows = (await volumesForFoldedSeriesTitle(request.title, normalizeVolumeTitleKey)).filter(
-    (row) => isVolumeInstalled(row) && isFolderOf(row.series_title, key)
+    (row) =>
+      isVolumeInstalled(row) &&
+      unifiedCloudManager.isFolderOf(row.series_title, request.title, normalizeSeriesKey)
   );
   if (rows.length === 0) return [];
 

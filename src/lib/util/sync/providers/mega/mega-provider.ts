@@ -327,6 +327,8 @@ export class MegaProvider implements SyncProvider {
   private controlPending = new Map<string, { name: string; folder?: string }>();
   private controlNotifyTimer: ReturnType<typeof setTimeout> | null = null;
   private vanishedControlHandles = new Set<string>();
+  /** Files this session deleted for good (see applyOwnDelete). MEGA never reuses a handle. */
+  private ownDeletes = new Set<string>();
 
   /**
    * Reactive cache: megajs's sc stream applies every change (ours AND other
@@ -1065,6 +1067,7 @@ export class MegaProvider implements SyncProvider {
         continue;
       }
       for (const entry of packet.t.f) {
+        if (this.ownDeletes.has(entry?.h)) continue; // from before the delete
         const files = storage.files;
         const node = files[entry?.h];
         if (node) {
@@ -1095,6 +1098,17 @@ export class MegaProvider implements SyncProvider {
 
     const live = [...deletes.values()].filter((packet) => linked(storage.files[packet.n]));
     if (live.length > 0) megajsHandler(live);
+  }
+
+  /**
+   * Apply this session's own delete to the tree at once. Its sc packet lands
+   * seconds later: until then the name would read as taken, and a rename onto it
+   * be refused. The packet is then a replay, which applyServerChanges drops, as
+   * it does one from before the delete (the file's own upload).
+   */
+  private applyOwnDelete(node: any): void {
+    this.ownDeletes.add(node.nodeId);
+    this.storage?.api?.emit('sc', [{ a: 'd', n: node.nodeId }]);
   }
 
   /**
@@ -1719,9 +1733,9 @@ export class MegaProvider implements SyncProvider {
               });
             }
           });
-          // Do NOT remove the old copies from storage.files manually — the sc
-          // stream delivers the delete and megajs applies it. A copy can also be
-          // a ghost — deleted server-side but never evicted from storage.files
+          // Do NOT remove the old copies from storage.files manually: megajs's
+          // sc handler unlinks them (applyOwnDelete). A copy can also be a
+          // ghost — deleted server-side but never evicted from storage.files
           // by megajs — so a server "already gone" answer means converged, not
           // failed. Any other refusal is not the upload's either: the new copy
           // landed, and a leftover old one is a duplicate a listing merges (or
@@ -1735,6 +1749,7 @@ export class MegaProvider implements SyncProvider {
                   else resolve();
                 });
               });
+              this.applyOwnDelete(existingFile);
             } catch (error) {
               console.warn(
                 `MEGA kept an old copy of ${fileName} after the upload:`,
@@ -1976,11 +1991,12 @@ export class MegaProvider implements SyncProvider {
                 } else {
                   console.log(`✅ Deleted file from MEGA (${fileId})`);
                   resolve();
-                  // No manual storage.files cleanup: the sc stream applies the
-                  // delete (and a manual removal would crash its handler). megajs
-                  // only unlinks the node, so the listing skips it via
-                  // isLiveNode. The caller's cache update + the change listeners
-                  // keep the UI current.
+                  // No manual storage.files cleanup: megajs's sc handler applies
+                  // the delete (and a manual removal would crash it). It only
+                  // unlinks the node, so the listing skips it via isLiveNode.
+                  // The caller's cache update + the change listeners keep the
+                  // UI current.
+                  this.applyOwnDelete(megaFile);
                 }
               });
             })
@@ -2041,9 +2057,7 @@ export class MegaProvider implements SyncProvider {
               !child.directory &&
               typeof child.name === 'string' &&
               foldName(child.name) === foldName(newFileName) &&
-              child !== megaFile &&
-              child.nodeId !== megaFile.nodeId &&
-              child.id !== megaFile.id
+              !sameNode(child, megaFile)
           );
           if (existingTarget) {
             throw new ProviderError(
@@ -2154,9 +2168,7 @@ export class MegaProvider implements SyncProvider {
               child.directory &&
               typeof child.name === 'string' &&
               sameFolderName(child.name, newFolderName) &&
-              child !== sourceFolder &&
-              child.nodeId !== sourceFolder.nodeId &&
-              child.id !== sourceFolder.id
+              !sameNode(child, sourceFolder)
           );
           if (conflictingFolder) {
             throw new ProviderError(

@@ -372,7 +372,8 @@ tolerated on read, and every id the reader mints contains a letter
 (`slugifyLayerId`). The vectors both sides test against are bunko's
 `interop/contract/sidecar-names.json`, copied into `src/lib/interop/contract/` and run by
 `sidecar-names.contract.test.ts` — and `src/lib/metadata/layer-sync.ts`
-syncs layers for rows that already exist locally (installed or metadata-only), newest-wins, no merge. A
+syncs layers for rows that already exist locally (installed or metadata-only), newest-wins, no merge,
+and only between a row and the folder its backups go to (`isFolderOf`, `cloud-sync.md`). A
 layer with no local record is filed by inferring its kind from the id alone:
 `original` stays `original`, `tr-<lang>` is a `translation`, a known engine id
 (`gcv`, `hayai`, `paddle-manga`, `ppocr-manga`, `ppocr-web`, `mokuro-fp16`, `mokuro`) is
@@ -426,10 +427,19 @@ A retry finds the volume's own files at the new name, perhaps their only copy in
 The main there tells (`whoseMain`): byte for byte the one this rename would upload (then it
 is not sent again), the last one this device uploaded for the volume (`mokuro_sha256` with
 its `mokuro_sha256_cloud`), or the newer cloud main of an edited volume
-(`updated_ocr_sha256`). Then nothing is asked or cleared but an archive of another size.
+(`updated_ocr_sha256`). Of several spellings of it the volume's own one counts, and the
+upload goes onto that. Then nothing is asked or cleared but an archive of another size.
 Another main with the volume's uuid still asks, and the overwrite clears only the files it
 replaces. A caller without a `volumeUuid` has no main to tell by: any occupant of a
 destination asks.
+
+On a retry the old title can find a backup that stood beside the volume's (`STRASSE` for
+`Straße`, `Vol  1` for `Vol 1`), now that its own files are gone from there. So once the
+volume's main is at the new name, files in another spelling than the title's are taken only
+beside a main with the volume's uuid; one that cannot be read takes nothing. The other way
+round, a main written at a name that folds like the title (`VOL 1` to `vol 1`) makes the
+rest of a backup spelled `VOL  1` read as another volume's: the uuid in its main says whose
+it is (`titleLeftBehind`).
 
 Two of the volume's files can go to one new name (`Vol 1.webp` and `Vol 1.WEBP`, two copies
 of the archive on Drive or MEGA). Both move where the store holds both; else the second

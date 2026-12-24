@@ -188,6 +188,9 @@ the same tables, so both sides see the same entries.
   one wins, else the smallest by code points (`compareCodePoints`, not natural or UTF-16
   order): every device and Bunko pick the same. A delete or rename takes exact spellings only
   there.
+- Of two listed folders of one fold (`STRASSE` and `Straße`) a row takes OCR and layers from
+  the one its backups go to only (`resolveCloudFolderTitle`): the OCR upgrade pass and layer
+  sync ask `isFolderOf`, never the fold alone.
 - A cloud name only its whitespace tells apart from a volume's title (`Vol  1.cbz` for
   `Vol 1`) is that volume's only while the folder lists nothing that folds like the title
   (`volumeStemMatcher`: `getCloudFile`, delete, rename). Whatever deletes or moves also asks
@@ -200,6 +203,15 @@ the same tables, so both sides see the same entries.
 - A rename to another spelling of one name must never copy and then delete: on a
   case-insensitive store both are one file (`renameFile` of the Local Folder provider asks
   the folder's own listing, `isListedExactly`).
+- MEGA would hold two files of one name, so its `renameFile` and `renameFolder` look at the
+  target folder in the session's tree and throw `TARGET_EXISTS`. The tree has to be current
+  for that: this session's own delete is applied to it at once (`applyOwnDelete`), not when
+  its `sc` packet lands, or an overwrite's moves would meet the files it just deleted. A
+  megajs node is told apart by `nodeId` (`sameNode`); it has no `id`.
+- Drive holds two folders of one fold too (`S/` and `s/`): its `renameFile` looks for an
+  occupant in the target folder only (`parentId`), as the rename's gate does by path.
+- A Local Folder has a new file's name before its bytes. An empty file is a write that
+  stopped: no listing carries it, and `renameFile` writes over it.
 - A listing hands every file it passes over to `noteSkippedListedFile`
   (`foreign-archives.ts`): a `.cbr`/`.zip`/`.rar` keeps its own files out of a neighbour's
   delete or rename. A new listing path must do the same.

@@ -61,6 +61,9 @@ import {
   type SyncProvider
 } from '#lib/util/sync/provider-interface.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
+// A module cycle (that one runs `syncLayersFromListing`): neither side calls the
+// other while a module loads, only from inside function bodies.
+import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 import { freshGateStatus, refreshGates } from '#lib/util/sync/identity-gates.js';
 import {
   FolderNames,
@@ -714,21 +717,19 @@ function archiveSpellingsOf(files: CloudFileMetadata[]): string[] {
 }
 
 /**
- * A row's own archive stem in a cached listing (`ownArchiveOfRow` over the
- * folder that folds to the row's series), or undefined when the listing shows
- * no archive for it — an unloaded or stale cache shows nothing for every file.
+ * Where the cached listing keeps a volume, as the listing spells it: the folder
+ * its backups go to (`resolveCloudFolderTitle`) and its OWN archive's stem there
+ * (`ownArchiveOfRow`, as `planFolder` picks it). Null when the listing shows no
+ * archive for it — an unloaded or stale cache shows nothing for every file.
  */
-function ownArchiveInListing(
+function locateVolumeInListing(
   listing: Map<string, CloudFileMetadata[]>,
   row: Pick<VolumeMetadata, 'series_title' | 'volume_title'>
-): string | undefined {
-  const seriesKey = normalizeVolumeTitleKey(row.series_title);
-  for (const [folder, files] of listing) {
-    if (normalizeVolumeTitleKey(folder) !== seriesKey) continue;
-    const own = ownArchiveOfRow(row.volume_title, archiveSpellingsOf(files));
-    if (own !== undefined) return own;
-  }
-  return undefined;
+): { folderTitle: string; stem: string } | null {
+  const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(row.series_title);
+  const files = listing.get(folderTitle) ?? [];
+  const stem = ownArchiveOfRow(row.volume_title, archiveSpellingsOf(files));
+  return stem === undefined ? null : { folderTitle, stem };
 }
 
 /**
@@ -763,12 +764,18 @@ async function buildLocalSeriesIndex(localWork: Set<string>): Promise<LocalSerie
   return { literals, withLocalWork };
 }
 
+/**
+ * The local rows of a listed folder, by folded title: those whose backups go to it
+ * (`isFolderOf`), never those of another listed folder that folds alike.
+ */
 async function rowsInFolder(
   folderTitle: string,
   index: LocalSeriesIndex
 ): Promise<Map<string, VolumeMetadata>> {
-  const spellings = index.literals.get(normalizeVolumeTitleKey(folderTitle));
-  if (!spellings) return new Map();
+  const spellings = index.literals
+    .get(normalizeVolumeTitleKey(folderTitle))
+    ?.filter((title) => unifiedCloudManager.isFolderOf(title, folderTitle));
+  if (!spellings?.length) return new Map();
   const rows = (await db.volumes
     .where('series_title')
     .anyOf(spellings)
@@ -1578,12 +1585,12 @@ export async function pullLayersForVolume(
     const provider = providerManager.getActiveProvider();
     if (!provider || provider.type !== providerType) return 0;
     const listing = listingFromCache(providerType);
-    const seriesKey = normalizeVolumeTitleKey(row.series_title);
-    const own = ownArchiveInListing(listing, row);
+    const own = locateVolumeInListing(listing, row);
+    if (!own) return 0;
     const mine = collectLayerFiles(listing).filter(
       (l) =>
-        normalizeVolumeTitleKey(l.folderTitle) === seriesKey &&
-        l.stem === own &&
+        l.folderTitle === own.folderTitle &&
+        l.stem === own.stem &&
         (!only || only.includes(l.layerId))
     );
     // Read once for the whole volume, not per layer: it parses the pending
@@ -1773,23 +1780,6 @@ async function deleteListedLayerFile(
 }
 
 /**
- * Where a listing keeps a volume: its folder and its OWN archive's stem
- * (`ownArchiveOfRow`, as `planFolder` picks it), as the listing spells them.
- */
-function locateVolumeInListing(
-  listing: Map<string, CloudFileMetadata[]>,
-  row: Pick<VolumeMetadata, 'series_title' | 'volume_title'>
-): { folderTitle: string; stem: string } | null {
-  const seriesKey = normalizeVolumeTitleKey(row.series_title);
-  for (const [folder, files] of listing) {
-    if (normalizeVolumeTitleKey(folder) !== seriesKey) continue;
-    const stem = ownArchiveOfRow(row.volume_title, archiveSpellingsOf(files));
-    if (stem !== undefined) return { folderTitle: folder, stem };
-  }
-  return null;
-}
-
-/**
  * The listed file(s) of one layer of a volume, if the listing shows any — of
  * the row's OWN archive: a same-id layer of an archive that merely folds alike
  * is another volume's file.
@@ -1799,14 +1789,10 @@ function listedLayerOf(
   row: Pick<VolumeMetadata, 'series_title' | 'volume_title'>,
   layerId: string
 ): ListedLayerFile | undefined {
-  const seriesKey = normalizeVolumeTitleKey(row.series_title);
-  const own = ownArchiveInListing(listing, row);
-  if (own === undefined) return undefined;
+  const own = locateVolumeInListing(listing, row);
+  if (!own) return undefined;
   return collectLayerFiles(listing).find(
-    (l) =>
-      normalizeVolumeTitleKey(l.folderTitle) === seriesKey &&
-      l.stem === own &&
-      l.layerId === layerId
+    (l) => l.folderTitle === own.folderTitle && l.stem === own.stem && l.layerId === layerId
   );
 }
 

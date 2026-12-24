@@ -1067,11 +1067,14 @@ class GoogleDriveProvider implements SyncProvider {
         ? await this.ensureSeriesFolder(newSeriesTitle)
         : await this.ensureReaderFolder();
 
-      // Any listed spelling of the target's fold is the target (R1); the file
-      // itself is not, so a case-only rename goes ahead.
+      // Any listed spelling of the target's fold in the target folder is the
+      // target (R1), not one in a second folder whose name folds alike; nor is
+      // the file itself, so a case-only rename goes ahead.
       const existingTargetId =
         (await findFile(newFileName, targetFolderId)) ??
-        driveFilesCache.getAll(normalizedNewPath).find((f) => f.fileId !== file.fileId)?.fileId ??
+        driveFilesCache
+          .getAll(normalizedNewPath)
+          .find((f) => f.fileId !== file.fileId && f.parentId === targetFolderId)?.fileId ??
         null;
       if (existingTargetId && existingTargetId !== file.fileId) {
         throw new ProviderError(

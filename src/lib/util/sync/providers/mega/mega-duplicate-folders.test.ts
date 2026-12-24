@@ -635,6 +635,116 @@ describe('the reading-history folder and a series called History', () => {
   });
 });
 
+describe('a rename onto a name that is taken', () => {
+  /** The provider on a library of `files`, and a lookup of its listed files. */
+  async function library(...files: string[]) {
+    const other = await server.otherDevice();
+    for (const file of files) await other.put(`mokuro-reader/${file}`);
+    const provider = await restoredProvider();
+    const file = async (path: string) =>
+      (await provider.listCloudVolumes(true)).find((f) => f.path === path)!;
+    return { provider, file };
+  }
+
+  /** `renameFolder` asks the cache for the files of the folder; the cache is a stub here. */
+  async function renameFolder(provider: MegaProvider, from: string, to: string) {
+    vi.mocked(megaCache as any).getBySeries = () => [{ path: `${from}/any.cbz` }];
+    try {
+      await provider.renameFolder(from, to);
+    } finally {
+      delete (megaCache as any).getBySeries;
+    }
+  }
+
+  it.each(['Ippo/Ippo 02.cbz', 'Ippo/IPPO 02.cbz', 'Hajime/Ippo 02.cbz', 'HAJIME/ippo 02.cbz'])(
+    'refuses a file, and changes nothing (%s)',
+    async (target) => {
+      const files = ['Hajime/Ippo 02.cbz', 'Ippo/Ippo 01.cbz', 'Ippo/Ippo 02.cbz'];
+      const { provider, file } = await library(...files);
+
+      await expect(
+        provider.renameFile(await file('Ippo/Ippo 01.cbz'), target)
+      ).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+
+      expect(await listed(provider)).toEqual(files);
+      expect((await server.tree()).count('mokuro-reader/Ippo/Ippo 01.cbz')).toBe(1);
+    }
+  );
+
+  it('refuses a folder beside another spelling of the new name', async () => {
+    const files = ['Ippo/Ippo 01.cbz', 'ippo/Ippo 02.cbz'];
+    const { provider } = await library(...files);
+
+    await expect(renameFolder(provider, 'Ippo', 'IPPO')).rejects.toMatchObject({
+      code: 'TARGET_EXISTS'
+    });
+
+    expect(await listed(provider)).toEqual(files);
+  });
+
+  it('takes a file or a folder to another spelling of its own name', async () => {
+    const { provider, file } = await library('Ippo/Ippo 01.cbz');
+
+    await provider.renameFile(await file('Ippo/Ippo 01.cbz'), 'Ippo/IPPO 01.cbz');
+    expect(await listed(provider)).toEqual(['Ippo/IPPO 01.cbz']);
+
+    await renameFolder(provider, 'Ippo', 'IPPO');
+    expect(await listed(provider)).toEqual(['IPPO/IPPO 01.cbz']);
+  });
+
+  // MEGA tells this session of its own delete seconds later, in an sc packet.
+  it('a name is free as soon as its file is deleted', async () => {
+    const { provider, file } = await library('Ippo/Ippo 01.cbz', 'Ippo/Ippo 02.cbz');
+    const taken = await file('Ippo/Ippo 02.cbz');
+    const moving = await file('Ippo/Ippo 01.cbz');
+
+    const publish = await server.withholdSc(async () => {
+      await provider.deleteFile(taken);
+      await provider.renameFile(moving, 'Ippo/ippo 02.cbz');
+    });
+
+    expect(await listed(provider)).toEqual(['Ippo/ippo 02.cbz']);
+    publish();
+    await server.flush();
+    expect(await listed(provider)).toEqual(['Ippo/ippo 02.cbz']);
+  });
+
+  it('and stays free when the packet of its upload comes after the delete', async () => {
+    const { provider, file } = await library('Ippo/Ippo 01.cbz');
+    const uploaded = await server.withholdSc(async () => {
+      await provider.uploadFile('Ippo/Ippo 02.cbz', bytes());
+    });
+    const deleted = await server.withholdSc(async () => {
+      await provider.deleteFile(await file('Ippo/Ippo 02.cbz'));
+    });
+
+    uploaded();
+    await server.flush();
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+    await provider.renameFile(await file('Ippo/Ippo 01.cbz'), 'Ippo/Ippo 02.cbz');
+
+    deleted();
+    await server.flush();
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 02.cbz']);
+  });
+
+  it('an uploaded file can be respelled as soon as it replaced the listed one', async () => {
+    const { provider, file } = await library('Ippo/Ippo 01.cbz', 'Ippo/Ippo 01.mokuro');
+
+    const publish = await server.withholdSc(async () => {
+      const { fileId } = await provider.uploadFile('Ippo/Ippo 01.mokuro', bytes('new'));
+      const uploaded = { ...(await file('Ippo/Ippo 01.mokuro')), fileId };
+      await provider.renameFile(uploaded, 'Ippo/ippo 01.mokuro');
+    });
+
+    const files = ['Ippo/Ippo 01.cbz', 'Ippo/ippo 01.mokuro'];
+    expect(await listed(provider)).toEqual(files);
+    publish();
+    await server.flush();
+    expect(await listed(provider)).toEqual(files);
+  });
+});
+
 describe('removing a series folder: the Rubbish Bin, never a permanent delete', () => {
   /** Names of what sits directly in the account's Rubbish Bin, and in `folder` there. */
   async function binned(folder?: string): Promise<string[]> {

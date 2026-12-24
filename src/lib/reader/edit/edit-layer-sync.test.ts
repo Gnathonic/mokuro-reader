@@ -22,16 +22,23 @@ vi.mock('#lib/util/sync/provider-manager.js', () => ({
   providerManager: { getActiveProvider: () => getActiveProvider() }
 }));
 let cachedFiles: CloudFileMetadata[] = [];
-vi.mock('#lib/util/sync/cache-manager.js', () => ({
-  cacheManager: {
-    getCache: () => ({
-      add: vi.fn(),
-      removeById: vi.fn(),
+vi.mock('#lib/util/sync/cache-manager.js', async () => {
+  const { writable } = await import('svelte/store');
+  return {
+    cacheManager: {
+      getCache: () => ({
+        add: vi.fn(),
+        removeById: vi.fn(),
+        getAllFiles: () => cachedFiles,
+        isLoaded: () => true
+      }),
       getAllFiles: () => cachedFiles,
-      isLoaded: () => true
-    })
-  }
-}));
+      getBySeries: (title: string) => cachedFiles.filter((f) => f.path.startsWith(`${title}/`)),
+      revision: () => null,
+      allFiles: writable(new Map())
+    }
+  };
+});
 
 import { db } from '#lib/catalog/db.js';
 import { clearAllLayers, getLayerWithPages, putLayerWithPages } from '#lib/catalog/layer-store.js';
