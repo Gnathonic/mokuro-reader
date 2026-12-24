@@ -7,8 +7,8 @@
  *
  * - `/cs` takes megajs's JSON array body and dispatches on `a`:
  *   `f` (full tree incl. `sn`; with `n` a subtree listing, no `sn`),
- *   `p` (mkdir / upload completion), `u` (upload URL), `g` (download URL),
- *   `d`, `m`, `a`, `ug`,
+ *   `p` (mkdir / upload completion), `u` (upload URL), `ufa` (upload URL of a
+ *   thumbnail), `g` (download URL), `d`, `m`, `a`, `ug`,
  *   `uq`, `sml`.
  * - `/sc` is the long-poll: a poll with sequence number X answers with the
  *   next action-packet batch after X, or stays open until one exists. Every
@@ -154,6 +154,12 @@ export class FakeMegaServer {
   clock = 1_780_000_000;
   /** Every /cs request, in arrival order. */
   readonly requests: CsRequest[] = [];
+  /** Answer the chunks of file or thumbnail uploads with a 500; settable. */
+  refuseChunksOf: 'files' | 'thumbnails' | null = null;
+  /** Upload chunks sent, the refused ones included. */
+  chunksSent = 0;
+  /** Refuse new file uploads: the account has no room; settable. */
+  overQuota = false;
 
   private batches: { seq: number; packets: any[] }[] = [];
   private seq = 1;
@@ -161,7 +167,13 @@ export class FakeMegaServer {
   private holds: Hold[] = [];
   private uploadSessions = new Map<
     string,
-    { size: number; received: number; token: string; chunks: Map<number, Uint8Array> }
+    {
+      of: 'files' | 'thumbnails';
+      size: number;
+      received: number;
+      token: string;
+      chunks: Map<number, Uint8Array>;
+    }
   >();
   private completedUploads = new Map<string, Uint8Array>();
   /** A file node's encrypted content, exactly as its uploader sent it. */
@@ -408,6 +420,10 @@ export class FakeMegaServer {
     const id = path.split('/')[2];
     const session = this.uploadSessions.get(id);
     if (!session) return { ...bytesResponse(new Uint8Array()), ok: false, status: 404 };
+    this.chunksSent++;
+    if (this.refuseChunksOf === session.of) {
+      return { ...bytesResponse(new Uint8Array()), ok: false, status: 500 };
+    }
     const chunk = new Uint8Array(opts.body ?? new Uint8Array());
     session.chunks.set(Number(path.split('/')[3] ?? 0), chunk);
     session.received += chunk.length;
@@ -464,11 +480,14 @@ export class FakeMegaServer {
           sn: `sn${this.seq}`
         };
       }
-      case 'u': {
+      case 'u':
+      case 'ufa': {
+        const of = body.a === 'u' ? 'files' : 'thumbnails';
+        if (this.overQuota && of === 'files') return -17;
         const id = `ul${this.nextId++}`;
         // Base64-safe, never parses as a negative number.
         const token = `TOKEN${String(this.nextId++).padStart(31, '0')}`;
-        this.uploadSessions.set(id, { size: body.s, received: 0, token, chunks: new Map() });
+        this.uploadSessions.set(id, { of, size: body.s, received: 0, token, chunks: new Map() });
         return { p: `${GATEWAY}ul/${id}` };
       }
       case 'p': {

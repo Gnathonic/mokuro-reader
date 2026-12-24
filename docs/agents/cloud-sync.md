@@ -205,6 +205,12 @@ rename does with it: `ocr-layers.md`.
 (`sameNode`); a megajs node has no `id`. `deleteFile` unlinks the node at once, not when
 the `sc` packet arrives, so a rename may take a name just deleted.
 
+**A megajs stream says only by its `error` event that it gave up** on a chunk (nine tries,
+about eight minutes): the callback of `upload()` never comes, so every upload listens for
+the event, or a rename or sync waits for ever. `uploadAttribute` hides its stream, so the
+worker waits for a thumbnail one minute at most. A file that cannot be read while it is
+sent fails the upload too.
+
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 
 - **Write root.** Of several `mokuro-reader` folders, one directly in My Drive /

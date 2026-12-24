@@ -235,12 +235,20 @@ function megaSourceFromBytes(bytes: Uint8Array): any {
   };
 }
 
-/** Attach a MEGA thumbnail file-attribute to an uploaded image node. Best-effort; never throws. */
+/** The longest wait for MEGA to take a thumbnail. */
+const THUMBNAIL_TIMEOUT_MS = 60_000;
+
+/**
+ * Attach a MEGA thumbnail file-attribute to an uploaded image node. Best-effort; never throws.
+ * megajs says nothing when it gives up on a thumbnail's bytes, so the wait has an end.
+ */
 async function attachMegaThumbnail(fileNode: any, blob: Blob): Promise<void> {
   if (!fileNode || typeof fileNode.uploadAttribute !== 'function') return;
   const thumb = await renderMegaThumbnail(blob);
   if (!thumb) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, THUMBNAIL_TIMEOUT_MS);
     try {
       fileNode.uploadAttribute('thumbnail', megaSourceFromBytes(thumb), (error: unknown) => {
         if (error) console.warn('Worker: MEGA thumbnail attach failed (non-fatal):', error);
@@ -251,6 +259,7 @@ async function attachMegaThumbnail(fileNode: any, blob: Blob): Promise<void> {
       resolve();
     }
   });
+  clearTimeout(timer);
 }
 
 export const megaCore: CloudProviderCore = {
@@ -386,10 +395,11 @@ export const megaCore: CloudProviderCore = {
           const arrayBuffer = await chunk.arrayBuffer();
           uploadStream.write(new Uint8Array(arrayBuffer));
           offset += CHUNK_SIZE;
-          setTimeout(() => writeNextChunk(), 0);
+          setTimeout(() => writeNextChunk().catch(reject), 0);
         };
 
-        writeNextChunk();
+        // A file that can no longer be read ends the upload.
+        writeNextChunk().catch(reject);
       });
 
       if (!uploadedFileId) {
