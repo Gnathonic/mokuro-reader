@@ -34,6 +34,15 @@ const WEBKIT_SLICES = 'WebKit stores the whole file for a slice of a file';
  */
 const WEBKIT_SOURCE_TIED = 'WebKit serves a stored Blob from its source until the page is reloaded';
 
+/**
+ * And again: a Blob read from a row and put back into it (any change to the row:
+ * IndexedDB writes whole rows) still reads from its old file, which WebKit deletes
+ * with the old row. The Blob cannot be read or stored again until the browser is
+ * quit. So there a volume's cover is written as a copy (`catalog/owned-cover.ts`),
+ * which can go when this expectation starts failing. WebKit bugs 235687 and 240216.
+ */
+const WEBKIT_REWRITE = 'WebKit deletes the file a rewritten Blob still reads from';
+
 /** Runs in the page: store `blobs` in a scratch database, one row each. */
 async function storeBlobs(blobs: Blob[]): Promise<string> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -290,6 +299,45 @@ test('scratch files stored WHOLE can be removed as soon as the save completes', 
   );
   await app.reload();
   expect(await app.page.evaluate(hashStoredBlobs), 'and after a load').toEqual(expected);
+});
+
+/** Runs in the page: read row 0 and put its Blob back, in one transaction. */
+async function rewriteFirstBlob(): Promise<string> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open('import-platform-probe', 1);
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      const request = store.get(0);
+      request.onsuccess = () => store.put(request.result, 0);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new Error('aborted'));
+    });
+    return 'stored';
+  } catch (error) {
+    return `failed: ${String(error)}`;
+  } finally {
+    db.close();
+  }
+}
+
+test('a Blob read from a row can be written back to it', async ({ app }) => {
+  test.skip(!app.platform.restart, 'needs a browser this process started');
+  test.fail(app.engine === 'webkit', WEBKIT_REWRITE);
+  await installStoreBlobs(app);
+  // Two rows: a lone one gets the same file name back, which hides it.
+  await app.page.evaluate(() =>
+    (window as unknown as StoreInPage).storeBlobs([new Blob(['cover']), new Blob(['other'])])
+  );
+  await app.restart();
+  const before = await app.page.evaluate(hashStoredBlobs);
+  expect(await app.page.evaluate(rewriteFirstBlob)).toBe('stored');
+  expect(await app.page.evaluate(hashStoredBlobs), 'readable in the same session').toEqual(before);
+  expect(await app.page.evaluate(rewriteFirstBlob), 'and can be written back again').toBe('stored');
 });
 
 test('raw deflate can be inflated natively, as a stream', async ({ app }) => {

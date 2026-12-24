@@ -34,6 +34,7 @@
  * makes over it (`readArchive` caches per Blob).
  */
 import { ZipReader, type Entry, type FileEntry } from '@zip.js/zip.js';
+import { engineStoresBlobsFaithfully } from '#lib/util/blob-storage.js';
 import { OCR_FILE_BYTES } from '#lib/util/bounded-inflate.js';
 import { generateUUID } from '#lib/util/uuid.js';
 import {
@@ -136,16 +137,6 @@ export interface ArchiveReader {
  */
 export async function storesBlobsFaithfully(): Promise<boolean> {
   return engineStoresBlobsFaithfully() && (await storedBlobsOutliveSources());
-}
-
-function engineStoresBlobsFaithfully(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent ?? '';
-  // Every browser on iOS is WebKit, whatever it calls itself — but none of them
-  // say "Chrome/" or "Firefox/" (they are CriOS, FxiOS, EdgiOS).
-  if (/\b(iPhone|iPad|iPod)\b/.test(ua)) return false;
-  // "Chrome/", "HeadlessChrome/", "Chromium/": no word boundary before it.
-  return /Chrom(e|ium)\/\d/.test(ua) || /\bFirefox\/\d/.test(ua);
 }
 
 /** Picked files read at once when they must be copied: each is whole in memory while it is. */

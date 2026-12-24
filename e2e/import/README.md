@@ -73,12 +73,14 @@ IMPORT_BENCH_TARGETS="candidate=http://localhost:5190,v1.11.0=http://localhost:5
 **Platform.** `platform.spec.ts` tests the browser, not the reader: can a slice
 of a picked file be stored in IndexedDB and survive the file's deletion; can a
 worker write an origin-private scratch file whose slices can be stored; can
-that file be removed the moment the save completes; is native raw-deflate
-there. The import's fast lanes stand on exactly these, and the engines allowed
-onto them are the ones that pass (`storesBlobsFaithfully` in
-`src/lib/import/archive-reader.ts`). Three of them are marked as known to fail
-on WebKit, with the reason; the day one of those "fails to fail", WebKit changed
-and the list can too. Run this spec first on any new browser or device.
+that file be removed the moment the save completes; can a Blob read from a row
+be written back to it; is native raw-deflate there. The import's fast lanes
+stand on these, and the engines allowed onto them are the ones that pass
+(`storesBlobsFaithfully` in `src/lib/import/archive-reader.ts`); an engine that
+fails the write-back stores copies of covers (`src/lib/catalog/owned-cover.ts`).
+Four of them are marked as known to fail on WebKit, with the reason; the day one
+of those "fails to fail", WebKit changed and the list can too. Run this spec
+first on any new browser or device.
 
 **Limits.** `limits.spec.ts` drops archive bombs on the reader (10 GB of zeros,
 headers that lie about size, overlapping entries, a million empty entries, more

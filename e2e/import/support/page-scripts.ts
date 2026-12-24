@@ -139,6 +139,8 @@ export interface StoredVolume {
   characterCount: number;
   mokuroVersion: string;
   hasThumbnail: boolean;
+  /** Hash of the stored cover, or `unreadable: <error>`; empty without one. */
+  coverSha256: string;
   ocrPages: number;
   pages: StoredPage[];
 }
@@ -160,8 +162,14 @@ export async function readStoredVolumes(titles?: string[]): Promise<StoredVolume
       request.onsuccess = () => resolve(request.result as T[]);
       request.onerror = () => reject(request.error);
     });
-  const hex = (buffer: ArrayBuffer) =>
-    Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, '0')).join('');
+  const hash = async (blob: Blob) => {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch (error) {
+      return `unreadable: ${String(error)}`;
+    }
+  };
 
   type Row = Record<string, unknown>;
   const volumes = await all<Row>('volumes');
@@ -173,13 +181,7 @@ export async function readStoredVolumes(titles?: string[]): Promise<StoredVolume
     const pages: StoredPage[] = [];
     const stored = (files.get(volume.volume_uuid)?.files ?? {}) as Record<string, File>;
     for (const [path, file] of Object.entries(stored)) {
-      let sha256: string;
-      try {
-        sha256 = hex(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
-      } catch (error) {
-        sha256 = `unreadable: ${String(error)}`;
-      }
-      pages.push({ path, name: file.name, size: file.size, sha256 });
+      pages.push({ path, name: file.name, size: file.size, sha256: await hash(file) });
     }
     out.push({
       volumeUuid: String(volume.volume_uuid),
@@ -189,6 +191,7 @@ export async function readStoredVolumes(titles?: string[]): Promise<StoredVolume
       characterCount: Number(volume.character_count),
       mokuroVersion: String(volume.mokuro_version),
       hasThumbnail: volume.thumbnail instanceof Blob && (volume.thumbnail as Blob).size > 0,
+      coverSha256: volume.thumbnail instanceof Blob ? await hash(volume.thumbnail) : '',
       ocrPages: ((ocr.get(volume.volume_uuid)?.pages ?? []) as unknown[]).length,
       pages
     });
