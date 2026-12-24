@@ -163,6 +163,16 @@ describe('AnkiFieldModal tags', () => {
     expect((await reopen('create')).input.value).toBe('');
   });
 
+  it('Save Configuration keeps them for updated cards too, where the row shows {existing}', async () => {
+    updateAnkiSetting('tags', '{series}');
+    updateAnkiSetting('cardMode', 'update');
+    const { getByText } = await openWindow('configure');
+    await fireEvent.click(getByText('Save Configuration'));
+
+    expect(savedConfig('updateModelConfigs').tags).toBeUndefined();
+    expect((await reopen('update')).input.value).toBe('{series}');
+  });
+
   it('tags cleared in the configuration stay cleared', async () => {
     updateAnkiSetting('tags', '{series}');
     saveConfig('createModelConfigs', 'mined');

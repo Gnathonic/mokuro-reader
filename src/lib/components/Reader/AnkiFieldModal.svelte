@@ -569,8 +569,8 @@
         deckName: finalDeckName || 'Default',
         fieldMappings,
         quickCapture,
-        // Empty and untouched is not the same as cleared: the old global tags still apply
-        tags: editableTags || (isTagsModified() ? '' : currentConfig?.tags)
+        // Untouched stays as stored: absent means the old global tags still apply
+        tags: isTagsModified() ? editableTags : currentConfig?.tags
       };
 
       // Update the config for this model
