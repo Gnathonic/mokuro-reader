@@ -73,6 +73,7 @@ vi.mock('#lib/catalog/cloud-thumbnails.js', () => ({
 }));
 
 import { db } from '#lib/catalog/db.js';
+import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { _getCloudCoversForTests } from './cloud-covers';
 import { _resetCoverPersistForTests } from './cover-persist';
 import { _resetCoverServiceForTests, _setRetryDelaysForTests } from './cover-service';
@@ -415,5 +416,19 @@ describe('the pass is a candidate builder over the one cover entry point', () =>
     expect(await installCoversForSeries('Dr Stone')).toBe(1);
     expect(fetchCloudThumbnail).not.toHaveBeenCalled();
     expect((await db.volumes.get('uuid-1'))?.thumbnail_width).toBe(10);
+  });
+});
+
+describe('a volume that is only a page folder', () => {
+  it('has its cover stored under the path of its folder, whatever the spelling', async () => {
+    getAllCloudVolumes.mockReturnValue([defaultListing[0]]);
+    const path = 'Dr Stone/VOLUME 1';
+    vi.spyOn(cacheManager, 'getPageFolders').mockReturnValue([
+      { provider: 'webdav', folderId: path, path }
+    ]);
+    await addRow();
+    expect(await installCoversForSeries('Dr Stone')).toBe(1);
+    expect((await _getCloudCoversForTests('webdav:a@b.com', [path])).has(path)).toBe(true);
+    vi.mocked(cacheManager.getPageFolders).mockRestore();
   });
 });

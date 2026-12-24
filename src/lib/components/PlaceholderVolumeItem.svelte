@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { VolumeMetadata } from '#lib/types/index.js';
   import { ListgroupItem, Button, Spinner, Badge } from 'flowbite-svelte';
-  import { DownloadSolid, TrashBinSolid } from 'flowbite-svelte-icons';
+  import { BookOpenOutline, DownloadSolid, TrashBinSolid } from 'flowbite-svelte-icons';
   import { downloadQueue } from '#lib/util/download-queue.js';
   import { progressTrackerStore } from '#lib/util/progress-tracker.js';
   import { showSnackbar, promptConfirmation } from '#lib/util/index.js';
@@ -16,6 +16,16 @@
   import { formatArchiveSize } from '#lib/util/format-size.js';
   import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
   import { PROVIDER_SHORT_LABELS, PROVIDER_BADGE_COLORS } from '#lib/util/sync/provider-display.js';
+  import { openVolume } from '#lib/catalog/open-volume.js';
+  import { isStreamable } from '#lib/catalog/volume-state.js';
+  import { miscSettings } from '#lib/settings/misc.js';
+  import { routeParams, viewToHash } from '#lib/util/hash-router.js';
+  import {
+    archiveDeleteRefusal,
+    cloudProviderOf,
+    deleteErrorMessage,
+    folderStaysNote
+  } from '#lib/util/page-folder-controls.js';
   import PlaceholderThumbnail from './PlaceholderThumbnail.svelte';
   import DownloadBadge from './DownloadBadge.svelte';
 
@@ -36,8 +46,24 @@
   // The download size, in the same words a real volume row uses.
   let sizeDisplay = $derived(formatArchiveSize(getArchiveSize(volume) ?? 0) || 'Unknown size');
 
-  let providerName = $derived(cloudProvider ? PROVIDER_SHORT_LABELS[cloudProvider] : 'Cloud');
-  let badgeColor = $derived(cloudProvider ? PROVIDER_BADGE_COLORS[cloudProvider] : 'gray');
+  // Read from its page folder without a download, whether or not an archive is
+  // there too. A folder alone is nothing the reader may delete.
+  let streams = $derived(isStreamable(volume));
+  let isFolderOnly = $derived(streams && !cloudFileId);
+  let contents = $derived(isFolderOnly ? 'page folder' : sizeDisplay);
+  let shownProvider = $derived(cloudProviderOf(volume));
+
+  let providerName = $derived(shownProvider ? PROVIDER_SHORT_LABELS[shownProvider] : 'Cloud');
+  let badgeColor = $derived(shownProvider ? PROVIDER_BADGE_COLORS[shownProvider] : 'gray');
+  let opensOnPick = $derived(streams && $miscSettings.streamOpenMode === 'open');
+  let badgeText = $derived(opensOnPick ? `Streams from ${providerName}` : providerName);
+  let readerLink = $derived(
+    viewToHash({
+      type: 'reader',
+      seriesId: $routeParams.manga ?? volume.series_title,
+      volumeId: volume.volume_uuid
+    })
+  );
 
   // Track queue state
   let queueState = $state($downloadQueue);
@@ -55,7 +81,7 @@
     });
   });
 
-  let processId = $derived(`download-${cloudFileId}`);
+  let processId = $derived(`download-${isFolderOnly ? volume.volume_uuid : cloudFileId}`);
   let downloadProcess = $derived.by(() => {
     return progressState.processes.find((p) => p.id === processId);
   });
@@ -72,10 +98,24 @@
     downloadQueue.queueVolume(volume);
   }
 
+  function onOpenClicked(e: MouseEvent) {
+    // The link opens the reader too: a click for a new tab is the browser's.
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+    e.preventDefault();
+    openVolume(volume);
+  }
+
   async function onDeleteClicked(e: Event) {
     e.stopPropagation();
 
-    promptConfirmation(`Delete ${volName} from ${providerName}?`, async () => {
+    const pageFolder = volume.cloudPageFolder ?? null;
+    const refusal = archiveDeleteRefusal(pageFolder);
+    if (refusal) {
+      showSnackbar(refusal);
+      return;
+    }
+    const question = `Delete ${volName} from ${providerName}?${folderStaysNote(pageFolder)}`;
+    promptConfirmation(question, async () => {
       try {
         if (!cloudFileId || !cloudProvider) {
           throw new Error('No cloud file metadata');
@@ -85,7 +125,7 @@
         const cloudFile: CloudFileMetadata = {
           provider: cloudProvider,
           fileId: cloudFileId,
-          path: `${volume.series_title}/${volume.volume_title}`,
+          path: volume.cloudPath ?? `${volume.series_title}/${volume.volume_title}.cbz`,
           modifiedTime: getCloudModifiedTime(volume) || new Date().toISOString(),
           size: cloudSize || 0
         };
@@ -94,9 +134,8 @@
         showSnackbar(`Deleted ${volName} from ${providerName}`);
       } catch (error) {
         console.error(`Failed to delete from ${providerName}:`, error);
-        showSnackbar(
-          `Failed to delete: ${error instanceof Error ? error.message : 'Unknown error'}`
-        );
+        const reason = error instanceof Error ? error.message : 'Unknown error';
+        showSnackbar(deleteErrorMessage(error, `Failed to delete: ${reason}`));
       }
     });
   }
@@ -104,47 +143,109 @@
 
 {#if variant === 'list'}
   <div
+    class:relative={streams}
     class="divide-y divide-gray-200 rounded-lg border border-gray-200 dark:divide-gray-600 dark:border-gray-700"
   >
-    <ListgroupItem class="py-4 opacity-70">
+    <ListgroupItem class={streams ? 'py-4' : 'py-4 opacity-70'}>
       <!-- Wrapper exists only to anchor the badge; the icon keeps its own box. A
            placeholder wears the SAME mark as a metadata-only row, so the two absent
            states read identically wherever they are listed side by side. -->
       <div class="relative mr-3 flex-shrink-0">
-        <DownloadSolid class="h-[70px] w-[50px] text-blue-400" />
-        {#if !isDownloading}
+        {#if streams}
+          <BookOpenOutline class="h-[70px] w-[50px] text-blue-400" />
+        {:else}
+          <DownloadSolid class="h-[70px] w-[50px] text-blue-400" />
+        {/if}
+        {#if !isDownloading && !opensOnPick}
           <DownloadBadge size="sm" class="right-0.5 bottom-0.5" />
         {/if}
       </div>
       <div class="flex w-full flex-row items-center justify-between gap-5">
         <div>
-          <p class="font-semibold text-gray-400">{volName}</p>
+          {#if streams}
+            <a
+              href={readerLink}
+              onclick={onOpenClicked}
+              class="font-semibold text-gray-900 dark:text-white"
+            >
+              {volName}
+              <!-- The whole row is the link, under the buttons beside it. -->
+              <span class="absolute inset-0" aria-hidden="true"></span>
+            </a>
+          {:else}
+            <p class="font-semibold text-gray-400">{volName}</p>
+          {/if}
           <div class="flex items-center gap-2">
             <p data-testid="archive-size" class="text-sm text-gray-500">
-              In Cloud • {sizeDisplay}
+              In Cloud • {contents}
             </p>
-            <Badge color={badgeColor} class="text-xs">{providerName}</Badge>
+            <Badge color={badgeColor} class="text-xs">{badgeText}</Badge>
           </div>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2" class:relative={streams} class:z-10={streams}>
           {#if isDownloading}
             <Button color="light" disabled={true}>
               <Spinner size="4" class="me-2" />
               {Math.round(downloadProgress)}%
             </Button>
           {:else}
-            <Button color="blue" onclick={onDownloadClicked}>
+            <Button
+              color="blue"
+              title={streams ? 'Download for offline reading' : undefined}
+              onclick={onDownloadClicked}
+            >
               <DownloadSolid class="me-2 h-4 w-4" />
               Download
             </Button>
-            <Button color="red" onclick={onDeleteClicked}>
-              <TrashBinSolid class="me-2 h-4 w-4" />
-              Delete
-            </Button>
+            {#if !isFolderOnly}
+              <Button color="red" onclick={onDeleteClicked}>
+                <TrashBinSolid class="me-2 h-4 w-4" />
+                Delete
+              </Button>
+            {/if}
           {/if}
         </div>
       </div>
     </ListgroupItem>
+  </div>
+{:else if streams}
+  <!-- Grid view of a volume that streams: the card opens it, a button downloads it. -->
+  <div
+    class="relative rounded-lg border-2 border-transparent p-3 transition-colors hover:bg-gray-100 dark:hover:bg-gray-700"
+  >
+    <button
+      onclick={onDownloadClicked}
+      disabled={isDownloading}
+      title="Download for offline reading"
+      class="absolute right-2 bottom-2 z-10 flex h-8 w-8 items-center justify-center rounded-full bg-gray-800/80 hover:bg-gray-700/80"
+    >
+      {#if isDownloading}
+        <Spinner size="4" />
+      {:else}
+        <DownloadSolid class="h-4 w-4 text-white" />
+      {/if}
+    </button>
+    <a
+      href={readerLink}
+      onclick={onOpenClicked}
+      class="flex flex-col items-center gap-[5px] text-center"
+    >
+      <!-- Firefox makes no click of a press whose element went away before the
+           release, and the cover arrives when it likes: the link takes the press. -->
+      <div class="pointer-events-none relative">
+        <PlaceholderThumbnail {volume} message={volName} />
+        {#if !opensOnPick}
+          <DownloadBadge class="right-1 bottom-1" />
+        {/if}
+      </div>
+      <p class="line-clamp-2 font-semibold sm:w-[250px]">{volName}</p>
+      <div
+        class="flex flex-wrap items-center justify-center gap-x-2 px-8 text-xs text-gray-500 dark:text-gray-400"
+      >
+        <Badge color={badgeColor} class="text-xs">{badgeText}</Badge>
+        <span data-testid="archive-size">{contents}</span>
+      </div>
+    </a>
   </div>
 {:else}
   <!-- Grid view -->

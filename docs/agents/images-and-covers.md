@@ -42,7 +42,10 @@ onto the row when the volume is metadata-only AND read, `coverBelongsOnRow`) →
 whose recorded stamp is stale against the listing is fetched again (stampless rows wait for the
 14-day expiry); a rewrite at the same key reaches cards already showing it
 (`replaceCoverKeys`). A cover sidecar is a file DIRECTLY in the series folder, never a page
-image in a subfolder (`cloud-sync.md`). The
+image in a subfolder (`cloud-sync.md`). A volume's key in `cloud_covers` is `coverCachePath(vol)`: its
+archive's path, or its page folder's without one; never `vol.cloudPath` alone. A page folder that was
+never opened gets its listed cover and nothing else: no row, no `.mokuro`, no `series.json` write. With no
+cover listed, `coverFromFirstPage(uuid, page)` makes one from page 1 of a streamed volume. The
 write queue (`cover-persist.ts`) routes by the same predicate. Never fetch or write a cover
 from anywhere else. Synced-progress rows are minted after every progress sync
 (`resolveSyncedProgress`), never from a view mount.
@@ -57,9 +60,10 @@ blank cover counts as no cover: an import or a deep link drops a blank sidecar f
 the pages, and the sidecar backfill never uploads one. `processThumbnails` rebuilds one from the
 page the import would take, never a placeholder (`coverPagePaths`), or, on a row without pages,
 clears it for the ladder above; a rebuild that is blank again writes nothing and waits for the
-next page load.
+next page load. A streamed volume keeps its cover: it has no page here to make one from.
 
 The sidecar backfill writes over a blank cover in the cloud, at the path it is LISTED at, from
 an installed volume with a good one: the only listed file it ever replaces, on plain storage
-only, never where the server compiles metadata. A cover the user changes is uploaded beside the
+only, never where the server compiles metadata, and never a cover that a page folder uses
+(`pageFolderUsing`). A cover the user changes is uploaded beside the
 LISTED archive, not under the local spelling of the titles (`cloud-sync.md`, duplicate folders).

@@ -13,6 +13,7 @@ import { isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { CloudFileMetadata, SyncProvider } from '#lib/util/sync/provider-interface.js';
 import { isCbzFile, isDirectlyInFolder } from '#lib/util/sync/syncable-file.js';
+import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 import {
@@ -492,7 +493,23 @@ export async function maybeScheduleSeriesHealWrite(
     const preview = await unifiedCloudManager.previewSeriesFileBuild(folderTitle, existing);
     if (!preview?.built) return false;
 
-    let material = seriesFileHealDifference(existing, preview.built, preview.cloudTitleKeys);
+    // Neither pruned nor missing nor better, an entry of a page folder alone is
+    // no reason to write: an app that knows archives only prunes it again.
+    const { pageFolderTitleKeys } = preview;
+    const ofArchives = (file: SeriesFile): SeriesFile =>
+      pageFolderTitleKeys?.size
+        ? {
+            ...file,
+            volumes: file.volumes.filter(
+              (entry) => !pageFolderTitleKeys.has(normalizeVolumeTitleKey(entry.volume_title))
+            )
+          }
+        : file;
+    let material = seriesFileHealDifference(
+      ofArchives(existing),
+      ofArchives(preview.built),
+      preview.cloudTitleKeys
+    );
 
     if (!material) {
       const record = await getSeriesIndex(normalizeSeriesKey(folderTitle));
@@ -574,7 +591,11 @@ async function runBackfill(seriesTitle: string, requireExisting: boolean): Promi
     existingByTitle.set(normalizeVolumeTitleKey(entry.volume_title), entry);
   }
 
-  const sidecarGroups = groupSeriesSidecarFiles(folderFiles, folderTitle);
+  const sidecarGroups = groupSeriesSidecarFiles(
+    folderFiles,
+    folderTitle,
+    cacheManager.getPageFolders(folderTitle)
+  );
   const candidates = planCandidateArchives(archives, existingByTitle, sidecarGroups);
   // Zero gaps and nothing stale BY THE SIDECAR RULES — which is exactly where
   // the published file can still be materially wrong: a 0/0 no-metadata entry

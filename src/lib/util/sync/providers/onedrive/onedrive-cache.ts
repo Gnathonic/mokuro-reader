@@ -1,8 +1,16 @@
 import { writable } from 'svelte/store';
 import type { CacheAddMetadata, CloudCache } from '../../cloud-cache-interface';
-import type { CloudFileMetadata } from '../../provider-interface';
+import type { CloudFileMetadata, ListLibraryOptions, RootListing } from '../../provider-interface';
 import { CoalescedCacheStore } from '../../coalesced-cache-store';
-import { addMutations, removeMutations, replaceFolderInStore } from '../../listing-mutations';
+import {
+  addMutations,
+  removeMutations,
+  replaceFolderInStore,
+  replaceRootInStore,
+  type FolderEntries
+} from '../../listing-mutations';
+import { libraryOf } from '../../library-access';
+import { groupPageFolders } from '../../page-folders';
 import { onedriveProvider } from './onedrive-provider';
 
 class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
@@ -12,9 +20,16 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
   private isFetchingStore = writable<boolean>(false);
   /** The listing in flight; every fetch() meanwhile joins it. */
   private fetchPromise: Promise<void> | null = null;
+  /** Whether that listing ignores stored verdicts (`lookAgain`). */
+  private fetchLooksAgain = false;
   private loadedFlag = false;
 
   get store() {
+    return this.cache;
+  }
+
+  /** The same listing, page folders included. */
+  get listing() {
     return this.cache;
   }
 
@@ -22,16 +37,20 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
     return this.isFetchingStore;
   }
 
-  fetch(): Promise<void> {
+  fetch(options?: ListLibraryOptions): Promise<void> {
     // Join a listing in flight: every caller reads the cache next, and one
     // that returned at once would read the listing from before it. A joined
     // listing is as fresh as when it BEGAN: writes made since ride it via the
     // replay, but a remote change after that waits for the next listing.
-    if (this.fetchPromise) return this.fetchPromise;
+    if (this.fetchPromise) {
+      if (!options?.lookAgain || this.fetchLooksAgain) return this.fetchPromise;
+      return this.fetchPromise.then(() => this.fetch(options));
+    }
     if (!onedriveProvider.isAuthenticated()) return Promise.resolve();
 
     this.isFetchingStore.set(true);
-    const run: Promise<void> = this.load().finally(() => {
+    this.fetchLooksAgain = !!options?.lookAgain;
+    const run: Promise<void> = this.load(options).finally(() => {
       if (this.fetchPromise !== run) return; // cleared meanwhile
       this.fetchPromise = null;
       this.isFetchingStore.set(false);
@@ -40,11 +59,12 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
     return run;
   }
 
-  private async load(): Promise<void> {
+  private async load(options?: ListLibraryOptions): Promise<void> {
     // Uploads and deletes made while the walk runs are replayed onto its map.
     const listing = this.cache.beginListing();
     try {
-      const volumes = await onedriveProvider.listCloudVolumes();
+      const { files: volumes, pageFolders } =
+        await libraryOf(onedriveProvider).listLibrary(options);
       const cacheMap = new Map<string, CloudFileMetadata[]>();
       for (const volume of volumes) {
         const seriesTitle = volume.path.split('/')[0];
@@ -56,7 +76,7 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
         }
       }
       // A clear() meanwhile (sign-out): this listing is a dead account's.
-      if (!listing.install(cacheMap)) return;
+      if (!listing.install(cacheMap, groupPageFolders(pageFolders))) return;
       this.loadedFlag = true;
       console.log(
         `✅ OneDrive cache populated with ${volumes.length} files in ${cacheMap.size} series`
@@ -107,7 +127,7 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
   }
 
   clear(): void {
-    this.cache.set(new Map());
+    this.cache.clear();
     this.loadedFlag = false;
     this.fetchPromise = null;
     this.isFetchingStore.set(false);
@@ -129,8 +149,15 @@ class OneDriveCacheManager implements CloudCache<CloudFileMetadata> {
     this.cache.update(...removeMutations(fileId));
   }
 
-  replaceFolderEntries(folder: string, list: () => Promise<CloudFileMetadata[]>): Promise<boolean> {
+  replaceFolderEntries(
+    folder: string,
+    list: () => Promise<FolderEntries<CloudFileMetadata>>
+  ): Promise<boolean> {
     return replaceFolderInStore(this.cache, this.isLoaded(), folder, list);
+  }
+
+  replaceRootEntries(list: () => Promise<RootListing>): Promise<boolean> {
+    return replaceRootInStore(this.cache, this.isLoaded(), list);
   }
 
   update(fileId: string, updates: Partial<CloudFileMetadata>): void {

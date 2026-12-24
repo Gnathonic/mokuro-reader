@@ -18,7 +18,8 @@ import {
   foldStem,
   isReservedLayerSidecarPath,
   layerOwnerArchive,
-  miscasedLayerStem
+  miscasedLayerStem,
+  volumeStemsOf
 } from './syncable-file';
 
 describe('syncable-file', () => {
@@ -523,5 +524,32 @@ describe('the series queue file (queue file v2)', () => {
   it('foldFolderName is NFC then lowercase', () => {
     expect(foldFolderName('Example SAGA')).toBe('example saga');
     expect(foldFolderName('Sa\u0301ga')).toBe(foldFolderName('S\u00c1GA'));
+  });
+});
+
+describe('volumeStemsOf', () => {
+  const at = (...paths: string[]) => paths.map((path) => ({ path }));
+
+  it('is cbzStemsOf when there is no page folder', () => {
+    const names = ['Vol 1.cbz', 'VOL 2.CBZ', 'Vol 3.mokuro', 'か\u3099.cbz'];
+    expect(volumeStemsOf(at(...names.map((n) => `S/${n}`)), [])).toEqual(cbzStemsOf(names));
+  });
+
+  it('makes a .mokuro the primary of a page folder, and its layers layers', () => {
+    const stems = volumeStemsOf(at('S/Vol 1.cbz'), at('S/Vol 1.5', 'S/か\u3099'));
+    expect(classifyMokuroSidecar('Vol 1.5.mokuro', stems)).toMatchObject({
+      kind: 'primary',
+      stem: 'Vol 1.5'
+    });
+    expect(classifyMokuroSidecar('が.mokuro.gz', stems).kind).toBe('primary');
+    expect(classifyMokuroSidecar('Vol 1.5.hayai.mokuro', stems)).toMatchObject({
+      kind: 'layer',
+      stem: 'Vol 1.5',
+      layerId: 'hayai'
+    });
+    // Without the folder, as ever.
+    expect(
+      classifyMokuroSidecar('Vol 1.5.mokuro', volumeStemsOf(at('S/Vol 1.cbz'), []))
+    ).toMatchObject({ kind: 'layer', stem: 'Vol 1', layerId: '5' });
   });
 });

@@ -1,10 +1,10 @@
-import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
+import type { CloudFileMetadata, PageFolder } from '#lib/util/sync/provider-interface.js';
 import { isArchiveSize, type CloudSidecarStamp } from './series-file';
 import { normalizeVolumeTitleKey } from './series-key';
 import {
-  cbzStemsOf,
   classifyMokuroSidecar,
-  isDirectlyInFolder
+  isDirectlyInFolder,
+  volumeStemsOf
 } from '#lib/util/sync/syncable-file.js';
 
 /**
@@ -82,16 +82,20 @@ function firstSegment(path: string): string {
  * page image `<Series>/<Volume>/001.jpg` is never the cover of a volume titled
  * `001`. Pass `folderTitle` when it is known: without it the folder is the
  * path's first segment, which misses a Drive folder whose name holds a `/`.
+ *
+ * `pageFolders`: those of the same series folder. Without them the text of a
+ * page folder `Vol 1.5` beside an archive `Vol 1` is taken for a layer.
  */
 export function groupSeriesSidecarFiles(
   files: Iterable<CloudFileMetadata>,
-  folderTitle?: string
+  folderTitle?: string,
+  pageFolders: Iterable<PageFolder> = []
 ): Map<string, SeriesSidecarFiles> {
   const groups = new Map<string, SeriesSidecarFiles>();
   const listed = [...files].filter((file) =>
     isDirectlyInFolder(file.path, folderTitle ?? firstSegment(file.path))
   );
-  const cbzStems = cbzStemsOf(listed.map((file) => basename(file.path)));
+  const volumeStems = volumeStemsOf(listed, pageFolders);
 
   for (const file of listed) {
     const name = basename(file.path);
@@ -100,7 +104,7 @@ export function groupSeriesSidecarFiles(
 
     // An OCR layer file (`<title>.<id>.mokuro`) is not the volume's primary
     // sidecar and must not stamp (or shadow) it — `layer-sync.ts` owns those.
-    if (classifyMokuroSidecar(name, cbzStems).kind === 'layer') continue;
+    if (classifyMokuroSidecar(name, volumeStems).kind === 'layer') continue;
 
     if (/\.mokuro\.gz$/i.test(name)) {
       stem = name.slice(0, -'.mokuro.gz'.length);
@@ -132,6 +136,35 @@ export function groupSeriesSidecarFiles(
   }
 
   return groups;
+}
+
+/** Only Google Drive tells: there two folders of one name are two folders. */
+type Placed = { path: string; parentId?: string };
+
+/** Lies `file` in another folder than `volume`, though its path does not show it? */
+export function isInNamesake(volume: Placed, file: Placed): boolean {
+  return !!volume.parentId && !!file.parentId && file.parentId !== volume.parentId;
+}
+
+/**
+ * The sidecars of ONE volume, given as its page folder or its archive. Those that
+ * lie beside it go first, each kind for itself: two folders of one name are one
+ * series, and the other one may hold another text under this path.
+ */
+export function sidecarsOfVolume(
+  volume: Placed,
+  files: Iterable<CloudFileMetadata>,
+  pageFolders: Iterable<PageFolder>
+): SeriesSidecarFiles {
+  const slash = volume.path.lastIndexOf('/');
+  const series = volume.path.slice(0, slash);
+  const key = normalizeVolumeTitleKey(volume.path.slice(slash + 1).replace(/\.cbz$/i, ''));
+  const listed = [...files];
+  const beside = listed.filter((file) => !isInNamesake(volume, file));
+  const [all, own] = [listed, beside].map(
+    (from) => groupSeriesSidecarFiles(from, series, pageFolders).get(key) ?? {}
+  );
+  return { ...all, ...own };
 }
 
 /**
@@ -166,9 +199,10 @@ export function stampFromSidecarFiles(files: SeriesSidecarFiles | undefined): Cl
  */
 export function buildCloudSidecarStamps(
   files: Iterable<CloudFileMetadata>,
-  folderTitle?: string
+  folderTitle?: string,
+  pageFolders: Iterable<PageFolder> = []
 ): Map<string, CloudSidecarStamp> {
-  const groups = groupSeriesSidecarFiles(files, folderTitle);
+  const groups = groupSeriesSidecarFiles(files, folderTitle, pageFolders);
   const stamps = new Map<string, CloudSidecarStamp>();
   for (const [key, group] of groups) {
     const stamp = stampFromSidecarFiles(group);

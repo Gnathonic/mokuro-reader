@@ -90,6 +90,37 @@ export function detectHorizontalPage(
   return bestIdx >= 0 ? bestIdx : fallback;
 }
 
+/** A page's edge counts as on screen this far off it: rounding, and the 1 px pages overlap by. */
+const EDGE_TOLERANCE_PX = 2;
+
+/**
+ * As {@link detectHorizontalPage}, for a strip read towards `end`. Once the far edge
+ * of the last page is on screen, or was passed, the reader is on one of the last two
+ * pages, which the rule above can miss: a page wider than the screen can fill it with its
+ * centre off screen, and among many pages on screen the middle one lies further back.
+ */
+export function detectPageToTheEnd(
+  containerRect: RectLike,
+  pageRects: readonly (RectLike | undefined)[],
+  fallback: number,
+  end: 'left' | 'right'
+): number {
+  const last = pageRects[pageRects.length - 1];
+  if (last && last.width > 0) {
+    /** How far the last page goes on beyond the screen. */
+    const beyond =
+      end === 'left'
+        ? containerRect.left - last.left
+        : last.left + last.width - containerRect.left - containerRect.width;
+    if (beyond <= EDGE_TOLERANCE_PX) {
+      const closest = closestPageToCenter(containerRect, pageRects, 'x');
+      const page = detectHorizontalPage(containerRect, pageRects, closest);
+      return Math.max(page, pageRects.length - 2, 0);
+    }
+  }
+  return detectHorizontalPage(containerRect, pageRects, fallback);
+}
+
 /**
  * 1-based inclusive range of pages with ANY part inside the container along
  * `axis` — reading history counts whole pages, so a sliver counts. Null when

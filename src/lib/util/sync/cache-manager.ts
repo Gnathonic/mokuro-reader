@@ -1,6 +1,11 @@
 import { derived, writable, type Readable } from 'svelte/store';
 import type { CloudCache } from './cloud-cache-interface';
-import type { CloudFileMetadata, ProviderType } from './provider-interface';
+import type {
+  CloudFileMetadata,
+  ListLibraryOptions,
+  PageFolder,
+  ProviderType
+} from './provider-interface';
 import { clearRootFileMemo } from './root-file-memo';
 import { clearVolumeDataDeferred } from './reading-session';
 import { clearCloudPositions } from '#lib/positions/positions-cloud.js';
@@ -33,6 +38,17 @@ export interface GenericCloudFile {
   // Provider-specific raw metadata is preserved here
   _raw?: any;
 }
+
+/** The active provider's listing: both maps are keyed by series folder. */
+export interface LibraryState {
+  files: Map<string, CloudFileMetadata[]>;
+  pageFolders: ReadonlyMap<string, PageFolder[]>;
+}
+
+const emptyLibrary = (files: LibraryState['files'] = new Map()): LibraryState => ({
+  files,
+  pageFolders: new Map()
+});
 
 class CacheManager {
   private activeProviderType: ProviderType | null = null;
@@ -114,6 +130,20 @@ class CacheManager {
     new Map()
   );
 
+  private readonly libraryStore: Readable<LibraryState> = derived(
+    this.activeCacheStore,
+    ($activeCache, set) => {
+      if (!$activeCache) {
+        set(emptyLibrary());
+        return;
+      }
+      return $activeCache.listing
+        ? $activeCache.listing.library.subscribe(set)
+        : $activeCache.store.subscribe((files) => set(emptyLibrary(files)));
+    },
+    emptyLibrary()
+  );
+
   private readonly isFetchingDerivedStore: Readable<boolean> = derived(
     this.activeCacheStore,
     ($activeCache, set) => {
@@ -140,6 +170,30 @@ class CacheManager {
    */
   get allFiles(): Readable<Map<string, any[]>> {
     return this.allFilesStore;
+  }
+
+  /**
+   * The active provider's files AND page folders, in one emission per listing.
+   * Whatever joins the two derives from this, never from {@link allFiles} plus
+   * a second store: that would run it twice, once with new folders on old files.
+   */
+  get library(): Readable<LibraryState> {
+    return this.libraryStore;
+  }
+
+  /** Has the active provider's library been listed? True within that listing's emission. */
+  hasListing(): boolean {
+    return this.activeCache?.listing?.hasListing() ?? this.activeCache?.isLoaded() ?? false;
+  }
+
+  /** The page folder at this exact path, never lagged; null = not listed. */
+  getPageFolder(path: string): PageFolder | null {
+    return this.activeCache?.listing?.getPageFolder(path) ?? null;
+  }
+
+  /** The active provider's page folders, or those of one series folder. */
+  getPageFolders(series?: string): PageFolder[] {
+    return this.activeCache?.listing?.getPageFolders(series) ?? [];
   }
 
   /**
@@ -201,9 +255,9 @@ class CacheManager {
   /**
    * Fetch fresh data from the active provider
    */
-  async fetchAll(): Promise<void> {
+  async fetchAll(options?: ListLibraryOptions): Promise<void> {
     if (this.activeCache) {
-      await this.activeCache.fetch();
+      await this.activeCache.fetch(options);
     }
   }
 

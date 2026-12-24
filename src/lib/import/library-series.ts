@@ -63,9 +63,9 @@ export async function existingVolumeCount(
  * Which candidates of `groups` the library already has, under any uuid the
  * volume may have been stored under (`identityUuids`: another pick shape, or
  * the formula every import used before the review). Two keys-only reads for
- * the whole batch: the `volumes` primary keys, then the `volume_ocr` primary
- * keys of the hits — a row with its OCR row is installed, one without was
- * removed from the device and keeps only its metadata.
+ * the whole batch: the `volumes` primary keys, then the `volume_files` primary
+ * keys of the hits — a row with its images is installed. Its OCR row says
+ * nothing: a volume read from its page folder has one without being installed.
  *
  * Fills each group's `matches` and drops matched volumes from its `ownUuids`.
  */
@@ -85,7 +85,7 @@ export async function matchLibraryVolumes(groups: ReviewGroup[]): Promise<void> 
   }
   const installed = new Set(
     (
-      await db.volume_ocr
+      await db.volume_files
         .where(':id')
         .anyOf([...new Set(hits.values())])
         .primaryKeys()

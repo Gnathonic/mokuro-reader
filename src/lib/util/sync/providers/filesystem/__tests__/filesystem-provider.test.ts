@@ -10,7 +10,7 @@ import {
   resetCloudBunkoMarkersForTest
 } from '#lib/catalog/cloud-bunko-marker.js';
 import { servedMarker } from '#lib/catalog/__fixtures__/bunko-marker.js';
-import { FakeDirHandle, readTree, seedFile } from './fake-directory';
+import { FakeDirHandle, FakeFileHandle, readTree, seedFile } from './fake-directory';
 
 function makeProvider(root: FakeDirHandle): FilesystemProvider {
   const provider = new FilesystemProvider();
@@ -63,6 +63,71 @@ function notAllowed(): Error {
   e.name = 'NotAllowedError';
   return e;
 }
+
+describe('a write that fails', () => {
+  it.each([
+    ['of a new file: no empty one is listed as the backup', {}],
+    ['of one that was there: it stays', { 'S/Vol 1.cbz': 'OLD' }]
+  ])('%s', async (_what, before: Record<string, string>) => {
+    const root = new FakeDirHandle('');
+    await seedFile(root, 'S/Vol 2.cbz', 'V2');
+    for (const [path, body] of Object.entries(before)) await seedFile(root, path, body);
+    const open = vi.spyOn(FakeFileHandle.prototype, 'createWritable');
+    open.mockRejectedValueOnce(
+      Object.assign(new Error('disk full'), { name: 'QuotaExceededError' })
+    );
+    const upload = makeProvider(root).uploadFile('S/Vol 1.cbz', new Blob(['NEW']));
+    await expect(upload).rejects.toThrow(/disk full/);
+    expect(await readTree(root)).toEqual({ 'S/Vol 2.cbz': 'V2', ...before });
+    open.mockRestore();
+  });
+});
+
+describe('another folder is picked while a rename runs', () => {
+  const NEW = 'Old/Vol 2.cbz';
+  const pathsOf = async (root: FakeDirHandle) =>
+    (await makeProvider(root).listCloudVolumes()).map((file) => file.path).sort();
+
+  /** A provider on `root` that is on `other` once it has asked for `step` handles. */
+  function switching(root: FakeDirHandle, other: FakeDirHandle, step: number) {
+    const provider = makeProvider(root);
+    let asked = 0;
+    const count = () => {
+      if (++asked === step) (provider as unknown as { rootHandle: unknown }).rootHandle = other;
+    };
+    for (const dir of [root, root.children.get('Old') as FakeDirHandle]) {
+      const { getDirectoryHandle, getFileHandle } = dir;
+      dir.getDirectoryHandle = (...args) => (count(), getDirectoryHandle.apply(dir, args));
+      dir.getFileHandle = (...args) => (count(), getFileHandle.apply(dir, args));
+    }
+    return { provider, asked: () => asked };
+  }
+
+  async function twoFolders() {
+    const [root, other] = [new FakeDirHandle('Manga'), new FakeDirHandle('Manga')];
+    await seedFile(root, 'Old/Vol 1.cbz', 'MINE');
+    await seedFile(other, 'Old/Vol 1.cbz', 'THEIRS');
+    return { root, other };
+  }
+
+  it.each(['renameFile', 'renameFolder'] as const)(
+    '%s: it ends in the folder it began in, and the other is not touched',
+    async (member) => {
+      let steps = 1;
+      for (let step = 1; step <= steps; step++) {
+        const { root, other } = await twoFolders();
+        const [file] = await makeProvider(root).listCloudVolumes();
+        const { provider, asked } = switching(root, other, step);
+        if (member === 'renameFile') await provider.renameFile(file, NEW);
+        else await provider.renameFolder('Old', 'New');
+        steps = asked();
+        expect(await pathsOf(other), `switched at ${step}`).toEqual(['Old/Vol 1.cbz']);
+        expect(await pathsOf(root)).toEqual([member === 'renameFile' ? NEW : 'New/Vol 1.cbz']);
+      }
+      expect(steps).toBeGreaterThan(3);
+    }
+  );
+});
 
 describe('error classification', () => {
   it('converts NotFoundError to a typed NOT_FOUND ProviderError with a sniffable message', async () => {

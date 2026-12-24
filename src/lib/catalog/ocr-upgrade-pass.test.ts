@@ -69,6 +69,7 @@ vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar }));
 
 import { db } from '#lib/catalog/db.js';
 import { currentView } from '#lib/util/hash-router.js';
+import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { getLayerMeta, getLayerPages, putLayerWithPages } from './layer-store';
 import { sha256Hex } from './mokuro-hash';
 import { contentDigest } from './ocr-provenance';
@@ -1164,5 +1165,23 @@ describe("an image-only volume's FIRST OCR: one row, whichever installer reaches
       volumeTitle: 'Vol 1 renamed'
     });
     expect(main.ocr_engine).toEqual(engine);
+  });
+});
+
+describe('a volume installed from a page folder', () => {
+  it('`Vol 1.5` beside the archive `Vol 1` gets its new text, which is no layer of `Vol 1`', async () => {
+    const body = mokuro(['か', 'き']);
+    await installVolume(['あ', 'い'], { volume_title: 'Vol 1.5' });
+    listSidecar('Vol 1.5', body);
+    cloud.state.files[0].path = `${SERIES}/Vol 1.cbz`;
+    await cacheIndex([{ volume_title: 'Vol 1.5', mokuro_sha256: await hashOf(body) }]);
+    const path = `${SERIES}/Vol 1.5`;
+    vi.spyOn(cacheManager, 'getCache').mockReturnValue({
+      getAllFiles: () => [...cloud.state.files],
+      listing: { getPageFolders: () => [{ provider: 'webdav', folderId: path, path }] }
+    } as never);
+
+    await pass();
+    expect(await primaryTexts()).toEqual(['か', 'き']);
   });
 });

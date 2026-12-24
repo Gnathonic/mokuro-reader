@@ -117,6 +117,18 @@ Rules:
   way (`reconcileMissingMetadataFiles`) — closes the hole left by libraries
   uploaded before this feature existed, or connected before their facts were
   ever set. The root `catalog.json` gets the same treatment when missing outright.
+- **Page folders** (`streaming.md`) count as volumes for reading, and for what a
+  write keeps: the prune's title set (`cloudVolumeTitlesFor`), the index refresh,
+  `materializeSeriesVolumes`. They are never a REASON to write: the reconcile, the
+  backfill and the heal ask for archives (`cloudTitleKeys`, not
+  `pageFolderTitleKeys`), and a series of page folders alone that `catalog.json`
+  lacks is not healed into it. An app that knows archives only takes those
+  entries out again, and the two would rewrite the files for ever. The cleanup
+  keeps `series.json` while the folder holds a page folder.
+- **The listing before a write** (`ensureFreshCloudListing([series])`): the whole
+  library, or Drive's feed. While the library holds a page folder, on other
+  providers: the root and the series written, shared by a burst for 30 s. A
+  failed listing writes nothing.
 - **Cached** in the `series_index` Dexie table with the cloud file's
   `size`/`modifiedTime`. After every cloud listing, `series-index-sync.ts`
   re-downloads only the files whose (`size`, `modifiedTime`, provider) differ

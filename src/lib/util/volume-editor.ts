@@ -4,6 +4,7 @@
 
 import { db } from '#lib/catalog/db.js';
 import { accountCanAddToSeries } from '#lib/util/sync/account-capabilities.js';
+import { PAGE_FOLDER_CODE } from '#lib/util/sync/page-folder-guard.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
 import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
 import { clearedAtOf } from '#lib/util/sync/volume-record-merge.js';
@@ -54,6 +55,8 @@ async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File):
   try {
     await unifiedCloudManager.uploadFile(`${stem}.webp`, coverWebP);
   } catch (error) {
+    // The page folder's own cover stays in the cloud; this one is saved here.
+    if (error instanceof ProviderError && error.code === PAGE_FOLDER_CODE) return;
     // A server that records series owners (bunko 0.8) refused this one file —
     // a volume another account uploaded: the cover is saved on this device,
     // which is what the user changed. Anywhere else a refusal may mean the
@@ -251,6 +254,8 @@ export function updateVolumeStats(
           !currentVolume.completedAt && { completedAt: nowIso, finishClearedAt: undefined }),
         ...(updates.completed === false && { completedAt: undefined }),
         ...(updates.completed === false && datable && { finishClearedAt: nowIso }),
+        // The user's word, however many pages come later.
+        ...(updates.completed === true && !currentVolume.completed && { finishedPages: undefined }),
         ...(completedAtEdit !== undefined &&
           updates.completed !== false && {
             completedAt: completedAtEdit,

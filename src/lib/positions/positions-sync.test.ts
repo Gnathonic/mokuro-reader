@@ -63,6 +63,8 @@ vi.mock('#lib/catalog/db.js', () => ({
   }
 }));
 
+import { db } from '#lib/catalog/db.js';
+import type { VolumeMetadata } from '#lib/types/index.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
 import { clearVolumes, updateProgress, volumesWithTrash } from '#lib/settings/volume-data.js';
 import { _resetEscapesForTests, newestUploaded, watchEscapes } from './escapes';
@@ -314,6 +316,29 @@ describe('syncPositions', () => {
     const provider = makeProvider(async () => fileBlob({ v: [now - 1000, 120, 12000, 'phone'] }));
     await syncPositions(provider);
     expect(get(volumesWithTrash).v.completed).toBe(true);
+  });
+
+  it.each([
+    ['is only images', '', 5],
+    ['has text', '0.2.1', undefined]
+  ])('a streamed volume that %s is finished by its place too', async (_what, version, pages) => {
+    stubCache([listed('a')]);
+    const stream = { account_scope: 'webdav:a', provider: 'webdav', path: 'S/V' };
+    vi.mocked(db.volumes.get).mockResolvedValueOnce({
+      page_count: 5,
+      metadata_only: true,
+      mokuro_version: version,
+      stream
+    } as VolumeMetadata);
+    noteReaderOpened('v', Date.now());
+    await syncPositions(makeProvider(async () => fileBlob({ v: [now - 1000, 4, 40, 'phone'] })));
+    expect(get(volumesWithTrash).v).toMatchObject({
+      progress: 4,
+      completed: true,
+      completedAt: new Date(now - 1000).toISOString()
+    });
+    // With how many pages, where more may come.
+    expect(get(volumesWithTrash).v.finishedPages).toBe(pages);
   });
 
   it('uploads its own turn once, then a second run with nothing new uploads nothing', async () => {

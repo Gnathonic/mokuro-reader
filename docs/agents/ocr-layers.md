@@ -383,6 +383,8 @@ layer with no local record is filed by inferring its kind from the id alone:
 (`gcv`, `hayai`, `paddle-manga`, `ppocr-manga`, `ppocr-web`, `mokuro-fp16`, `mokuro`) is
 `ocr`, anything else is a manual `edit`.
 
+Beside a page folder, `streaming.md` adds rules: "Deletes, renames and uploads beside page folders".
+
 A pulled file must plausibly be a layer OF THAT VOLUME: the volume's page
 count, or FEWER pages that each name one of the volume's images in order — a
 bunko engine run omits the pages its engine crashed on, and

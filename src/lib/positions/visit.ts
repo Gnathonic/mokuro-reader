@@ -54,6 +54,7 @@ interface Snapshot {
   completed: boolean;
   completedAt?: string;
   finishClearedAt?: string;
+  finishedPages?: number;
   beforeMark?: BeforeMark;
   stamp: number;
 }
@@ -92,6 +93,7 @@ function snapshotOf(volume: string): Snapshot | null {
     completed: record.completed,
     completedAt: record.completedAt,
     finishClearedAt: clearedAtOf(record),
+    finishedPages: record.finishedPages,
     beforeMark: record.beforeMark,
     stamp: stampMs(record.lastProgressUpdate)
   };
@@ -187,6 +189,7 @@ function check(volume: string): void {
     snapshot.completed = record.completed;
     snapshot.completedAt = record.completedAt;
     snapshot.finishClearedAt = record.finishClearedAt ?? snapshot.finishClearedAt;
+    snapshot.finishedPages = record.finishedPages;
   } else if (escaped && !snapshot.completed && own(record.completedAt)) {
     // The visit's own finish may have gone up.
     snapshot.finishClearedAt = new Date(at).toISOString();

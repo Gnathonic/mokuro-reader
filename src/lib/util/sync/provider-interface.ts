@@ -426,6 +426,149 @@ export interface CloudFileMetadata {
 }
 
 /**
+ * A volume stored as a plain folder of page images (`docs/agents/streaming.md`).
+ *
+ * NOT a `CloudFileMetadata`, and never in a file cache: whatever takes a file
+ * (`deleteFile`, `renameFile`, `downloadFile`, `getCloudFile`) cannot be handed
+ * one, so the type checker keeps the delete and rename paths away from it.
+ */
+export interface PageFolder {
+  provider: ProviderType;
+  /**
+   * Opaque to everybody but its provider: the Drive / OneDrive item id, the MEGA
+   * handle, and for WebDAV and Local Folder the folder's path in the form their
+   * own `CloudFileMetadata.fileId`s have (WebDAV: the full path on the server;
+   * Local Folder: relative to the library). For the library path use `path`.
+   */
+  folderId: string;
+  /** `<Series>/<Volume>`, spelled as the provider spells it. */
+  path: string;
+  /** The folder it lies in, where that one's name does not tell which it is (Drive). */
+  parentId?: string;
+  modifiedTime?: string;
+  /** Opaque; moves when a direct child was added or removed, where the provider tells. */
+  stamp?: string;
+  /** The listing saw that no page is inside. Absent: there is one, or nobody looked. */
+  empty?: true;
+}
+
+/** One image of a page folder. */
+export interface PageFile {
+  /** Path inside the page folder, forward slashes. */
+  name: string;
+  /** Provider id, or the path. */
+  id: string;
+  size: number;
+  modifiedTime?: string;
+  /** Drive md5Checksum, OneDrive cTag, WebDAV etag, MEGA handle; Local Folder: none. */
+  revision?: string;
+  /** When the provider's listing tells (Drive, OneDrive), or learnt from the bytes. */
+  width?: number;
+  height?: number;
+}
+
+/** A listing of the whole library (`listLibrary`). */
+export interface LibraryListing {
+  /** What `listCloudVolumes()` returns (`isSyncableFile`), minus the images inside page folders. */
+  files: CloudFileMetadata[];
+  pageFolders: PageFolder[];
+}
+
+/** A listing of one series folder (`listSeriesFolder`). */
+export interface SeriesListing extends LibraryListing {
+  /**
+   * Names of the direct subfolders that hold a file neither `files` nor
+   * `pageFolders` tells about, or may hold one (a hidden folder nobody looked
+   * into, perhaps empty): never delete over them. Decided by
+   * `isOtherFolder` (`page-folders.ts`) alone: known junk (`@eaDir`, `_ocr`) and
+   * folders seen to be empty are not in here.
+   */
+  otherFolders: string[];
+  /**
+   * The folder is not this series' alone: never delete it whole. It is the library's
+   * own, or volumes lie deeper in it that the user sees as another series. Told by a
+   * provider that names a series after the folder its files lie in, however deep
+   * (Drive); everywhere else what lies in a series folder is that series'.
+   */
+  shared?: true;
+  /**
+   * What the cache holds of the series, where that is not `files`: a provider that
+   * names a series after the folder its files lie in (Drive) has files of it anywhere.
+   */
+  filed?: CloudFileMetadata[];
+}
+
+/** The direct children of `mokuro-reader` (`listRoot`). */
+export interface RootListing {
+  /** Only what a listing of the library would hold too (`isSyncableFile`). */
+  files: CloudFileMetadata[];
+  /** Folder names, `history` included when it is there. */
+  folders: string[];
+}
+
+export interface ListLibraryOptions {
+  /** The user asked ("Refresh file list"): ignore every stored verdict. */
+  lookAgain?: boolean;
+  /**
+   * After an operation of this app: a provider that holds the account's tree
+   * (MEGA) answers from it instead of loading it again. Others ignore it.
+   */
+  reuseTree?: boolean;
+}
+
+/** Why a request of `PageAccess` failed. */
+export type PageAccessFailure =
+  /** No HTTP answer: refused, dropped, stalled. */
+  | 'no-answer'
+  /** 429, and any other status a provider uses for a rate limit (Drive's 403). */
+  | 'rate-limit'
+  /** 408 and 5xx. */
+  | 'server'
+  /** A 401 the provider's own refresh could not cure, or a lost folder permission. */
+  | 'sign-in'
+  /** A 403 that is not a rate limit. */
+  | 'refused'
+  /** The page or the folder is not there. */
+  | 'gone'
+  /**
+   * `listPages` only: a `.cbz` or a `.mokuro` is inside (`evidenceInside`), so
+   * this is no page folder after all. Whoever called hands it to
+   * `noteNestedFolder` (`catalog/page-folder-verdicts.ts`).
+   */
+  | 'nested';
+
+/**
+ * Reads the pages of page folders. An abort rejects with the signal's
+ * `AbortError`; every other failure is a {@link PageAccessError}. A refused
+ * token is refreshed INSIDE the provider, once per token and not once per page,
+ * and the request sent again once; all other retries are the caller's.
+ */
+export interface PageAccess {
+  /** How many requests the page limiter may run at once. */
+  readonly concurrency: number;
+  /** `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives. */
+  listPages(folder: PageFolder, opts?: { signal?: AbortSignal }): Promise<PageFile[]>;
+  /** `onBytes`: bytes arrived; resets the caller's stall timer. */
+  readPage(
+    folder: PageFolder,
+    page: PageFile,
+    opts?: { signal?: AbortSignal; onBytes?: () => void }
+  ): Promise<Blob>;
+  /** Called inside a click: `reconnectProvider` (`library-access.ts`) for every provider. */
+  reconnect(): void;
+}
+
+/** What a provider offers for libraries that hold page folders. */
+export interface LibraryProvider {
+  /** The whole library. Never lists the inside of a known page folder. */
+  listLibrary(opts?: ListLibraryOptions): Promise<LibraryListing>;
+  /** That series folder only: its direct children, plus the inside of `nested` folders. */
+  listSeriesFolder(series: string): Promise<SeriesListing>;
+  listRoot(): Promise<RootListing>;
+  readonly pages: PageAccess;
+}
+
+/**
  * Google Drive specific metadata
  * Extends base with Drive-specific fields
  */
@@ -520,7 +663,12 @@ export interface LogoutOptions {
   everywhere?: boolean;
 }
 
-export interface SyncProvider {
+/**
+ * The {@link LibraryProvider} members are optional HERE only: call them through
+ * `libraryOf(provider)` (`library-access.ts`), which fills in today's behaviour
+ * for a provider, or a test double, that has none.
+ */
+export interface SyncProvider extends Partial<LibraryProvider> {
   /** Provider type identifier */
   readonly type: ProviderType;
 
@@ -579,9 +727,10 @@ export interface SyncProvider {
   // GENERIC FILE OPERATIONS (BLOB-BASED)
   /**
    * List all files in cloud storage
+   * @param reuseTree MEGA: list the tree in hand instead of loading it again
    * @returns Array of cloud file metadata
    */
-  listCloudVolumes(): Promise<CloudFileMetadata[]>;
+  listCloudVolumes(reuseTree?: boolean): Promise<CloudFileMetadata[]>;
 
   /**
    * Upload a file to cloud storage
@@ -761,8 +910,9 @@ export interface SyncProvider {
   /**
    * Optional: Ensure upload target (e.g., series folder) exists before worker upload starts.
    * Returns provider-specific fields that should be merged into worker credentials.
+   * `parentId` (Google Drive): the folder is one in that folder, not a series.
    */
-  prepareUploadTarget?(seriesTitle: string): Promise<Record<string, any> | void>;
+  prepareUploadTarget?(seriesTitle: string, parentId?: string): Promise<Record<string, any> | void>;
 
   /**
    * Optional: Return provider-specific credentials needed by download workers.
@@ -778,6 +928,19 @@ export interface SyncProvider {
    * Optional: Trigger provider-specific re-authentication flow.
    */
   reauthenticate?(): Promise<void>;
+
+  /**
+   * Optional (WebDAV, MEGA): signing in at the app's start got no answer. Nothing
+   * is wrong with what is stored, and nobody is signed in.
+   */
+  readonly sessionPending?: boolean;
+
+  /**
+   * Optional: sign in once more while {@link sessionPending}, one attempt at a
+   * time. Resolves either way. Call `resumeSession` of `init-providers.ts`, which
+   * also does what follows a sign-in.
+   */
+  resumeSession?(): Promise<void>;
 
   /**
    * Optional Google Drive picker integration.
@@ -816,5 +979,25 @@ export class ProviderError extends Error {
   ) {
     super(message);
     this.name = 'ProviderError';
+  }
+}
+
+/** A failed request of {@link PageAccess}. */
+export class PageAccessError extends ProviderError {
+  constructor(
+    message: string,
+    providerType: ProviderType,
+    public readonly reason: PageAccessFailure,
+    /** The server's `Retry-After`, in ms, when it gave one. */
+    public readonly retryAfterMs?: number
+  ) {
+    super(
+      message,
+      providerType,
+      `PAGE_${reason.toUpperCase().replace('-', '_')}`,
+      reason === 'sign-in',
+      reason === 'no-answer'
+    );
+    this.name = 'PageAccessError';
   }
 }

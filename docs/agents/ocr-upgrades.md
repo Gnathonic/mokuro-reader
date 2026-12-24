@@ -8,6 +8,8 @@ in full before changing or reviewing code in this area.
 When the cloud's `.mokuro` for an INSTALLED volume changes, the reader
 re-fetches it and swaps the new OCR in — automatically, in the background
 (`src/lib/catalog/ocr-upgrade-pass.ts`, writes in `cloud-ocr-upgrade.ts`).
+A streamed volume is not installed and not part of this: `ensureStreamOpen` compares its
+`mokuro_sha256_cloud` with the listing at every open (`streaming.md`).
 
 - **The local record.** `VolumeMetadata.mokuro_sha256` is the hash of the
   `.mokuro` bytes the installed primary came from — its BASE revision.
@@ -107,9 +109,10 @@ re-fetches it and swaps the new OCR in — automatically, in the background
   sidecars with Last-Modified and no Cache-Control, so the default mode gave
   an old sidecar heuristic freshness and the browser kept returning the OLD
   bytes after a server re-OCR.
-- **A short 503 is waited out.** Every WebDAV request (`webdav-retry-after.ts`,
-  main thread and workers alike) re-sends a 503 whose `Retry-After` is at most
-  30 s, at most twice — a server shedding load answers so and applied nothing.
+- **A short 503 or 429 is waited out.** Every WebDAV request
+  (`webdav-retry-after.ts`, main thread and workers alike) re-sends one whose
+  `Retry-After` is at most 30 s, at most twice — a server or proxy shedding
+  load answers so and applied nothing.
 - **mokuro-bunko** computes `mokuro_sha256` itself when it compiles
   `series.json` (it must hash the primary's JSON after gunzip, emit it after
   `mokuro_modified`, and move it whenever the sidecar changes). Old servers

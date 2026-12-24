@@ -94,11 +94,12 @@ export interface FinishLike {
   completed?: boolean;
   completedAt?: string;
   finishClearedAt?: string;
+  finishedPages?: number;
   lastProgressUpdate?: string;
 }
 
 /** What makes up a finish: carried over together, or dropped together. */
-const FINISH_FIELDS = ['completed', 'completedAt'] as const;
+const FINISH_FIELDS = ['completed', 'completedAt', 'finishedPages'] as const;
 type Finish = Pick<FinishLike, (typeof FINISH_FIELDS)[number]>;
 
 /** The finish of `record`, a field it lacks named too: it must not stay behind. */
@@ -168,6 +169,12 @@ export function mergeFinish(
   tied = false
 ): Finish & Pick<FinishLike, 'finishClearedAt'> {
   const forgotten = stampMs(forgotAt);
+  if (tied && winner.completedAt === loser.completedAt) {
+    // One finish. The copy without a page count says that it was of the whole volume.
+    const finishedPages =
+      Math.min(winner.finishedPages ?? 0, loser.finishedPages ?? 0) || undefined;
+    [winner, loser] = [winner, loser].map((record) => ({ ...record, finishedPages }));
+  }
   if (tied && winner.finishClearedAt && loser.finishClearedAt) {
     const last = lastWord(winner, loser);
     if (last.completed && !isGuessed(last) && stampMs(last.completedAt) <= forgotten) {

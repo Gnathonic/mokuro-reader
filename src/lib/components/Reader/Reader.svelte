@@ -8,7 +8,7 @@
   import { currentSeries, currentVolume, currentVolumeData } from '#lib/catalog/index.js';
   import PagedViewport from './PagedViewport.svelte';
   import { pagedZoom } from '#lib/reader/paged-zoom.js';
-  import { spreadContentSize } from '#lib/reader/paged-zoom-layout.js';
+  import { baseTransform, spreadContentSize } from '#lib/reader/paged-zoom-layout.js';
   import { setInstantAnimations } from '#lib/reader/animator.js';
   import { keyboardShouldIgnore } from '#lib/reader/input/gesture-target.js';
   import { toggleFullScreen } from '#lib/util/fullscreen.js';
@@ -20,6 +20,7 @@
     pageInkLayers,
     preferredTitleLanguage,
     progress,
+    reopenGrownVolume,
     settings,
     updateProgress,
     updateSetting,
@@ -47,7 +48,9 @@
   import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
   import { resolveDisplayTitle } from '#lib/metadata/display-title.js';
   import { Input, Popover, Range, Spinner } from 'flowbite-svelte';
-  import MangaPage from './MangaPage.svelte';
+  import PageSlot from './PageSlot.svelte';
+  import VolumeNotHere from './VolumeNotHere.svelte';
+  import { PageSourceView } from './page-source-view.svelte';
   import TextBoxContextMenu from './TextBoxContextMenu.svelte';
   import {
     openCreateModal,
@@ -108,14 +111,23 @@
   import VerticalScrollReader from './VerticalScrollReader.svelte';
   import HorizontalScrollReader from './HorizontalScrollReader.svelte';
   import { nav, navigateBack } from '#lib/util/hash-router.js';
+  import { openVolume } from '#lib/catalog/open-volume.js';
+  import { coverFromFirstPage } from '#lib/catalog/cover-service.js';
+  import { streamOf } from '#lib/catalog/stream-scope.js';
+  import { openPageSource } from '#lib/reader/pages/index.js';
   import { claimEscape } from '#lib/util/escape-claim.js';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
-  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { mayGrow, needsDownload } from '#lib/catalog/volume-state.js';
   import { calculateForwardTarget, calculateBackwardTarget } from '#lib/reader/page-nav.js';
-  import { ImageCache, matchFilesToPages } from '#lib/reader/image-cache.js';
-  import { cancelInkPrefetch, prefetchPageInk } from '#lib/reader/ink-color.js';
+  import { ImageCache } from '#lib/reader/image-cache.js';
+  import {
+    INK_PREFETCH_AHEAD,
+    INK_PREFETCH_BEHIND,
+    cancelInkPrefetch,
+    prefetchPageInk
+  } from '#lib/reader/ink-color.js';
   import { ViewTracker, viewKey } from '#lib/reading-history/view-tracker.js';
   import {
     endedView,
@@ -145,9 +157,15 @@
   interface Props {
     volumeSettings: VolumeSettings;
     overlaysVisible?: boolean;
+    /** The route has made this volume readable: until its row and text are read, wait for them. */
+    opened?: boolean;
   }
 
-  let { volumeSettings: _volumeSettingsProp, overlaysVisible = $bindable(true) }: Props = $props();
+  let {
+    volumeSettings: _volumeSettingsProp,
+    overlaysVisible = $bindable(true),
+    opened = false
+  }: Props = $props();
 
   $effect(() => {
     readerOverlaysVisible.set(overlaysVisible);
@@ -159,6 +177,9 @@
   // tear down the layer query, in-flight page load or OCR subscriptions.
   let volumeUuid = $derived(volume?.volume_uuid);
   let volumeData = $derived($currentVolumeData);
+  /** Its text cannot be changed here: only an installed volume's can. */
+  let notInstalled = $derived(!!volume && needsDownload(volume));
+  const EDIT_NEEDS_DOWNLOAD = 'Download this volume to edit its text';
 
   // Re-read detection: once per opened volume, ask when this is the first LOCAL
   // volume of a series whose every local volume is completed (see
@@ -244,7 +265,7 @@
   // Spread-alignment target math lives in $lib/reader/page-nav (pure, tested).
   function pageNavContext() {
     return {
-      pages,
+      pages: measuredPages,
       mode: $settings.singlePageView,
       hasCover: volumeSettings.hasCover ?? false,
       fallbackStep: navAmount
@@ -303,7 +324,7 @@
           (v) => v.volume_uuid === volume.volume_uuid
         );
         const previousVolume = seriesVolumes[currentVolumeIndex - 1];
-        if (previousVolume) nav.toReader(volume.series_uuid, previousVolume.volume_uuid);
+        if (previousVolume) openVolume(previousVolume, { atEdge: true });
         else nav.toSeries(volume.series_uuid);
         return;
       } else if (newPage > pages.length && page === pages.length) {
@@ -313,7 +334,7 @@
           (v) => v.volume_uuid === volume.volume_uuid
         );
         const nextVolume = seriesVolumes[currentVolumeIndex + 1];
-        if (nextVolume) nav.toReader(volume.series_uuid, nextVolume.volume_uuid);
+        if (nextVolume) openVolume(nextVolume, { atEdge: true });
         else nav.toSeries(volume.series_uuid);
         return;
       }
@@ -322,7 +343,7 @@
       // Set page direction BEFORE the page changes (for animations)
       pageDirection = pageClamped > page ? 'forward' : 'backward';
 
-      recordPagedPageView(volume.volume_uuid, pageClamped, statPages);
+      recordPagedPageView(volume.volume_uuid, pageClamped, statPages, { mayGrow: growing });
     }
   }
 
@@ -726,21 +747,85 @@
       : null;
   });
   function pageAt(i: number) {
-    return livePages?.get(i) ?? pages[i];
+    // No browser OCR runs on a streamed volume, and only `pages` has its sizes.
+    return (streamSource ? undefined : livePages?.get(i)) ?? pages[i];
   }
-  let pages = $derived.by(() => {
+  /** The text on screen, page by page: the displayed layer's, or the primary's. */
+  let textPages = $derived.by(() => {
     if (livePages) return layerPages!;
     void pagesRevision;
     const src = layerPages ?? volumeData?.pages;
     return src ? src.slice() : [];
   });
+
+  // ---- where the page images come from ----
+  // An installed volume's files are matched to the pages on screen, so its source
+  // follows both. A streamed one's source holds what has been loaded: one per open
+  // volume, however often its row or its data is read again.
+  let localSource = $derived.by(() => {
+    const files = volumeData?.files;
+    if (!files) return null;
+    const data = { volume_uuid: volumeData!.volume_uuid, pages: textPages, files };
+    return new PageSourceView(
+      openPageSource(
+        untrack(() => volume)!,
+        data
+      )
+    );
+  });
+  let streamedUuid = $derived(
+    volumeData && !volumeData.files && volumeData.volume_uuid === volumeUuid ? volumeUuid : null
+  );
+  let streaming = $state.raw<{ uuid: string; source: PageSourceView } | null>(null);
+  $effect(() => {
+    const uuid = streamedUuid;
+    const before = untrack(() => streaming);
+    if (before && before.uuid !== uuid) {
+      const end = () => {
+        if (untrack(() => streaming) !== before) return;
+        streaming = null;
+        before.source.dispose();
+      };
+      // The same volume, installed while it was being read: its strip keeps its place.
+      if (untrack(() => volumeUuid === before.uuid && volumeData?.files)) {
+        before.source.handOver(end);
+      } else end();
+    }
+    if (!uuid) return;
+    streaming = untrack(() =>
+      volume && volumeData && streamOf(volume)
+        ? {
+            uuid,
+            source: new PageSourceView(openPageSource(volume, volumeData), volume.stream!.provider)
+          }
+        : null
+    );
+  });
+  onDestroy(() => streaming?.source.dispose());
+  let streamSource = $derived(streaming && streaming.uuid === volumeUuid ? streaming.source : null);
+  /** Null: nothing here has this volume's pages (yet). A stream goes on until it was handed over. */
+  let pageSource = $derived(streamSource ?? localSource);
+
+  let streamText: Page[] = [];
+  let laidOut = $derived.by(() => {
+    if (!streamSource) {
+      return pageSource?.layout(textPages) ?? { pages: textPages, measured: textPages };
+    }
+    // The text of an installed copy knows every size: not before the hand-over, or
+    // the pages change their sizes where no strip keeps its place.
+    if (!volumeData?.files) streamText = textPages;
+    return streamSource.layout(streamText);
+  });
+  let pages = $derived(laidOut.pages);
+  /** What decides about spreads and turns: never a size that is only likely. */
+  let measuredPages = $derived(laidOut.measured);
   /**
    * Progress, reading stats and the character counter count from the primary
    * when one exists (so switching to a translation or alternate layer never
    * makes `charsRead` jump); on layer-only volumes with no primary OCR, count
    * from the active non-translation layer.
    */
-  let statPages = $derived.by(() => {
+  let countedPages = $derived.by(() => {
     void pagesRevision;
     if (
       !hasPrimaryOcr &&
@@ -751,8 +836,24 @@
     }
     return volumeData?.pages ? volumeData.pages.slice() : [];
   });
-  let page = $derived($progress?.[volume?.volume_uuid || 0] || 1);
+  let statPages = $derived(pageSource?.layout(countedPages).pages ?? countedPages);
+  /** The page read last, as recorded; 0 = none. */
+  let place = $derived($progress?.[volume?.volume_uuid || 0] || 0);
+  // It can lie beyond a folder that is still being filled: the folder's last
+  // page shows, and the recorded one stays until a page is turned.
+  let page = $derived.by(() => {
+    const read = place || 1;
+    return pages.length > 0 ? Math.min(read, pages.length) : read;
+  });
   let index = $derived(page - 1);
+  /** Without a `.mokuro` nobody can say how many pages a page folder will have. */
+  let growing = $derived(!!volume && mayGrow(volume));
+  let pageTotal = $derived(growing ? { soFar: pages.length } : pages.length);
+  $effect(() => {
+    if (!volumeUuid || volumeData?.volume_uuid !== volumeUuid) return;
+    // "You've finished it", the re-read prompt says: not when it has grown.
+    if (reopenGrownVolume(volumeUuid, pageTotal)) rereadPromptOpen = false;
+  });
   let visiblePageIndices = $derived.by(() => {
     if (!pages.length) return [];
     if (
@@ -888,6 +989,10 @@
    */
   function enterEditMode(focus?: LineRef, opts: { fork?: boolean; pulled?: boolean } = {}) {
     if (!volume || !volumeData || $settings.continuousScroll) return;
+    if (notInstalled) {
+      showSnackbar(EDIT_NEEDS_DOWNLOAD);
+      return;
+    }
     if (editingBlocked) {
       showSnackbar('The original layer is read-only — pick another layer or create a copy');
       return;
@@ -1137,6 +1242,10 @@
 
   function runLayerActionFromReader(action: LayerAction, layerId: string | null) {
     if (!volume) return;
+    if (notInstalled && action !== 'export') {
+      showSnackbar(EDIT_NEEDS_DOWNLOAD);
+      return;
+    }
     const target = layerId ?? activeLayerId;
     void runLayerAction(action, {
       volumeUuid: volume.volume_uuid,
@@ -1280,18 +1389,44 @@
   // Ink color (#256): decide the pages around the one being read AHEAD, so a
   // page mounts with its verdict settled and is inked in its first frame
   // (MangaPage hides a page whose verdict is still pending). Both modes:
-  // `index` follows continuous scroll too. Nothing at all while ink is off —
-  // the file matching below is not even computed.
-  let inkFiles = $derived.by(() =>
-    volumeData?.files && pages.length > 0 ? matchFilesToPages(volumeData.files, pages) : null
-  );
+  // `index` follows continuous scroll too. Nothing at all while ink is off.
+  // Only pages that are here: this must never make a streamed volume load one.
   $effect(() => {
     if ($pageInkSetting === 'off') return;
-    const files = inkFiles;
+    const source = pageSource;
     const current = index;
-    if (!files || current < 0) return;
-    prefetchPageInk(files, current);
+    if (!source || pages.length === 0 || current < 0) return;
+    const images: (File | undefined)[] = [];
+    const last = Math.min(pages.length - 1, current + INK_PREFETCH_AHEAD);
+    for (let i = Math.max(0, current - INK_PREFETCH_BEHIND); i <= last; i++) {
+      images[i] = source.file(i);
+    }
+    prefetchPageInk(images, current);
     return cancelInkPrefetch;
+  });
+
+  // Tell the source what is on screen: that is what makes a streamed page load.
+  // The strips tell it themselves, they know what is near.
+  let shownIndices = $derived(visiblePageIndices.join());
+  let shownBefore = 0;
+  let shownDirection: 1 | -1 = 1;
+  $effect(() => {
+    const source = pageSource;
+    if (!source || $settings.continuousScroll || !shownIndices) return;
+    const visible = shownIndices.split(',').map(Number);
+    if (visible[0] !== shownBefore) shownDirection = visible[0] < shownBefore ? -1 : 1;
+    shownBefore = visible[0];
+    source.source.setView({ visible, direction: shownDirection });
+  });
+
+  // A streamed volume without a cover gets one from its first page.
+  let coverOffered: PageSourceView | null = null;
+  $effect(() => {
+    const source = streamSource;
+    const first = source?.file(0);
+    if (!first || !volumeUuid || coverOffered === source) return;
+    coverOffered = source;
+    void coverFromFirstPage(volumeUuid, first);
   });
 
   // The print effect's controls (#256): a finished ink and paper colour per
@@ -1312,20 +1447,22 @@
   let cachedImageUrl1 = $state<string | null>(null);
   let cachedImageUrl2 = $state<string | null>(null);
 
-  // Update cache when page or volume data changes. Continuous readers render
-  // their own blob URLs, but QuickActions reads imageCache.getFile() for Anki
-  // image actions in BOTH modes — the cache must stay warm here.
+  // Update cache when the page turns, the source changes, or a page arrives. In
+  // BOTH modes: the strips' pages paint from the same shared object URLs, so a
+  // page decoded here shows at once there too, and after a switch of the mode.
   $effect(() => {
     const currentIndex = index;
-    const files = volumeData?.files;
+    const source = pageSource;
     const pgs = pages;
     // Off once this run is superseded (page turn, other volume, unmount): an
     // image that finishes loading later belongs to a page no longer shown.
     let live = true;
 
-    if (files && pgs.length > 0 && currentIndex >= 0) {
+    if (source && pgs.length > 0 && currentIndex >= 0) {
+      // Read for the dependency: any page that arrives runs this again.
+      source.file(currentIndex);
       // Update cache first (non-blocking - preloads in background)
-      imageCache.updateCache(files, pgs, currentIndex);
+      imageCache.updateCache(source.source, currentIndex);
 
       // Try to get current page image synchronously (instant if already cached)
       const syncUrl1 = imageCache.getImageSync(currentIndex);
@@ -1390,7 +1527,7 @@
     // Explicit dependency on all required reactive values
     // This ensures we don't calculate until everything is loaded
     const vol = volume;
-    const pgs = pages;
+    const pgs = measuredPages;
     const idx = index;
     const prog = $progress;
 
@@ -1446,8 +1583,7 @@
   let pageDisplay = $derived.by(() => {
     if ($settings.continuousScroll) {
       // Continuous mode: use actual visible count from the scroll reader.
-      // Only the horizontal reader reports counts — ignore a stale value
-      // after switching to vertical.
+      // The vertical strip names the page being read alone.
       if (
         effectiveScrollMode === 'horizontal' &&
         continuousVisibleCount > 1 &&
@@ -1466,7 +1602,8 @@
   let maxCharCount = $derived(getCharCount(statPages).charCount);
   let charDisplay = $derived(`${charCount} / ${maxCharCount}`);
 
-  let currentView = $derived(
+  /** Where the reader is, whether or not its pages have arrived. */
+  let openPages = $derived(
     describeView({
       volume: volume?.volume_uuid,
       pageCharCumulative,
@@ -1480,6 +1617,15 @@
       viewport: { w: windowWidth, h: windowHeight }
     })
   );
+  /** A page that never appeared was not read: no view, no time and no pause on it. */
+  let currentView = $derived(openPages && arePagesHere(openPages) ? openPages : null);
+
+  function arePagesHere({ first_page, last_page }: { first_page: number; last_page: number }) {
+    const source = streamSource;
+    if (localSource || !source) return !!localSource;
+    for (let i = first_page - 1; i < last_page; i++) if (!source.file(i)) return false;
+    return true;
+  }
 
   $effect(() => {
     viewTracker.setView(pageHidden || $readingPaused ? null : currentView, Date.now());
@@ -1494,7 +1640,7 @@
   // A paused timer resumes with the next page: any new view is reading again.
   let lastViewKey = '';
   $effect(() => {
-    const key = currentView ? viewKey(currentView) : '';
+    const key = openPages ? viewKey(openPages) : '';
     if (key === lastViewKey) return;
     lastViewKey = key;
     readingPaused.set(false);
@@ -1742,6 +1888,16 @@
     }
   }
 
+  /** Screen pixels per page pixel in paged mode, before any zoom of the user's. */
+  let pagedScale = $derived(
+    baseTransform(
+      $settings.zoomDefault,
+      pagedContentSize,
+      { width: windowWidth, height: windowHeight },
+      volumeSettings.rightToLeft ?? true
+    ).scale
+  );
+
   function rotateScrollMode() {
     const current = $settings.scrollMode;
     const order = ['auto', 'vertical', 'horizontal'] as const;
@@ -1821,8 +1977,17 @@
   // The scroll readers count from the pages they show; progress counts from the primary.
   function handleContinuousPageChange(newPage: number, _shownChars: number, isComplete: boolean) {
     if (!volume) return;
+    // The end of a folder that was read further elsewhere: the place stays past it. A strip
+    // can come to rest on the last page or the one before with no page turned.
+    if (isComplete && place > pages.length) return;
     const { charCount } = getCharCount(statPages, newPage);
-    updateProgress(volume.volume_uuid, newPage, charCount, isComplete, pages.length || undefined);
+    updateProgress(
+      volume.volume_uuid,
+      newPage,
+      charCount,
+      isComplete,
+      pages.length ? pageTotal : undefined
+    );
     activityTracker.recordActivity();
   }
 
@@ -1891,8 +2056,8 @@
   <QuickActions
     {left}
     {right}
-    src1={imageCache.getFile(index)}
-    src2={!useSinglePage ? imageCache.getFile(index + 1) : undefined}
+    src1={pageSource?.file(index)}
+    src2={!useSinglePage ? pageSource?.file(index + 1) : undefined}
     volumeUuid={volume.volume_uuid}
     page1={pageAt(index)}
     page2={!useSinglePage ? pageAt(index + 1) : undefined}
@@ -1900,8 +2065,12 @@
     page2Number={!useSinglePage ? index + 2 : undefined}
     visible={overlaysVisible}
     onEdit={toggleEditMode}
-    editEnabled={!$settings.continuousScroll && !editingBlocked && !layerLoading}
-    editBlockedReason={editingBlocked ? 'The original layer is read-only' : undefined}
+    editEnabled={!$settings.continuousScroll && !editingBlocked && !layerLoading && !notInstalled}
+    editBlockedReason={notInstalled
+      ? EDIT_NEEDS_DOWNLOAD
+      : editingBlocked
+        ? 'The original layer is read-only'
+        : undefined}
     editing={!!editSession}
     {layers}
     currentLayer={activeLayerId}
@@ -1930,8 +2099,9 @@
     />
   {/if}
   <LayerNameModal />
+  <!-- A dialog reports late that it has opened: it may close this one, never open it again. -->
   <RereadPromptModal
-    bind:open={rereadPromptOpen}
+    bind:open={() => rereadPromptOpen, (open) => (rereadPromptOpen &&= open)}
     seriesTitle={volume.series_title}
     seriesKey={normalizeSeriesKey(volume.series_title)}
     seriesVolumes={localSeriesVolumes}
@@ -1989,11 +2159,7 @@
     </button>
   {/if}
   {#if volume && pages?.length}
-    <PositionOfferBanner
-      volumeId={volume.volume_uuid}
-      pageCount={pages.length}
-      currentPage={page}
-    />
+    <PositionOfferBanner volumeId={volume.volume_uuid} pageCount={pageTotal} currentPage={page} />
     <BrowserOcrOfferModal
       {volume}
       {hasPrimaryOcr}
@@ -2017,13 +2183,13 @@
       </div>
     {/key}
   {/if}
-  {#if $settings.continuousScroll && volumeData?.files}
+  {#if $settings.continuousScroll && pageSource}
     {#if effectiveScrollMode === 'vertical'}
       <VerticalScrollReader
         --page-filter={$pageFilter}
         {pages}
         {pageAt}
-        files={volumeData.files}
+        source={pageSource}
         {volume}
         {volumeSettings}
         currentPage={page}
@@ -2039,7 +2205,7 @@
         --page-filter={$pageFilter}
         {pages}
         {pageAt}
-        files={volumeData.files}
+        source={pageSource}
         {volume}
         {volumeSettings}
         currentPage={page}
@@ -2099,11 +2265,13 @@
               in:pageIn={{ direction: pageDirection }}
               out:pageOut={{ direction: pageDirection }}
             >
-              {#if volumeData?.files}
+              {#if pageSource}
                 {#if showSecondPage()}
-                  <MangaPage
+                  <PageSlot
+                    source={pageSource}
+                    scale={pagedScale}
+                    rtl={volumeSettings.rightToLeft ?? true}
                     page={pageAt(index + 1)}
-                    src={imageCache.getFile(index + 1)!}
                     cachedUrl={cachedImageUrl2}
                     volumeUuid={volume.volume_uuid}
                     pageIndex={index + 1}
@@ -2112,9 +2280,11 @@
                     {editSession}
                   />
                 {/if}
-                <MangaPage
+                <PageSlot
+                  source={pageSource}
+                  scale={pagedScale}
+                  rtl={volumeSettings.rightToLeft ?? true}
                   page={pageAt(index)}
-                  src={imageCache.getFile(index)!}
                   cachedUrl={cachedImageUrl1}
                   volumeUuid={volume.volume_uuid}
                   pageIndex={index}
@@ -2162,7 +2332,9 @@
       onCopyRaw={() => {}}
       onAddToAnki={handleContextMenuAddToAnki}
       onClose={() => (showContextMenu = false)}
-      onEditText={!$settings.continuousScroll && contextMenuData.blockIndex !== undefined
+      onEditText={!$settings.continuousScroll &&
+      !notInstalled &&
+      contextMenuData.blockIndex !== undefined
         ? handleContextMenuEditText
         : undefined}
     />
@@ -2172,20 +2344,27 @@
   <div class="fixed top-1/2 left-1/2 z-50">
     <Spinner />
   </div>
+{:else if opened && (!volume || streamOf(volume))}
+  <div class="flex h-screen w-screen flex-col items-center justify-center gap-4">
+    {#if streamSource && pages.length === 0}
+      <!-- A folder whose upload has only begun. Its pages show as they come. -->
+      <p class="text-lg text-gray-400">This volume has no pages yet</p>
+      <p class="text-sm text-gray-500">It may still be uploading.</p>
+      <button
+        class="rounded bg-primary-600 px-4 py-2 text-white hover:bg-primary-700"
+        onclick={() => navigateBack()}
+      >
+        Go Back
+      </button>
+    {:else}
+      <Spinner size="12" />
+    {/if}
+  </div>
 {:else if volume && needsDownload(volume)}
   <!-- The row is real (its history is why it is kept) but its pages are not on
        this device. Reachable by opening an old link or a bookmark; the catalog
        offers a download instead of opening it. -->
-  <div class="flex h-screen w-screen flex-col items-center justify-center gap-4">
-    <p class="text-lg text-gray-400">This volume is not on this device</p>
-    <p class="text-sm text-gray-500">Download it again from the series page to read it.</p>
-    <button
-      class="rounded bg-primary-600 px-4 py-2 text-white hover:bg-primary-700"
-      onclick={() => navigateBack()}
-    >
-      Go Back
-    </button>
-  </div>
+  <VolumeNotHere {volume} />
 {:else}
   <!-- Volume not found or no data -->
   <div class="flex h-screen w-screen flex-col items-center justify-center gap-4">

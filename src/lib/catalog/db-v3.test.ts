@@ -322,6 +322,18 @@ describe('processThumbnails: a blank cover', () => {
     }
   );
 
+  // Its cover is its page folder's, or made from the first page when it is opened.
+  it.each(['the in-memory rows', 'the table'])(
+    'stays on a volume that is streamed, found in %s',
+    async (source) => {
+      const stream = { account_scope: 'webdav:a', provider: 'webdav', path: 'S/V' };
+      const db = await given(blankRow({ metadata_only: true, stream }));
+      await db.processThumbnails(5, source === 'the table' ? undefined : await snapshot());
+      expect((await db.volumes.get('uuid-1'))!.thumbnail?.size).toBe(268);
+      expect(invalidate).not.toHaveBeenCalled();
+    }
+  );
+
   it('costs a healthy library no database read, small covers included', async () => {
     const small = Object.values(NOT_BLANK).map((bytes, i) =>
       row({

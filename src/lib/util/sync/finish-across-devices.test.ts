@@ -22,9 +22,11 @@ import {
   jumpToPosition,
   markVolumeAsComplete,
   markVolumeAsUnread,
+  reopenGrownVolume,
   updateProgress,
   volumesWithTrash
 } from '#lib/settings/volume-data.js';
+import type { PageTotal } from '#lib/catalog/volume-state.js';
 import { updateVolumeStats } from '#lib/util/volume-editor.js';
 import { _resetHistoryTurns, _setHistoryTurnsForTest } from '#lib/reading-history/turns-store.js';
 import { unifiedSyncService } from './unified-sync-service';
@@ -42,16 +44,19 @@ function on(record: Copy, minute: number, act: () => void): VolumeData {
   act();
   return get(volumesWithTrash).v;
 }
-const turn = (record: Copy, minute: number, page: number) =>
-  on(record, minute, () => updateProgress('v', page, page * 10, page >= PAGES - 1, PAGES));
+const turn = (record: Copy, minute: number, page: number, mayGrow = false) =>
+  on(record, minute, () => {
+    const total = mayGrow ? { soFar: PAGES } : PAGES;
+    updateProgress('v', page, page * 10, page >= PAGES - 1, total);
+  });
 const adopt = (record: Copy, from: VolumeData, completed?: boolean) =>
   on(record, 500, () =>
     adoptPosition('v', from.progress, from.chars, completed, Date.parse(from.lastProgressUpdate))
   );
 const unread = (record: Copy, minute: number) => on(record, minute, () => markVolumeAsUnread('v'));
-/** What an older client leaves of a record: every field but the new one. */
+/** What an older client leaves of a record: every field but the new ones. */
 const older = (record: VolumeData) =>
-  new VolumeData({ ...record, finishClearedAt: undefined } as object);
+  new VolumeData({ ...record, finishClearedAt: undefined, finishedPages: undefined } as object);
 
 const bytes = (record: VolumeData) => JSON.stringify(record);
 const mergeInto = (local: VolumeData, cloud: VolumeData): VolumeData =>
@@ -282,6 +287,113 @@ describe('what was taken back stays so', () => {
   });
 });
 
+describe('a finish of a folder that was still being filled', () => {
+  /** Read to the end of the 45 pages there were. */
+  const soFar = () => on(synced, 10, () => updateProgress('v', 45, 0, true, { soFar: 45 }));
+  const grown = (record: VolumeData, minute: number, total: PageTotal = PAGES) =>
+    on(record, minute, () => reopenGrownVolume('v', total));
+
+  it('brings its page count to a device that never heard of it, which takes both back', () => {
+    const merged = merge(turn(synced, 12, 41), soFar());
+    expect(merged).toMatchObject({ ...FINISH, progress: 41, finishedPages: 45 });
+    const opened = grown(merged, 20);
+    expect(opened).toMatchObject({ ...NONE, progress: 41 });
+    expect(merge(opened, soFar())).toMatchObject(NONE);
+  });
+
+  it('once taken back stays so, also beside a finish that was borrowed', () => {
+    const reopened = grown(soFar(), 60);
+    expect(reopened).toMatchObject({ ...NONE, finishClearedAt: iso(10) });
+    expect(bytes(reopened)).not.toContain('finishedPages');
+    expect(merge(reopened, soFar())).toMatchObject(NONE);
+    const borrowed = merge(turn(synced, 70, 44), soFar());
+    expect(borrowed).toMatchObject({ ...FINISH, progress: 44 });
+    expect(merge(borrowed, reopened)).toMatchObject({ ...NONE, progress: 44 });
+    // The real end, read afterwards, is a finish like any other.
+    expect(merge(turn(reopened, 90, PAGES), soFar())).toMatchObject({
+      completed: true,
+      completedAt: iso(90)
+    });
+  });
+
+  it('takes back that finish alone, not one of the whole that it has not heard of', () => {
+    const phone = turn(grown(soFar(), 20), 25, PAGES);
+    expect(phone).toMatchObject({ completed: true, completedAt: iso(25) });
+    // Its upload is still to come when the other device opens the volume and reads there.
+    const tablet = turn(grown(soFar(), 60), 61, 44);
+    expect(tablet).toMatchObject({ ...NONE, progress: 44 });
+    expect(merge(tablet, phone)).toMatchObject({
+      completed: true,
+      completedAt: iso(25),
+      progress: 44,
+      lastProgressUpdate: iso(61)
+    });
+    // Turned back within minutes there, it was taken back by the reader: that stays so.
+    const back = turn(phone, 27, 150);
+    expect(merge(turn(tablet, 62, 45), back)).toMatchObject({ completed: false, progress: 45 });
+  });
+
+  it('gives way to the finish of the whole on the page that device went to since', () => {
+    const phone = turn(turn(grown(soFar(), 20), 25, PAGES, true), 40, 9, true);
+    expect(phone).toMatchObject({ completed: true, completedAt: iso(25), progress: 9 });
+    // Moved there with the volume closed: nobody has counted its pages.
+    const moved = adopt(soFar(), phone);
+    expect(moved).toMatchObject({ ...FINISH, progress: 9, finishedPages: 45 });
+    expect(merge(moved, phone)).toMatchObject({ completed: true, completedAt: iso(25) });
+    expect(merge(grown(moved, 60), phone)).toMatchObject({ completed: true, completedAt: iso(25) });
+  });
+
+  it('is replaced by the finish of the whole where that device left its place', () => {
+    const phone = turn(grown(soFar(), 20), 25, PAGES, true);
+    const place = (record: Copy, completed?: boolean, total?: PageTotal) =>
+      on(record, 60, () => adoptPosition('v', PAGES, 2000, completed, at(25), total));
+    // The volume closed; open, its new pages not listed yet; open, with all of them.
+    for (const moved of [
+      place(soFar()),
+      place(soFar(), false, { soFar: 45 }),
+      place(soFar(), true, { soFar: PAGES })
+    ]) {
+      const opened = grown(moved, 61, { soFar: PAGES });
+      expect(opened).toMatchObject({ completed: true, completedAt: iso(25), finishedPages: PAGES });
+      expect(merge(opened, phone).completedAt).toBe(iso(25));
+      expect(merge(turn(opened, 62, PAGES - 1, true), phone)).toMatchObject({
+        completed: true,
+        completedAt: iso(25),
+        progress: PAGES - 1
+      });
+    }
+  });
+
+  it('leaves no count behind when it is un-read, reset or replaced', () => {
+    for (const act of [
+      () => markVolumeAsUnread('v'),
+      () => archiveAndResetVolumes(['v']),
+      () => updateVolumeStats('v', { completed: false })
+    ]) {
+      expect(bytes(on(soFar(), 60, act))).not.toContain('finishedPages');
+    }
+    const whole = on(synced, 80, () => updateProgress('v', PAGES, 2000, true, PAGES));
+    expect(merge(whole, soFar()).finishedPages).toBeUndefined();
+  });
+
+  it('settles beside a copy on the same page whose count is gone or another', () => {
+    const other = (finishedPages?: number) => new VolumeData({ ...soFar(), finishedPages });
+    for (const copy of [older(soFar()), other(), other(46)]) merge(soFar(), copy);
+    // Also where both say when a finish was taken back.
+    const jumped = (soFar?: number, readAt = 10, timeReadInMinutes = 0) =>
+      on(new VolumeData({ ...synced, timeReadInMinutes }), 60, () =>
+        jumpToPosition('v', 45, 0, true, at(readAt), soFar === undefined ? 45 : { soFar })
+      );
+    expect(merge(jumped(45), jumped()).finishedPages).toBeUndefined();
+    merge(jumped(45), jumped(46));
+    // The later finish, and the record of either: its count picks neither.
+    for (const minutes of [5, 9]) merge(jumped(45, 10, 7), jumped(undefined, 12, minutes));
+    const back = on(soFar(), 12, () => updateProgress('v', 20, 200, false, { soFar: 45 }));
+    expect(back).toMatchObject({ completed: false, finishedPages: 45 });
+    merge(back, new VolumeData({ ...back, finishedPages: undefined }));
+  });
+});
+
 describe('two or three devices settle on one record', () => {
   /** Devices that sync through one file. */
   function fleet(devices: Copy[]) {
@@ -344,13 +456,17 @@ describe('two or three devices settle on one record', () => {
     }
   });
 
-  /** What the devices end up with; `ended` if one of them reached the end. */
-  function history(seed: number, takeBack: boolean) {
+  function random(seed: number) {
     let state = seed;
-    const pick = (n: number) => {
+    return (n: number) => {
       state = (Math.imul(state, 1103515245) + 12345) >>> 0;
       return (state >>> 16) % n;
     };
+  }
+
+  /** What the devices end up with; `ended` if one of them reached the end. */
+  function history(seed: number, takeBack: boolean, growing = false) {
+    const pick = random(seed);
     const devices: Copy[] = new Array(2 + (seed % 2)).fill(undefined);
     const { sync, settle } = fleet(devices);
     let pushed: VolumeData | undefined;
@@ -368,7 +484,7 @@ describe('two or three devices settle on one record', () => {
       const page = pick(3) ? 1 + pick(190) : PAGES;
       if (act < 3) sync(i);
       else if (act < 5) devices[i] = turn(devices[i], minute, page);
-      else if (act < 6) devices[i] = turn(devices[i], minute, PAGES);
+      else if (act < 6) devices[i] = turn(devices[i], minute, PAGES, growing && !!pick(2));
       else if (act < 8 && pushed) {
         // Moved, silently or by "Jump", to the page another device pushed last.
         const { progress, chars, lastProgressUpdate } = pushed;
@@ -376,7 +492,10 @@ describe('two or three devices settle on one record', () => {
         const atEnd = progress === PAGES;
         devices[i] = on(devices[i], minute, () => {
           if (act < 7) adoptPosition('v', progress, chars, pick(2) ? atEnd : undefined, readAt);
-          else if (devices[i]) jumpToPosition('v', progress, chars, atEnd, readAt, PAGES);
+          else if (devices[i]) {
+            const total = growing && pick(2) ? { soFar: PAGES } : PAGES;
+            jumpToPosition('v', progress, chars, atEnd, readAt, total);
+          }
         });
       } else if (act >= 8 && devices[i]) devices[i] = on(devices[i], minute, taking[pick(3)]);
       ended ||= devices.some((record) => record?.completed);
@@ -388,8 +507,55 @@ describe('two or three devices settle on one record', () => {
   it('after any history, and lose no finish nobody took back', () => {
     for (let seed = 1; seed <= 400; seed++) {
       history(seed, true);
+      history(seed, true, true);
+      expect(!!history(seed, false, true).settled?.completed).toBe(
+        history(seed, false, true).ended
+      );
       const { settled, ended } = history(seed, false);
       expect(!!settled?.completed, `seed ${seed}`).toBe(ended);
+    }
+  });
+
+  /** A folder of 45 pages gets the rest at `filled`; whoever opens it counts its pages then. */
+  function fillingFolder(seed: number) {
+    const pick = random(seed);
+    const devices: Copy[] = new Array(2 + (seed % 2)).fill(undefined);
+    const { sync, settle } = fleet(devices);
+    const filled = 11 * (3 + pick(8));
+    let pushed: VolumeData | undefined;
+    let end: string | undefined;
+    const open = (i: number, minute: number, act = () => {}) => {
+      const soFar = minute < filled ? 45 : PAGES;
+      devices[i] = on(devices[i], minute, () => {
+        reopenGrownVolume('v', { soFar });
+        act();
+      });
+    };
+    for (let step = 1; step <= 16; step++) {
+      const [minute, i, act] = [step * 11, pick(devices.length), pick(8)];
+      const pages = minute < filled ? 45 : PAGES;
+      const page = pick(2) ? pages - pick(2) : 1 + pick(pages);
+      if (act < 3) sync(i);
+      else if (act < 7) {
+        open(i, minute, () =>
+          updateProgress('v', page, page * 10, page >= pages - 1, { soFar: pages })
+        );
+        if (pages === PAGES && page >= PAGES - 1) end = iso(minute);
+      } else if (pushed) devices[i] = adopt(devices[i], pushed);
+      if (devices[i]?.progress && pick(2)) pushed = devices[i];
+    }
+    settle();
+    devices.forEach((_, i) => open(i, 300 + i));
+    return { settled: settle(), filled: iso(filled), end };
+  }
+
+  it('after any history of a folder that fills up: finished once its real end was read', () => {
+    for (let seed = 1; seed <= 600; seed++) {
+      const { settled, filled, end } = fillingFolder(seed);
+      const story = `seed ${seed}: ${bytes(settled!)}`;
+      expect(!!settled?.completed, story).toBe(!!end);
+      // Never under the date of the part.
+      if (settled?.completedAt) expect(settled.completedAt >= filled, story).toBe(true);
     }
   });
 });

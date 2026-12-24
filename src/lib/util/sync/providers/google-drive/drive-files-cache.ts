@@ -3,13 +3,60 @@ import { driveApiClient, escapeNameForDriveQuery, isDriveAuthFailure } from './a
 import { GOOGLE_DRIVE_CONFIG } from './constants';
 import type { CacheAddMetadata, ChangeFeedResult, CloudCache } from '../../cloud-cache-interface';
 import { CoalescedCacheStore } from '../../coalesced-cache-store';
-import { replaceFolderInStore } from '../../listing-mutations';
-import type { DriveFileMetadata } from '../../provider-interface';
-import { foldFolderName, isRootConfigFile, isSidecarFile } from '../../syncable-file';
-import { compareByAge } from '../../folder-deduplicator';
+import { replaceFolderInStore, type FolderEntries } from '../../listing-mutations';
+import { filesNotIn } from '../../page-folder-guard';
+import { findPageFolder, groupPageFolders, isImageName, samePageFolders } from '../../page-folders';
+import type {
+  DriveFileMetadata,
+  LibraryListing,
+  ListLibraryOptions,
+  RootListing
+} from '../../provider-interface';
+import { foldFolderName, isCbzFile, isDirectlyInFolder, isSyncableFile } from '../../syncable-file';
+import {
+  compareByAge,
+  holdsPagesApart,
+  type FolderInfo,
+  type FolderItem
+} from '../../folder-deduplicator';
 import type { DriveChange, DriveFile } from './constants';
-import { HISTORY_FOLDER, isHistoryFileName } from '#lib/reading-history/paths.js';
-import { driveHistoryPath } from './drive-history-path';
+import { HISTORY_FOLDER } from '#lib/reading-history/paths.js';
+import {
+  DriveLister,
+  lookUpFolder,
+  saveFound,
+  type DriveListing,
+  type DriveSeriesListing,
+  type Settled
+} from './drive-listing';
+import {
+  arePagesApart,
+  evidenceAfter,
+  isGone,
+  replayPageFolders,
+  showsItsImages,
+  type FeedPlan,
+  type PageEvidence
+} from './drive-page-feed';
+import {
+  candidatesOf,
+  driveEntry,
+  driveFolderOf,
+  fileKind,
+  FOLDER_MIME,
+  isPageImage,
+  LibraryTree,
+  NO_PAGES,
+  placeFile,
+  READER_FOLDER,
+  sameIds,
+  treeFileOf,
+  type BookMap,
+  type FileKind,
+  type FolderMap,
+  type PageFolderIds,
+  type PagesInside
+} from './drive-tree';
 import {
   cloudBunkoMergesDuplicates,
   refreshCloudBunkoMarker
@@ -41,11 +88,13 @@ const MAX_DEDUP_REFETCHES = 2;
 /** Which listed folders are directly in My Drive. */
 type TopLevelTest = (f: DriveFile) => boolean;
 
-/** Folder id → its name and (first) parent: what placing a file by its folders needs. */
-type FolderMap = Map<string, { name: string; parent?: string }>;
-
-const READER_FOLDER = GOOGLE_DRIVE_CONFIG.FOLDER_NAMES.READER;
-const FOLDER_MIME = GOOGLE_DRIVE_CONFIG.MIME_TYPES.FOLDER;
+/**
+ * Set while the account's last listing held page folders. Without it the first
+ * listing of a session asks for everything, and stops at the first run of pages.
+ */
+const PAGE_FOLDERS_KEY = 'gdrive_page_folders';
+/** The covers of an account without page folders whose listing took them for pages. */
+const COVERS_KEY = 'gdrive_known_covers';
 
 /**
  * How long the change feed may stand in for a whole-account listing. A
@@ -59,6 +108,13 @@ export const CHANGE_FEED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
  * listing it would save — a 12,500-file account lists in 13 pages.
  */
 export const MAX_CHANGE_PAGES = 13;
+/**
+ * With page folders a listing takes few requests and the log many (a page is an
+ * entry): the log is read as far as the last listing went, but at least this far.
+ */
+const MIN_CHANGE_PAGES = 4;
+/** Lookups of unknown folders that images alone may cost one batch. */
+const MAX_IMAGE_LOOKUPS = 20;
 
 /**
  * With no feed to read (no position, or a feed Drive will not serve), a
@@ -79,78 +135,6 @@ const CHANGE_FIELDS =
 
 /** Walk bound for a folder's ancestors: the reader's deepest path is three folders. */
 const MAX_FOLDER_DEPTH = 8;
-
-/** The cache's file kinds, by name; null = a folder, or nothing the reader syncs. */
-type FileKind = 'archive' | 'history' | 'sidecar' | 'root-config';
-
-function fileKind(file: { name: string; mimeType?: string }): FileKind | null {
-  if (file.mimeType === FOLDER_MIME) return null;
-  if (file.name.endsWith('.cbz')) return 'archive';
-  // Reading history: placed by its full path, never by parent name.
-  if (isHistoryFileName(file.name)) return 'history';
-  // .mokuro / .mokuro.gz / cover images AND the per-series index
-  // `<Series>/series.json`. Hand-rolling this test is what made series.json
-  // invisible on Drive while every other provider listed it — the shared
-  // allowlist is the only definition.
-  if (isSidecarFile(file.name)) return 'sidecar';
-  // volume-data.json, profiles.json, catalog.json, …
-  if (isRootConfigFile(file.name)) return 'root-config';
-  return null;
-}
-
-/**
- * Where ONE listed file lives in the cache — its group key and its entry —
- * judged by the folders it sits in; null when it is not the reader's. The one
- * rule for the whole-account fetch and the change feed alike:
- *
- * - archives and sidecars: `<parent>/<name>`, grouped by the parent folder's
- *   name; unplaceable without a known parent;
- * - reading history, two folders deep (`mokuro-reader/history/<device>/<file>`):
- *   its full path, grouped under `history` like every other provider;
- * - root config, keyed by BASENAME (`get()`/`has()` derive the key from
- *   `path.split('/')[0]`, so `catalog.json` is its own key) — unless it lives
- *   in a SERIES folder. Cached at the bare name, such a copy would shadow the
- *   real root copy and readers would fetch the wrong file, so it keeps its
- *   full `<Series>/<name>` path and is grouped with the series, exactly like
- *   the archives and sidecars — the same guard MEGA applies with
- *   `isJson && pathParts.length === 0`.
- */
-function placeFile(
-  file: DriveFile,
-  folders: FolderMap
-): { key: string; entry: DriveFileMetadata } | null {
-  const kind = fileKind(file);
-  if (!kind) return null;
-  const parentId = file.parents?.[0];
-  const parentName = parentId ? folders.get(parentId)?.name : undefined;
-  const entry = (path: string): DriveFileMetadata => ({
-    provider: 'google-drive',
-    fileId: file.id,
-    name: file.name,
-    modifiedTime: file.modifiedTime || new Date().toISOString(),
-    size: file.size ? parseInt(file.size) : 0,
-    path,
-    description: file.description,
-    parentId,
-    // A change entry carries the file's version; the listing does not ask.
-    ...(file.version ? { revision: String(file.version) } : {})
-  });
-  switch (kind) {
-    case 'archive':
-    case 'sidecar':
-      return parentName ? { key: parentName, entry: entry(`${parentName}/${file.name}`) } : null;
-    case 'history': {
-      const path = driveHistoryPath(file, folders, READER_FOLDER);
-      return path ? { key: HISTORY_FOLDER, entry: entry(path) } : null;
-    }
-    case 'root-config': {
-      const series = parentName && parentName !== READER_FOLDER ? parentName : null;
-      return series
-        ? { key: series, entry: entry(`${series}/${file.name}`) }
-        : { key: file.name.toLowerCase(), entry: entry(file.name) };
-    }
-  }
-}
 
 /** Does `start`, or any folder above it in `folders`, belong to `ids`? */
 function descendsFrom(start: string | undefined, ids: ReadonlySet<string>, folders: FolderMap) {
@@ -200,27 +184,12 @@ function heldIsNewer(held: DriveFileMetadata, file: DriveFile): boolean {
   return Number.isFinite(heldAt) && Number.isFinite(listedAt) && heldAt > listedAt;
 }
 
-/** Everything one change-feed read decided, so the apply can run again on another map. */
-interface FeedPlan {
-  /** The folder map after this batch: live folders only. */
-  folders: FolderMap;
-  /**
-   * Folders deleted, trashed or no longer ours, AND every folder that sits
-   * under one once the batch's own moves are applied (Drive takes a folder's
-   * contents with it). Closed: a file has left with its folder exactly when
-   * its parent is in here.
-   */
-  removed: ReadonlySet<string>;
-  /** Folders renamed, moved or new: whatever is under them is placed again. */
-  moved: ReadonlySet<string>;
-  /** The non-folder changes, in feed order. */
-  files: DriveChange[];
-}
-
-/** Is this change the file's departure from what the listing would hold? */
-function isGone(change: DriveChange): boolean {
-  const file = change.file;
-  return !!change.removed || !file || !!file.trashed || file.ownedByMe === false;
+/** How the entries of a cache map are placed, and whether that differs from before. */
+interface Placing {
+  tree: LibraryTree;
+  pages: PageFolderIds;
+  /** A page folder came or went: what lies in it is filed differently now. */
+  changed: boolean;
 }
 
 /**
@@ -230,23 +199,32 @@ function isGone(change: DriveChange): boolean {
  */
 function applyFeed(
   map: Map<string, DriveFileMetadata[]>,
-  plan: FeedPlan
+  plan: FeedPlan,
+  { tree, pages, changed }: Placing
 ): Map<string, DriveFileMetadata[]> {
+  if (plan.files.length + plan.removed.size + plan.moved.size === 0 && !changed) return map;
   let next = map;
   const writable = () => {
     if (next === map) next = new Map(map);
     return next;
   };
+  // One pass, not one per change: a volume of pages is 200 changes, each of a
+  // file the cache does not hold.
+  const keys = new Map<string, string>();
+  for (const [key, files] of map) {
+    for (const { fileId } of files) if (!keys.has(fileId)) keys.set(fileId, key);
+  }
   const find = (fileId: string) => {
-    for (const [key, files] of next) {
-      const index = files.findIndex((f) => f.fileId === fileId);
-      if (index >= 0) return { key, index, entry: files[index] };
-    }
-    return null;
+    const key = keys.get(fileId);
+    if (key === undefined) return null;
+    const files = next.get(key)!;
+    const index = files.findIndex((f) => f.fileId === fileId);
+    return { key, index, entry: files[index] };
   };
   const remove = (fileId: string) => {
     const held = find(fileId);
     if (!held) return;
+    keys.delete(fileId);
     const files = next.get(held.key)!.filter((f) => f.fileId !== fileId);
     if (files.length === 0) writable().delete(held.key);
     else writable().set(held.key, files);
@@ -260,30 +238,31 @@ function applyFeed(
       return;
     }
     if (held) remove(entry.fileId);
+    keys.set(entry.fileId, key);
     writable().set(key, [...(next.get(key) ?? []), entry]);
   };
 
   // Folders first: what sits in a removed one is gone with it (Drive takes
   // the children too), what sits under a renamed or moved one has a new path.
-  if (plan.removed.size > 0 || plan.moved.size > 0) {
+  if (plan.removed.size > 0 || plan.moved.size > 0 || changed) {
     for (const [key, files] of map) {
       for (const entry of files) {
         if (entry.parentId && plan.removed.has(entry.parentId)) {
           remove(entry.fileId);
           continue;
         }
-        if (!descendsFrom(entry.parentId, plan.moved, plan.folders)) continue;
-        const placed = placeFile(
-          {
-            id: entry.fileId,
-            name: entry.name ?? entry.path.split('/').pop() ?? entry.path,
-            mimeType: '',
-            parents: entry.parentId ? [entry.parentId] : []
-          },
-          plan.folders
-        );
-        if (!placed) remove(entry.fileId);
-        else if (placed.key !== key || placed.entry.path !== entry.path) {
+        const moved = descendsFrom(entry.parentId, plan.moved, plan.folders);
+        if (!moved && !(changed && entry.parentId && plan.folders.has(entry.parentId))) continue;
+        const file: DriveFile = {
+          id: entry.fileId,
+          name: entry.name ?? entry.path.split('/').pop() ?? entry.path,
+          mimeType: '',
+          parents: entry.parentId ? [entry.parentId] : []
+        };
+        const placed = placeFile(file, tree, pages);
+        if (!placed) {
+          if (moved || isPageImage(treeFileOf(file), tree, pages)) remove(entry.fileId);
+        } else if (placed.key !== key || placed.entry.path !== entry.path) {
           put(placed.key, { ...entry, path: placed.entry.path });
         }
       }
@@ -293,7 +272,7 @@ function applyFeed(
   for (const change of plan.files) {
     const fileId = change.file?.id ?? change.fileId;
     if (!fileId) continue;
-    const placed = isGone(change) ? null : placeFile(change.file!, plan.folders);
+    const placed = isGone(change) ? null : placeFile(change.file!, tree, pages);
     const held = find(fileId);
     if (!placed) {
       if (held) remove(fileId);
@@ -305,6 +284,71 @@ function applyFeed(
     put(placed.key, placed.entry);
   }
   return next;
+}
+
+/**
+ * A listing as the cache holds it (see `placeFile`, the rule the change feed
+ * applies too). Archives and sidecars first, then root config, then history: the
+ * order `get()` picks the first of several files of one path by.
+ */
+function filesOf({ items, tree, pages }: DriveListing): Map<string, DriveFileMetadata[]> {
+  const byKind: Record<FileKind, DriveFile[]> = {
+    archive: [],
+    sidecar: [],
+    'root-config': [],
+    history: []
+  };
+  for (const item of items) {
+    const kind = fileKind(item);
+    if (kind) byKind[kind].push(item);
+  }
+  const files = new Map<string, DriveFileMetadata[]>();
+  for (const file of Object.values(byKind).flat()) {
+    const placed = placeFile(file, tree, pages);
+    if (!placed) continue;
+    const existing = files.get(placed.key);
+    if (existing) existing.push(placed.entry);
+    else files.set(placed.key, [placed.entry]);
+  }
+  return files;
+}
+
+/**
+ * Does the listing hold duplicate folders the dedup would merge? Judged from
+ * the items already in hand, so that a library without any never pays for the
+ * dedup's own query of all folders. Page folders of one name are no duplicates:
+ * known by `pageFolderIds`, since the items need not include their images.
+ */
+async function hasMergeableFolders(
+  foldersByKey: Map<string, DriveFile[]>,
+  items: DriveFile[],
+  pageFolderIds: ReadonlySet<string>
+): Promise<boolean> {
+  const groups = [...foldersByKey.values()].filter((group) => group.length > 1);
+  if (groups.length === 0) return false;
+  const folders: FolderInfo[] = [];
+  const contents = new Map<string, FolderItem[]>();
+  for (const item of items) {
+    const isFolder = item.mimeType === FOLDER_MIME;
+    const parentId = item.parents?.[0] ?? null;
+    if (isFolder) folders.push({ id: item.id, name: item.name, parentId });
+    if (!parentId) continue;
+    const held = contents.get(parentId) ?? [];
+    held.push({ id: item.id, name: item.name, isFolder });
+    contents.set(parentId, held);
+  }
+  for (const group of groups) {
+    const ids = group.map((folder) => folder.id);
+    const apart = await holdsPagesApart(
+      ids,
+      folders,
+      READER_FOLDER,
+      (id) => contents.get(id) ?? [],
+      pageFolderIds
+    );
+    if (!apart) return true;
+  }
+  return false;
 }
 
 /**
@@ -388,18 +432,14 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   private notTopLevel = new Map<string, string>();
   private topLevelPromise: Promise<TopLevelTest | null> | null = null;
   private fetchPromise: Promise<void> | null = null;
+  /** Does the fetch in flight ignore stored verdicts (`ListLibraryOptions.lookAgain`)? */
+  private fetchLooksAgain = false;
   /**
    * How many times IN A ROW a dedup-triggered refetch has re-entered
    * `fetchAllFiles`. Reset by any fetch that is not itself dedup-triggered.
    * See {@link MAX_DEDUP_REFETCHES}.
    */
   private dedupRefetchDepth = 0;
-  /**
-   * Mutations applied to the live cache WHILE a whole-account fetch is in
-   * flight, so the fetch can replay them onto its own result instead of
-   * throwing them away. `null` when no fetch is running — see {@link mutate}.
-   */
-  private mutationsDuringFetch: CacheMutation[] | null = null;
   /**
    * Bumped by anything that invalidates the cache outright (`clearCache`,
    * which logout and account switching go through). A fetch that started
@@ -412,6 +452,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * its parent's id, and the path is built from names.
    */
   private folders: FolderMap = new Map();
+  /**
+   * The rest of what recognising page folders needs, kept in step with
+   * {@link folders} by the listing and the feed: books the cache does not hold,
+   * which volume folders hold a page, and the page folders those made.
+   */
+  private books: BookMap = new Map();
+  private pagesInside: PagesInside = new Map();
+  private pages: PageFolderIds = NO_PAGES;
+  /** Requests the last whole-account listing took. */
+  private listingRequests = MAX_CHANGE_PAGES;
+  private lister = new DriveLister();
   /**
    * Where the change feed resumes (`changes.list`'s page token), and the
    * cache generation it belongs to. Taken before a whole-account walk, so it
@@ -429,11 +480,28 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   private feedUnavailable = false;
   /** Bumped when a whole-account fetch starts: a feed read it overtook is dropped. */
   private fetchEpoch = 0;
+  /**
+   * The {@link fetchEpoch} in which a listing of one series lacked an archive the cache
+   * had, until a whole-account listing that BEGAN after that has landed. What the archive
+   * is called now nothing says: it left the cache, and the feed moves only what the cache
+   * holds; a listing already under way may have read the old name. Not told by dropping {@link changesToken}: that listing, or a
+   * feed read, puts one back.
+   */
+  private archiveLeftInEpoch: number | null = null;
   private feedPromise: Promise<ChangeFeedResult> | null = null;
 
   get store() {
     // Return Map grouped by series for efficient series-based operations
     return this.cache;
+  }
+
+  /** The same listing, page folders included. */
+  get listing() {
+    return this.cache;
+  }
+
+  listedAccountId(): string | null {
+    return this.cache.hasListing() ? this.readerFolderId : null;
   }
 
   get isFetchingState() {
@@ -465,12 +533,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * re-entry counter, so an ordinary refresh is never charged for an earlier
    * dedup storm.
    */
-  async fetchAllFiles(options?: { dedupRefetch?: boolean }): Promise<void> {
+  async fetchAllFiles(options?: ListLibraryOptions & { dedupRefetch?: boolean }): Promise<void> {
     if (this.fetchingFlag) {
       console.log('Drive files cache fetch already in progress');
       // Return existing promise to allow callers to wait
       if (this.fetchPromise) {
-        return this.fetchPromise;
+        if (!options?.lookAgain || this.fetchLooksAgain) return this.fetchPromise;
+        // That one trusts stored verdicts: list again after it, unless the
+        // account went away meanwhile.
+        const generation = this.cacheGeneration;
+        await this.fetchPromise;
+        return this.cacheGeneration === generation ? this.fetchAllFiles(options) : undefined;
       }
       return;
     }
@@ -478,12 +551,13 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     if (!options?.dedupRefetch) this.dedupRefetchDepth = 0;
 
     this.fetchingFlag = true;
-    this.fetchEpoch += 1;
+    this.fetchLooksAgain = !!options?.lookAgain;
+    const epoch = ++this.fetchEpoch;
     this.isFetchingStore.set(true);
     // From here until the swap below, every mutation is recorded as well as
     // applied, so the snapshot this fetch is about to take cannot erase the
     // uploads that land while it pages. See `mutate`.
-    this.mutationsDuringFetch = [];
+    const listing = this.cache.beginListing();
     const startedAtGeneration = this.cacheGeneration;
 
     // Create promise for this fetch operation
@@ -497,26 +571,20 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         // twice changes nothing), never missed.
         const startToken = await this.takeStartPageToken();
 
-        // Get only files owned by the user (guarantees edit permissions)
-        // This filters out viewer-only shared files while keeping shared files with edit access that user owns
-        const allItems = await driveApiClient.listFiles(
-          `'me' in owners and trashed=false`,
-          'files(id,name,mimeType,modifiedTime,size,parents,description,createdTime)'
-        );
+        const found = await this.listAccount(startedAtGeneration, options);
+        if (!found) {
+          console.log('Drive files cache was cleared mid-fetch; discarding this listing');
+          return;
+        }
+        const { items: allItems, readerFolders, readerFolderId, pageFolders } = found;
         console.log('Found items:', allItems);
 
         // Count by file type
         const typeCounts: Record<string, number> = {};
-        const cbzFiles: DriveFile[] = [];
-        const sidecarFiles: DriveFile[] = [];
-        const rootConfigFiles: DriveFile[] = [];
-        const historyFiles: DriveFile[] = [];
-        // id -> name + parent, for paths deeper than one folder (history/<device>/…)
-        const folders: FolderMap = new Map();
+        const kindCounts: Partial<Record<FileKind, number>> = {};
         const foundFolderNames: string[] = [];
-        const readerFolders: DriveFile[] = [];
-        const seenFolderKeys = new Set<string>();
-        let hasDuplicateFolders = false;
+        let volumeDataCount = 0;
+        const foldersByKey = new Map<string, DriveFile[]>();
 
         for (const item of allItems) {
           const ext =
@@ -526,36 +594,20 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
           typeCounts[ext] = (typeCounts[ext] || 0) + 1;
 
           if (item.mimeType === FOLDER_MIME) {
-            folders.set(item.id, { name: item.name, parent: item.parents?.[0] });
             foundFolderNames.push(item.name);
 
-            // Detect duplicate folders in-memory from the listing we already
-            // fetched so `runDeduplication()` can skip its extra full-Drive
-            // `listFolders()` query whenever zero duplicates exist.
-            const parentKey = item.parents?.[0] ?? '';
-            const folderKey = `${parentKey}\u0000${item.name}`;
-            if (seenFolderKeys.has(folderKey)) {
-              hasDuplicateFolders = true;
-            } else {
-              seenFolderKeys.add(folderKey);
-            }
-
-            if (item.name === READER_FOLDER) {
-              readerFolders.push(item);
-            }
+            const folderKey = `${item.parents?.[0] ?? ''}\u0000${item.name}`;
+            foldersByKey.set(folderKey, [...(foldersByKey.get(folderKey) ?? []), item]);
             continue;
           }
           const kind = fileKind(item);
-          if (kind === 'archive') cbzFiles.push(item);
-          else if (kind === 'history') historyFiles.push(item);
-          else if (kind === 'sidecar') sidecarFiles.push(item);
-          else if (kind === 'root-config') rootConfigFiles.push(item);
+          if (kind) kindCounts[kind] = (kindCounts[kind] ?? 0) + 1;
+          if (item.name.toLowerCase() === GOOGLE_DRIVE_CONFIG.FILE_NAMES.VOLUME_DATA) {
+            volumeDataCount += 1;
+          }
         }
 
         // Log warning if duplicates found
-        const volumeDataCount = rootConfigFiles.filter(
-          (file) => file.name.toLowerCase() === GOOGLE_DRIVE_CONFIG.FILE_NAMES.VOLUME_DATA
-        ).length;
         if (volumeDataCount > 1) {
           console.warn(
             `Found ${volumeDataCount} volume-data.json files - duplicates will be merged and cleaned up during sync`
@@ -564,32 +616,12 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
 
         console.log('File type counts:', typeCounts);
         console.log(
-          `Found ${cbzFiles.length} .cbz files, ${sidecarFiles.length} sidecar files and ${folders.size} folders`
+          `Found ${kindCounts.archive ?? 0} .cbz files, ${kindCounts.sidecar ?? 0} sidecar files, ` +
+            `${foundFolderNames.length} folders and ${pageFolders.length} page folders`
         );
         console.log('Folder names:', foundFolderNames);
 
-        // Build cache from files using the folder map (see `placeFile`, the
-        // rule the change feed applies too). Archives and sidecars first, then
-        // root config, then history: the order entries had before the rule
-        // was shared, so `get()`'s first-of-duplicates pick is unchanged.
-        const cacheMap = new Map<string, DriveFileMetadata[]>();
-        for (const file of [...cbzFiles, ...sidecarFiles, ...rootConfigFiles, ...historyFiles]) {
-          const placed = placeFile(file, folders);
-          if (!placed) continue;
-          const existing = cacheMap.get(placed.key);
-          if (existing) existing.push(placed.entry);
-          else cacheMap.set(placed.key, [placed.entry]);
-        }
-
-        console.log(
-          `Cached ${cbzFiles.length} .cbz files, ${sidecarFiles.length} sidecar files and ${rootConfigFiles.length} root config file(s)`
-        );
-        // Chosen before the swap below, and kept only if the account is still
-        // this one: the choice may ask Drive for My Drive's id.
-        const { id: readerFolderId } = await this.pickReaderFolder(
-          readerFolders,
-          new Set(allItems.map((item) => item.id))
-        );
+        const cacheMap = filesOf(found);
         // IDENTITY IS A SIGNAL, so do not spend it on a listing that did not
         // change. `catalog/index.ts`'s `volumesWithPlaceholders` decides
         // whether to re-mint EVERY placeholder object by comparing the
@@ -626,30 +658,38 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         this.readerFolderIds = readerFolders.map((f) => f.id);
         // The feed resumes from this listing: its folders, and the position
         // taken before it began.
-        this.folders = folders;
+        this.folders = found.tree.folders;
+        this.books = found.books;
+        this.pagesInside = found.pagesInside;
+        this.listingRequests = found.requests;
+        this.keepPlacement(found.pages);
+        void saveFound(readerFolderId, found.verdicts);
         this.changesToken = startToken;
         this.changesTokenGeneration = startedAtGeneration;
-        const replayed = (this.mutationsDuringFetch ?? []).reduce(
-          (map, fn) => fn(map),
-          cacheMap as Map<string, DriveFileMetadata[]>
-        );
-        this.mutationsDuringFetch = null;
+        if (this.archiveLeftInEpoch !== null && this.archiveLeftInEpoch < epoch)
+          this.archiveLeftInEpoch = null;
+        const next = listing.preview(cacheMap, groupPageFolders(pageFolders));
         // Compared against the STATE (which already holds the replayed
         // mutations), not the published side: when they agree, the listing
         // brought nothing the state didn't know.
-        const previous = this.cache.read();
-        if (!sameCacheMap(previous, replayed)) {
-          this.cache.set(replayed);
+        if (
+          !this.cache.hasListing() ||
+          !sameCacheMap(this.cache.read(), next.files) ||
+          !samePageFolders(this.cache.readPageFolders(), next.pageFolders)
+        ) {
+          this.cache.set(next.files, next.pageFolders);
         } else {
           // The listing changed nothing — but mutations may still be riding
           // the coalescing timer, and "a fetch completed" is the moment
           // consumers wait on. Publish them now; a no-op (identity
           // preserved) when nothing is pending.
-          this.cache.flush();
+          this.cache.confirm();
         }
         this.lastFetchTime = Date.now();
         this.cacheLoadedStore.set(true);
-        shouldDeduplicate = hasDuplicateFolders || readerFolders.length > 1;
+        shouldDeduplicate =
+          readerFolders.length > 1 ||
+          (await hasMergeableFolders(foldersByKey, allItems, found.pages));
       } catch (error) {
         console.error('Failed to fetch Drive files cache:', error);
         console.error('Error details:', error);
@@ -659,7 +699,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         }
         // Don't clear cache on error, keep stale data
       } finally {
-        this.mutationsDuringFetch = null;
+        listing.abandon();
         this.fetchingFlag = false;
         this.isFetchingStore.set(false);
         this.fetchPromise = null;
@@ -681,6 +721,79 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     })();
 
     return this.fetchPromise;
+  }
+
+  /**
+   * Walk the whole account; null when it went away meanwhile. The write root is
+   * chosen on the way, before anything is installed: the choice may ask Drive for
+   * My Drive's id.
+   */
+  private async listAccount(
+    generation: number,
+    options?: ListLibraryOptions
+  ): Promise<DriveListing | null> {
+    const found = await this.lister.list({
+      expectPageFolders:
+        this.pages.size > 0 || globalThis.localStorage?.getItem(PAGE_FOLDERS_KEY) === '1',
+      knownCovers: Number(globalThis.localStorage?.getItem(COVERS_KEY)) || 0,
+      lookAgain: !!options?.lookAgain,
+      pickReader: async (readers, listedIds) =>
+        (await this.pickReaderFolder(readers, listedIds)).id,
+      alive: () => this.cacheGeneration === generation
+    });
+    if (found?.floodOfCovers) {
+      globalThis.localStorage?.setItem(COVERS_KEY, String(found.floodOfCovers));
+    }
+    return found;
+  }
+
+  /** The library as a listing shows it now, with the cache left as it is. */
+  async listLibrary(options?: ListLibraryOptions): Promise<LibraryListing> {
+    const found = await this.listAccount(this.cacheGeneration, options);
+    if (!found) throw new Error('Signed out while the library was listed');
+    void saveFound(found.readerFolderId, found.verdicts);
+    return {
+      files: [...filesOf(found).values()].flat(),
+      pageFolders: [...groupPageFolders(found.pageFolders).values()].flat()
+    };
+  }
+
+  /** One series folder, listed now: see `DriveLister.listSeries`. */
+  async listSeriesFolder(series: string, readerIds: string[]): Promise<DriveSeriesListing> {
+    const held = this.getDriveFilesBySeries(series);
+    const direct = held.filter((f) => isDirectlyInFolder(f.path, series));
+    const generation = this.cacheGeneration;
+    const found = await this.lister.listSeries(series, readerIds, this.readerFolderId, {
+      ids: new Set(direct.flatMap(({ parentId }) => parentId ?? [])),
+      folders: this.folders
+    });
+    const archives = held.filter((f) => isCbzFile(f.path));
+    if (filesNotIn(archives, found.filed).length > 0 && this.cacheGeneration === generation) {
+      this.archiveLeftInEpoch = this.fetchEpoch;
+    }
+    return found;
+  }
+
+  /** What lies directly in the reader folders, listed now. */
+  async listRoot(readerIds: string[]): Promise<RootListing> {
+    const items = await this.lister.listRoot(readerIds);
+    return {
+      files: items
+        .filter((item) => item.mimeType !== FOLDER_MIME && isSyncableFile(item.name))
+        .map((item) => driveEntry(item, item.name)),
+      folders: [
+        ...new Set(items.filter((item) => item.mimeType === FOLDER_MIME).map((item) => item.name))
+      ]
+    };
+  }
+
+  /** What the page folders mean for placing files, and the hint for the next session. */
+  private keepPlacement(pages: PageFolderIds): void {
+    this.pages = pages;
+    if (pages.size > 0) {
+      globalThis.localStorage?.setItem(PAGE_FOLDERS_KEY, '1');
+      globalThis.localStorage?.removeItem(COVERS_KEY);
+    } else globalThis.localStorage?.removeItem(PAGE_FOLDERS_KEY);
   }
 
   /**
@@ -724,10 +837,12 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    *   path with the same placement rule as the full listing (`placeFile`)
    *   and a receipt newer than the feed kept (`heldIsNewer`).
    * - `'reset'`: it listed in full instead — no position (never listed, an
-   *   account switch, a position Drive refused), a log too long to be
-   *   cheaper, a failed feed read, the write root gone, or a last full
-   *   listing over a day old (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
+   *   account switch, a position Drive refused), an archive that has left its
+   *   place (`archiveLeftInEpoch`), a log too long to be cheaper, a failed feed
+   *   read, the write root gone, or a last full listing over a day old
+   *   (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
    *   listing overtook this read (the read is dropped: the listing is newer).
+   * - `'failed'`: that listing did not arrive, and the cache is as old as it was.
    *
    * Never toggles `isFetchingState` or `cacheLoaded` (the status badge and
    * `syncReady()` stay put), never picks the write root, and runs one at a
@@ -749,6 +864,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     // from ITS position once it lands.
     if (this.fetchPromise) await this.fetchPromise;
     const generation = this.cacheGeneration;
+    const arrived = this.cache.listingsArrived();
+    if (this.archiveLeftInEpoch !== null) return this.listInFull('an archive has left its place');
     if (this.feedUnavailable) {
       if (this.listedJustNow()) return 'unchanged';
       return this.listInFull('the change feed is unavailable');
@@ -762,64 +879,133 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       return this.listInFull('the last full listing is over a day old');
     }
     const epoch = this.fetchEpoch;
+    const maxPages = this.maxChangePages();
 
     let feed: Awaited<ReturnType<typeof driveApiClient.listChanges>>;
     let resolved: FolderMap;
     try {
-      feed = await driveApiClient.listChanges(token, CHANGE_FIELDS, MAX_CHANGE_PAGES);
+      feed = await driveApiClient.listChanges(token, CHANGE_FIELDS, maxPages);
       resolved = feed ? await this.resolveUnknownParents(feed.changes) : new Map();
     } catch (error) {
       if (isDriveAuthFailure(error)) throw error;
-      if (generation !== this.cacheGeneration) return 'reset';
+      if (generation !== this.cacheGeneration) return this.listedSince(arrived);
       this.noteFeedFailure(error);
       return this.listInFull('the change feed could not be read', error);
     }
-    // The account went away meanwhile (sign-out, switch): nothing to apply to.
-    if (generation !== this.cacheGeneration) return 'reset';
-    if (epoch !== this.fetchEpoch) {
-      // A full listing started meanwhile: it is newer than this batch, and its
-      // own position reads again whatever this batch held.
-      if (this.fetchPromise) await this.fetchPromise;
-      return 'reset';
-    }
-    if (!feed) return this.listInFull(`more than ${MAX_CHANGE_PAGES} pages of changes`);
+    if (await this.overtaken(generation, epoch)) return this.listedSince(arrived);
+    if (!feed) return this.listInFull(`more than ${maxPages} pages of changes`);
 
     let plan: FeedPlan;
-    let current: Map<string, DriveFileMetadata[]>;
-    let next: Map<string, DriveFileMetadata[]>;
+    let tree: LibraryTree;
+    let evidence: PageEvidence;
+    let found: Settled | null;
+    const alive = () => generation === this.cacheGeneration && epoch === this.fetchEpoch;
     try {
       plan = this.planFeed(feed.changes, resolved);
-      current = this.cache.read();
-      next = applyFeed(current, plan);
+      tree = new LibraryTree(plan.folders);
+      evidence = evidenceAfter(plan, new LibraryTree(this.folders), tree, {
+        entries: this.getAllDriveFiles(),
+        books: this.books,
+        pagesInside: this.pagesInside
+      });
+      found = await this.lister.settle(
+        candidatesOf(tree),
+        tree,
+        evidence.files,
+        evidence.pagesInside,
+        { readerFolderId: this.readerFolderId, onlyAmongPages: true, alive }
+      );
     } catch (error) {
-      // Never step past a batch that was not applied, and never fail every
-      // sync on it either: the listing is what the batch would have made.
-      return this.listInFull('a change batch could not be applied', error);
+      if (isDriveAuthFailure(error)) throw error;
+      if (generation !== this.cacheGeneration) return this.listedSince(arrived);
+      return this.listInFull('a change batch could not be read', error);
     }
+    if ((await this.overtaken(generation, epoch)) || !found) return this.listedSince(arrived);
     // The write root went away, itself or with a folder holding it: only a
     // full listing picks the next one.
     if (this.readerFolderId && plan.removed.has(this.readerFolderId)) {
       return this.listInFull('the reader folder was removed');
     }
+    const { pages } = found;
+    if (showsItsImages(this.pages, pages, plan.folders, evidence.pagesInside)) {
+      return this.listInFull('a page folder is none any more, and its images are files again');
+    }
+
+    const placing: Placing = { tree, pages, changed: !sameIds(this.pages, pages) };
+    const current = this.cache.read();
+    const heldFolders = this.cache.readPageFolders();
+    const listedFolders = groupPageFolders(found.pageFolders);
+    const nextFolders = samePageFolders(heldFolders, listedFolders) ? heldFolders : listedFolders;
+    let next: Map<string, DriveFileMetadata[]>;
+    try {
+      next = applyFeed(current, plan, placing);
+    } catch (error) {
+      // Never step past a batch that was not applied, and never fail every
+      // sync on it either: the listing is what the batch would have made.
+      return this.listInFull('a change batch could not be applied', error);
+    }
     this.folders = plan.folders;
+    this.books = evidence.books;
+    this.pagesInside = evidence.pagesInside;
+    this.keepPlacement(pages);
+    void saveFound(
+      this.readerFolderId,
+      found.verdicts.filter((v) => findPageFolder(heldFolders, v.path)?.stamp !== v.stamp)
+    );
     // Every live reader root, as a full listing would name them: Bunko's
     // control files may sit in any of them (`getListedReaderFolderIds`).
     this.readerFolderIds = [...plan.folders]
       .filter(([, folder]) => folder.name === READER_FOLDER)
       .map(([id]) => id);
     this.changesToken = feed.newStartPageToken;
-    if (next !== current) {
+    const applied = next !== current || nextFolders !== heldFolders;
+    if (applied) {
       // `next` is the apply on the state as it stands; a replay onto another
-      // map (a fetch's) decides afresh by the same rules.
-      this.mutate((map) => (map === current ? next : applyFeed(map, plan)));
+      // map (a scoped listing's) decides afresh by the same rules.
+      this.cache.updateLibrary(
+        () => ({ files: next, pageFolders: nextFolders }),
+        (library) => ({
+          files: applyFeed(library.files, plan, placing),
+          pageFolders: replayPageFolders(library.pageFolders, heldFolders, nextFolders)
+        })
+      );
     }
-    if (this.collidingFolder(plan)) {
+    this.relistOpen(evidence.touched, tree, pages);
+    if (this.collidingFolder(plan, tree, found)) {
       // Two folders of one name under one parent: another device (or a race)
       // made a duplicate. Merge it as a full listing would have.
       this.dedupRefetchDepth = 0;
       this.runDeduplication();
     }
-    return next !== current ? 'applied' : 'unchanged';
+    return applied ? 'applied' : 'unchanged';
+  }
+
+  /** Did a sign-out, or a whole-account listing, make a feed read void meanwhile? */
+  private async overtaken(generation: number, epoch: number): Promise<boolean> {
+    // The account went away: nothing to apply to.
+    if (generation !== this.cacheGeneration) return true;
+    if (epoch === this.fetchEpoch) return false;
+    // That listing is newer than the batch, and its own position reads again
+    // whatever the batch held.
+    if (this.fetchPromise) await this.fetchPromise;
+    return true;
+  }
+
+  /** With page folders the log can outgrow the listing it saves. */
+  private maxChangePages(): number {
+    if (this.pages.size === 0) return MAX_CHANGE_PAGES;
+    return Math.min(MAX_CHANGE_PAGES, Math.max(MIN_CHANGE_PAGES, this.listingRequests));
+  }
+
+  /** Whoever reads one of these page folders lists its pages again. */
+  private relistOpen(touched: Set<string>, tree: LibraryTree, pages: PageFolderIds): void {
+    const paths = new Set(
+      [...touched].filter((id) => pages.has(id)).map((id) => tree.place(id)!.names.join('/'))
+    );
+    if (paths.size === 0) return;
+    void import('#lib/reader/pages/index.js')
+      .then(({ relist }) => paths.forEach((path) => relist(path)))
+      .catch((error) => console.warn('[DriveCache] Changed pages not listed again:', error));
   }
 
   /**
@@ -845,11 +1031,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * not be applied fails the same way again and lists again: nothing is lost
    * by keeping it.
    */
-  private async listInFull(reason: string, error?: unknown): Promise<'reset'> {
+  private async listInFull(reason: string, error?: unknown): Promise<ChangeFeedResult> {
     if (error) console.warn(`[DriveCache] Listing in full (${reason}):`, error);
     else console.log(`[DriveCache] Listing in full (${reason})`);
+    const arrived = this.cache.listingsArrived();
     await this.fetchAllFiles();
-    return 'reset';
+    return this.listedSince(arrived);
+  }
+
+  /** `fetchAllFiles` keeps its error to itself: only a listing that arrived is one. */
+  private listedSince(arrived: number): 'reset' | 'failed' {
+    return this.cache.listingsArrived() === arrived ? 'failed' : 'reset';
   }
 
   /** Sort one batch into folder effects and file changes, against the folder map. */
@@ -878,7 +1070,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         continue;
       }
       const file = change.file!;
-      const next = { name: file.name, parent: file.parents?.[0] };
+      const next = driveFolderOf(file);
       const held = folders.get(id);
       folders.set(id, next);
       gone.delete(id);
@@ -904,15 +1096,15 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     return { folders, removed, moved, files };
   }
 
-  /** Does a folder this batch upserted share its name and parent with another? */
-  private collidingFolder(plan: FeedPlan): boolean {
+  /** Does a folder this batch upserted share its name and parent with one the dedup would merge it with? */
+  private collidingFolder(plan: FeedPlan, tree: LibraryTree, found: Settled): boolean {
     for (const id of plan.moved) {
       const folder = plan.folders.get(id);
       if (!folder) continue;
       for (const [otherId, other] of plan.folders) {
-        if (otherId !== id && other.name === folder.name && other.parent === folder.parent) {
-          return true;
-        }
+        if (otherId === id || other.name !== folder.name || other.parent !== folder.parent)
+          continue;
+        if (!arePagesApart([id, otherId], tree, found.pages, found.kinds)) return true;
       }
     }
     return false;
@@ -932,11 +1124,12 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   private async resolveUnknownParents(changes: DriveChange[]): Promise<FolderMap> {
     const resolved: FolderMap = new Map();
     const unknown = new Set<string>();
+    let imageLookups = 0;
     const inBatch: FolderMap = new Map();
     for (const change of changes) {
       const file = change.file;
       if (file && !isGone(change) && file.mimeType === FOLDER_MIME) {
-        inBatch.set(file.id, { name: file.name, parent: file.parents?.[0] });
+        inBatch.set(file.id, driveFolderOf(file));
       }
     }
     const known = (id: string) =>
@@ -946,14 +1139,24 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       const file = change.file;
       if (!file || isGone(change)) continue;
       const kind = fileKind(file);
-      if (!kind) continue;
+      // A library without page folders asks for what it always has.
+      const image = this.pages.size > 0 && isImageName(file.name);
+      if (!kind && !image) continue;
       let id = file.parents?.[0];
-      for (let depth = kind === 'history' ? 3 : 1; id && depth > 0; depth--) {
+      // An image may be a page some folders deep in a volume folder.
+      for (
+        let depth = kind === 'history' ? 3 : image ? MAX_FOLDER_DEPTH : 1;
+        id && depth > 0;
+        depth--
+      ) {
         // My Drive itself is no folder the app can read (a 404 under drive.file).
         if (unknown.has(id) || id === this.myDriveRootId) break;
         let folder = known(id);
         if (!folder) {
-          folder = (await this.lookUpFolder(id)) ?? undefined;
+          if (image && ++imageLookups > MAX_IMAGE_LOOKUPS) {
+            throw new Error(`Images in more than ${MAX_IMAGE_LOOKUPS} unknown folders`);
+          }
+          folder = (await lookUpFolder(id)) ?? undefined;
           if (!folder) {
             unknown.add(id);
             break;
@@ -964,25 +1167,6 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       }
     }
     return resolved;
-  }
-
-  private async lookUpFolder(id: string): Promise<{ name: string; parent?: string } | null> {
-    try {
-      const meta = (await driveApiClient.getFileMetadata(
-        id,
-        'id,name,mimeType,parents,trashed,ownedByMe'
-      )) as DriveFile | undefined;
-      if (!meta || meta.mimeType !== FOLDER_MIME || meta.trashed || meta.ownedByMe === false) {
-        return null;
-      }
-      return { name: meta.name, parent: meta.parents?.[0] };
-    } catch (error) {
-      if (isDriveAuthFailure(error)) throw error;
-      // Drive's answer for a folder this app cannot see (`drive.file`): not
-      // in the whole-account listing either.
-      if ((error as { status?: unknown } | null)?.status === 404) return null;
-      throw error;
-    }
   }
 
   /**
@@ -1218,14 +1402,14 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * the next fetch erases it again. The user sees a listing that never
    * converges and a status badge that never settles.
    *
-   * So every mutation is also RECORDED while a fetch is in flight, and the
-   * fetch replays them onto its own map before publishing. Replay order is
+   * So every mutation is also RECORDED while a fetch is in flight
+   * (`CoalescedCacheStore.beginListing`), and the fetch replays them onto its
+   * own map before publishing. Replay order is
    * arrival order, and the functions are the same ones the live store ran, so
    * the replayed result is what the live cache would have held had the fetch
    * landed first.
    */
   private mutate(fn: CacheMutation): void {
-    if (this.mutationsDuringFetch) this.mutationsDuringFetch.push(fn);
     this.cache.update(fn);
   }
 
@@ -1319,7 +1503,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    */
   clearCache(): void {
     this.cacheGeneration += 1;
-    this.cache.set(new Map());
+    this.cache.clear();
     this.cacheLoadedStore.set(false);
     this.lastFetchTime = null;
     this.readerFolderId = null;
@@ -1329,7 +1513,13 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     this.topLevelPromise = null;
     this.fetchPromise = null;
     this.folders = new Map();
+    this.books = new Map();
+    this.pagesInside = new Map();
+    this.listingRequests = MAX_CHANGE_PAGES;
+    this.keepPlacement(NO_PAGES);
+    this.lister.reset();
     this.changesToken = null;
+    this.archiveLeftInEpoch = null;
     this.feedPromise = null;
     // The next login asks the feed again.
     this.feedUnavailable = false;
@@ -1414,8 +1604,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   /**
    * Fetch fresh data from Google Drive and populate cache
    */
-  async fetch(): Promise<void> {
-    await this.fetchAllFiles();
+  async fetch(options?: ListLibraryOptions): Promise<void> {
+    await this.fetchAllFiles(options);
   }
 
   /**
@@ -1490,8 +1680,11 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * whole-account fetch in flight replays it. Only for when the change feed
    * cannot answer ({@link changeFeedUsable}): the feed is the cheaper way.
    */
-  replaceFolderEntries(folder: string, list: () => Promise<DriveFileMetadata[]>): Promise<boolean> {
-    return replaceFolderInStore(this.cache, this.isLoaded(), folder, list, (fn) => this.mutate(fn));
+  replaceFolderEntries(
+    folder: string,
+    list: () => Promise<FolderEntries<DriveFileMetadata>>
+  ): Promise<boolean> {
+    return replaceFolderInStore(this.cache, this.isLoaded(), folder, list, folder);
   }
 
   /**
@@ -1502,6 +1695,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   changeFeedUsable(): boolean {
     return (
       !this.feedUnavailable &&
+      this.archiveLeftInEpoch === null &&
       this.changesToken !== null &&
       this.changesTokenGeneration === this.cacheGeneration &&
       this.isLoaded() &&

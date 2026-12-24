@@ -63,7 +63,8 @@
     getArchiveSize,
     getCloudFileId,
     getCloudModifiedTime,
-    getCloudProvider
+    getCloudProvider,
+    downloadSourceOf
   } from '#lib/util/cloud-fields.js';
   import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
   import { formatArchiveSize } from '#lib/util/format-size.js';
@@ -84,7 +85,24 @@
   import PlaceholderThumbnail from './PlaceholderThumbnail.svelte';
   import { createCoverClaims } from '#lib/catalog/cover-claims.svelte.js';
   import DownloadBadge from './DownloadBadge.svelte';
-  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { isStreamable, needsDownload, pageTotalOf } from '#lib/catalog/volume-state.js';
+  import { openVolume } from '#lib/catalog/open-volume.js';
+  import { miscSettings } from '#lib/settings/misc.js';
+  import { PROVIDER_SHORT_LABELS } from '#lib/util/sync/provider-display.js';
+  import {
+    archiveDeleteRefusal,
+    backUpAsPageFolders,
+    cloudProviderOf,
+    deleteErrorMessage,
+    folderDeleteRefusal,
+    folderStaysNote,
+    isInCloudAsPages,
+    isDownloadable,
+    listedPageFolders,
+    pageFolderOf
+  } from '#lib/util/page-folder-controls.js';
+  import { pageFolderBackups } from '#lib/util/page-folder-upload.js';
+  import KeptPages from './KeptPages.svelte';
   import { anyModalOpen, shouldTriggerDelete } from '#lib/util/delete-shortcut.js';
   import { canDeleteSeriesOnServer } from '#lib/util/sync/metadata-permissions.js';
   import { isTypingTarget } from '#lib/util/series-editor-shortcut.js';
@@ -192,7 +210,26 @@
   // materialization writes one under this uuid, the card stops being a
   // placeholder.
   let isPlaceholderRow = $derived(volume.isPlaceholder === true && !catalogRow);
-  let downloadFileId = $derived(getCloudFileId(volume));
+  let downloadSource = $derived(downloadSourceOf(volume));
+  // Read from its page folder without a download. From the prop, like the cloud
+  // fields: a stored marker may be another account's, and only the join knows.
+  let streams = $derived(isNotInstalled && isStreamable(volume));
+  let streamPath = $derived(volume.cloudPageFolder?.path ?? volume.stream?.path ?? '');
+  let streamProvider = $derived(cloudProviderOf(volume));
+  let opensOnPick = $derived(streams && $miscSettings.streamOpenMode === 'open');
+  let absentBadge = $derived(
+    opensOnPick && streamProvider
+      ? `Streams from ${PROVIDER_SHORT_LABELS[streamProvider]}`
+      : 'Not on this device'
+  );
+  // The folder the cloud holds for this volume, here or not.
+  let pageFolder = $derived(
+    isNotInstalled ? (volume.cloudPageFolder ?? null) : pageFolderOf(volume, $listedPageFolders)
+  );
+  let inCloudAsPages = $derived(
+    !isNotInstalled && !!pageFolder && isInCloudAsPages(volume, $listedPageFolders)
+  );
+  let isUploadingPages = $derived($pageFolderBackups.has(volume_uuid));
   // How big the download is. `getArchiveSize` prefers the connected provider's
   // listing and falls back to the size recorded on the row, so it still answers
   // for a volume whose provider is not connected right now.
@@ -212,11 +249,11 @@
     ];
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
   });
-  let downloadProcess = $derived(
-    downloadFileId
-      ? progressState.processes.find((p) => p.id === `download-${downloadFileId}`)
-      : undefined
-  );
+  let downloadProcess = $derived.by(() => {
+    if (!downloadSource) return undefined;
+    const id = `download-${getCloudFileId(volume) ?? volume_uuid}`;
+    return progressState.processes.find((p) => p.id === id);
+  });
   let isDownloading = $derived(
     queueState.some((item) => item.volumeUuid === volume_uuid) || !!downloadProcess
   );
@@ -224,14 +261,22 @@
 
   function onDownloadClicked(e?: Event) {
     e?.stopPropagation();
-    if (!downloadFileId) {
-      showSnackbar(`${volName} is not in the connected cloud storage`);
+    if (!isDownloadable(volume)) {
+      showSnackbar(
+        streams && streamProvider
+          ? `Connect to ${PROVIDER_SHORT_LABELS[streamProvider]} to download ${volName}`
+          : `${volName} is not in the connected cloud storage`
+      );
       return;
     }
     downloadQueue.queueVolume(volume);
   }
 
   function onOpenClicked() {
+    if (streams) {
+      openVolume(volume);
+      return;
+    }
     if (isNotInstalled) {
       onDownloadClicked();
       return;
@@ -398,7 +443,16 @@
   // volume whose pages are not here.
   const coverClaims = createCoverClaims({
     claims: () =>
-      variant === 'list' && liveVolume ? [{ ...liveVolume, cloudPath: coverPath }] : [],
+      variant === 'list' && liveVolume
+        ? [
+            {
+              ...liveVolume,
+              cloudPath: coverPath,
+              cloudPageFolder: volume.cloudPageFolder,
+              stream: volume.stream
+            }
+          ]
+        : [],
     targets: () => (variant === 'list' && isNotInstalled ? [volume] : [])
   });
   const { gate } = coverClaims;
@@ -522,10 +576,21 @@
     // the dialog IS the forget action, with no checkbox to leave unticked.
     const alreadyRemoved = isNotInstalled;
 
+    // Don't show cloud delete option in read-only mode, or when the server's
+    // permission rules would refuse this account (uploader on a series it
+    // doesn't own — the per-file DELETEs would just 403), or refuse to take an
+    // archive from beside its page folder.
+    const offersCloudDelete =
+      hasCloudBackup &&
+      !isReadOnlyMode &&
+      canDeleteSeriesOnServer(volume.series_title).allowed &&
+      !archiveDeleteRefusal(pageFolder);
+    const stays = offersCloudDelete || streams ? folderStaysNote(pageFolder) : '';
+
     promptConfirmation(
-      alreadyRemoved
+      (alreadyRemoved
         ? `Forget ${volName}? Its stats, progress and cover will be deleted.`
-        : `Remove ${volName} from this device? Stats, progress and cover are kept.`,
+        : `Remove ${volName} from this device? Stats, progress and cover are kept.`) + stays,
       async (forget = false, deleteCloud = false) => {
         // Delete from cloud if checkbox checked (archive + sidecars). Before the
         // local rows go: the cloud delete only takes the OCR layer files this
@@ -544,7 +609,7 @@
             );
           } catch (error) {
             console.error('Failed to delete from cloud:', error);
-            showSnackbar(`Failed to delete from ${providerDisplayName}`);
+            showSnackbar(deleteErrorMessage(error, `Failed to delete from ${providerDisplayName}`));
           }
         }
 
@@ -581,10 +646,7 @@
             storageKey: 'forgetVolumePreference',
             defaultValue: false
           },
-      // Don't show cloud delete option in read-only mode, or when the server's
-      // permission rules would refuse this account (uploader on a series it
-      // doesn't own — the per-file DELETEs would just 403).
-      hasCloudBackup && !isReadOnlyMode && canDeleteSeriesOnServer(volume.series_title).allowed
+      offersCloudDelete
         ? {
             label: `Also delete from ${providerDisplayName}?`,
             storageKey: 'deleteCloudPreference',
@@ -644,6 +706,9 @@
     };
   });
 
+  // Only a page folder in the cloud, which nothing here deletes.
+  let isFolderOnly = $derived(!deletableCloudFile && (!!pageFolder || streams));
+
   /**
    * Delete this volume's cloud copy, and only that — every surface that does
    * (shift+Delete, the placeholder's button, the menu's "Delete from cloud")
@@ -652,6 +717,11 @@
    */
   async function onCloudDeleteOnly() {
     const target = deletableCloudFile;
+    const folderProvider = pageFolder?.provider ?? streamProvider;
+    if (isFolderOnly && folderProvider) {
+      showSnackbar(folderDeleteRefusal(folderProvider));
+      return;
+    }
     if (!target || isReadOnlyMode) {
       showSnackbar('Volume is not backed up to cloud');
       return;
@@ -659,6 +729,11 @@
     const permitted = canDeleteSeriesOnServer(volume.series_title);
     if (!permitted.allowed) {
       showSnackbar(permitted.reason ?? "This account can't delete this on this server");
+      return;
+    }
+    const refusal = archiveDeleteRefusal(pageFolder);
+    if (refusal) {
+      showSnackbar(refusal);
       return;
     }
     // Captured now: `cloudFile` is a $derived that empties once the delete
@@ -669,7 +744,8 @@
     const managed = cloudFile !== null && cloudFile !== undefined;
     const providerName =
       target.provider === 'google-drive' ? 'Drive' : target.provider === 'mega' ? 'MEGA' : 'cloud';
-    promptConfirmation(`Delete ${volName} from ${providerName}?`, async () => {
+    const question = `Delete ${volName} from ${providerName}?${folderStaysNote(pageFolder)}`;
+    promptConfirmation(question, async () => {
       try {
         let deleted = 1;
         if (managed) {
@@ -688,7 +764,7 @@
         );
       } catch (error) {
         console.error('Failed to delete from cloud:', error);
-        showSnackbar(`Failed to delete from ${providerName}`);
+        showSnackbar(deleteErrorMessage(error, `Failed to delete from ${providerName}`));
       }
     });
   }
@@ -714,7 +790,11 @@
           // Nothing on this device to delete. The cloud copy is deletable, but
           // never from the shortcut that means "remove my local copy" — say
           // which key does mean it rather than swallowing the press.
-          showSnackbar('Nothing on this device to remove — shift+Delete deletes the cloud copy');
+          showSnackbar(
+            isFolderOnly
+              ? 'Nothing on this device to remove'
+              : 'Nothing on this device to remove — shift+Delete deletes the cloud copy'
+          );
         } else {
           onDeleteClicked();
         }
@@ -762,6 +842,11 @@
     } else if (queued === 'already-queued') {
       showSnackbar('Volume already in backup queue');
     }
+  }
+
+  function onPageFolderBackupClicked(e?: Event) {
+    e?.stopPropagation();
+    backUpAsPageFolders([volume]);
   }
 
   function onExtractClicked(e?: Event) {
@@ -818,7 +903,7 @@
               Cover
             </div>
           {/if}
-          {#if isNotInstalled}
+          {#if isNotInstalled && !opensOnPick}
             <DownloadBadge size="sm" class="right-0.5 bottom-0.5" />
           {/if}
         </div>
@@ -827,7 +912,7 @@
           class="flex w-full flex-row items-center justify-between gap-5"
         >
           <div class="min-w-0">
-            <div class="mb-1 flex items-center gap-2">
+            <div class="mb-1 flex flex-wrap items-center gap-x-2">
               <p
                 class="font-semibold"
                 class:text-gray-900={!isComplete}
@@ -858,9 +943,9 @@
                 </Badge>
               {/if}
               {#if isNotInstalled}
-                <Badge color="gray" class="text-xs">Not on this device</Badge>
+                <Badge color="gray" class="text-xs">{absentBadge}</Badge>
               {/if}
-              <PositionOfferChip volumeId={volume_uuid} pageCount={liveVolume.page_count} />
+              <PositionOfferChip volumeId={volume_uuid} pageCount={pageTotalOf(liveVolume)} />
             </div>
             <div class="flex flex-wrap items-center gap-x-3">
               <p>{progressDisplay}</p>
@@ -871,6 +956,9 @@
                 <p data-testid="archive-size" class="text-sm opacity-80">{archiveSizeDisplay}</p>
               {/if}
             </div>
+            {#if streams}
+              <KeptPages path={streamPath} pageCount={liveVolume.page_count} />
+            {/if}
             {#if serverOcr}
               <!-- Wraps inside its cell (the row never widens for it) and stops at
                    two lines on narrow screens; the tooltip and label keep every job.
@@ -898,8 +986,12 @@
                     <span>{Math.round(downloadProgress)}%</span>
                   {/key}
                 </Button>
-              {:else if downloadFileId}
-                <Button color="blue" onclick={onDownloadClicked}>
+              {:else if downloadSource}
+                <Button
+                  color="blue"
+                  title={streams ? 'Download for offline reading' : undefined}
+                  onclick={onDownloadClicked}
+                >
                   <DownloadSolid class="me-2 h-4 w-4" />
                   Download
                 </Button>
@@ -939,17 +1031,19 @@
                 <EditOutline class="z-10 text-gray-400 hover:text-gray-300" />
               </button>
             {/if}
-            <button
-              onclick={onDeleteClicked}
-              class="flex items-center justify-center"
-              title={isPlaceholderRow
-                ? 'Delete from cloud'
-                : isNotInstalled
-                  ? 'Forget this volume'
-                  : 'Remove from this device'}
-            >
-              <TrashBinSolid class="poin z-10 text-red-400 hover:text-red-500" />
-            </button>
+            {#if !(isPlaceholderRow && isFolderOnly)}
+              <button
+                onclick={onDeleteClicked}
+                class="flex items-center justify-center"
+                title={isPlaceholderRow
+                  ? 'Delete from cloud'
+                  : isNotInstalled
+                    ? 'Forget this volume'
+                    : 'Remove from this device'}
+              >
+                <TrashBinSolid class="poin z-10 text-red-400 hover:text-red-500" />
+              </button>
+            {/if}
             <button
               onclick={onToggleStatusClicked}
               class="flex items-center justify-center transition-colors"
@@ -995,13 +1089,15 @@
         bind:isOpen={menuOpen}
       >
         {#if isNotInstalled}
-          {#if downloadFileId}
+          {#if downloadSource}
             <DropdownItem
               onclick={onDownloadClicked}
               class="flex w-full items-center text-gray-700 dark:text-gray-200"
             >
               <DownloadSolid class="me-2 h-5 w-5 flex-shrink-0" />
-              <span class="flex-1 text-left">{isDownloading ? 'Downloading…' : 'Download'}</span>
+              <span class="flex-1 text-left">
+                {isDownloading ? 'Downloading…' : streams ? 'Download for offline' : 'Download'}
+              </span>
             </DropdownItem>
           {/if}
         {:else}
@@ -1064,6 +1160,28 @@
               <span class="flex-1 text-left text-gray-700 dark:text-gray-200">Backup to cloud</span>
             </DropdownItem>
           {/if}
+          {#if !isCloudLoading}
+            {#if isUploadingPages}
+              <DropdownItem class="flex w-full items-center opacity-50" disabled>
+                <Spinner size="5" class="me-2 flex-shrink-0" />
+                <span class="flex-1 text-left text-gray-500 dark:text-gray-400">
+                  Uploading pages…
+                </span>
+              </DropdownItem>
+            {:else if !inCloudAsPages}
+              <DropdownItem
+                onclick={onPageFolderBackupClicked}
+                class="flex w-full items-center text-gray-700 dark:text-gray-200"
+              >
+                <CloudArrowUpOutline class="me-2 h-5 w-5 flex-shrink-0" />
+                <span class="flex-1 text-left">Back up as page folder</span>
+              </DropdownItem>
+            {:else if !isBackedUp && pageFolder}
+              <li class="px-4 py-2 text-sm text-gray-500 dark:text-gray-400">
+                In {PROVIDER_SHORT_LABELS[pageFolder.provider]} as pages
+              </li>
+            {/if}
+          {/if}
         {/if}
         {#if !isComplete}
           <DropdownItem
@@ -1082,18 +1200,24 @@
             <span class="flex-1 text-left">Mark as unread</span>
           </DropdownItem>
         {/if}
-        <DropdownItem
-          onclick={onDeleteClicked}
-          class="flex w-full items-center text-red-500 hover:!text-red-500 dark:hover:!text-red-500"
-        >
-          <TrashBinSolid class="me-2 h-5 w-5 flex-shrink-0" />
-          <span class="flex-1 text-left">{isPlaceholderRow ? 'Delete from cloud' : 'Delete'}</span>
-        </DropdownItem>
+        {#if !(isPlaceholderRow && isFolderOnly)}
+          <DropdownItem
+            onclick={onDeleteClicked}
+            class="flex w-full items-center text-red-500 hover:!text-red-500 dark:hover:!text-red-500"
+          >
+            <TrashBinSolid class="me-2 h-5 w-5 flex-shrink-0" />
+            <span class="flex-1 text-left">
+              {isPlaceholderRow ? 'Delete from cloud' : 'Delete'}
+            </span>
+          </DropdownItem>
+        {/if}
       </Dropdown>
 
       <a
         href="#/reader/{$routeParams.manga}/{volume_uuid}"
         onclick={(e) => {
+          // Its link opens the reader too: a click for a new tab is the browser's.
+          if (streams && (e.ctrlKey || e.metaKey || e.shiftKey)) return;
           e.preventDefault();
           onOpenClicked();
         }}
@@ -1113,10 +1237,14 @@
                  lazily when the row carries one. -->
             <PlaceholderThumbnail
               volume={isNotInstalled ? volume : undefined}
-              message={isNotInstalled ? 'Not on this device' : 'Generating thumbnail...'}
+              message={streams
+                ? volName
+                : isNotInstalled
+                  ? 'Not on this device'
+                  : 'Generating thumbnail...'}
             />
           {/if}
-          {#if isNotInstalled}
+          {#if isNotInstalled && !opensOnPick}
             <DownloadBadge class="right-1 bottom-1" />
           {/if}
           {#if serverOcr}
@@ -1193,12 +1321,13 @@
             <Badge color="gray" class="w-fit text-xs">
               {#key downloadProgress}
                 <span>
-                  {isDownloading
-                    ? `Downloading ${Math.round(downloadProgress)}%`
-                    : 'Not on this device'}
+                  {isDownloading ? `Downloading ${Math.round(downloadProgress)}%` : absentBadge}
                 </span>
               {/key}
             </Badge>
+          {/if}
+          {#if streams}
+            <KeptPages path={streamPath} pageCount={liveVolume.page_count} />
           {/if}
         </div>
         <div

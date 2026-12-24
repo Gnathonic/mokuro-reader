@@ -505,6 +505,60 @@ describe('WebDAVProvider session restore', () => {
     expect(localStorage.getItem('webdav_username')).toBe('alice');
     expect(provider.getStatus().needsAttention).toBe(false);
   });
+
+  describe('after a start without an answer', () => {
+    async function unanswered() {
+      localStorage.setItem('webdav_server_url', 'https://host');
+      localStorage.setItem('webdav_username', 'alice');
+      localStorage.setItem('webdav_password', 'pw');
+      localStorage.setItem('active_cloud_provider', 'webdav');
+      mockClient.getDirectoryContents.mockRejectedValue(new Error('Failed to fetch'));
+      identityMock.mockReset().mockResolvedValue({ kind: 'unsupported' });
+      return freshProvider();
+    }
+
+    it('signs in when it is asked again, with one attempt at a time', async () => {
+      const provider = await unanswered();
+      expect(provider.sessionPending).toBe(true);
+      await provider.resumeSession();
+      expect(provider.sessionPending).toBe(true);
+      expect(provider.isAuthenticated()).toBe(false);
+
+      mockClient.getDirectoryContents.mockReset().mockResolvedValue([]);
+      await Promise.all([provider.resumeSession(), provider.resumeSession()]);
+      expect(mockClient.getDirectoryContents).toHaveBeenCalledTimes(1);
+      expect(provider.isAuthenticated()).toBe(true);
+      expect(provider.sessionPending).toBe(false);
+      await provider.resumeSession();
+      expect(mockClient.getDirectoryContents).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks for a sign-in when the password was refused meanwhile', async () => {
+      const provider = await unanswered();
+      mockClient.getDirectoryContents.mockReset().mockResolvedValue([]);
+      identityMock.mockResolvedValueOnce({ kind: 'invalid-credentials' });
+      await provider.resumeSession();
+      expect(provider.sessionPending).toBe(false);
+      expect(provider.getStatus().needsAttention).toBe(true);
+    });
+
+    it('stays signed out when the user signs out during the attempt', async () => {
+      const provider = await unanswered();
+      let answer!: (files: never[]) => void;
+      mockClient.getDirectoryContents
+        .mockReset()
+        .mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      const attempt = provider.resumeSession();
+      await vi.waitFor(() => expect(mockClient.getDirectoryContents).toHaveBeenCalled());
+      await provider.logout();
+      answer([]);
+      await attempt;
+      expect(provider.isAuthenticated()).toBe(false);
+      expect(provider.sessionPending).toBe(false);
+      expect(localStorage.getItem('webdav_password')).toBeNull();
+      expect(localStorage.getItem('active_cloud_provider')).toBeNull();
+    });
+  });
 });
 
 describe('WebDAVProvider write-failure policy', () => {
@@ -944,6 +998,17 @@ describe('WebDAVProvider staged, verified PUTs (X-Mokuro-Put)', () => {
     provider.notePutVerified();
     expect((await provider.getWorkerUploadCredentials()).webdavPutVerified).toBe(true);
   });
+
+  it('a mokuro-bunko that does not send it replaces files in place all the same', async () => {
+    optionsAnswer(null);
+    const provider = await freshProvider();
+    identityMock.mockResolvedValue(authenticatedIdentity());
+    await provider.login({ serverUrl: 'https://host', username: 'alice', password: 'pw' });
+    expect(await provider.getWorkerUploadCredentials()).toMatchObject({
+      webdavPutVerified: false,
+      webdavReplacesInPlace: true
+    });
+  });
 });
 /** A `webdav`-library failure: the status, and the Response it came from. */
 function davError(status: number, headers: Record<string, string> = {}) {
@@ -1028,6 +1093,24 @@ describe('WebDAVProvider and a 503 that names its wait (Retry-After)', () => {
       });
       expect(mockClient.deleteFile).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('waits out a 429 that names its wait, as a 503', async () => {
+    const provider = await connected();
+    mockClient.deleteFile
+      .mockReset()
+      .mockRejectedValueOnce(davError(429, { 'Retry-After': '1' }))
+      .mockResolvedValue(undefined);
+    const done = provider.deleteFile(volumeFile('V.cbz')).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await done).toBeUndefined();
+    expect(mockClient.deleteFile).toHaveBeenCalledTimes(2);
+
+    mockClient.deleteFile.mockReset().mockRejectedValue(davError(429));
+    await expect(provider.deleteFile(volumeFile('V.cbz'))).rejects.toMatchObject({
+      code: 'DELETE_FAILED'
+    });
+    expect(mockClient.deleteFile).toHaveBeenCalledTimes(1);
   });
 
   it('a MOVE refused 503 + Retry-After is sent again (a 503 is not applied)', async () => {
@@ -1431,6 +1514,8 @@ describe('WebDAVProvider.readControlFile()', () => {
     const status = provider.getStatus();
     expect(status.serverCompilesMetadata).toBe(true);
     expect(status.cloudBunko?.fresh).toBe(true);
+    // It says nothing of the server it lies on, which need not replace a file in place.
+    expect((await provider.getWorkerUploadCredentials()).webdavReplacesInPlace).toBe(false);
   });
 });
 

@@ -11,6 +11,15 @@
   import type { Process } from '#lib/util/progress-tracker.js';
   import { uploadFailures } from '#lib/util/upload-failures.js';
   import { canDeleteSeriesOnServer } from '#lib/util/sync/metadata-permissions.js';
+  import { PROVIDER_SHORT_LABELS } from '#lib/util/sync/provider-display.js';
+  import {
+    archiveDeleteRefusal,
+    deleteErrorMessage,
+    folderStaysNote,
+    isInCloudAsPages,
+    listedPageFolders,
+    pageFolderOf
+  } from '#lib/util/page-folder-controls.js';
 
   interface Props {
     volume: VolumeMetadata;
@@ -88,6 +97,12 @@
   });
   let isBackedUp = $derived(cloudFile !== null);
   let backupProvider = $derived(cloudFile?.provider);
+  let pageFolder = $derived(pageFolderOf(volume, $listedPageFolders));
+  let asPagesIn = $derived(
+    pageFolder && isInCloudAsPages(volume, $listedPageFolders)
+      ? PROVIDER_SHORT_LABELS[pageFolder.provider]
+      : null
+  );
 
   // Check if this volume is in the backup queue
   let queueItem = $derived(queueItems.find((item) => item.volumeUuid === volume.volume_uuid));
@@ -154,6 +169,11 @@
       showSnackbar(permitted.reason ?? "This account can't delete this on this server");
       return;
     }
+    const refusal = archiveDeleteRefusal(pageFolder);
+    if (refusal) {
+      showSnackbar(refusal);
+      return;
+    }
 
     // The same question the series delete and the volume row's own cloud delete
     // ask: a cloud delete is permanent, so one click never does it. And the
@@ -161,7 +181,8 @@
     // archive node alone left its .mokuro and cover behind as orphans.
     const providerName = providerDisplayName;
     const { series_title, volume_title, volume_uuid } = volume;
-    promptConfirmation(`Delete ${volume_title} from ${providerName}?`, async () => {
+    const question = `Delete ${volume_title} from ${providerName}?${folderStaysNote(pageFolder)}`;
+    promptConfirmation(question, async () => {
       try {
         const deleted = await unifiedCloudManager.deleteManagedVolume(
           series_title,
@@ -175,7 +196,8 @@
         );
       } catch (error) {
         console.error('Delete failed:', error);
-        showSnackbar(`Delete failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        const reason = error instanceof Error ? error.message : 'Unknown error';
+        showSnackbar(deleteErrorMessage(error, `Delete failed: ${reason}`));
       }
     });
   }
@@ -230,7 +252,17 @@
       Retry
     </Button>
   </div>
+{:else if asPagesIn}
+  <!-- An archive can still go up beside the pages. -->
+  <div class="flex items-center gap-2 {className ?? ''}">
+    <span class="text-xs text-gray-500 dark:text-gray-400">In {asPagesIn} as pages</span>
+    {@render backup()}
+  </div>
 {:else}
+  {@render backup(className)}
+{/if}
+
+{#snippet backup(className?: string)}
   <Button
     color="light"
     size="xs"
@@ -241,4 +273,4 @@
     <CloudArrowUpOutline class="me-2 h-4 w-4" />
     Backup to {providerDisplayName}
   </Button>
-{/if}
+{/snippet}

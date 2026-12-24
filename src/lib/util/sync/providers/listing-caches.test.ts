@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import { get } from 'svelte/store';
 import type { CloudCache } from '../cloud-cache-interface';
 import type { CloudFileMetadata, ProviderType } from '../provider-interface';
@@ -190,5 +190,134 @@ describe.each([
 
     expect(cache.getAllFiles()).toEqual([]);
     expect(cache.isLoaded()).toBe(false);
+  });
+});
+
+describe('mega: how much of the tree a listing loads', () => {
+  const reused = () => h.list.mock.calls.map((args) => !!(args as unknown[])[0]);
+  beforeEach(() => {
+    h.list.mockReset();
+    h.list.mockResolvedValue([]);
+    megaCache.clear();
+    provider = 'mega';
+  });
+
+  it('reloads it, except after an operation that left it fresh', async () => {
+    await megaCache.fetch();
+    await megaCache.fetch({ reuseTree: true });
+    await megaCache.fetch(true);
+    await megaCache.fetch({ lookAgain: true });
+    expect(reused()).toEqual([false, true, true, false]);
+  });
+
+  it('a reload never joins a listing of the tree in hand', async () => {
+    const finish = heldListing();
+    const quick = megaCache.fetch({ reuseTree: true });
+    const full = megaCache.fetch();
+    finish([]);
+    await Promise.all([quick, full]);
+    expect(reused()).toEqual([true, false]);
+  });
+});
+
+describe.each([
+  ['onedrive', onedriveCache],
+  ['webdav', webdavCache],
+  ['filesystem', filesystemCache],
+  ['mega', megaCache]
+] as const)('%s cache with page folders', (name, cache) => {
+  const folder = (path: string) => ({ provider: name, folderId: path, path });
+  const listLibrary = vi.fn();
+  const withLibrary = h.provider as { listLibrary?: typeof listLibrary };
+
+  beforeEach(() => {
+    provider = name;
+    cache.clear();
+    listLibrary.mockReset();
+    withLibrary.listLibrary = listLibrary;
+  });
+  afterEach(() => {
+    delete withLibrary.listLibrary;
+  });
+
+  it('publishes files and page folders of one listing in one emission', async () => {
+    listLibrary.mockResolvedValue({
+      files: [file('S/Vol 1.mokuro', 'M1')],
+      pageFolders: [folder('S/Vol 1')]
+    });
+    const seen: [number, number, boolean][] = [];
+    const stop = cache.listing.library.subscribe(({ files, pageFolders }) =>
+      seen.push([files.size, pageFolders.size, cache.listing.hasListing()])
+    );
+    await cache.fetch();
+    stop();
+    expect(seen).toEqual([
+      [0, 0, false],
+      [1, 1, true]
+    ]);
+  });
+
+  it('leaves both halves as they were when the listing fails, and drops both on clear()', async () => {
+    listLibrary.mockResolvedValueOnce({ files: [], pageFolders: [folder('S/Vol 1')] });
+    await cache.fetch();
+    listLibrary.mockRejectedValueOnce(new Error('offline'));
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await cache.fetch();
+    quiet.mockRestore();
+    expect(cache.listing.getPageFolders()).toEqual([folder('S/Vol 1')]);
+    cache.clear();
+    expect(cache.listing.getPageFolders()).toEqual([]);
+    expect(cache.listing.hasListing()).toBe(false);
+  });
+
+  it('does not let "look again" join a listing that trusts stored verdicts', async () => {
+    let finish!: (listing: object) => void;
+    listLibrary.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    listLibrary.mockResolvedValue({ files: [], pageFolders: [] });
+    const plain = cache.fetch();
+    const again = cache.fetch({ lookAgain: true });
+    const joined = cache.fetch();
+    finish({ files: [], pageFolders: [] });
+    await Promise.all([plain, again, joined]);
+    expect(listLibrary.mock.calls).toEqual([[undefined], [{ lookAgain: true }]]);
+  });
+
+  it('brings one series and the root up to date, and leaves the rest', async () => {
+    listLibrary.mockResolvedValue({
+      files: [
+        file('catalog.json', 'C1'),
+        file('S/a.cbz', 'A'),
+        file('T/b.cbz', 'B'),
+        file('Gone/c.cbz', 'G')
+      ],
+      pageFolders: [folder('S/Vol 1'), folder('T/Vol 1'), folder('Gone/Vol 1')]
+    });
+    await cache.fetch();
+
+    // Files alone say nothing about page folders.
+    await cache.replaceFolderEntries('S', async () => [file('S/a2.cbz', 'A2')]);
+    expect(cache.listing.getPageFolders('S')).toEqual([folder('S/Vol 1')]);
+
+    await cache.replaceFolderEntries('S', async () => ({
+      files: [file('S/a3.cbz', 'A3')],
+      pageFolders: [folder('S/Vol 2')]
+    }));
+    await cache.replaceRootEntries(async () => {
+      cache.listing.addPageFolder(folder('New/Vol 1'));
+      return { files: [file('goals.json', 'G1')], folders: ['S', 'T'] };
+    });
+
+    expect(
+      cache
+        .getAllFiles()
+        .map((f) => f.path)
+        .sort()
+    ).toEqual(['S/a3.cbz', 'T/b.cbz', 'goals.json']);
+    expect(
+      cache.listing
+        .getPageFolders()
+        .map((f) => f.path)
+        .sort()
+    ).toEqual(['New/Vol 1', 'S/Vol 2', 'T/Vol 1']);
   });
 });

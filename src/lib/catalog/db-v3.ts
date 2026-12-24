@@ -1,4 +1,7 @@
 import type {
+  PageCacheRow,
+  PageFolderRow,
+  PageLocationsRow,
   VolumeMetadata,
   VolumeOCR,
   VolumeFiles,
@@ -17,7 +20,7 @@ import { generateThumbnail } from '#lib/catalog/thumbnails.js';
 import { browser } from '$app/env';
 import { progressTrackerStore } from '#lib/util/progress-tracker.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
-import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
+import { isStreamable, isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { isRasterImageType, toRasterImageFile } from '#lib/util/raster-image.js';
 import { MOKURO_DB_NAME, declareMokuroSchema } from './db-schema';
 
@@ -33,6 +36,10 @@ export class CatalogDexieV3 extends Dexie {
   // `layer-store.ts`, never the tables directly.
   volume_ocr_layers!: Table<VolumeOcrLayer>;
   volume_ocr_layer_pages!: Table<VolumeOcrLayerPages>;
+  // Streaming volumes, all three keyed `[account_scope+path]`.
+  page_folders!: Table<PageFolderRow, [string, string]>;
+  page_locations!: Table<PageLocationsRow, [string, string]>;
+  page_cache!: Table<PageCacheRow, [string, string]>;
 
   constructor(dbName: string = MOKURO_DB_NAME) {
     super(dbName);
@@ -72,12 +79,13 @@ export class CatalogDexieV3 extends Dexie {
     // So does a blank cover (`blank-cover.ts`), of a size to be one here and
     // confirmed from its bytes below. Not one fetched from the cloud onto a row
     // without pages: fetched again it would be the same, and its stamp replaces
-    // it once the cloud's cover changes.
+    // it once the cloud's cover changes. Nor that of a streamed volume, whose
+    // cover is its page folder's.
     const mayNeedNewCover = (vol: VolumeMetadata): boolean =>
       mayBeBlankCover(vol.thumbnail?.size) &&
       !this.stillBlank.has(vol.volume_uuid) &&
       (isVolumeInstalled(vol) ||
-        (vol.cover_size === undefined && vol.cover_modified === undefined));
+        (!isStreamable(vol) && vol.cover_size === undefined && vol.cover_modified === undefined));
     const isCandidate = (vol: VolumeMetadata): boolean =>
       needsThumbnailWork(vol) || mayNeedNewCover(vol);
 

@@ -3,6 +3,7 @@ import { deleteVolumeCompletely } from '#lib/import/database.js';
 import { isMetadataOnly } from '#lib/catalog/volume-state.js';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { volumesForFoldedSeriesTitle } from '#lib/catalog/volumes-by-series.js';
+import type { VolumeMetadata } from '#lib/types/index.js';
 
 /**
  * After a download lands: drop the metadata-only row this volume used to occupy
@@ -37,12 +38,13 @@ export async function dropStrandedMetadataOnlyRow(savedUuid: string): Promise<vo
     // already known to share the series key — only the volume title still
     // needs checking.
     const siblings = await volumesForFoldedSeriesTitle(saved.series_title, normalizeSeriesKey);
+    const stranded = (row: VolumeMetadata) =>
+      isMetadataOnly(row) && sameTitle(row.volume_title, saved.volume_title);
     for (const row of siblings) {
-      if (row.volume_uuid === savedUuid) continue;
-      if (!isMetadataOnly(row)) continue;
-      if (!sameTitle(row.volume_title, saved.volume_title)) continue;
+      if (row.volume_uuid === savedUuid || !stranded(row)) continue;
       console.log('[Download Queue] Dropping the stranded metadata-only row for', row.volume_title);
-      await deleteVolumeCompletely(row.volume_uuid);
+      // Asked again inside the delete: another install can have filled this row.
+      await deleteVolumeCompletely(row.volume_uuid, stranded);
     }
   } catch (error) {
     console.warn('[Download Queue] Could not drop a stranded metadata-only row:', error);

@@ -625,6 +625,20 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
     expect(await binned('Ippo')).toEqual(['Ippo 01.cbz', 'my notes.txt']);
   });
 
+  it('says so when the series lies in another library folder: its files are deleted one by one then', async () => {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    await other.put('Old/mokuro-reader/Fate/Vol 1.cbz');
+    const provider = await restoredProvider();
+    expect(await listed(provider)).toEqual(['Fate/Vol 1.cbz', 'Ippo/Ippo 01.cbz']);
+
+    await expect(provider.deleteSeriesFolder('Fate')).rejects.toMatchObject({
+      code: 'FOLDER_NOT_FOUND'
+    });
+
+    expect(await binned()).toEqual([]);
+  });
+
   it('removeDirectoryIfEmpty bins the emptied folder', async () => {
     const other = await server.otherDevice();
     await other.put('mokuro-reader/Ippo/Ippo 01.cbz');

@@ -5,6 +5,9 @@ import { volumes as readingHistoryStore } from '#lib/settings/volume-data.js';
 import type { ReadingHistoryEntry } from '#lib/settings/reading-activity.js';
 import { isIndexedPlaceholder } from '#lib/catalog/placeholders.js';
 import { needsDownload } from '#lib/catalog/volume-state.js';
+import { streamOf } from '#lib/catalog/stream-scope.js';
+import { generateThumbnail } from '#lib/catalog/thumbnails.js';
+import { cloudBasePath } from '#lib/util/cloud-fields.js';
 import { materializeSeriesVolumes } from '#lib/catalog/materialize.js';
 import {
   groupSeriesSidecarFiles,
@@ -27,7 +30,9 @@ import {
   releaseBackfillSlot
 } from '#lib/metadata/sidecar-pull.js';
 import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
+import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
+import { isCbzFile } from '#lib/util/sync/syncable-file.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 import { isBlankCover } from './blank-cover';
 import { fetchCloudThumbnail, type CloudThumbnailResult } from './cloud-thumbnails';
@@ -84,6 +89,9 @@ import { coverBelongsOnRow, installCover } from './cover-persist';
  *    created elsewhere, on demand, the moment it graduates to something with
  *    a real local relationship — installed, read, or its series opened
  *    (`materializeSeriesVolumes`, called directly by the series-open flow).
+ *    A PAGE FOLDER WITHOUT AN ARCHIVE is always this case, indexed or not: its
+ *    row is made when it is opened, and a page folder alone never causes a
+ *    `series.json` write, which cases 3/4 do.
  * 3. A BARE placeholder whose archive HAS a `.mokuro`/`.mokuro.gz` sidecar in
  *    the listing → pull it (the SAME `pullMokuroEntry` a backfill pass uses,
  *    throttled through the SAME cross-series `acquireBackfillSlot` pool —
@@ -328,6 +336,14 @@ export function isCoverFetchTarget(vol: VolumeMetadata): boolean {
   );
 }
 
+/**
+ * The path a volume's cover has in `cloud_covers`: its archive's, or its page
+ * folder's when it has no archive. Undefined when the cloud has neither.
+ */
+export function coverCachePath(vol: VolumeMetadata): string | undefined {
+  return vol.cloudPath ?? cloudBasePath(vol) ?? undefined;
+}
+
 /** A synthesized "target" `fetchCloudThumbnail` can download from — never stored anywhere. */
 function coverFetchTarget(
   uuid: string,
@@ -385,9 +401,11 @@ async function resolveBarePlaceholder(vol: VolumeMetadata): Promise<
 
   const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(vol.series_title);
   const folderFiles = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
-  const sidecars = groupSeriesSidecarFiles(folderFiles, folderTitle).get(
-    normalizeVolumeTitleKey(vol.volume_title)
-  );
+  const sidecars = groupSeriesSidecarFiles(
+    folderFiles,
+    folderTitle,
+    cacheManager.getPageFolders(folderTitle)
+  ).get(normalizeVolumeTitleKey(vol.volume_title));
 
   const archiveFile: CloudFileMetadata = {
     provider: vol.cloudProvider ?? provider.type,
@@ -715,14 +733,15 @@ async function resolveAndDeliver(
   options: RequestCoverOptions
 ): Promise<DeliveredOutcome | 'retry'> {
   const { stillNear } = options;
+  const cachePath = coverCachePath(vol);
 
   // Ladder step 0 — already on disk for this account. Checked BEFORE the
   // case split on purpose: it is also what keeps a cached cover from
   // materializing a row for a bare placeholder (cases 3/4), which is exactly
   // what the removed placeholder decoration used to prevent. Skipped on
   // `refresh`: the caller has decided the cached bytes are the stale ones.
-  if (!options.refresh && !vol.thumbnail && vol.cloudPath) {
-    const cached = await readCachedCover(vol.cloudPath);
+  if (!options.refresh && !vol.thumbnail && cachePath) {
+    const cached = await readCachedCover(cachePath);
     if (cached && cached !== 'error') {
       const cachedStamp = { size: cached.cover_size, modified: cached.cover_modified };
       const currentStamp = {
@@ -748,7 +767,7 @@ async function resolveAndDeliver(
         if (!result) return 'retry';
         deliverToRow(
           vol.volume_uuid,
-          vol.cloudPath,
+          cachePath,
           result,
           { size: vol.cloudThumbnailSize, modifiedTime: vol.cloudThumbnailModifiedTime },
           // An overwrite: the old blob sits at this key, and the cards and
@@ -765,7 +784,7 @@ async function resolveAndDeliver(
         // `installCover` takes the stamp as (bytes, ISO); the cached epoch
         // seconds go back through ISO so the row records the same seconds.
         installCover(
-          { volume_uuid: vol.volume_uuid, cloudPath: vol.cloudPath },
+          { volume_uuid: vol.volume_uuid, cloudPath: cachePath },
           { file: cached.thumbnail, width: cached.width, height: cached.height },
           {
             size: cached.cover_size,
@@ -813,7 +832,7 @@ async function resolveAndDeliver(
       // `cloudPath` (see `cloudFieldsForRemovedVolume`), which is the cache
       // identity such a row's cover needs when it has no relationship yet;
       // an installed row carries none and needs none.
-      vol.cloudPath ?? existingRow.cloudPath,
+      cachePath ?? coverCachePath(existingRow),
       result,
       { size: vol.cloudThumbnailSize, modifiedTime: vol.cloudThumbnailModifiedTime },
       !!vol.thumbnail || !!options.refresh
@@ -826,7 +845,7 @@ async function resolveAndDeliver(
 
   if (!vol.isPlaceholder) return 'none'; // no row, not a placeholder: nothing this service can ever do
 
-  if (isIndexedPlaceholder(vol)) {
+  if (isIndexedPlaceholder(vol) || (vol.cloudPageFolder && !vol.cloudPath)) {
     // Deliberately NO materialize here — see the module doc's case 2. Fetch
     // the cover, if the listing has one, and hand it to `installCover`
     // exactly as it stands (no row to land on): its own routing (Task 4)
@@ -836,7 +855,7 @@ async function resolveAndDeliver(
     if (!vol.cloudThumbnailFileId) return 'none'; // no row, and genuinely no cover to fetch
     const result = await fetchCloudThumbnail(vol, stillNear, { refresh: options.refresh });
     if (!result) return 'retry'; // transient: worth another attempt
-    installCover({ volume_uuid: vol.volume_uuid, cloudPath: vol.cloudPath }, result, {
+    installCover({ volume_uuid: vol.volume_uuid, cloudPath: cachePath }, result, {
       size: vol.cloudThumbnailSize,
       modifiedTime: vol.cloudThumbnailModifiedTime
     });
@@ -947,6 +966,44 @@ export function requestCover(
     if (inFlight.get(key) === run) inFlight.delete(key);
   });
   return run;
+}
+
+/**
+ * Give a streamed volume a cover made from its first page, when the cloud lists
+ * none for it. Call it with that page once it is loaded; it decides the rest and
+ * never rejects. A listed cover comes through {@link requestCover}: one made here
+ * has no stamp, so nothing would replace it later.
+ */
+export async function coverFromFirstPage(volumeUuid: string, page: File): Promise<void> {
+  try {
+    const row = await db.volumes.get(volumeUuid);
+    const from = row && streamOf(row);
+    if (!from || row.thumbnail || !needsDownload(row) || !cacheManager.hasListing()) return;
+    const [series, name] = from.path.split('/');
+    const beside = cacheManager.getBySeries(series) as CloudFileMetadata[];
+    const key = normalizeVolumeTitleKey(name);
+    const folders = cacheManager.getPageFolders(series);
+    if (groupSeriesSidecarFiles(beside, series, folders).get(key)?.cover) return;
+
+    // Under the path the catalog looks for: an archive has the first word.
+    const path = normalizeVolumeTitleKey(from.path);
+    const archive = beside.find(
+      (file) =>
+        isCbzFile(file.path) && normalizeVolumeTitleKey(file.path.slice(0, -'.cbz'.length)) === path
+    );
+    const cloudPath = archive?.path ?? from.path;
+    const cached = await readCachedCover(cloudPath);
+    const made = cached && cached !== 'error' ? cached : undefined;
+    if (made && !wantsRow(row)) return;
+    installCover(
+      { volume_uuid: volumeUuid, cloudPath },
+      made
+        ? { file: made.thumbnail, width: made.width, height: made.height }
+        : await generateThumbnail(page)
+    );
+  } catch (error) {
+    console.debug('[cover-service] no cover made from the first page:', error);
+  }
 }
 
 export { flushPendingCoverPersists } from './cover-persist';

@@ -5,6 +5,7 @@ import {
   groupSeriesSidecarFiles,
   isSidecarStale,
   isoToEpochSeconds,
+  sidecarsOfVolume,
   stampFromSidecarFiles
 } from './cloud-sidecar-stamps';
 
@@ -114,6 +115,53 @@ describe('groupSeriesSidecarFiles', () => {
     ];
     const only = [...groupSeriesSidecarFiles(files, 'Fate/Zero').values()];
     expect(only.map((g) => g.cover?.path)).toEqual(['Fate/Zero/V.webp']);
+  });
+
+  it('gives the text of a page folder to it, not to the archive it could be a layer of', () => {
+    const files = [
+      file('S/Vol 1.cbz', 1, '2026-01-01T00:00:00Z'),
+      file('S/Vol 1.5.mokuro', 5, '2026-01-01T00:00:00Z')
+    ];
+    const pageFolder = { provider: 'webdav' as const, folderId: 'f', path: 'S/Vol 1.5' };
+    expect(groupSeriesSidecarFiles(files, 'S', [pageFolder]).get('vol 1.5')?.mokuro).toBe(files[1]);
+    expect(groupSeriesSidecarFiles(files, 'S').has('vol 1.5')).toBe(false);
+  });
+});
+
+describe('sidecarsOfVolume, of two Drive folders of one name', () => {
+  const at = (parentId: string, path: string) => ({
+    ...file(path, 1, '2026-01-01T00:00:00Z'),
+    fileId: `${parentId}:${path}`,
+    parentId
+  });
+  const own = [at('own', 'S/Vol 1.mokuro.gz'), at('own', 'S/Vol 1.jpg')];
+  const other = [at('other', 'S/Vol 1.mokuro'), at('other', 'S/Vol 1.webp')];
+  const pageFolder = { provider: 'google-drive' as const, folderId: 'f', path: 'S/Vol 1' };
+
+  it.each([
+    ['listed last', [...other, ...own]],
+    ['listed first', [...own, ...other]]
+  ])('takes what lies beside the volume, %s', (_, files) => {
+    const placed = { ...pageFolder, parentId: 'own' };
+    expect(sidecarsOfVolume(placed, files, [placed])).toEqual({ mokuro: own[0], cover: own[1] });
+    const archive = at('other', 'S/Vol 1.cbz');
+    expect(sidecarsOfVolume(archive, [archive, ...files], [placed])).toEqual({
+      mokuro: other[0],
+      cover: other[1]
+    });
+  });
+
+  it('takes the other folder’s for what it has not itself, and any where no id is known', () => {
+    const placed = { ...pageFolder, parentId: 'own' };
+    expect(sidecarsOfVolume(placed, [other[0], own[1]], [placed])).toEqual({
+      mokuro: other[0],
+      cover: own[1]
+    });
+    expect(sidecarsOfVolume(pageFolder, own, [pageFolder])).toEqual({
+      mokuro: own[0],
+      cover: own[1]
+    });
+    expect(sidecarsOfVolume(placed, [], [placed])).toEqual({});
   });
 });
 

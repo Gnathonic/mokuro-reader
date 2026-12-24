@@ -23,7 +23,13 @@ import { cacheManager } from './cache-manager';
 import { uploadCacheEntry } from './cloud-cache-interface';
 import { isCbzFile, isDirectlyInFolder } from './syncable-file';
 import { accountCanAddToSeries } from './account-capabilities';
-import type { CloudFileMetadata, ProviderType, SyncProvider } from './provider-interface';
+import type {
+  CloudFileMetadata,
+  PageFolder,
+  ProviderType,
+  SyncProvider
+} from './provider-interface';
+import { pageFolderUsing } from './page-folder-guard';
 import { unifiedCloudManager } from './unified-cloud-manager';
 
 /**
@@ -38,7 +44,8 @@ import { unifiedCloudManager } from './unified-cloud-manager';
  * them.
  *
  * A listed cover that is BLANK (`catalog/blank-cover.ts`, #422) is a gap too, the
- * one case where a listed file is written over: see {@link replaceBlankCover}.
+ * one case where a listed file is written over: see {@link replaceBlankCover}. Not
+ * one a page folder uses.
  *
  * Three feeds, one check, one upload core:
  *
@@ -69,8 +76,9 @@ import { unifiedCloudManager } from './unified-cloud-manager';
  *
  * NON-AGGRESSIVE by construction, in this order of defenses:
  *
- * - Nothing here ever fetches a listing, and nothing here ever writes
- *   `series.json` either. The decision is made FROM a listing that just
+ * - Nothing here ever lists the library (only the one series is looked at again
+ *   before an upload, `lookForPageFolders`, at most every 30 s), and nothing here
+ *   ever writes `series.json` either. The decision is made FROM a listing that just
  *   arrived (or from the provider cache it filled), and every upload ends in
  *   the same targeted cache add (`unifiedCloudManager.blindUploadFile` does
  *   it internally for the main-thread feeds; the worker feed's completion
@@ -460,6 +468,11 @@ export async function sweepInstalledVolumesForSidecarBackfill(
       }
     }
     if (folderFiles.size === 0) return;
+    const folderPageFolders = new Map<string, PageFolder[]>();
+    for (const folder of listedPageFolders()) {
+      const folderKey = normalizeVolumeTitleKey(folder.path.split('/')[0]);
+      folderPageFolders.set(folderKey, [...(folderPageFolders.get(folderKey) ?? []), folder]);
+    }
 
     // Sidecar groups are derived lazily per folder — a library where every
     // folder is converged pays one archive-stem lookup per volume and nothing
@@ -468,7 +481,11 @@ export async function sweepInstalledVolumesForSidecarBackfill(
     const groupsFor = (folderKey: string): Map<string, SeriesSidecarFiles> => {
       let groups = folderGroups.get(folderKey);
       if (!groups) {
-        groups = groupSeriesSidecarFiles(folderFiles.get(folderKey) ?? []);
+        groups = groupSeriesSidecarFiles(
+          folderFiles.get(folderKey) ?? [],
+          undefined,
+          folderPageFolders.get(folderKey)
+        );
         folderGroups.set(folderKey, groups);
       }
       return groups;
@@ -767,7 +784,7 @@ interface WorkerSidecarsCompleteData {
  * and upload run in the shared worker pool. The worker serializes from the
  * same Dexie rows through the same `buildMokuroMetadata`
  * (`generateVolumeSidecarsFromDb`) — byte-identical to the main-thread path —
- * and its provider core performs a TARGETED upload with no listing fetch, so
+ * and its provider core performs a TARGETED upload with no listing of the library, so
  * the blind-upload ruling (`unified-cloud-manager.blindUploadFile`'s three
  * conditions) holds unchanged: this is the same qualifying caller, with the
  * PUT moved off the main thread.
@@ -789,18 +806,22 @@ async function backfillOneViaWorker(volumeUuid: string, provider: SyncProvider):
 
     // Eligibility from the cache AT DISPATCH TIME — a volume that converged
     // while earlier dispatches were in flight is skipped for free.
-    const gap = deriveSidecarGap(volume);
-    if (!gap) return;
+    const listed = deriveSidecarGap(volume);
+    if (!listed) return;
 
     // Attempted BEFORE the async credential work and the dispatch: from this
     // point the volume is spoken for, so a same-volume import entry arriving
     // while the worker flies cannot double-upload.
     attemptedThisSession.add(key);
 
-    if (gap.suspectCover) {
-      await replaceBlankCover(volume, gap.suspectCover);
-      if (!gap.wantsMokuro || !stillWantsMokuro(volume, key)) return;
-    }
+    if (listed.suspectCover) await replaceBlankCover(volume, listed.suspectCover);
+    if (!listed.wantsMokuro && !listed.wantsCover) return;
+
+    // The worker uploads past the cloud manager, which looks before each sidecar: another
+    // device may have made a page folder of this name since the listing, with its own.
+    await unifiedCloudManager.lookForPageFolders(provider, listed.folderTitle);
+    const gap = remainingGap(volume, key);
+    if (!gap) return;
 
     // Dynamic imports keep the worker plumbing out of this module's static
     // graph (`file-processing-pool` pulls the `?worker` bundle;
@@ -856,7 +877,8 @@ async function backfillOneViaWorker(volumeUuid: string, provider: SyncProvider):
       });
     });
   } catch (error) {
-    // Worker infrastructure unavailable (pool creation, credentials): fall
+    // Worker infrastructure unavailable (pool creation, credentials), or the
+    // series could not be looked at (the cloud manager then refuses too): fall
     // back to the serial main-thread path rather than stranding the volume —
     // clearing the attempted-mark first so the core's own check lets it in.
     if (key) attemptedThisSession.delete(key);
@@ -947,8 +969,22 @@ interface SidecarGap {
   archiveStem: string;
   wantsMokuro: boolean;
   wantsCover: boolean;
-  /** The listed cover, when it may be a blank one and the row has a cover to put in its place. */
+  /**
+   * The listed cover, when it may be a blank one, the row has a cover to put in its
+   * place, and no page folder uses it.
+   */
   suspectCover?: CloudFileMetadata;
+}
+
+/**
+ * The listed page folders, of one series or all. They never make a gap (a
+ * volume without an archive gets nothing from here); they only say whose a
+ * sidecar is.
+ */
+function listedPageFolders(folderTitle?: string): PageFolder[] {
+  const provider = unifiedCloudManager.getActiveProvider();
+  if (!provider) return [];
+  return cacheManager.getCache(provider.type)?.listing?.getPageFolders(folderTitle) ?? [];
 }
 
 function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
@@ -969,11 +1005,17 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   // No archive (or no folder): out of scope, silently — see the module doc.
   if (!archive) return null;
 
-  const entry = groupSeriesSidecarFiles(folderListing, folderTitle).get(volumeKey);
+  const pageFolders = listedPageFolders(folderTitle);
+  const entry = groupSeriesSidecarFiles(folderListing, folderTitle, pageFolders).get(volumeKey);
   const wantsMokuro = wantsMokuroUpload(entry, volume);
   const wantsCover = !entry?.cover && !!volume.thumbnail;
   const suspectCover =
-    volume.thumbnail && mayBeBlankSidecar(entry?.cover) ? entry?.cover : undefined;
+    volume.thumbnail &&
+    entry?.cover &&
+    mayBeBlankSidecar(entry.cover) &&
+    !pageFolderUsing(entry.cover.path, folderListing, pageFolders)
+      ? entry.cover
+      : undefined;
   if (!wantsMokuro && !wantsCover && !suspectCover) return null;
 
   // The sidecar takes the ARCHIVE's exact stem, not the local title's
@@ -1010,13 +1052,11 @@ async function replaceBlankCover(volume: VolumeMetadata, listed: CloudFileMetada
   }
 }
 
-/** After the cover's two requests: the same account, still allowed, the `.mokuro` still missing? */
-function stillWantsMokuro(volume: VolumeMetadata, key: string): boolean {
-  return (
-    backfillReady() &&
-    attemptKey(volume.volume_uuid) === key &&
-    !!deriveSidecarGap(volume)?.wantsMokuro
-  );
+/** After a request: what is still missing, while it is the same account and still allowed. */
+function remainingGap(volume: VolumeMetadata, key: string): SidecarGap | null {
+  if (!backfillReady() || attemptKey(volume.volume_uuid) !== key) return null;
+  const gap = deriveSidecarGap(volume);
+  return gap?.wantsMokuro || gap?.wantsCover ? gap : null;
 }
 
 async function uploadMissingSidecars(feed: SidecarUploadFeed): Promise<void> {
@@ -1032,7 +1072,7 @@ async function uploadMissingSidecars(feed: SidecarUploadFeed): Promise<void> {
     // Spoken for before the first request, like every upload below.
     attemptedThisSession.add(key);
     await replaceBlankCover(volume, gap.suspectCover);
-    if (!wantsMokuro || !stillWantsMokuro(volume, key)) return;
+    if (!wantsMokuro || !remainingGap(volume, key)?.wantsMokuro) return;
   }
 
   // Serialize through the SAME builder the backup and export paths use

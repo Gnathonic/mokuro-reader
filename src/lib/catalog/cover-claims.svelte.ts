@@ -1,6 +1,7 @@
 import { onDestroy, untrack } from 'svelte';
 import { fromStore } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { cloudBasePath } from '#lib/util/cloud-fields.js';
 import { acquireCover, type CoverHandle, type ResolvedCover } from './cover-resolver';
 import { activeAccountScopeStore } from './account-scope-store';
 import { isCoverFetchTarget, requestCover } from './cover-service';
@@ -12,8 +13,9 @@ import { isNearViewport, observeNearViewport } from './cover-viewport';
  * placeholder box — runs the same three-part rule, and runs it HERE:
  *
  * 1. CLAIM what it draws. A volume with no `thumbnail` of its own and a
- *    listing `cloudPath` has its cover in `cloud_covers`; `cover-resolver.ts`
- *    turns that path into one keyed read and a refcounted handle.
+ *    listing `cloudPath`, or a page folder instead of one, has its cover in
+ *    `cloud_covers`; `cover-resolver.ts` turns that path into one keyed read
+ *    and a refcounted handle.
  * 2. ASK for what is missing, but only once the surface is near the viewport
  *    (`cover-viewport.ts`). This is the gate that turns ~4,347 requests on a
  *    1,027-series library into the ~74 a screenful actually needs.
@@ -52,12 +54,12 @@ const accountScope = fromStore(activeAccountScopeStore);
 export interface CoverClaimsOptions {
   /**
    * The volumes this surface DRAWS. Each one with no `thumbnail` and a listing
-   * `cloudPath` becomes a claim; the rest are ignored, and duplicates by
+   * `cloudPath` or page folder becomes a claim; the rest are ignored, and duplicates by
    * `volume_uuid` are collapsed so two spines of the same volume take one
    * reference, not two.
    *
-   * THE PATH MUST COME FROM THE LISTING. `cloudPath` is decorated onto the
-   * catalog's in-memory copy of a row and is NEVER persisted, so a surface
+   * THE PATH MUST COME FROM THE LISTING. `cloudPath` (like `cloudPageFolder`, and
+   * whether a `stream` marker counts) is decorated onto the catalog's in-memory copy of a row and is NEVER persisted, so a surface
    * that re-reads its row from Dexie must fall back to the prop it was handed
    * (see `VolumeItem`/`CatalogListItem`, where that fallback is load-bearing:
    * without it a metadata-only row blanks the moment its series is opened).
@@ -115,9 +117,11 @@ export function createCoverClaims(options: CoverClaimsOptions): CoverClaims {
     const seen = new Set<string>();
     const pairs: Array<{ uuid: string; path: string }> = [];
     for (const vol of options.claims()) {
-      if (vol.thumbnail || !vol.cloudPath || seen.has(vol.volume_uuid)) continue;
+      // The path the cover service stores it under (`coverCachePath`).
+      const path = vol.cloudPath ?? cloudBasePath(vol);
+      if (vol.thumbnail || !path || seen.has(vol.volume_uuid)) continue;
       seen.add(vol.volume_uuid);
-      pairs.push({ uuid: vol.volume_uuid, path: vol.cloudPath });
+      pairs.push({ uuid: vol.volume_uuid, path });
     }
     return pairs;
   });

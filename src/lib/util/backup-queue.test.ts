@@ -154,7 +154,7 @@ vi.mock('#lib/catalog/server-ocr-queue.js', () => ({ watchUploadedVolume, watchC
 
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { downloadFileBlob } from './volume-sidecars';
-import { cancelProviderUploads } from './sync/upload-cancellation';
+import { cancelProviderUploads, cancelUploadsAtSignOut } from './sync/upload-cancellation';
 import {
   backupQueue,
   backupQueueSettled,
@@ -1530,6 +1530,63 @@ describe("cancelling a provider's uploads (explicit logout)", () => {
     expect(fetchAllCloudVolumes).not.toHaveBeenCalled();
     expect(writeSeriesFile).not.toHaveBeenCalled();
     expect(flushCatalogFileWrites).not.toHaveBeenCalled();
+  });
+
+  it('every provider drops them when it is signed out, not only MEGA', async () => {
+    const webdav = { type: 'webdav', uploadConcurrencyLimit: 1, supportsWorkerUpload: true };
+    getActiveProvider.mockReturnValue(webdav);
+    queueVolumeForBackup(volume('n-1'), webdav as never, sidecars);
+    queueVolumeForBackup(volume('n-2'), webdav as never, sidecars);
+    await vi.waitFor(() => expect(capturedTasks.length).toBeGreaterThan(0));
+    const [task] = capturedTasks;
+
+    await cancelUploadsAtSignOut('webdav');
+
+    expect(items).toEqual([]);
+    expect(cancelPoolTasks).toHaveBeenCalledTimes(1);
+    await expect(task.prepareData()).rejects.toThrow('Upload cancelled');
+    // Queued again for the next account: the end of the old task leaves that one alone.
+    queueVolumeForBackup(volume('n-1'), webdav as never, sidecars);
+    await task.onError({ type: 'error', error: 'late', kind: 'cancelled' });
+    expect(items.map((i) => i.volumeUuid)).toEqual(['n-1']);
+    expect(recordUploadFailure).not.toHaveBeenCalled();
+    cancelBackupsForProvider('webdav');
+    await backupQueueSettled();
+  });
+
+  it('a main-thread upload sends no further file once it is signed out', async () => {
+    const sent: string[] = [];
+    const folder = {
+      type: 'filesystem',
+      uploadConcurrencyLimit: 1,
+      supportsWorkerUpload: false,
+      uploadFile: vi.fn(async (path: string) => {
+        sent.push(path);
+        await cancelUploadsAtSignOut('filesystem');
+        return { fileId: path };
+      })
+    };
+    getActiveProvider.mockReturnValue(folder);
+    queueVolumeForBackup(volume('f-1'), folder as never, {
+      includeSidecars: true,
+      embedSidecarsInArchive: false
+    });
+    await vi.waitFor(() => expect(capturedTasks).toHaveLength(1));
+    await capturedTasks[0].onComplete(
+      {
+        data: new ArrayBuffer(3),
+        sidecars: {
+          mokuro: { filename: 'Volume f-1.mokuro', blob: new Blob(['{}']) },
+          thumbnail: { filename: 'Volume f-1.webp', blob: new Blob(['c']) },
+          layers: []
+        }
+      },
+      () => {}
+    );
+    expect(sent).toEqual(['Ippo/Volume f-1.mokuro']);
+    expect(items).toEqual([]);
+    expect(recordUploadFailure).not.toHaveBeenCalled();
+    expect(bridge.notifyError).not.toHaveBeenCalled();
   });
 
   it('drops a volume still waiting in the queue before it reaches the pool', async () => {

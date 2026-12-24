@@ -13,6 +13,7 @@
 import { promptConfirmation } from '#lib/util/modals.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
+import { isRefusal } from '#lib/util/sync/page-folder-guard.js';
 import { isMetadataOnly } from './volume-state';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
@@ -35,6 +36,20 @@ interface CloudContext {
   hasCloudBackups: boolean;
   /** Server-side delete permission for THIS series (mirrors the server's rules). */
   canDeleteFromServer: boolean;
+  /** Its volumes that are page folders: no delete from here takes those. */
+  pageFolders: number;
+}
+
+/** What a delete from the cloud leaves there, for the question and the answer. */
+export function pageFoldersStayNote(count: number, providerName: string): string {
+  return count === 1
+    ? `1 volume stored as a page folder stays in ${providerName}. Delete it there.`
+    : `${count} volumes stored as page folders stay in ${providerName}. Delete those there.`;
+}
+
+/** The same for a subfolder with other files, or a hidden one nobody looked into: it may be empty. */
+function otherFoldersStayNote(providerName: string): string {
+  return `The series folder stays in ${providerName}: a subfolder may hold other files.`;
 }
 
 /** The two titles a cloud lookup needs; real rows and placeholders both carry them. */
@@ -82,22 +97,23 @@ export function cloudFolderOfSeries(
 }
 
 async function readCloudContext(rows: VolumeMetadata[]): Promise<CloudContext> {
-  const [{ unifiedCloudManager }, { providerManager }, { get }] = await Promise.all([
-    import('#lib/util/sync/unified-cloud-manager.js'),
-    import('#lib/util/sync/provider-manager.js'),
-    import('svelte/store')
-  ]);
+  const [{ unifiedCloudManager }, { cacheManager }, { providerManager }, { get }] =
+    await Promise.all([
+      import('#lib/util/sync/unified-cloud-manager.js'),
+      import('#lib/util/sync/cache-manager.js'),
+      import('#lib/util/sync/provider-manager.js'),
+      import('svelte/store')
+    ]);
 
   const status = get(providerManager.status);
   const { canDeleteSeriesOnServer } = await import('#lib/util/sync/metadata-permissions.js');
   // Backed up = one of these volumes is listed, in a folder that is this series' own:
   // the delete the box offers (`cloudFolderOfSeries`) resolves the folder the same way.
+  const folder =
+    rows.length > 0 ? unifiedCloudManager.resolveCloudFolderTitle(rows[0].series_title) : '';
   const hasCloudBackups =
     rows.length > 0 &&
-    folderBelongsToSeries(
-      unifiedCloudManager.resolveCloudFolderTitle(rows[0].series_title),
-      rows[0].series_title
-    ) &&
+    folderBelongsToSeries(folder, rows[0].series_title) &&
     rows.some((vol) => unifiedCloudManager.existsInCloud(vol.series_title, vol.volume_title));
   return {
     providerDisplayName: unifiedCloudManager.getActiveProvider()?.name || 'cloud',
@@ -107,6 +123,7 @@ async function readCloudContext(rows: VolumeMetadata[]): Promise<CloudContext> {
     isReadOnlyMode:
       status.currentProviderType === 'webdav' && status.providers['webdav']?.isReadOnly === true,
     hasCloudBackups,
+    pageFolders: hasCloudBackups ? cacheManager.getPageFolders(folder).length : 0,
     canDeleteFromServer: rows.length > 0 && canDeleteSeriesOnServer(rows[0].series_title).allowed
   };
 }
@@ -149,13 +166,30 @@ export async function deleteSeriesFromCloudByTitle(
   try {
     // deleteSeriesFolder updates the manager's cache itself — no refetch needed.
     const result = await unifiedCloudManager.deleteSeriesFolder(seriesTitle);
-    if (result.failed === 0) {
-      showSnackbar(`Deleted ${result.succeeded} volume(s) from ${providerDisplayName}`);
-    } else {
-      showSnackbar(`Deleted ${result.succeeded} volume(s), ${result.failed} failed`);
+    const kept = [
+      result.pageFoldersKept
+        ? pageFoldersStayNote(result.pageFoldersKept, providerDisplayName)
+        : '',
+      result.otherFoldersKept ? otherFoldersStayNote(providerDisplayName) : ''
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (kept && result.succeeded + result.failed === 0) {
+      showSnackbar(kept);
+      return;
     }
+    const deleted =
+      result.failed === 0
+        ? `Deleted ${result.succeeded} volume(s) from ${providerDisplayName}`
+        : `Deleted ${result.succeeded} volume(s), ${result.failed} failed`;
+    showSnackbar(kept ? `${deleted}. ${kept}` : deleted);
   } catch (error) {
     console.error(`Failed to delete series from ${providerDisplayName}:`, error);
+    // The message is for the user, and the manager has brought its list up to date.
+    if (isRefusal(error)) {
+      showSnackbar(error.message);
+      return;
+    }
     showSnackbar(`Failed to delete from ${providerDisplayName}`);
     // Refresh the cache so the view stops showing a state the delete never reached.
     await unifiedCloudManager.fetchAllCloudVolumes();
@@ -224,10 +258,16 @@ async function raisePrompt(
     options.onRemoved?.();
   }
 
+  const offersCloudDelete =
+    cloud.hasCloudBackups && !cloud.isReadOnlyMode && cloud.canDeleteFromServer;
+  const question = allAlreadyRemoved
+    ? 'Forget this manga? Its stats, progress and covers will be deleted.'
+    : 'Remove this manga from this device? Stats, progress and covers are kept.';
+
   promptConfirmation(
-    allAlreadyRemoved
-      ? 'Forget this manga? Its stats, progress and covers will be deleted.'
-      : 'Remove this manga from this device? Stats, progress and covers are kept.',
+    offersCloudDelete && cloud.pageFolders > 0
+      ? `${question} ${pageFoldersStayNote(cloud.pageFolders, cloud.providerDisplayName)}`
+      : question,
     confirmDelete,
     undefined,
     // New storage key on purpose — see VolumeItem: the box's meaning changed.
@@ -238,7 +278,7 @@ async function raisePrompt(
           storageKey: 'forgetVolumePreference',
           defaultValue: false
         },
-    cloud.hasCloudBackups && !cloud.isReadOnlyMode && cloud.canDeleteFromServer
+    offersCloudDelete
       ? {
           label: `Also delete from ${cloud.providerDisplayName}?`,
           storageKey: 'deleteCloudPreference',

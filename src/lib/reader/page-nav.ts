@@ -42,6 +42,12 @@ export function volumeEdgeNav(
 }
 
 export interface PageNavContext {
+  /**
+   * With their real sizes. 0 x 0 = not known yet (a streamed page that has not
+   * arrived): it counts as an ordinary portrait page, so a turn never waits for a
+   * size. Never pass a guessed one: beside a page of another width it would split
+   * their spread.
+   */
   pages: Page[];
   /** settings.singlePageView */
   mode: PageViewMode;

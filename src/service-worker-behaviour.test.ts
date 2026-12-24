@@ -154,6 +154,39 @@ describe('the Drive auth API and the OAuth callback', () => {
   });
 });
 
+describe('a library on the origin of the app', () => {
+  // The reader built into a library server: page images, covers and OCR come
+  // from the same origin as the app.
+  const page = '/library/Series/Volume/001.jpg';
+  function handles(path: string, init: RequestInit = {}, mode?: string) {
+    const respondWith = vi.fn();
+    const request = new Request(`${self.location.origin}${path}`, init);
+    if (mode) Object.defineProperty(request, 'mode', { value: mode });
+    fetchHandler({ request, respondWith });
+    return respondWith.mock.calls.length === 1;
+  }
+
+  it.each<RequestInit>([
+    { cache: 'no-store' },
+    { cache: 'no-cache' },
+    { headers: { Authorization: 'Basic eDp5' } },
+    { headers: { authorization: 'Bearer x' }, cache: 'no-store' }
+  ])('leaves a request with %j to the browser', (init) => {
+    expect(handles(page, init)).toBe(false);
+  });
+
+  it('still handles a request that may be stored', () => {
+    expect(handles(page)).toBe(true);
+    expect(handles(page, { cache: 'reload' })).toBe(true);
+  });
+
+  it('still opens the app offline after a reload, which asks with no-cache', () => {
+    expect(handles('/', { cache: 'no-cache' }, 'navigate')).toBe(true);
+    expect(handles('/_app/immutable/entry/app.js', { cache: 'no-cache' })).toBe(true);
+    expect(handles('/favicon.png', { cache: 'no-cache' })).toBe(true);
+  });
+});
+
 describe('the network-first cache', () => {
   async function respondTo(path: string, response: Response) {
     vi.mocked(fetch).mockResolvedValueOnce(response);

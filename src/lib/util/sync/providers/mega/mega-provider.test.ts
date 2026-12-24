@@ -192,6 +192,27 @@ describe('MegaProvider session restore + migration', () => {
     expect(Storage.fromJSON).toHaveBeenCalledOnce();
   });
 
+  it('restores a session that got no answer at the start when it is asked again', async () => {
+    storageState.reloadError = new Error('ETEMPUNAVAIL (-18): A temporary congestion');
+    localStorage.setItem('mega_session', JSON.stringify({ key: 'K', sid: 'SID', options: {} }));
+    const provider = new MegaProvider();
+    await provider.whenReady();
+    expect(provider.isAuthenticated()).toBe(false);
+    expect(provider.sessionPending).toBe(true);
+    await provider.resumeSession();
+    expect(provider.sessionPending).toBe(true);
+
+    storageState.reloadError = null;
+    const { Storage } = (await import('megajs')) as any;
+    Storage.fromJSON.mockClear();
+    await Promise.all([provider.resumeSession(), provider.resumeSession()]);
+    expect(Storage.fromJSON).toHaveBeenCalledOnce();
+    expect(provider.isAuthenticated()).toBe(true);
+    expect(provider.sessionPending).toBe(false);
+    await provider.logout();
+    expect(provider.sessionPending).toBe(false);
+  });
+
   it('flags needs-attention when the stored session is expired (ESID)', async () => {
     storageState.reloadError = new Error(
       'ESID (-15): Invalid or expired user session, please relogin'
@@ -824,6 +845,19 @@ describe('MegaProvider ghost-node handling', () => {
       provider.uploadFile('volume-data.json', new Uint8Array([1]))
     ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' });
     expect(old.delete).not.toHaveBeenCalled();
+  });
+
+  it('an upload whose requests fail too often ends, though its callback never comes', async () => {
+    const folder = makeMokuroFolder();
+    folder.upload = vi.fn(() => ({
+      on: (event: string, listener: (error: Error) => void) => {
+        if (event === 'error') queueMicrotask(() => listener(new Error('Failed to fetch')));
+      }
+    }));
+    const provider = await loginWithTree({ root: folder });
+    await expect(provider.uploadFile('volume-data.json', new Uint8Array([1]))).rejects.toThrow(
+      /Failed to fetch/
+    );
   });
 
   it('reinitialize rebuilds storage.files so server-deleted ghosts are evicted', async () => {

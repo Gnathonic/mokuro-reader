@@ -525,6 +525,33 @@ describe('look-up visits (live)', () => {
       expect(record().completed).toBe(false);
     });
 
+    it('with the page count of a folder still being filled, found here or brought in', async () => {
+      const total = { soFar: LAST_PAGE };
+      updateProgress('v', LAST_PAGE, 60_000, true, total);
+      const found = new VolumeData({ ...record(), completedAt: OLD, lastProgressUpdate: OLD });
+      volumesWithTrash.set({ v: found });
+      startVisit('v', clock);
+      await show(LAST_PAGE);
+      await show(LAST_PAGE - 1, QUICK);
+      await show(LAST_PAGE, QUICK);
+      expect(found.finishedPages).toBe(LAST_PAGE);
+      expect(record()).toEqual(found);
+      endVisit('v');
+
+      clock += 60 * 60_000;
+      vi.setSystemTime(clock);
+      clearVolumes();
+      updateProgress('v', 40, 12_000, false);
+      volumesWithTrash.set({ v: new VolumeData({ ...record(), lastProgressUpdate: OLD }) });
+      const finish = elsewhere(() => updateProgress('v', LAST_PAGE, 60_000, true, total));
+      startVisit('v', clock);
+      await show(40);
+      await show(41, READ);
+      mergeIn(finish);
+      await show(40, QUICK);
+      expect(record()).toMatchObject({ progress: 40, completed: true, finishedPages: LAST_PAGE });
+    });
+
     it('but a finish the visit made itself goes, also where it went up', async () => {
       setRecord(40);
       startVisit('v', clock);

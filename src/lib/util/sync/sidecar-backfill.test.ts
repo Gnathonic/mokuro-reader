@@ -37,6 +37,7 @@ import type { VolumeMetadata } from '#lib/types/index.js';
 const cloud = vi.hoisted(() => {
   const state = {
     files: [] as Array<Record<string, unknown> & { path: string }>,
+    pageFolders: [] as Array<{ path: string }>,
     // `undefined` by default, matching a provider that cannot report an
     // account scope — `attemptKey` must fall back to `provider.type` alone in
     // that case (Finding 4's "a null scope behaves as today").
@@ -59,6 +60,7 @@ const cloud = vi.hoisted(() => {
     uploadConcurrencyLimit: 4
   };
   const fetchAllCloudVolumes = vi.fn(async () => {});
+  const lookForPageFolders = vi.fn(async (): Promise<null> => null);
   const uploadFile = vi.fn();
   const downloadFile = vi.fn();
   const defaultUpload = async (path: string, blob: Blob) => {
@@ -93,8 +95,10 @@ const cloud = vi.hoisted(() => {
     downloadFile,
     defaultUpload,
     fetchAllCloudVolumes,
+    lookForPageFolders,
     manager: {
       downloadFile,
+      lookForPageFolders,
       getActiveProvider: () => provider,
       getAllCloudVolumes: () => [...state.files],
       getCloudVolumesBySeries,
@@ -194,7 +198,13 @@ const downloadQueueMock = vi.hoisted(() => {
 
 vi.mock('./unified-cloud-manager', () => ({ unifiedCloudManager: cloud.manager }));
 vi.mock('./cache-manager', () => ({
-  cacheManager: { getCache: () => ({ isLoaded: () => cacheState.loaded, add: cacheAdd }) }
+  cacheManager: {
+    getCache: () => ({
+      isLoaded: () => cacheState.loaded,
+      add: cacheAdd,
+      listing: { getPageFolders: () => cloud.state.pageFolders }
+    })
+  }
 }));
 // The worker plumbing the DEFERRED feed dynamically imports. The pool mock
 // hands tasks to the fixture above instead of real Workers; the credentials
@@ -323,10 +333,13 @@ beforeEach(async () => {
   cloud.state.files.length = 0;
   cloud.state.accountScope = undefined;
   cloud.state.addFilesPermissions = undefined;
+  cloud.state.pageFolders = [];
   cloud.uploadFile.mockReset();
   cloud.uploadFile.mockImplementation(cloud.defaultUpload);
   cloud.downloadFile.mockReset();
   cloud.fetchAllCloudVolumes.mockClear();
+  cloud.lookForPageFolders.mockReset();
+  cloud.lookForPageFolders.mockResolvedValue(null);
   cloud.provider.listCloudVolumes.mockClear();
   cloud.provider.supportsWorkerUpload = undefined;
   cloud.provider.uploadConcurrencyLimit = 4;
@@ -1704,6 +1717,51 @@ describe('sidecar backfill — the deferred feed uploads through the worker pool
     expect(taskFor(uuids[3])).toBeUndefined();
   });
 
+  it('looks at the series again first: what another device put there since stays', async () => {
+    const [covered, bare] = await seedWorkerBatch(2);
+    cloud.lookForPageFolders.mockImplementation(async () => {
+      // A page folder with its own text and cover, beside the first archive.
+      if (cloud.state.pageFolders.length === 0) {
+        cloud.state.pageFolders = [{ path: 'Legacy Series/Volume 01' }];
+        cloud.state.files.push(
+          listed('Legacy Series/Volume 01.mokuro'),
+          listed('Legacy Series/Volume 01.webp')
+        );
+      }
+      return null;
+    });
+    await sweepInstalledVolumesForSidecarBackfill();
+    await flushUntil(() => !!taskFor(bare), 'the other one dispatched');
+    await flushTurns();
+
+    expect(cloud.lookForPageFolders).toHaveBeenCalledWith(cloud.provider, 'Legacy Series');
+    expect(taskFor(covered)).toBeUndefined();
+    workerPool.complete(taskFor(bare)!, workerCompletion('Volume 02'));
+    await settle();
+    expect(workerPool.addTask).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends no worker when writing ended, or nothing could be listed, meanwhile', async () => {
+    await seedWorkerBatch(1);
+    cloud.lookForPageFolders.mockImplementationOnce(async () => {
+      gate.writable = false;
+      return null;
+    });
+    await sweepInstalledVolumesForSidecarBackfill();
+    await settle();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
+
+    // The cloud manager, which looks for itself, refuses then.
+    _resetSidecarBackfillForTests();
+    gate.writable = true;
+    cloud.lookForPageFolders.mockRejectedValueOnce(new Error('offline'));
+    cloud.uploadFile.mockRejectedValue(new Error('Could not check the folder'));
+    await sweepInstalledVolumesForSidecarBackfill();
+    await settle();
+    expect(cloud.uploadFile).toHaveBeenCalledTimes(1);
+    expect(workerPool.addTask).not.toHaveBeenCalled();
+  });
+
   it('an import arriving at full capacity is served on the main thread immediately, without a worker slot', async () => {
     await seedWorkerBatch(4);
     await sweepInstalledVolumesForSidecarBackfill();
@@ -1868,6 +1926,18 @@ describe('sidecar backfill — a blank cover in the cloud is replaced', () => {
     queueSidecarBackfillForVolume('uuid-1');
     await settle();
     expect(uploadedPaths()).toEqual(['Legacy Series/Volume 01.webp']);
+  });
+
+  it('never one that a page folder uses too, whichever copy is installed', async () => {
+    givenListed();
+    cloud.state.pageFolders = [{ path: 'Legacy Series/Volume 01' }];
+    await withOcr(installedVolume());
+    await run();
+    // A page folder alone is no backup of ours to complete.
+    cloud.state.files.shift();
+    await run();
+    expect(cloud.downloadFile).not.toHaveBeenCalled();
+    expect(cloud.uploadFile).not.toHaveBeenCalled();
   });
 
   it('never by a volume that is not installed', async () => {

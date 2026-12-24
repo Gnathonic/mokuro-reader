@@ -16,7 +16,8 @@ vi.mock('../handle-store', () => ({
 
 vi.mock('../../../provider-detection', () => ({
   setActiveProviderKey: vi.fn(),
-  clearActiveProviderKey: vi.fn()
+  clearActiveProviderKey: vi.fn(),
+  getActiveProviderKey: vi.fn(() => 'filesystem')
 }));
 
 import { FilesystemProvider } from '../filesystem-provider';
@@ -28,7 +29,7 @@ import {
   resetCloudBunkoMarkersForTest
 } from '#lib/catalog/cloud-bunko-marker.js';
 import { servedMarker } from '#lib/catalog/__fixtures__/bunko-marker.js';
-import { clearActiveProviderKey } from '../../../provider-detection';
+import { clearActiveProviderKey, getActiveProviderKey } from '../../../provider-detection';
 
 describe('FilesystemProvider.restoreHandle', () => {
   beforeEach(() => {
@@ -74,6 +75,30 @@ describe('FilesystemProvider.restoreHandle', () => {
 
     expect(provider.isAuthenticated()).toBe(true);
     expect(provider.getStatus().statusMessage).toContain('manga');
+  });
+
+  // A volume opened by a reload asks the status at once: "sign in" would be final.
+  it('asks for no sign-in while the folder is still being restored', async () => {
+    let found = (_: FileSystemDirectoryHandle) => {};
+    let allowed = (_: string) => {};
+    vi.mocked(loadRootHandle).mockReturnValue(new Promise((resolve) => (found = resolve)));
+    const queryPermission = vi.fn(() => new Promise<string>((resolve) => (allowed = resolve)));
+
+    const provider = new FilesystemProvider();
+    const waiting = { isAuthenticated: false, hasStoredCredentials: true, needsAttention: false };
+    expect(provider.getStatus()).toMatchObject(waiting);
+    found({ name: 'manga', queryPermission } as unknown as FileSystemDirectoryHandle);
+    await vi.waitFor(() => expect(queryPermission).toHaveBeenCalled());
+    expect(provider.getStatus()).toMatchObject(waiting);
+    allowed('granted');
+    await provider.whenReady();
+    expect(provider.getStatus()).toMatchObject({ isAuthenticated: true, needsAttention: false });
+  });
+
+  it('claims no stored folder while it looks for one that nobody uses', async () => {
+    vi.mocked(getActiveProviderKey).mockReturnValueOnce(null);
+    vi.mocked(loadRootHandle).mockResolvedValue(null);
+    expect(new FilesystemProvider().getStatus().hasStoredCredentials).toBe(false);
   });
 
   it('leaves the reconnect state when permission is "prompt"', async () => {

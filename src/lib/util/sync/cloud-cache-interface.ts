@@ -1,5 +1,13 @@
 import type { Readable } from 'svelte/store';
-import type { CloudFileMetadata, ProviderType, UploadFileResult } from './provider-interface';
+import type { FolderEntries } from './listing-mutations';
+import type {
+  CloudFileMetadata,
+  ListLibraryOptions,
+  PageFolder,
+  ProviderType,
+  RootListing,
+  UploadFileResult
+} from './provider-interface';
 
 /**
  * Cloud Cache Interface
@@ -35,9 +43,10 @@ export type CacheAddMetadata<T> = T & { modifiedTimeProvisional: boolean };
 
 /**
  * What one change-feed refresh did ({@link CloudCache.refreshFromChanges}):
- * nothing to apply, changes applied, or a full listing instead.
+ * nothing to apply, changes applied, a full listing instead, or neither: the feed
+ * could not answer, and the listing did not arrive. Then the cache is as old as it was.
  */
-export type ChangeFeedResult = 'unchanged' | 'applied' | 'reset';
+export type ChangeFeedResult = 'unchanged' | 'applied' | 'reset' | 'failed';
 
 /**
  * The cache entry ONE successful upload earns — the single rule for
@@ -84,6 +93,39 @@ export function uploadCacheEntry(
 }
 
 /**
+ * The listing a cache holds, files and page folders in ONE state
+ * (`CoalescedCacheStore` implements it). `V` is the cache's per-folder value.
+ */
+export interface ListingStore<V> {
+  /** Both halves, keyed by series folder, published by one `set` per listing. */
+  readonly library: Readable<{
+    files: Map<string, V>;
+    pageFolders: ReadonlyMap<string, PageFolder[]>;
+  }>;
+  /** Has a whole-library listing been installed? True within that listing's own emission. */
+  hasListing(): boolean;
+  /**
+   * How many whole listings have arrived. A cache keeps the error of one that
+   * failed to itself: a caller that must not go on without a new one compares
+   * this before and after.
+   */
+  listingsArrived(): number;
+  /** When the last whole listing that arrived was asked for; 0 = there is none. */
+  listedAt(): number;
+  /**
+   * A token replaced by every sign-out and account switch (`clear`). Local Folder
+   * has the same account scope for two folders of one name; this differs.
+   */
+  session(): object;
+  /** By its exact path; never lags the state, like `get()`. */
+  getPageFolder(path: string): PageFolder | null;
+  /** Every page folder, or those of one series folder. */
+  getPageFolders(series?: string): PageFolder[];
+  addPageFolder(folder: PageFolder): void;
+  removePageFolder(path: string): void;
+}
+
+/**
  * Generic interface for cloud file caches
  *
  * @template T The provider-specific metadata type (e.g., DriveFileMetadata)
@@ -94,6 +136,18 @@ export interface CloudCache<T = any> {
    * Format depends on provider implementation (Map, Array, etc.)
    */
   store: Readable<any>;
+
+  /**
+   * The same listing with its page folders. Optional for test doubles: a cache
+   * without one holds no page folders.
+   */
+  readonly listing?: ListingStore<T[]>;
+
+  /**
+   * Google Drive: the id of the reader folder the current listing names, null
+   * before one has. What `streamScopeOf` keys an account by.
+   */
+  listedAccountId?(): string | null;
 
   /**
    * Reactive store indicating whether a fetch is in progress
@@ -140,14 +194,16 @@ export interface CloudCache<T = any> {
   revision?(): object;
 
   /**
-   * Fetch fresh data from cloud provider and populate cache
+   * Fetch fresh data from cloud provider and populate cache.
+   * `lookAgain`: see `ListLibraryOptions`.
    */
-  fetch(): Promise<void>;
+  fetch(options?: ListLibraryOptions): Promise<void>;
 
   /**
    * Bring the cache up to date from the provider's change feed — the changes
    * since the last listing, not the listing again; falls back to a full
-   * {@link fetch} whenever the feed cannot answer (`'reset'`). Never toggles
+   * {@link fetch} whenever the feed cannot answer (`'reset'`, or `'failed'`, which
+   * no caller may take for an answer). Never toggles
    * the fetching/loaded state, and leaves the cache untouched (same identity)
    * when nothing changed. OPTIONAL: Google Drive's cache is the one with a
    * feed today (`changes.list`).
@@ -199,8 +255,16 @@ export interface CloudCache<T = any> {
    * (`CoalescedCacheStore.beginPartialListing`). False, with nothing changed,
    * when the cache is not loaded yet (the first listing is still coming) or
    * a whole-account install or a clear overtook it. Rejects when `list` does.
+   * A `list` that answers files alone leaves the folder's page folders as they
+   * are; one that answers both (`listSeriesFolder`) replaces both.
    */
-  replaceFolderEntries?(folder: string, list: () => Promise<T[]>): Promise<boolean>;
+  replaceFolderEntries?(folder: string, list: () => Promise<FolderEntries<T>>): Promise<boolean>;
+
+  /**
+   * The same for the root (`listRoot`): its files are replaced, and folders it
+   * no longer shows leave the cache with their page folders.
+   */
+  replaceRootEntries?(list: () => Promise<RootListing & { files: T[] }>): Promise<boolean>;
 
   /**
    * Update file metadata in the cache

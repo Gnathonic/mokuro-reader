@@ -14,6 +14,7 @@ import type {
 import { requireCredentialString } from '../cloud-provider-core-types';
 import { webdavAuthOptions } from './webdav-auth';
 import { authFromCredentials, bearerOf, webdavAuthHeaders } from './webdav-authorization';
+import { webdavFileUrl } from './webdav-url';
 import { isTransientAuthRefreshError } from '#lib/util/worker-auth-refresh.js';
 import {
   RETRY_AFTER_MAX_RETRIES,
@@ -59,12 +60,7 @@ export const webdavCore: CloudProviderCore = {
   }): Promise<ArrayBuffer> {
     const url = requireCredentialString(credentials, 'webdavUrl', 'WebDAV URL');
 
-    const encodedPath = fileId
-      .split('/')
-      .map((segment) => encodeURIComponent(segment))
-      .join('/');
-    const baseUrl = url.endsWith('/') ? url.slice(0, -1) : url;
-    const fullUrl = `${baseUrl}${encodedPath}`;
+    const fullUrl = webdavFileUrl(url, fileId);
 
     // Bearer when the session holds a token, else UTF-8-safe Basic iff a
     // password is set, else anonymous (`webdavAuthorization`).
@@ -86,7 +82,7 @@ export const webdavCore: CloudProviderCore = {
     let errorRetries = 0;
     let partialResumeRetries = 0;
     let lastRetryResetOffset = 0;
-    // Server-named 503 waits taken; never reset by progress (one request's bound).
+    // Server-named waits taken; never reset by progress (one request's bound).
     let namedWaits = 0;
 
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -175,7 +171,7 @@ export const webdavCore: CloudProviderCore = {
           if (isRetryableStatus(response.status) && errorRetries < MAX_ERROR_RETRIES) {
             errorRetries += 1;
             const jitter = Math.floor(Math.random() * 150);
-            // A short wait the server named (503 + Retry-After) replaces the
+            // A short wait the server named (`Retry-After`) replaces the
             // backoff step, at most RETRY_AFTER_MAX_RETRIES times; the retry
             // budget stays this loop's own.
             const named =
@@ -293,13 +289,15 @@ export const webdavCore: CloudProviderCore = {
     filename,
     blob,
     credentials,
+    folderIsThere,
+    nameIsFree,
     onProgress,
     onRetry,
     refreshAuth
   }): Promise<UploadFileResult> {
     const serverUrl = requireCredentialString(credentials, 'webdavUrl', 'WebDAV URL');
     const auth = authFromCredentials(credentials);
-    // Its folder checks and delete-before-PUT wait out a short 503 too.
+    // Its folder checks and delete-before-PUT wait out a short 503 or 429 too.
     const client = wrapWebdavClient(
       createClient(
         serverUrl,
@@ -323,7 +321,7 @@ export const webdavCore: CloudProviderCore = {
       client: ReturnType<typeof createClient>
     ): Promise<UploadFileResult> {
       const folderPath = seriesTitle ? `mokuro-reader/${seriesTitle}` : 'mokuro-reader';
-      await ensureFoldersExist(client, folderPath);
+      if (!folderIsThere) await ensureFoldersExist(client, folderPath);
 
       const filePath = `/${folderPath}/${filename}`;
 
@@ -331,7 +329,12 @@ export const webdavCore: CloudProviderCore = {
       // overwrite on PUT. Never on a server that stages and verifies its PUTs
       // (`X-Mokuro-Put: verified`): there a PUT replaces the file in place only
       // once it verified, and deleting first would leave NO copy if it failed.
-      if (credentials.webdavPutVerified !== true) {
+      // Nor on a mokuro-bunko that did not say so (`webdavReplacesInPlace`).
+      if (
+        credentials.webdavPutVerified !== true &&
+        credentials.webdavReplacesInPlace !== true &&
+        !nameIsFree
+      ) {
         try {
           const exists = await client.exists(filePath);
           if (exists) {
@@ -351,7 +354,7 @@ export const webdavCore: CloudProviderCore = {
       // An archive PUT is retried with backoff on a transient failure (network,
       // timeout, 5xx, a server `retry: true`, a size mismatch); a small sidecar
       // or progress file gets one attempt — its callers have their own recovery —
-      // but for a 503 that named a short wait: the server did not apply it, and
+      // but for a refusal that named a short wait: the server did not apply it, and
       // the body is a Blob, read afresh by every send.
       const isArchive = /\.cbz$/i.test(filename);
       // A whole-body digest, computed ONCE (the body does not change between

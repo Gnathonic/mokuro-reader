@@ -29,6 +29,7 @@ import { naturalSort } from '#lib/util/natural-sort.js';
 import { isHistoryFilePath } from '#lib/reading-history/paths.js';
 import { POSITIONS_FILE_NAME } from '#lib/positions/positions-file.js';
 import { isReservedLayerId } from '#lib/reader/edit/layer-names.js';
+import type { CloudFileMetadata, PageFolder } from './provider-interface';
 
 const ROOT_CONFIG_FILENAMES = new Set([
   'volume-data.json',
@@ -204,7 +205,8 @@ export function isBestEffortMetadataPath(path: string): boolean {
  * Sidecar names rule v1 — mokuro-bunko classifies with the same rule
  * (`bunko_core::sidecar_names`), so a file is the same thing on both sides:
  * 1. `.cbz`, `.mokuro` and `.mokuro.gz` match in any ASCII case;
- * 2. only `.cbz` archives define volume stems;
+ * 2. only `.cbz` archives define volume stems — and, in this reader, page
+ *    folders ({@link volumeStemsOf}); a library without them reads as before;
  * 3. stems compare folded, NFC then lowercase ({@link foldStem});
  * 4. a primary reading wins over a layer reading of the same name;
  * 5. the id must match {@link LAYER_ID_RE} AS WRITTEN — `Vol 1.GCV.mokuro` is
@@ -223,7 +225,8 @@ export type MokuroSidecarClass =
   | { kind: 'layer'; stem: string; layerId: string; gz: boolean }
   | { kind: 'orphan' };
 
-function stripMokuroExtension(basename: string): { base: string; gz: boolean } | null {
+/** `<base>.mokuro[.gz]` split; null for any other name. */
+export function stripMokuroExtension(basename: string): { base: string; gz: boolean } | null {
   const lower = basename.toLowerCase();
   if (lower.endsWith('.mokuro.gz')) return { base: basename.slice(0, -10), gz: true };
   if (lower.endsWith('.mokuro')) return { base: basename.slice(0, -7), gz: false };
@@ -255,6 +258,22 @@ export function cbzStemsOf(basenames: Iterable<string>): Set<string> {
   for (const name of basenames) {
     if (isCbzFile(name)) stems.add(foldStem(name.slice(0, -4)));
   }
+  return stems;
+}
+
+/**
+ * The folded VOLUME stems of one series folder: its archives' stems and its
+ * page folders' names. What {@link classifyMokuroSidecar} takes, so that
+ * `Vol 1.5.mokuro` beside a folder `Vol 1.5/` is its primary and not layer `5`
+ * of `Vol 1`. Without page folders it is exactly {@link cbzStemsOf}. Pass the
+ * files and page folders of ONE series folder: only their last segment counts.
+ */
+export function volumeStemsOf(
+  files: Iterable<Pick<CloudFileMetadata, 'path'>>,
+  pageFolders: Iterable<Pick<PageFolder, 'path'>>
+): Set<string> {
+  const stems = cbzStemsOf([...files].map((file) => basenameOf(file.path)));
+  for (const folder of pageFolders) stems.add(foldStem(basenameOf(folder.path)));
   return stems;
 }
 
@@ -309,24 +328,25 @@ export function miscasedLayerStem(basename: string): string | null {
 }
 
 /**
- * What a listed `.mokuro` IS, given the archives listed in the same folder:
- * 1. `<full base>.cbz` present → that volume's PRIMARY sidecar;
- * 2. else `<stem>.<id>` with `<stem>.cbz` present and a valid id → LAYER `<id>`
+ * What a listed `.mokuro` IS, given the volumes (archives and page folders)
+ * listed in the same folder:
+ * 1. `<full base>` is a volume → that volume's PRIMARY sidecar;
+ * 2. else `<stem>.<id>` with `<stem>` a volume and a valid id → LAYER `<id>`
  *    of `<stem>`;
  * 3. else an ORPHAN, ignored exactly as an unmatched `.mokuro` always was.
- * `cbzStems` come from {@link cbzStemsOf} (folded).
+ * `volumeStems` come from {@link volumeStemsOf} or {@link cbzStemsOf} (folded).
  */
 export function classifyMokuroSidecar(
   basename: string,
-  cbzStems: ReadonlySet<string>
+  volumeStems: ReadonlySet<string>
 ): MokuroSidecarClass {
   const stripped = stripMokuroExtension(basename);
   if (!stripped) return { kind: 'orphan' };
-  if (cbzStems.has(foldStem(stripped.base))) {
+  if (volumeStems.has(foldStem(stripped.base))) {
     return { kind: 'primary', stem: stripped.base, gz: stripped.gz };
   }
   const split = splitLayerSidecarName(basename);
-  if (split && cbzStems.has(foldStem(split.stem))) {
+  if (split && volumeStems.has(foldStem(split.stem))) {
     return { kind: 'layer', stem: split.stem, layerId: split.layerId, gz: split.gz };
   }
   return { kind: 'orphan' };

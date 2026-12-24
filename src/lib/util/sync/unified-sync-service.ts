@@ -1313,8 +1313,8 @@ class UnifiedSyncService {
       // A tie between live records must not depend on which side is local, or
       // two devices each keep their own copy and re-upload it on every sync.
       // The earlier-added record wins (a legacy one without `addedOn` first),
-      // then the content decides. `finishClearedAt` is left out: an older client
-      // does not see it, and must pick the same record. Where both have it the
+      // then the content decides. `finishClearedAt` and `finishedPages` are left out: an
+      // older client does not see them, and must pick the same record. Where both have it the
       // finish has an order of its own (`mergeFinish`) and does not count here;
       // where one has it, a finish of the other's own goes first, at the point
       // where `completed` decides for an older client: after what sorts before it.
@@ -1325,6 +1325,7 @@ class UnifiedSyncService {
         stableStringify({
           ...plain(vol),
           finishClearedAt: undefined,
+          finishedPages: undefined,
           ...(both && { completed: undefined, completedAt: undefined })
         });
       const headOf = ({ archivedReads, chars }: any) => stableStringify([archivedReads, chars]);
