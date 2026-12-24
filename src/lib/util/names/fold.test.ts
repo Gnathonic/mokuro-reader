@@ -6,7 +6,7 @@
  * for every code point the engine has assigned; and, with a Bunko checkout
  * (`BUNKO_REPO`), that the vendored copies are Bunko's bytes.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fold from '#lib/interop/contract/fold.json';
 import {
   FOLD_UCD,
@@ -19,7 +19,7 @@ import {
   seriesKey,
   splitAtDots
 } from './fold';
-import { isDefaultIgnorable, nfc, nfd } from './normalize';
+import { FOLD_MAP, isDefaultIgnorable, nfc, nfd } from './normalize';
 import {
   bunkoContractBytes,
   describeContractFile,
@@ -184,5 +184,22 @@ describeContractFile('fold.json', 'the vendored fold v2 and rule 2 are Bunko’s
     const ours = vendoredContractBytes(file);
     expect(ours.length).toBe(bunko.length);
     expect(ours.every((byte, i) => byte === bunko[i])).toBe(true);
+  });
+});
+
+describe('the memo', () => {
+  it('holds one pass over a large listing, so the next pass folds nothing', () => {
+    // 10,000 volumes: each listed as an archive, an `.mokuro` and a cover, by path and by name.
+    const names = Array.from({ length: 10_000 }, (_, i) => `漫画 ガンダム 第${i}巻`).flatMap((v) =>
+      ['.cbz', '.mokuro', '.webp'].flatMap((ext) => [`シリーズ/${v}${ext}`, `${v}${ext}`])
+    );
+    for (const name of names) foldName(name);
+    const lookups = vi.spyOn(FOLD_MAP, 'get');
+    try {
+      for (const name of names) foldName(name);
+      expect(lookups.mock.calls.length).toBe(0);
+    } finally {
+      lookups.mockRestore();
+    }
   });
 });

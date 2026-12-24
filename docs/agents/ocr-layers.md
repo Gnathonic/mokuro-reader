@@ -410,6 +410,33 @@ archive without its main may be treated as owing OCR by a server that acts on
 what it finds (a cloud library waits 120 s before acting on arrivals; a local
 DAV library is not known to wait). The stale main is deleted last either way.
 
+A rename to another spelling of the volume's own name (`Vol 1` to `vol 1`) uploads the
+main onto the listed one, as every upload does: that file is moved to the new spelling
+after the upload and is never "the stale main". A store that answers `TARGET_EXISTS`
+there compares names without case: the file keeps its listed spelling, which is no
+failure. The collision gate runs before any write and asks by the fold, over every file
+of the destination folder but the volume's own (by `fileId`). Anything of another volume
+there, a main alone included, needs the user's overwrite, which deletes only that volume's
+sweepable files, its main last (while it is there, a retry knows whose the rest is). What
+no overwrite may clear refuses the rename even so: a file outside that set, the name of a
+`.cbr`/`.zip`/`.rar`, a file of the volume itself that leaves its name only later
+(`Vol 1.gcv.mokuro` for a volume renamed to `Vol 1.gcv`).
+
+A retry finds the volume's own files at the new name, perhaps their only copy in the cloud.
+The main there tells (`whoseMain`): byte for byte the one this rename would upload (then it
+is not sent again), the last one this device uploaded for the volume (`mokuro_sha256` with
+its `mokuro_sha256_cloud`), or the newer cloud main of an edited volume
+(`updated_ocr_sha256`). Then nothing is asked or cleared but an archive of another size.
+Another main with the volume's uuid still asks, and the overwrite clears only the files it
+replaces. A caller without a `volumeUuid` has no main to tell by: any occupant of a
+destination asks.
+
+Two of the volume's files can go to one new name (`Vol 1.webp` and `Vol 1.WEBP`, two copies
+of the archive on Drive or MEGA). Both move where the store holds both; else the second
+stays at the old name, which is no failure, and nothing is deleted for it. The newer cloud
+main of an edited volume that is only respelled is moved as it is, never uploaded over
+itself.
+
 `.mokuro` files themselves stay upstream format regardless of which layer
 produced them, plus the provenance blocks above. A layer that carries an
 `ocr_engine` (`servedEngineOf`) is a server's OCR and is filed as `ocr` whatever

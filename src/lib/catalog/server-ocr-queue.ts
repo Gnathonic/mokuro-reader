@@ -583,7 +583,10 @@ function loadWatches(): Map<string, WatchEntry> {
     const now = Date.now();
     if (Array.isArray(parsed)) {
       for (const w of parsed) {
-        if (isWatch(w) && now - w.added_at < WATCH_LIFETIME_MS) watches.set(w.key, w);
+        if (!isWatch(w) || now - w.added_at >= WATCH_LIFETIME_MS) continue;
+        // Keyed by the fold of this build, whichever build stored it.
+        const key = volumeQueueKey(w.series, w.volume);
+        watches.set(key, { ...w, key });
       }
     }
   } catch {

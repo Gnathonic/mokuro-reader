@@ -305,6 +305,16 @@ function wantsMokuroUpload(entry: SeriesSidecarFiles | undefined, volume: Volume
   return hasMokuroVersion(volume) && !entry?.mokuro;
 }
 
+/** What {@link deriveSidecarGap} pairs by stem: the archive, its `.mokuro`, its cover. */
+const SIDECAR_AND_ARCHIVE_SUFFIXES = [
+  '.cbz',
+  '.mokuro.gz',
+  '.mokuro',
+  '.webp',
+  '.jpeg',
+  '.jpg'
+] as const;
+
 /** A listed cover of a size to be a blank one: only its bytes can tell. */
 function mayBeBlankSidecar(cover: CloudFileMetadata | undefined): boolean {
   return !!cover && foldName(cover.path).endsWith('.webp') && mayBeBlankCover(cover.size);
@@ -443,6 +453,9 @@ export async function sweepInstalledVolumesForSidecarBackfill(
     // folded folder name → that folder's files / folded archive stems.
     const folderFiles = new Map<string, CloudFileMetadata[]>();
     const folderArchiveStems = new Map<string, Set<string>>();
+    // The `folder\nvolume` keys with a cover, in ANY spelling, that may be a blank
+    // one: a group keeps one cover per key, `deriveSidecarGap` asks whose it is.
+    const suspectCoverKeys = new Set<string>();
     for (const file of listing) {
       const path = (file?.path ?? '').replace(/^\/+|\/+$/g, '');
       const parts = path.split('/');
@@ -458,6 +471,9 @@ export async function sweepInstalledVolumesForSidecarBackfill(
         const stems = folderArchiveStems.get(folderKey) ?? new Set<string>();
         stems.add(stem);
         folderArchiveStems.set(folderKey, stems);
+      } else if (mayBeBlankSidecar(file)) {
+        const stem = stripFoldedSuffix(parts[1], ['.webp'])?.raw ?? '';
+        suspectCoverKeys.add(`${folderKey}\n${normalizeVolumeTitleKey(stem)}`);
       }
     }
     if (folderFiles.size === 0) return;
@@ -487,7 +503,7 @@ export async function sweepInstalledVolumesForSidecarBackfill(
       const groups = groupsFor(folderKey);
       for (const stem of stems) {
         const entry = groups.get(stem);
-        if (!entry?.mokuro || !entry?.cover || mayBeBlankSidecar(entry.cover)) {
+        if (!entry?.mokuro || !entry?.cover || suspectCoverKeys.has(`${folderKey}\n${stem}`)) {
           gapFolderKeys.add(folderKey);
           break;
         }
@@ -542,7 +558,8 @@ export async function sweepInstalledVolumesForSidecarBackfill(
 
       const entry = groupsFor(folderKey).get(volumeKey);
       const wantsMokuro = wantsMokuroUpload(entry, volume);
-      const wantsCover = !!volume.thumbnail && (!entry?.cover || mayBeBlankSidecar(entry.cover));
+      const wantsCover =
+        !!volume.thumbnail && (!entry?.cover || suspectCoverKeys.has(`${folderKey}\n${volumeKey}`));
       if (!wantsMokuro && !wantsCover) continue;
 
       pending.add(volume.volume_uuid);
@@ -963,7 +980,7 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   const folderListing = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
   const volumeKey = normalizeVolumeTitleKey(volume.volume_title);
   // R6 among several: the title's exact spelling, else the code-point-smallest.
-  const archive = folderListing
+  const archives = folderListing
     .filter((file) => {
       if (!isDirectlyInFolder(file.path, folderTitle)) return false;
       const stem = cbzStemOf(basename(file.path));
@@ -973,15 +990,28 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
       const ax = cbzStemOf(basename(a.path)) === volume.volume_title;
       const bx = cbzStemOf(basename(b.path)) === volume.volume_title;
       return ax !== bx ? (ax ? -1 : 1) : compareCodePoints(a.path, b.path);
-    })[0];
+    });
+  const archive = archives[0];
   // No archive (or no folder): out of scope, silently — see the module doc.
   if (!archive) return null;
 
+  const archiveStem = stripFoldedSuffix(archive.path, ['.cbz'])?.raw ?? archive.path;
+  // A sidecar is missing only when NO spelling of it is listed: an upload goes
+  // onto the listed spelling (`listedPathOn`), which may be another archive's file.
   const entry = groupSeriesSidecarFiles(folderListing, folderTitle).get(volumeKey);
   const wantsMokuro = wantsMokuroUpload(entry, volume);
   const wantsCover = !entry?.cover && !!volume.thumbnail;
-  const suspectCover =
-    volume.thumbnail && mayBeBlankSidecar(entry?.cover) ? entry?.cover : undefined;
+  // The one listed file written over is this archive's own: beside another
+  // archive of the same key, only files spelled exactly like this one.
+  const own = archives.some((file) => stripFoldedSuffix(file.path, ['.cbz'])?.raw !== archiveStem)
+    ? groupSeriesSidecarFiles(
+        folderListing.filter(
+          (file) => stripFoldedSuffix(file.path, SIDECAR_AND_ARCHIVE_SUFFIXES)?.raw === archiveStem
+        ),
+        folderTitle
+      ).get(volumeKey)
+    : entry;
+  const suspectCover = volume.thumbnail && mayBeBlankSidecar(own?.cover) ? own?.cover : undefined;
   if (!wantsMokuro && !wantsCover && !suspectCover) return null;
 
   // The sidecar takes the ARCHIVE's exact stem, not the local title's
@@ -990,7 +1020,7 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   // the listed path.
   return {
     folderTitle,
-    archiveStem: stripFoldedSuffix(archive.path, ['.cbz'])?.raw ?? archive.path,
+    archiveStem,
     wantsMokuro,
     wantsCover,
     suspectCover

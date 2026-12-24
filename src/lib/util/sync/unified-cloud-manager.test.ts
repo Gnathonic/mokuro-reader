@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { unifiedSyncService } from './unified-sync-service';
 import type { CloudFileMetadata } from './provider-interface';
@@ -2014,6 +2014,90 @@ describe('UnifiedCloudManager rename operations', () => {
     expect(provider.renameFile).not.toHaveBeenCalled();
   });
 
+  describe("the gate takes a file for a volume's exactly when the volume's rename takes it", () => {
+    const file = (path: string): CloudFileMetadata => ({
+      provider: 'webdav',
+      fileId: path,
+      path,
+      modifiedTime: 't',
+      size: 1
+    });
+    const volumes = [{ volumeUuid: 'uuid-1', volumeTitle: 'Vol 1' }];
+    function serve(...paths: string[]) {
+      resetForeignArchivesForTest();
+      const files = paths.map(file);
+      const provider = makeRenameProvider();
+      getActiveProvider.mockReturnValue(provider);
+      getBySeries.mockImplementation((s: string) =>
+        files.filter((f) => f.path.startsWith(`${s}/`))
+      );
+      getCache.mockReturnValue(loadedCache());
+      generateSidecars.mockResolvedValue({
+        mokuro: { filename: 'x.mokuro', blob: new Blob(['{}']) }
+      });
+      return provider;
+    }
+    afterEach(() => {
+      localVolumes.mockResolvedValue([]);
+      resetForeignArchivesForTest();
+    });
+    const moves = (provider: ReturnType<typeof makeRenameProvider>) =>
+      provider.renameFile.mock.calls.map(([f, to]) => `${(f as CloudFileMetadata).path} -> ${to}`);
+
+    it('a volume whose cloud name differs only in whitespace is renamed with its series', async () => {
+      const provider = serve('S/Vol  1.cbz', 'S/Vol  1.mokuro');
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      const result = await unifiedCloudManager.renameSeries('S', 'T', volumes);
+      expect(result).toMatchObject({ renamedVolumeUuids: ['uuid-1'], failures: [] });
+      expect(moves(provider)).toEqual(['S/Vol  1.cbz -> T/Vol 1.cbz']);
+      expect(provider.deleteFile).toHaveBeenCalledTimes(1);
+      expect(provider.deleteFile).toHaveBeenCalledWith(file('S/Vol  1.mokuro'));
+    });
+
+    it('a second spelling no local volume takes is cloud-only, not left behind in silence', async () => {
+      const provider = serve('S/Vol 1.cbz', 'S/VOL 1.cbz', 'S/VOL 1.mokuro');
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      await expect(unifiedCloudManager.renameSeries('S', 'T', volumes)).rejects.toMatchObject({
+        code: 'CLOUD_ONLY_VOLUMES',
+        message: expect.stringContaining('1 backed-up volume(s) in this series')
+      });
+      expect(provider.uploadFile).not.toHaveBeenCalled();
+      expect(provider.renameFile).not.toHaveBeenCalled();
+    });
+
+    it('a volume not on this device is refused by its whitespace spelling too, before anything moves', async () => {
+      const provider = serve('S/Vol  1.cbz', 'S/Vol  1.mokuro');
+      localVolumes.mockResolvedValue([
+        {
+          volume_uuid: 'uuid-1',
+          series_title: 'S',
+          volume_title: 'Vol 1',
+          mokuro_version: '0.4.11',
+          metadata_only: true
+        }
+      ]);
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      await expect(unifiedCloudManager.renameSeries('S', 'T', volumes)).rejects.toMatchObject({
+        code: 'CLOUD_ONLY_VOLUMES',
+        message: expect.stringContaining('not on this device')
+      });
+      expect(provider.uploadFile).not.toHaveBeenCalled();
+    });
+
+    it('the main of a .zip volume named like a local one refuses nothing, and stays', async () => {
+      const provider = serve('S/Vol 1.mokuro', 'S/Vol 2.cbz');
+      noteSkippedListedFile('webdav', 'S/Vol 1.zip');
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      const result = await unifiedCloudManager.renameSeries('S', 'T', [
+        ...volumes,
+        { volumeUuid: 'uuid-2', volumeTitle: 'Vol 2' }
+      ]);
+      expect(result.failures).toEqual([]);
+      expect(moves(provider)).toEqual(['S/Vol 2.cbz -> T/Vol 2.cbz']);
+      expect(provider.deleteFile).not.toHaveBeenCalled();
+    });
+  });
+
   it('continues past a failed volume and reports per-volume outcomes', async () => {
     const cache = loadedCache();
     const existing: CloudFileMetadata[] = [
@@ -3618,6 +3702,57 @@ describe('UnifiedCloudManager series.json on rename and delete', () => {
       undefined
     );
     expect(provider.deleteFile).toHaveBeenCalledWith(sidecar);
+  });
+
+  it('a rename to another case keeps the series.json it writes: the folder is the same one', async () => {
+    const provider = makeRenameProvider({
+      uploadFile: vi.fn(async (path: string) => ({ fileId: path }))
+    });
+    const file = (path: string): CloudFileMetadata => ({
+      provider: 'webdav',
+      fileId: path,
+      path,
+      modifiedTime: 't',
+      size: 20
+    });
+    const state = [file('One Piece/Volume 1.cbz'), file('One Piece/series.json')];
+    getActiveProvider.mockReturnValue(provider);
+    const cache = mutableCache(state);
+    // An upload onto a listed path is that entry again, as every cache keeps it.
+    cache.add.mockImplementation((path: string, meta: CloudFileMetadata) => {
+      const held = state.findIndex((f) => f.path === path);
+      state.splice(held < 0 ? state.length : held, held < 0 ? 0 : 1, { ...meta, path });
+    });
+    getAllFiles.mockImplementation(() => state);
+    generateSidecars.mockResolvedValue({});
+    localVolumes.mockResolvedValue([
+      {
+        volume_uuid: 'uuid-1',
+        series_uuid: 's',
+        series_title: 'One Piece',
+        volume_title: 'Volume 1',
+        mokuro_version: '0.4.11',
+        page_count: 1,
+        character_count: 1,
+        page_char_counts: [1]
+      }
+    ]);
+
+    const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+    const result = await unifiedCloudManager.renameSeries('One Piece', 'one piece', [
+      { volumeUuid: 'uuid-1', volumeTitle: 'Volume 1' }
+    ]);
+
+    expect(result.renamedVolumeUuids).toEqual(['uuid-1']);
+    expect(provider.uploadFile).toHaveBeenCalledWith(
+      'One Piece/series.json',
+      expect.any(Blob),
+      undefined,
+      undefined
+    );
+    expect(provider.deleteFile).not.toHaveBeenCalled();
+    expect(state.map((f) => f.path)).toEqual(['One Piece/Volume 1.cbz', 'One Piece/series.json']);
+    getAllFiles.mockReturnValue([]);
   });
 
   it('on a server that compiles series.json, a series rename never DELETEs the old file', async () => {

@@ -1811,6 +1811,46 @@ describe('sidecar backfill — a blank cover in the cloud is replaced', () => {
     }
   );
 
+  describe('beside another spelling of the same title', () => {
+    const pair = (own: number, other: number) =>
+      cloud.state.files.push(
+        listed('Legacy Series/Volume 01.cbz'),
+        listed('Legacy Series/Volume 01.mokuro'),
+        listed('Legacy Series/Volume 01.webp', own),
+        listed('Legacy Series/VOLUME 01.cbz'),
+        listed('Legacy Series/VOLUME 01.mokuro'),
+        listed('Legacy Series/VOLUME 01.webp', other)
+      );
+
+    it('the other archive’s blank cover is not this volume’s to replace', async () => {
+      pair(32_000, BLANK_SIZE);
+      await withOcr(installedVolume());
+      await run();
+      expect(downloadedPaths()).toEqual([]);
+      expect(uploadedPaths()).toEqual([]);
+    });
+
+    it('its own blank cover is replaced though the other one is good', async () => {
+      pair(BLANK_SIZE, 32_000);
+      await withOcr(installedVolume());
+      await run();
+      expect(uploadedPaths()).toEqual(['Legacy Series/Volume 01.webp']);
+    });
+
+    // An upload lands on the listed spelling (`listedPathOn`): the other archive's file.
+    it('a sidecar only the other archive has is never written over', async () => {
+      cloud.state.files.push(
+        listed('Legacy Series/Volume 01.cbz'),
+        listed('Legacy Series/VOLUME 01.cbz'),
+        listed('Legacy Series/VOLUME 01.mokuro'),
+        listed('Legacy Series/VOLUME 01.webp', BLANK_SIZE)
+      );
+      await withOcr(installedVolume());
+      await run();
+      expect(uploadedPaths()).toEqual([]);
+    });
+  });
+
   it('as WebP, whatever the volume’s own is stored as', async () => {
     givenListed();
     const own = new File([new Uint8Array([9])], 'thumb.jpg', { type: 'image/jpeg' });

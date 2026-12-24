@@ -62,8 +62,12 @@ export function foldNameUncached(name: string): string {
   return fromCodePoints(composed.filter((cp) => !isDefaultIgnorable(cp)));
 }
 
-/** How many non-ASCII folds {@link foldName} remembers. */
-const MEMO_LIMIT = 10_000;
+/**
+ * How many non-ASCII folds {@link foldName} remembers. More than one pass over a
+ * large listing asks for (several strings per file: path, name, stem, folder):
+ * with fewer, each pass evicts what the next one reads first and folds everything again.
+ */
+const MEMO_LIMIT = 200_000;
 const memo = new Map<string, string>();
 
 /**

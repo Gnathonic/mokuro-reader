@@ -17,6 +17,7 @@ const {
   cancelScheduledSeriesFileWrite,
   getActiveProvider,
   resolveCloudFolderTitle,
+  getCloudVolumesBySeries,
   capturedTasks,
   addTaskMock
 } = vi.hoisted(() => {
@@ -56,6 +57,8 @@ const {
     // `processBackup`'s upload-success path.
     getActiveProvider: vi.fn(() => null as unknown),
     resolveCloudFolderTitle: vi.fn((title: string) => title),
+    // Nothing listed, unless a test says so.
+    getCloudVolumesBySeries: vi.fn((_folder: string): unknown[] => []),
     resolveCloudVolumeTitle: (_folder: string, title: string) => title,
     capturedTasks,
     addTaskMock: vi.fn((task: Record<string, any>) => {
@@ -73,6 +76,7 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
     // Identity, as the real one is for a series the cloud does not hold.
     resolveCloudFolderTitle: (title: string) => resolveCloudFolderTitle(title),
     resolveCloudVolumeTitle: (_folder: string, title: string) => title,
+    getCloudVolumesBySeries,
     // Queueing a volume kicks off `processQueue` in the background. Without
     // this the drain throws asynchronously, which vitest reports as an
     // unhandled rejection and turns into a non-zero exit while every test
@@ -378,6 +382,43 @@ describe('queueing a volume that is not installed', () => {
     expect(items.find((item) => item.volumeUuid === 'spelled-uuid')?.seriesTitle).toBe('One Piece');
     unsubscribe();
     resolveCloudFolderTitle.mockImplementation((title: string) => title);
+  });
+
+  describe('a series the cloud has no folder for yet', () => {
+    let items: Array<{ volumeUuid: string; provider: string; seriesTitle: string }> = [];
+    let unsubscribe = () => {};
+    const titleOf = (uuid: string) => items.find((item) => item.volumeUuid === uuid)?.seriesTitle;
+    const queue = (uuid: string, series_title: string, to = provider) =>
+      queueVolumeForBackup(volume({ volume_uuid: uuid, volume_title: uuid, series_title }), to);
+
+    beforeEach(() => {
+      unsubscribe = backupQueue.subscribe((q) => (items = q));
+    });
+    afterEach(() => {
+      unsubscribe();
+      getCloudVolumesBySeries.mockImplementation(() => []);
+    });
+
+    it('goes to ONE folder, however its rows spell it', () => {
+      queue('new-1', 'Dr  Straße');
+      queue('new-2', 'dr strasse');
+      queue('new-3', 'Another');
+      expect(['new-1', 'new-2', 'new-3'].map(titleOf)).toEqual([
+        'Dr  Straße',
+        'Dr  Straße',
+        'Another'
+      ]);
+    });
+
+    it('a listed folder keeps its own spelling, and another provider its own queue', () => {
+      queue('two-1', 'Monster');
+      queue('two-2', 'MONSTER', { type: 'mega', uploadConcurrencyLimit: 2 } as never);
+      expect(titleOf('two-2')).toBe('MONSTER');
+
+      getCloudVolumesBySeries.mockImplementation((folder) => (folder === 'monster' ? [{}] : []));
+      queue('two-3', 'monster');
+      expect(titleOf('two-3')).toBe('monster');
+    });
   });
 
   it('does not export a metadata-only volume', () => {

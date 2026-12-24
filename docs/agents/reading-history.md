@@ -245,6 +245,10 @@ month, `history/<device>/<YYYY-MM>.events` (deflated, versioned rows —
   bare basename. Drive lists the account flat and walks parents to build it
   (`drive-history-path.ts`); its cache groups by the FIRST segment like every
   other provider. OneDrive creates nested folders one segment at a time.
+- `history` is a fixed name, outside the one name fold (`cloud-sync.md`): a
+  history path is written as given (`resolveListedPath`), and Drive's and MEGA's
+  folder lookups take that folder only as spelled (`sameFolderName`), so a series
+  called `History` and the history folder never share one there.
 - Import is idempotent by `[device, seq]` in one transaction with the file's
   stamp (`history_files`, Dexie v2); a file that fails to download, decode or
   match its path (device/month) records nothing and is retried next listing.

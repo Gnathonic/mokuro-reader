@@ -13,7 +13,7 @@ import {
   getCloudSize,
   getCloudModifiedTime
 } from './cloud-fields';
-import type { ProviderType } from './sync/provider-interface';
+import type { CloudFileMetadata, ProviderType } from './sync/provider-interface';
 import {
   getFileProcessingPool,
   incrementPoolUsers,
@@ -52,7 +52,7 @@ import {
   isMokuroFile,
   stripFoldedSuffix
 } from './sync/syncable-file';
-import { foldName, splitAtDots } from './names/fold';
+import { compareCodePoints, foldName, splitAtDots } from './names/fold';
 import { attachLayerToVolume, readLayerFile } from '#lib/reader/edit/layer-import.js';
 import { pullLayersForVolume } from '#lib/metadata/layer-sync.js';
 import {
@@ -675,13 +675,15 @@ export async function processVolumeData(
   }
 }
 
-function getSidecarCandidatesForPlaceholder(placeholder: VolumeMetadata): string[] {
+/** The sidecars a download takes, one file of each. */
+const SIDECAR_SUFFIXES = ['.mokuro', '.mokuro.gz', '.webp'] as const;
+
+/** The path of the placeholder's archive without its extension, as the cloud spells it. */
+function archiveStemPath(placeholder: VolumeMetadata): string {
   const cloudPath =
     (placeholder as VolumeMetadata & { cloudPath?: string }).cloudPath ||
     `${placeholder.series_title}/${placeholder.volume_title}.cbz`;
-  const noExt =
-    stripFoldedSuffix(cloudPath, ['.cbz', '.zip', '.cbr', '.rar', '.7z'])?.raw ?? cloudPath;
-  return [`${noExt}.mokuro`, `${noExt}.mokuro.gz`, `${noExt}.webp`];
+  return stripFoldedSuffix(cloudPath, ['.cbz', '.zip', '.cbr', '.rar', '.7z'])?.raw ?? cloudPath;
 }
 
 /** A path as two spellings of one entry share it (R1: the one name fold). */
@@ -698,22 +700,60 @@ function dirname(path: string): string {
   return idx >= 0 ? path.slice(0, idx) : '';
 }
 
+/**
+ * Of listed sidecars whose names all fold like `stem`, the one to take of each
+ * kind (`cloud-sync.md`, "One rule for names"): the exact spelling, else the
+ * smallest by code points. When several listed `archives` fold like `stem`, only
+ * the exact spelling: another one belongs to the other archive. `spell` gives
+ * the part of a path that `stem` is a spelling of (the whole path, or its name).
+ */
+function pickOnePerKind(
+  matches: CloudFileMetadata[],
+  stem: string,
+  archives: CloudFileMetadata[],
+  spell: (path: string) => string
+): CloudFileMetadata[] {
+  const key = normalizePathKey(stem);
+  const archiveStems = new Set(
+    archives
+      .map((file) => stripFoldedSuffix(spell(file.path), ['.cbz'])?.raw)
+      .filter((raw) => raw !== undefined && normalizePathKey(raw) === key)
+  );
+  const exactOnly = archiveStems.size > 1;
+  const picked: CloudFileMetadata[] = [];
+  for (const suffix of SIDECAR_SUFFIXES) {
+    // 0: the exact spelling, 1: only its suffix is spelled otherwise, 2: another spelling.
+    const rank = (file: CloudFileMetadata) => {
+      const name = spell(file.path);
+      if (name === `${stem}${suffix}`) return 0;
+      return stripFoldedSuffix(name, [suffix])?.raw === stem ? 1 : 2;
+    };
+    const [best] = matches
+      .filter((file) => normalizePathKey(spell(file.path)) === `${key}${suffix}`)
+      .sort((a, b) => rank(a) - rank(b) || compareCodePoints(a.path, b.path));
+    if (best && !(exactOnly && rank(best) === 2)) picked.push(best);
+  }
+  return picked;
+}
+
 function findSidecarFiles(
   placeholder: VolumeMetadata,
-  allFiles: import('./sync/provider-interface').CloudFileMetadata[]
-): import('./sync/provider-interface').CloudFileMetadata[] {
-  const exactCandidates = new Set(
-    getSidecarCandidatesForPlaceholder(placeholder).map((candidate) => normalizePathKey(candidate))
+  allFiles: CloudFileMetadata[]
+): CloudFileMetadata[] {
+  const stemPath = archiveStemPath(placeholder);
+  const candidates = new Set(
+    SIDECAR_SUFFIXES.map((suffix) => normalizePathKey(`${stemPath}${suffix}`))
   );
 
-  // Fast path: exact normalized path match
-  const exactMatches = allFiles.filter((file) => exactCandidates.has(normalizePathKey(file.path)));
-  if (exactMatches.length > 0) {
+  // Fast path: beside the archive, under its own name in some spelling
+  const pathMatches = allFiles.filter((file) => candidates.has(normalizePathKey(file.path)));
+  if (pathMatches.length > 0) {
+    const picked = pickOnePerKind(pathMatches, stemPath, allFiles, (path) => path);
     console.log(
-      '[Download Queue] Sidecar exact matches:',
-      exactMatches.map((file) => file.path)
+      '[Download Queue] Sidecar path matches:',
+      picked.map((file) => file.path)
     );
-    return exactMatches;
+    return picked;
   }
 
   // Fallback: robust basename/stem matching to handle encoded paths and naming variance.
@@ -724,14 +764,13 @@ function findSidecarFiles(
   const cloudDir = normalizePathKey(dirname(cloudPath));
   const seriesDir = normalizePathKey(placeholder.series_title);
 
-  const fallbackMatches = allFiles.filter((file) => {
+  // Directly in the archive's own directory or the series folder: deeper, a
+  // namesake is a page image or another volume's file.
+  const besideArchive = allFiles.filter((file) => {
     const filePathKey = normalizePathKey(file.path);
-    // Directly in the archive's own directory or the series folder: deeper, a
-    // namesake is a page image or another volume's file.
-    if (!isDirectlyInFolder(filePathKey, cloudDir) && !isDirectlyInFolder(filePathKey, seriesDir)) {
-      return false;
-    }
-
+    return isDirectlyInFolder(filePathKey, cloudDir) || isDirectlyInFolder(filePathKey, seriesDir);
+  });
+  const fallbackMatches = besideArchive.filter((file) => {
     const name = normalizePathKey(basename(file.path));
     return (
       name === `${targetStem}.mokuro` ||
@@ -741,11 +780,17 @@ function findSidecarFiles(
   });
 
   if (fallbackMatches.length > 0) {
+    const picked = pickOnePerKind(
+      fallbackMatches,
+      placeholder.volume_title,
+      besideArchive,
+      basename
+    );
     console.log(
       '[Download Queue] Sidecar fallback matches:',
-      fallbackMatches.map((file) => file.path)
+      picked.map((file) => file.path)
     );
-    return fallbackMatches;
+    return picked;
   }
 
   console.log(

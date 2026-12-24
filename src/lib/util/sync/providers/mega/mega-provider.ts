@@ -45,7 +45,7 @@ import {
 } from './mega-session';
 import { megaGatewayOption } from '../../cloud-test-hooks';
 import { cancelProviderUploads } from '../../upload-cancellation';
-import { listedPathOn } from '#lib/util/sync/listed-spelling.js';
+import { listedPathOn, sameFolderName } from '#lib/util/sync/listed-spelling.js';
 import { storageFullMessage } from '../../core/storage-full';
 
 /**
@@ -201,14 +201,14 @@ function seriesFolderNameOf(folder: any): string | null {
 
 /**
  * The folder of `children` named `name`: the oldest spelled exactly so, else
- * the oldest of those whose name folds like it (R1). Null when none does.
+ * the oldest of those whose name folds like it (R1; the reading-history folder
+ * only as spelled, `sameFolderName`). Null when none does.
  */
 function pickFolderNamed(children: any[], name: string): any | null {
   const folders = children.filter((f: any) => f?.directory && typeof f.name === 'string');
   const exact = folders.filter((f: any) => f.name === name);
   if (exact.length > 0) return exact.sort(compareByAge)[0];
-  const wanted = foldName(name);
-  return folders.filter((f: any) => foldName(f.name) === wanted).sort(compareByAge)[0] ?? null;
+  return folders.filter((f: any) => sameFolderName(f.name, name)).sort(compareByAge)[0] ?? null;
 }
 
 /** How often a dead server-change poll is retried (1 s, 2 s, 4 s, …) before waiting for the next load. */
@@ -2153,7 +2153,7 @@ export class MegaProvider implements SyncProvider {
             (child: any) =>
               child.directory &&
               typeof child.name === 'string' &&
-              foldName(child.name) === foldName(newFolderName) &&
+              sameFolderName(child.name, newFolderName) &&
               child !== sourceFolder &&
               child.nodeId !== sourceFolder.nodeId &&
               child.id !== sourceFolder.id

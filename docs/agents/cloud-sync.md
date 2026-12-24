@@ -188,6 +188,18 @@ the same tables, so both sides see the same entries.
   one wins, else the smallest by code points (`compareCodePoints`, not natural or UTF-16
   order): every device and Bunko pick the same. A delete or rename takes exact spellings only
   there.
+- A cloud name only its whitespace tells apart from a volume's title (`Vol  1.cbz` for
+  `Vol 1`) is that volume's only while the folder lists nothing that folds like the title
+  (`volumeStemMatcher`: `getCloudFile`, delete, rename). Whatever deletes or moves also asks
+  this device's rows (`ownVolumeCloudFiles`): a name another local volume's title folds like
+  is that volume's, and this one has nothing in the cloud.
+- The series rename's gate asks the same lookup. It refuses every archive no volume's rename
+  would take ("Download them first"), and a lone `.mokuro` no local title names. A cover never
+  refuses it, nor does a sidecar of a volume whose archive is in the new folder already: a
+  volume's rename may leave a second copy of one behind (`mayStayBehind`).
+- A rename to another spelling of one name must never copy and then delete: on a
+  case-insensitive store both are one file (`renameFile` of the Local Folder provider asks
+  the folder's own listing, `isListedExactly`).
 - A listing hands every file it passes over to `noteSkippedListedFile`
   (`foreign-archives.ts`): a `.cbr`/`.zip`/`.rar` keeps its own files out of a neighbour's
   delete or rename. A new listing path must do the same.

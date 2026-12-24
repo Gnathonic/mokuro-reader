@@ -254,7 +254,18 @@ export function queueVolumeForBackup(
   // (or has no such series). Not gated on bunko: on plain storage too, a
   // title with no exact folder joins the folder folding onto it instead of
   // minting a second spelling beside it.
-  const seriesTitle = unifiedCloudManager.resolveCloudFolderTitle(volume.series_title);
+  let seriesTitle = unifiedCloudManager.resolveCloudFolderTitle(volume.series_title);
+  const queue = get(queueStore);
+  if (unifiedCloudManager.getCloudVolumesBySeries(seriesTitle).length === 0) {
+    // No folder yet: the one a queued volume of this series is about to create,
+    // so rows that spell the series differently still share one folder.
+    const key = normalizeVolumeTitleKey(seriesTitle);
+    seriesTitle =
+      queue.findLast(
+        (item) =>
+          item.provider === targetProvider.type && normalizeVolumeTitleKey(item.seriesTitle) === key
+      )?.seriesTitle ?? seriesTitle;
+  }
 
   // bunko 0.8: another account owns this series, so every file would be
   // refused. (A series backup filters these out first, with one notice.)
@@ -263,8 +274,6 @@ export function queueVolumeForBackup(
     getBackupUiBridge().notify(CANNOT_ADD_TO_SERIES_MESSAGE);
     return 'refused';
   }
-
-  const queue = get(queueStore);
 
   // Check for duplicates by volumeUuid:provider (allows same volume to be queued for different providers)
   const isDuplicate = queue.some(

@@ -150,4 +150,61 @@ describe('the sidecars a download takes from the listing', () => {
       'S/Vol 1.webp'
     ]);
   });
+
+  describe('one file per kind when several spellings are listed', () => {
+    const taken = () => provider.downloadFile.mock.calls.map(([file]) => file.path);
+    const spellings = [
+      ['Vol 1', 'VOL 1'],
+      ['Straße 1', 'STRASSE 1']
+    ];
+
+    it.each(spellings)(
+      'beside another archive: only its own files (%s, %s)',
+      async (own, other) => {
+        const files = (title: string) =>
+          ['cbz', 'mokuro', 'webp'].map((ext) => `S/${title}.${ext}`);
+        const got = await download(own, [...files(own), ...files(other)]);
+        expect(got).toEqual({ ocr: `S/${own}.mokuro`, cover: `S/${own}.webp` });
+        expect(taken()).toEqual(files(own).slice(1));
+      }
+    );
+
+    it('beside another archive, a variant spelling is not its file', async () => {
+      const got = await download('Vol 1', [
+        'S/Vol 1.cbz',
+        'S/VOL 1.cbz',
+        'S/VOL 1.mokuro',
+        'S/VOL 1.webp'
+      ]);
+      expect(got).toEqual({ ocr: 'embedded', cover: undefined });
+      expect(taken()).toEqual([]);
+    });
+
+    it('alone, the exact spelling wins, wherever it is listed', async () => {
+      const got = await download('Vol 1', [
+        'S/Vol 1.cbz',
+        'S/VOL 1.mokuro',
+        'S/Vol 1.mokuro',
+        'S/vol 1.mokuro'
+      ]);
+      expect(got.ocr).toBe('S/Vol 1.mokuro');
+      expect(taken()).toEqual(['S/Vol 1.mokuro']);
+    });
+
+    it('alone with no exact spelling, the smallest by code points', async () => {
+      const got = await download('Vol 1', ['S/Vol 1.cbz', 'S/VOL 1.mokuro', 'S/vol 1.mokuro']);
+      expect(got.ocr).toBe('S/VOL 1.mokuro');
+      expect(taken()).toEqual(['S/VOL 1.mokuro']);
+    });
+
+    it('the same when the archive is spelled unlike the title', async () => {
+      const got = await download(
+        'Vol 1',
+        ['S/Vol_1.cbz', 'S/Vol 1.mokuro', 'S/VOL 1.mokuro'],
+        'S/Vol_1.cbz'
+      );
+      expect(got.ocr).toBe('S/Vol 1.mokuro');
+      expect(taken()).toEqual(['S/Vol 1.mokuro']);
+    });
+  });
 });

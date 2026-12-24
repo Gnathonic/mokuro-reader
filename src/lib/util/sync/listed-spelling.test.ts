@@ -19,7 +19,8 @@ import {
   listedEntry,
   listedPathOn,
   resolveListedPath,
-  resolveListedSpelling
+  resolveListedSpelling,
+  sameFolderName
 } from './listed-spelling';
 import { webdavCache } from './providers/webdav/webdav-cache';
 import { onedriveCache } from './providers/onedrive/onedrive-cache';
@@ -124,6 +125,39 @@ describe('resolveListedPath: every segment onto the listing', () => {
       'history/Device B/x.events'
     );
     expect(resolveListedPath(groups, 'profiles.json')).toBe('profiles.json');
+  });
+
+  describe('reading history and a series called History', () => {
+    const EVENTS = 'history/dev-1/2026-12.events';
+
+    it('a history path is written as given, whatever is listed', () => {
+      const manga = grouped(['History/History 01.cbz', 'HISTORY/dev-1/2026-12.events']);
+      expect(resolveListedPath(manga, EVENTS)).toBe(EVENTS);
+      expect(resolveListedPath(manga, 'history/dev-1/device.json')).toBe(
+        'history/dev-1/device.json'
+      );
+    });
+
+    it('a series path never goes to the folder history is kept in', () => {
+      const history = grouped([EVENTS]);
+      expect(resolveListedPath(history, 'History/Vol 1.cbz')).toBe('History/Vol 1.cbz');
+      // Nor when a volume sits in there too.
+      const mixed = grouped([EVENTS, 'history/Vol 1.cbz']);
+      expect(resolveListedPath(mixed, 'History/vol 1.cbz')).toBe('History/vol 1.cbz');
+      expect(resolveListedPath(mixed, 'history/vol 1.cbz')).toBe('history/Vol 1.cbz');
+      // The series' own folder is still found.
+      const both = grouped([EVENTS, 'History/VOL 1.cbz']);
+      expect(resolveListedPath(both, 'HISTORY/Vol 1.cbz')).toBe('History/VOL 1.cbz');
+      expect(resolveListedPath(both, 'history/Vol 1.cbz')).toBe('History/VOL 1.cbz');
+    });
+
+    it('sameFolderName folds every name but the history folder’s', () => {
+      expect(sameFolderName('Straße', 'STRASSE')).toBe(true);
+      expect(sameFolderName('history', 'history')).toBe(true);
+      expect(sameFolderName('History', 'HISTORY')).toBe(true);
+      expect(sameFolderName('History', 'history')).toBe(false);
+      expect(sameFolderName('history', 'History')).toBe(false);
+    });
   });
 
   it('a cache that cannot list writes the path as given', () => {

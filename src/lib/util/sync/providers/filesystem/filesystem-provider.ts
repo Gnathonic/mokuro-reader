@@ -654,6 +654,21 @@ export class FilesystemProvider implements SyncProvider {
           throw error;
         }
       }
+      // The occupant may be the source itself under another spelling (a
+      // case-insensitive disk): copy-then-delete would delete the one file.
+      if (existingDestFile && foldName(file.path) === foldName(normalizedNewPath)) {
+        // Both spelled exactly so are two files (a case-sensitive disk).
+        if (!(await this.isListedExactly(normalizedNewPath))) return file;
+        if (!(await this.isListedExactly(file.path))) {
+          return {
+            provider: 'filesystem',
+            fileId: normalizedNewPath,
+            path: normalizedNewPath,
+            modifiedTime: new Date(existingDestFile.lastModified).toISOString(),
+            size: existingDestFile.size
+          };
+        }
+      }
       if (existingDestFile && existingDestFile.size !== sourceFile.size) {
         throw new ProviderError(
           `Destination '${normalizedNewPath}' already exists and does not match the source`,
@@ -690,6 +705,29 @@ export class FilesystemProvider implements SyncProvider {
     } catch (error) {
       throw this.toProviderError(error, 'Rename', file.path);
     }
+  }
+
+  /**
+   * Is every segment of `path` listed with exactly this spelling? A lookup by
+   * name cannot tell: a case-insensitive disk answers it for any spelling.
+   */
+  private async isListedExactly(path: string): Promise<boolean> {
+    let dir = this.requireRoot();
+    const segments = splitPathSegments(path);
+    for (const [i, segment] of segments.entries()) {
+      let listed = false;
+      for await (const entry of dir.values()) {
+        if (entry.name === segment) {
+          listed = true;
+          break;
+        }
+      }
+      if (!listed) return false;
+      if (i < segments.length - 1) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+    }
+    return true;
   }
 
   /**

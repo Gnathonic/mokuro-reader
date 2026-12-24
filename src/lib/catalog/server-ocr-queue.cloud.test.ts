@@ -41,7 +41,7 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
 import { db } from '#lib/catalog/db.js';
 import type { ControlFileResult } from '#lib/util/sync/provider-interface.js';
 import { resetCloudBunkoMarkersForTest } from './cloud-bunko-marker';
-import { seriesQueueStore, volumeQueueKey } from './server-ocr-pending';
+import { seriesQueueStore, volumeQueueKey, watchedKeyStore } from './server-ocr-pending';
 import {
   connectedCloudLibrary,
   ensureMarkerPoller,
@@ -677,6 +677,27 @@ describe('a cloud upload is watched', () => {
     } finally {
       setItem.mockRestore();
     }
+  });
+
+  it('a persisted watch is keyed by today’s fold, not by the key it was stored with', () => {
+    const stored = {
+      key: 'straße saga\u0000straße 01',
+      volume_uuid: 'v1',
+      series: 'Straße Saga',
+      volume: 'Straße 01',
+      queue_url: 'cloud:google-drive',
+      manifest_url: '',
+      auth: 'cloud',
+      source: 'google-drive',
+      added_at: Date.now()
+    };
+    localStorage.setItem('server-ocr-watch:v1', JSON.stringify([stored]));
+    resetServerOcrQueueForTest();
+
+    const key = volumeQueueKey('Straße Saga', 'Straße 01');
+    expect(key).not.toBe(stored.key);
+    expect(watchedEntries()).toEqual([{ ...stored, key }]);
+    expect(get(watchedKeyStore)).toEqual({ v1: key });
   });
 
   it('app start plans the persisted watches', async () => {

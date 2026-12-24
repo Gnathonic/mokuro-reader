@@ -53,8 +53,7 @@ import {
   withDriveRetry,
   type DriveFailureKind
 } from '../../core/providers/drive-http';
-import { foldName } from '#lib/util/names/fold.js';
-import { listedPathOn } from '#lib/util/sync/listed-spelling.js';
+import { listedPathOn, sameFolderName } from '#lib/util/sync/listed-spelling.js';
 
 /** How long a resolved list of `mokuro-reader` root ids is trusted by `readControlFile`. */
 const CONTROL_ROOTS_TTL_MS = 10 * 60 * 1000;
@@ -1626,6 +1625,8 @@ class GoogleDriveProvider implements SyncProvider {
    * the library is case-insensitive and case-preserving on every store
    * (sidecar names rule 2, R1), so `berserk/` is the listed `Berserk/` and a
    * write never mints the second spelling a case-sensitive Drive would allow.
+   * The reading-history folder is the one name taken only as spelled
+   * (`sameFolderName`), whatever Drive's own name match answers.
    */
   private async listFoldersNamed(
     parentId: string,
@@ -1635,15 +1636,17 @@ class GoogleDriveProvider implements SyncProvider {
     const parentClause = parentId === 'root' ? "'root' in parents" : `'${parentId}' in parents`;
     const folderClause = `${parentClause} and mimeType='${GOOGLE_DRIVE_CONFIG.MIME_TYPES.FOLDER}' and trashed=false`;
 
-    const exact = await driveApiClient.listFiles(
-      `name='${escapeNameForDriveQuery(folderName)}' and ${folderClause}`,
-      fields
-    );
+    const isWanted = (folder: DriveFile) => sameFolderName(folder.name ?? '', folderName);
+    const exact = (
+      await driveApiClient.listFiles(
+        `name='${escapeNameForDriveQuery(folderName)}' and ${folderClause}`,
+        fields
+      )
+    ).filter(isWanted);
     if (exact.length > 0) return exact;
 
-    const wanted = foldName(folderName);
     const all = await driveApiClient.listFiles(folderClause, fields);
-    const matches = all.filter((folder) => foldName(folder.name ?? '') === wanted);
+    const matches = all.filter(isWanted);
     if (matches.length > 0) {
       console.log(
         `[GoogleDrive] '${folderName}' is listed under another spelling; reusing the existing folder`

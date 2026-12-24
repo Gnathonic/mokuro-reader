@@ -58,12 +58,21 @@ const cloud = vi.hoisted(() => {
 vi.mock('#lib/util/sync/provider-manager.js', () => ({
   providerManager: { getActiveProvider: () => cloud.provider }
 }));
-vi.mock('#lib/util/sync/cache-manager.js', () => ({
-  cacheManager: { getCache: () => ({ getAllFiles: () => [...cloud.state.files] }) }
-}));
-vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
-  unifiedCloudManager: { getActiveProvider: () => cloud.provider }
-}));
+// The real unified-cloud-manager reads this listing: which folder is a row's own is its answer.
+vi.mock('#lib/util/sync/cache-manager.js', async () => {
+  const { writable } = await import('svelte/store');
+  const getAllFiles = () => [...cloud.state.files];
+  return {
+    cacheManager: {
+      getCache: () => ({ getAllFiles }),
+      getAllFiles,
+      getBySeries: (title: string) =>
+        cloud.state.files.filter((file) => file.path.startsWith(`${title}/`)),
+      revision: () => null,
+      allFiles: writable(new Map())
+    }
+  };
+});
 const showSnackbar = vi.hoisted(() => vi.fn());
 vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar }));
 
@@ -73,6 +82,7 @@ import { getLayerMeta, getLayerPages, putLayerWithPages } from './layer-store';
 import { sha256Hex } from './mokuro-hash';
 import { contentDigest } from './ocr-provenance';
 import { putSeriesIndex } from '#lib/metadata/series-index.js';
+import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
 import type { SeriesFileVolume } from '#lib/metadata/series-file.js';
 import type { Page, VolumeMetadata } from '#lib/types/index.js';
 import {
@@ -240,6 +250,119 @@ describe('the OCR upgrade pass', () => {
     expect(cloud.downloadFile).not.toHaveBeenCalled();
     expect(await primaryTexts()).toEqual(['あ', 'い']);
     expect(showSnackbar).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['STRASSE', 'Straße'],
+    ['ガンダム'.normalize('NFD'), 'ガンダム'.normalize('NFC')]
+  ])('upgrades a local row spelled unlike its folder (%s, %s)', async (folder, local) => {
+    const body = mokuro(['か', 'き']);
+    await installVolume(['あ', 'い'], { series_title: local });
+    listSidecar('Vol 1', body);
+    for (const file of cloud.state.files) file.path = file.path.replace(SERIES, folder);
+    cloud.state.bodies.set(`${folder}/Vol 1.mokuro`, body);
+    await cacheIndex([{ mokuro_sha256: await hashOf(body) }]);
+    const record = (await db.series_index.toArray())[0];
+    await putSeriesIndex({
+      ...record,
+      series_key: normalizeSeriesKey(folder),
+      series_title: folder
+    });
+
+    await requestOcrUpgradePass('webdav', [{ title: folder }]);
+
+    expect(await primaryTexts()).toEqual(['か', 'き']);
+  });
+
+  describe('two folders of one fold (a store that holds both)', () => {
+    /** Each folder's own `Vol 1.mokuro` and `series.json`; the volume installed from `from`. */
+    async function twoFolders(folders: [string, string], local: string, from: string) {
+      const bodies = new Map(folders.map((f, i) => [f, mokuro([`${i}か`, `${i}き`], `uuid-${i}`)]));
+      for (const [folder, body] of bodies) {
+        const path = `${folder}/Vol 1.mokuro`;
+        cloud.state.bodies.set(path, body);
+        cloud.state.files.push({
+          provider: 'webdav',
+          fileId: path,
+          path,
+          modifiedTime: '2026-09-30T10:00:00.000Z',
+          size: new TextEncoder().encode(body).length
+        });
+        await cacheIndex([{ volume_uuid: 'server', mokuro_sha256: await hashOf(body) }]);
+        const record = (await db.series_index.get('cloud series'))!;
+        await db.series_index.delete('cloud series');
+        await putSeriesIndex({
+          ...record,
+          series_key: normalizeSeriesKey(folder),
+          series_title: folder,
+          file: { ...record.file, series_title: folder }
+        });
+      }
+      const text = [0, 1].map((n) => `${folders.indexOf(from)}${'かき'[n]}`);
+      await installVolume(text, {
+        series_title: local,
+        mokuro_sha256: await hashOf(bodies.get(from)!)
+      });
+      return text;
+    }
+
+    const PAIRS: Array<[string, string]> = [
+      ['STRASSE', 'Straße'],
+      ['ガンダム'.normalize('NFD'), 'ガンダム'.normalize('NFC')]
+    ];
+    const cases = PAIRS.flatMap(([a, b]) => [
+      { folders: [a, b] as [string, string], own: a },
+      { folders: [a, b] as [string, string], own: b }
+    ]);
+
+    it.each(cases)('$own keeps the OCR of its own folder, pass after pass', async (c) => {
+      const text = await twoFolders(c.folders, c.own, c.own);
+      const seen: string[][] = [];
+      for (let i = 0; i < 4; i++) {
+        await requestOcrUpgradePass(
+          'webdav',
+          c.folders.map((title) => ({ title }))
+        );
+        seen.push(await primaryTexts());
+      }
+      expect(seen).toEqual([text, text, text, text]);
+      expect(cloud.downloadFile).not.toHaveBeenCalled();
+    });
+
+    it.each(cases)('$own takes new OCR of its own folder, asked for the other first', async (c) => {
+      await twoFolders(c.folders, c.own, c.own);
+      await db.volumes.update('vol-1', { mokuro_sha256: 'f'.repeat(64) });
+      const other = c.folders.find((folder) => folder !== c.own)!;
+      await requestOcrUpgradePass('webdav', [{ title: other }]);
+      expect(cloud.downloadFile).not.toHaveBeenCalled();
+      await requestOcrUpgradePass('webdav', [{ title: c.own }]);
+      expect(cloud.downloadFile.mock.calls.map(([file]) => file.path)).toEqual([
+        `${c.own}/Vol 1.mokuro`
+      ]);
+    });
+
+    it('a folder the cache does not list yet, handed over with its files, is still taken', async () => {
+      await twoFolders(['STRASSE', 'Straße'], 'Straße', 'Straße');
+      const files = cloud.state.files.filter((file) => file.path.startsWith('STRASSE/'));
+      cloud.state.files = [];
+      await requestOcrUpgradePass('webdav', [{ title: 'STRASSE', files: files as never }]);
+      expect(await primaryTexts()).toEqual(['0か', '0き']);
+    });
+
+    it('spelled like neither, a volume has the folder its backups go to', async () => {
+      const folders: [string, string] = ['STRASSE', 'Straße'];
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      const text = await twoFolders(folders, 'straße', 'STRASSE');
+      expect(unifiedCloudManager.resolveCloudFolderTitle('straße')).toBe('STRASSE');
+      for (let i = 0; i < 4; i++) {
+        await requestOcrUpgradePass(
+          'webdav',
+          folders.map((title) => ({ title }))
+        );
+        expect(await primaryTexts()).toEqual(text);
+      }
+      expect(cloud.downloadFile).not.toHaveBeenCalled();
+    });
   });
 
   it('does nothing when the published hash is the one the volume was installed from', async () => {

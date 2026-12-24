@@ -16,7 +16,20 @@
  * code-point-smallest (R6), never UTF-16 order, so every device and Bunko pick
  * the same one.
  */
+import { HISTORY_FOLDER, isHistoryFilePath } from '#lib/reading-history/paths.js';
 import { compareCodePoints, foldName } from '#lib/util/names/fold.js';
+
+/**
+ * Is the listed folder `listed` the one a lookup of `wanted` means (R1)? They fold
+ * alike, except that `history` is only ever itself: reading history is recognised
+ * by that exact name (`reading-history/paths.ts`), so it never goes into the folder
+ * of a series called `History`, nor that series into `history`.
+ */
+export function sameFolderName(listed: string, wanted: string): boolean {
+  if (listed === wanted) return true;
+  if (listed === HISTORY_FOLDER || wanted === HISTORY_FOLDER) return false;
+  return foldName(listed) === foldName(wanted);
+}
 
 /**
  * The listed spelling a write of `name` goes to (R9): `name` itself when it
@@ -112,18 +125,29 @@ export function listedEntry<T extends { path: string }>(
  * onto the listed name of that fold under the segments before it, so the
  * folder and the file keep the listing's spelling. A segment nothing lists
  * keeps the caller's spelling, and so does everything after it.
+ *
+ * A reading-history path is a fixed name: written as given. Any other path never
+ * goes to the `history` folder history is kept in, unless it names that folder.
  */
 export function resolveListedPath<T extends { path: string }>(
   groups: ReadonlyMap<string, readonly T[]>,
   path: string,
   revision?: object
 ): string {
+  if (isHistoryFilePath(path)) return path;
   const parts = path.split('/');
   if (parts.some((p) => p === '')) return path;
   const keys = groupKeysFolding(groups, revision, parts[0]);
   if (keys.length === 0) return path;
   let candidates: string[] = [];
   for (const key of keys) for (const file of groups.get(key) ?? []) candidates.push(file.path);
+  if (candidates.some(isHistoryFilePath)) {
+    candidates = candidates.filter((listed) =>
+      parts[0] === HISTORY_FOLDER
+        ? !isHistoryFilePath(listed)
+        : !listed.startsWith(`${HISTORY_FOLDER}/`)
+    );
+  }
   let prefix = '';
   for (let i = 0; i < parts.length; i++) {
     const last = i === parts.length - 1;

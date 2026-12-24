@@ -1,3 +1,4 @@
+import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import type { SyncProvider } from './sync/provider-interface';
 
 /**
@@ -12,11 +13,15 @@ import type { SyncProvider } from './sync/provider-interface';
 
 // Series upload target preparation in flight (provider-agnostic), so concurrent
 // workers never race to prepare the same provider+series target.
-// Maps "provider:seriesTitle" -> the running preparation. Only while it runs: a
+// Maps "provider:<folded series title>" -> the running preparation: every spelling of
+// a series is one folder unless the store lists several. Only while it runs: a
 // folder id kept longer outlives the folder. A trashed folder still takes
 // uploads, so the next backup after a series delete, rename or merge would
 // "succeed" into the trash.
-const seriesFolderLocks = new Map<string, Promise<Record<string, any> | void>>();
+const seriesFolderLocks = new Map<
+  string,
+  { seriesTitle: string; target: Promise<Record<string, any> | void> }
+>();
 
 export async function prepareSeriesUploadTarget(
   provider: SyncProvider,
@@ -24,14 +29,18 @@ export async function prepareSeriesUploadTarget(
 ): Promise<Record<string, any> | void> {
   if (!provider.prepareUploadTarget) return;
 
-  const lockKey = `${provider.type}:${seriesTitle}`;
-  const existingLock = seriesFolderLocks.get(lockKey);
-  if (existingLock) {
-    return await existingLock;
+  const lockKey = `${provider.type}:${normalizeVolumeTitleKey(seriesTitle)}`;
+  let running = seriesFolderLocks.get(lockKey);
+  while (running) {
+    if (running.seriesTitle === seriesTitle) return await running.target;
+    // Another spelling: wait, then ask for this one. The provider finds the
+    // folder just made, or this title's own where both are listed.
+    await running.target.catch(() => {});
+    running = seriesFolderLocks.get(lockKey);
   }
 
   const lockPromise = (async () => provider.prepareUploadTarget!(seriesTitle))();
-  seriesFolderLocks.set(lockKey, lockPromise);
+  seriesFolderLocks.set(lockKey, { seriesTitle, target: lockPromise });
   try {
     return await lockPromise;
   } finally {

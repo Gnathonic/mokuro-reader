@@ -565,6 +565,36 @@ describe('google drive folder lookup and unicode form', () => {
     expect(exactQuery).toContain("name='Haven\\'t You Heard'");
   });
 
+  it.each([
+    ['history', 'History', 'bytes'],
+    ['History', 'history', 'bytes'],
+    // Should Drive's own name match ever ignore case.
+    ['history', 'History', 'case-insensitively'],
+    ['History', 'history', 'case-insensitively']
+  ])(
+    'the reading-history folder and a series of that name stay apart: %s beside %s (Drive compares %s)',
+    async (wanted, listed, how) => {
+      vi.mocked(driveApiClient.listFiles).mockImplementation(async (query: string) =>
+        query.startsWith('name=') && how === 'bytes'
+          ? []
+          : [
+              {
+                id: 'other-folder',
+                name: listed,
+                mimeType: FOLDER_MIME,
+                parents: ['reader-root'],
+                createdTime: '2026-01-01T00:00:00.000Z'
+              }
+            ]
+      );
+
+      expect(await googleDriveProvider.findOrCreateFolder('reader-root', wanted)).toBe(
+        'created-folder'
+      );
+      expect(driveApiClient.createFolder).toHaveBeenCalledWith(wanted, 'reader-root');
+    }
+  );
+
   it('does not pay for the broad listing when the exact name matches', async () => {
     vi.mocked(driveApiClient.listFiles).mockImplementation(async (query: string) =>
       query.startsWith('name=')

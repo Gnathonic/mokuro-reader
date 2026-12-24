@@ -7,6 +7,7 @@ vi.mock('../../cache-manager', () => ({
 }));
 
 import { MegaProvider } from './mega-provider';
+import { megaCache } from './mega-cache';
 import { folderDeduplicator } from '../../folder-deduplicator';
 import { CLIENT_SID, FakeMegaServer } from './mega-fake-server';
 import { megaCore } from '../../core/providers/mega-core';
@@ -593,6 +594,44 @@ describe('T9 (V4): an sc batch is sanitized in order, as megajs applies it', () 
     const volumes = await provider.listCloudVolumes(true);
     expect(volumes.map((f) => f.path).sort()).toEqual(['Ippo/Ippo 01.cbz', 'volume-data.json']);
     expect(volumes.find((f) => f.path === 'volume-data.json')?.fileId).toBe(kept);
+  });
+});
+
+describe('the reading-history folder and a series called History', () => {
+  const EVENTS = 'history/dev-1/2026-12.events';
+
+  it('history beside a listed `History/` gets its own folder', async () => {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/History/History 01.cbz');
+    const provider = await restoredProvider();
+
+    await provider.uploadFile(EVENTS, bytes());
+
+    expect(await listed(provider)).toEqual(['History/History 01.cbz', EVENTS]);
+  });
+
+  it('a series History beside a listed `history/` gets its own, by upload and by rename', async () => {
+    const other = await server.otherDevice();
+    await other.put(`mokuro-reader/${EVENTS}`);
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const provider = await restoredProvider();
+
+    await provider.uploadFile('History/History 01.cbz', bytes());
+    expect(await listed(provider)).toEqual(['History/History 01.cbz', 'Ippo/Ippo 01.cbz', EVENTS]);
+
+    await provider.deleteSeriesFolder('History');
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz', EVENTS]);
+    // With no `History/` left, the delete has nothing to take.
+    await provider.deleteSeriesFolder('History');
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz', EVENTS]);
+
+    vi.mocked(megaCache as any).getBySeries = () => [{ path: 'Ippo/Ippo 01.cbz' }];
+    try {
+      await provider.renameFolder('Ippo', 'History');
+    } finally {
+      delete (megaCache as any).getBySeries;
+    }
+    expect(await listed(provider)).toEqual(['History/Ippo 01.cbz', EVENTS]);
   });
 });
 

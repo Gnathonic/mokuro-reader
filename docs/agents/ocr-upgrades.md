@@ -45,7 +45,10 @@ re-fetches it and swaps the new OCR in — automatically, in the background
   cache entry, retried next pass), ONE summary notice per run ("Updated OCR for 3 volumes"), and no work
   at all — not even a row read beyond the index — when no entry carries a hash.
 - **Decision per installed volume** (`isVolumeInstalled`; metadata-only rows
-  and placeholders are never touched). The index entry is matched by
+  and placeholders are never touched). A row takes OCR only from the folder its
+  backups go to (`resolveCloudFolderTitle`): a store can list two folders of one
+  fold (`STRASSE` and `Straße`), each with its own `series.json` and `Vol 1`.
+  The index entry is matched by
   `volume_uuid`, else folded `volume_title` (a server re-OCR can mint a new
   uuid); the LOCAL uuid is always kept. Entry hash equal → nothing. Different,
   or ABSENT locally (a one-time baseline for volumes installed before hashes)
