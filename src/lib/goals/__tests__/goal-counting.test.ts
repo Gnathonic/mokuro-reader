@@ -262,7 +262,7 @@ describe('completionOf', () => {
   it('is null for a volume never finished', () => {
     expect(of({})).toBeNull();
     expect(of({ progress: 178, lastProgressUpdate: march })).toBeNull();
-    expect(of({ progress: 44, archivedReads: [archived(false, march)] })).toBeNull();
+    expect(of({ progress: 44, archivedReads: [archived(false)] })).toBeNull();
   });
 
   it('dates a finish by completedAt, else by the last write, else not at all', () => {
@@ -290,6 +290,10 @@ describe('completionOf', () => {
     expect(of({ progress: 60, completedAt: march, recentPageTurns })).toEqual({
       at: Date.parse(march)
     });
+  });
+
+  it('keeps it, too, when "restart series" ends that pass before its end', () => {
+    expect(of({ archivedReads: [archived(false, march)] })).toEqual({ at: Date.parse(march) });
   });
 
   it('finishes on either of the last two pages, only when the length is known', () => {
