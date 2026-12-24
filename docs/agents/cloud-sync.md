@@ -42,6 +42,8 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   never does. A device sign-out that cannot neutralise copies (unbound session, `GDRIVE_POP=off`)
   answers `invalidated: false`, and the cloud page's snackbar says a copy could still work.
 - `escapeNameForDriveQuery()` must be used for file/folder names in API queries
+- `findFile` (`util/backup.ts`) takes only the file spelled exactly as asked: an upload
+  writes over what it returns, and a `name=` query may match another case
 - Broad queries + client-side filtering is the correct pattern (Google scopes by app permissions)
 - Every Drive HTTP failure is classified by `core/providers/drive-http.ts` from the body's
   `error.errors[0].reason` — by NAME, never by domain (`sharingRateLimitExceeded` and the
@@ -191,6 +193,17 @@ series pairs with that series' volumes, and same-named subfolders of two series
 (`A/Volume 01/`, `B/Volume 01/`) pair with each other, so one delete or rename
 takes the files of both. Only a path built from the folder ancestry would tell
 them apart.
+
+**A rename to another spelling of one name** (`Vol 1.cbz` to `vol 1.cbz`) must never
+copy and then delete: on a case-insensitive store both are one file. The Local Folder
+provider asks the folder's own listing (`isListedExactly`), since a lookup by name
+answers for any spelling there, and keeps the file and its spelling. What the volume
+rename does with it: `ocr-layers.md`.
+
+**MEGA takes a name the folder already has**, so the provider refuses it itself
+(`renameFile`, `renameFolder`: `TARGET_EXISTS`). Nodes are compared by `nodeId`
+(`sameNode`); a megajs node has no `id`. `deleteFile` unlinks the node at once, not when
+the `sc` packet arrives, so a rename may take a name just deleted.
 
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 

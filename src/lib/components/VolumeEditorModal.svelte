@@ -305,9 +305,11 @@
         } catch (renameErr) {
           // Another volume's backup already occupies the new name. Nothing was
           // written yet — offer to overwrite it or keep everything unchanged.
+          // The message names it as the cloud does: its folder may be another
+          // spelling of the series title.
           if (renameErr instanceof ProviderError && renameErr.code === 'TARGET_EXISTS') {
             const overwrite = confirm(
-              `A backup named "${finalSeriesTitle} / ${volumeTitle}" already exists in your cloud. ` +
+              `${renameErr.message}. ` +
                 `Overwrite it with this volume? The existing backup will be deleted.`
             );
             if (!overwrite) {

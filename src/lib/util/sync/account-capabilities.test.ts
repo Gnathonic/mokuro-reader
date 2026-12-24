@@ -33,6 +33,10 @@ describe('account capabilities', () => {
       /read-only/
     );
     expect(renameRefusalMessage(new ProviderError('x', 'webdav', 'RENAME_FAILED'))).toBeNull();
+    // These two name the files, so their own message is the reason.
+    for (const code of ['DUPLICATE_FILES', 'UNCLEAR_OWNER']) {
+      expect(renameRefusalMessage(new ProviderError('why', 'mega', code))).toBe('why');
+    }
     expect(renameRefusalMessage(new Error('Failed to fetch'))).toBeNull();
   });
 });
