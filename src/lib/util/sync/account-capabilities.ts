@@ -157,9 +157,9 @@ export function canPublishCuratedVolume(
 
 /**
  * The user-facing reason a rename was refused by the ACCOUNT's permissions
- * (read-only provider, no modify/delete role, a 403 on the MOVE) or by two
- * cloud files of one name, or null for anything else (network, conflicts...)
- * — which keeps its generic message.
+ * (read-only provider, no modify/delete role, a 403 on the MOVE), by two cloud
+ * files of one name or by files that may be another volume's, or null for
+ * anything else (network, conflicts...) — which keeps its generic message.
  * A refusal is not a connection problem and must never be reported as one.
  */
 export function renameRefusalMessage(error: unknown): string | null {
@@ -171,6 +171,7 @@ export function renameRefusalMessage(error: unknown): string | null {
     case 'READ_ONLY':
       return `Couldn't rename: the cloud provider is read-only. Nothing was changed.`;
     case 'DUPLICATE_FILES':
+    case 'UNCLEAR_OWNER':
       return error.message;
     default:
       return null;

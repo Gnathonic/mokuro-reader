@@ -208,6 +208,8 @@ export async function executeRenameSeries(
     if (
       error instanceof ProviderError &&
       (error.code === 'CLOUD_ONLY_VOLUMES' ||
+        error.code === 'UNCLEAR_OWNER' ||
+        error.code === 'DUPLICATE_FILES' ||
         error.code === 'READ_ONLY' ||
         error.code === 'NOT_PERMITTED')
     ) {

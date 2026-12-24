@@ -91,6 +91,7 @@ import {
   isCbzFile,
   isDirectlyInFolder,
   layerOwnerArchive,
+  nearestNameFirst,
   splitLayerSidecarName
 } from './syncable-file';
 
@@ -106,6 +107,15 @@ function isMokuroSidecarPath(path: string): boolean {
  */
 function isSameNameFolded(a: string, b: string): boolean {
   return foldStem(normalizeCloudPath(a)) === foldStem(normalizeCloudPath(b));
+}
+
+/** The files listed under one volume name. */
+interface ListedVolume {
+  /** `<folder>/<name>`, as the cloud spells it. */
+  stem: string;
+  name: string;
+  /** Archive, main and cover first, then the layer files. */
+  files: CloudFileMetadata[];
 }
 
 /** One listed layer file of a volume, with the id a rename rebuilds its name from. */
@@ -157,10 +167,12 @@ function layerFilesOfVolume(
   // against that, the volume's own layers would read as another archive's and
   // a rename would delete them as "the stale .mokuro". Same pick as
   // `getManagedCloudFilesForVolume` and layer sync's `ownArchiveOfRow`: exact
-  // first, else the naturalSort-first folded match.
+  // first, else the nearest folded match.
   const own = spelled.has(volumeBaseName)
     ? volumeBaseName
-    : [...spelled].filter((stem) => normalizeVolumeTitleKey(stem) === key).sort(naturalSort)[0];
+    : [...spelled]
+        .filter((stem) => normalizeVolumeTitleKey(stem) === key)
+        .sort(nearestNameFirst(volumeBaseName))[0];
   const out: VolumeLayerFile[] = [];
   if (own === undefined) {
     for (const file of folderFiles) {
@@ -780,13 +792,14 @@ class UnifiedCloudManager {
    * deleteFile() removes only a single node, which leaves the .mokuro and thumbnail
    * sidecars orphaned. Sidecars are deleted first and the .cbz archive last, so a
    * sidecar failure leaves the volume still marked backed-up (and retryable) rather
-   * than half-deleted.
+   * than half-deleted. Returns how many files it deleted: none when the backup the
+   * folded lookup finds is another volume's.
    */
   async deleteManagedVolume(
     seriesTitle: string,
     volumeTitle: string,
     volumeUuid?: string
-  ): Promise<void> {
+  ): Promise<number> {
     const provider = this.getActiveProvider();
     if (!provider) {
       throw new Error('No cloud provider authenticated');
@@ -795,7 +808,7 @@ class UnifiedCloudManager {
     // Layer files are swept only when this device's layer rows vouch for them,
     // so callers removing the volume locally too must call this FIRST.
     const files = await this.getSweepableCloudFilesForVolume(seriesTitle, volumeTitle, volumeUuid);
-    if (files.length === 0) return;
+    if (files.length === 0) return 0;
 
     const ordered = [...files].sort(
       (a, b) =>
@@ -824,6 +837,7 @@ class UnifiedCloudManager {
     // When the folder still holds volumes, its series.json now lists one too
     // many; either way the catalog's counts and freshness moved.
     await this.scheduleMetadataMaintenance([seriesTitle]);
+    return files.length;
   }
 
   /**
@@ -926,48 +940,45 @@ class UnifiedCloudManager {
    * a `/` (a legacy backup).
    */
   getManagedCloudFilesForVolume(seriesTitle: string, volumeTitle: string): CloudFileMetadata[] {
-    // Both halves resolve the same way the folder does: byte-exact first, and a
-    // folded match only when nothing is spelled exactly right. A backend that
-    // decomposes a folder name decomposes the FILENAMES too, so a byte-wise
-    // lookup finds nothing to delete or move there — a silent no-op the UI
-    // reports as success. The exact-first order is what keeps that from widening
-    // anything: with the file the caller named present, a sibling that merely
-    // folds the same way is somebody else's backup and is never touched.
+    return this.listedAs(seriesTitle, volumeTitle)[0]?.files ?? [];
+  }
+
+  /** The names a volume's files may be listed under, best first (`nearestNameFirst`). */
+  private listedAs(seriesTitle: string, volumeTitle: string): ListedVolume[] {
+    // Both halves resolve the same way the folder does: byte-exact first, then a
+    // folded match. A backend that decomposes a folder name decomposes the
+    // FILENAMES too, so a byte-wise lookup finds nothing to delete or move there —
+    // a silent no-op the UI reports as success.
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
     const files = this.filesInFolder(folderTitle);
 
     const basePath = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
-    const withLayers = (group: CloudFileMetadata[], baseName: string): CloudFileMetadata[] => {
-      // The volume's OCR layer files ride with it: moved on rename, removed
-      // on delete. They are never in `group` — their stripped base is
-      // `<title>.<id>`, not `<title>` — so they are joined here by
-      // classification against the folder's archives.
-      const layers = layerFilesOfVolume(files, baseName).map((l) => l.file);
-      return layers.length > 0 ? [...group, ...layers] : group;
-    };
+    const byBase = new Map<string, CloudFileMetadata[]>();
     const exact = this.getCloudVolumesBySeries(folderTitle).filter(
       (file) => stripManagedFileExtension(normalizeCloudPath(file.path)) === basePath
     );
-    if (exact.length > 0) return withLayers(exact, volumeTitle);
-
+    if (exact.length > 0) byBase.set(basePath, exact);
     const key = normalizeVolumeTitleKey(volumeTitle);
-    if (!key) return exact;
-    const byBase = new Map<string, CloudFileMetadata[]>();
-    for (const file of files) {
+    for (const file of key ? files : []) {
       const base = stripManagedFileExtension(normalizeCloudPath(file.path));
       const name = base.slice(base.lastIndexOf('/') + 1);
-      if (normalizeVolumeTitleKey(name) !== key) continue;
+      if (base === basePath || normalizeVolumeTitleKey(name) !== key) continue;
       const group = byBase.get(base);
       if (group) group.push(file);
       else byBase.set(base, [file]);
     }
-    if (byBase.size === 0) return exact;
-    // Still ONE volume's files, as the contract says: two filenames that fold
-    // alike are two volumes, and the pick between them is ordered rather than
-    // first-seen so it cannot depend on listing order (same rule as
-    // `resolveCloudFolderTitle`).
-    const base = [...byBase.keys()].sort(naturalSort)[0];
-    return withLayers(byBase.get(base)!, base.slice(base.lastIndexOf('/') + 1));
+    // Each is ONE volume's files: two filenames that fold alike are two volumes,
+    // and the pick between them is ordered rather than first-seen so it cannot
+    // depend on listing order (same rule as `resolveCloudFolderTitle`).
+    return [...byBase.keys()].sort(nearestNameFirst(basePath)).map((stem) => {
+      const name = stem === basePath ? volumeTitle : stem.slice(stem.lastIndexOf('/') + 1);
+      // The volume's OCR layer files ride with it: moved on rename, removed
+      // on delete. They are never in `byBase` — their stripped base is
+      // `<title>.<id>`, not `<title>` — so they are joined here by
+      // classification against the folder's archives.
+      const layers = layerFilesOfVolume(files, name).map((l) => l.file);
+      return { stem, name, files: [...byBase.get(stem)!, ...layers] };
+    });
   }
 
   /**
@@ -978,43 +989,88 @@ class UnifiedCloudManager {
    *
    * `volumeUuid` names the volume when the caller knows it; otherwise the rows
    * are found the way layer sync finds them, by folded series + volume title.
-   * With it, a file spelled exactly like ANOTHER volume of this device is that
-   * volume's, though the lookup folds: `vol 1.cbz` is not `Vol 1`'s beside a `vol 1`.
+   * With it, the files are checked to be its own (`ownsFilesAt`), one name after
+   * the other. Where nothing tells they are the volume's if it is one name and no
+   * other volume here folds alike; else they are left out, or with `refuseUnclear`
+   * the call throws `UNCLEAR_OWNER`. `newBasePath` is the name a rename moves the
+   * files to.
    */
   async getSweepableCloudFilesForVolume(
     seriesTitle: string,
     volumeTitle: string,
-    volumeUuid?: string
+    volumeUuid?: string,
+    options?: { refuseUnclear?: boolean; newBasePath?: string }
   ): Promise<CloudFileMetadata[]> {
-    let managed = this.getManagedCloudFilesForVolume(seriesTitle, volumeTitle);
+    const ownsFilesAt = (stem: string) =>
+      volumeUuid ? this.ownsFilesAt(stem, seriesTitle, volumeTitle, volumeUuid) : true;
+    const isAlone = async () =>
+      !volumeUuid || (await this.othersLike(seriesTitle, volumeTitle, volumeUuid)).length === 0;
+    const names = this.listedAs(seriesTitle, volumeTitle);
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
-    const rowsNamedAlike = async () => {
-      const key = normalizeVolumeTitleKey(volumeTitle);
-      return (await volumesForFoldedSeriesTitle(folderTitle, normalizeSeriesKey)).filter(
-        (row) => !row.isPlaceholder && normalizeVolumeTitleKey(row.volume_title) === key
-      );
-    };
-    const isNamed = (file: CloudFileMetadata, title: string) =>
-      basenameOfPath(file.path).startsWith(`${title}.`);
-    if (volumeUuid && managed.some((file) => !isNamed(file, volumeTitle))) {
-      const others = (await rowsNamedAlike()).filter(
-        (row) => row.volume_uuid !== volumeUuid && row.volume_title !== volumeTitle
-      );
-      managed = managed.filter((file) => !others.some((row) => isNamed(file, row.volume_title)));
+    const exactStem = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
+    const hasArchive = ({ files }: ListedVolume) => files.some((file) => isCbzFile(file.path));
+    const isNewName = ({ stem }: ListedVolume) => stem === options?.newBasePath;
+    // A rename cut short leaves the volume under two names. After its exact name the
+    // one with the archive, for that moves last; then one with a main, whose uuid tells.
+    // The new name itself comes last: what stands there has moved, the rest is still at
+    // the old one.
+    if (volumeUuid) {
+      const rank = (listed: ListedVolume) =>
+        (listed.stem === exactStem ? 0 : 8) +
+        (isNewName(listed) ? 4 : 0) +
+        (hasArchive(listed) ? 0 : 2) +
+        (this.mainAt(listed.stem) ? 0 : 1);
+      names.sort((a, b) => rank(a) - rank(b));
     }
-    // The same classification `getManagedCloudFilesForVolume` joined them by
-    // (it folds the title, so the caller's spelling finds the cloud's), kept
-    // to the files that view actually returned.
-    const layers = layerFilesOfVolume(this.filesInFolder(folderTitle), volumeTitle).filter((l) =>
-      managed.includes(l.file)
-    );
-    if (layers.length === 0) return managed;
+    let own: ListedVolume | undefined;
+    let unclear: ListedVolume | undefined;
+    let candidates = 0;
+    for (const listed of names) {
+      // Of two archives the volume's is the one its main says. But a name without one
+      // may hold only what had moved, and says nothing against the name before it.
+      const rivals =
+        !unclear ||
+        (hasArchive(listed) === hasArchive(unclear) && (hasArchive(listed) || !isNewName(listed)));
+      if (!rivals) break;
+      const owns = await ownsFilesAt(listed.stem);
+      if (owns === undefined) {
+        unclear ??= listed;
+        candidates++;
+      }
+      if (!owns) continue;
+      own = listed;
+      break;
+    }
+    if (!own && unclear) {
+      if (candidates < 2 && (await isAlone())) {
+        own = unclear;
+      } else if (options?.refuseUnclear) {
+        throw new ProviderError(
+          `Couldn't rename: '${unclear.stem}' in the cloud may be the backup of this volume or of ` +
+            `another one with almost the same name. Rename it there to the exact name its volume ` +
+            `has here, then try again.`,
+          this.getActiveProvider()!.type,
+          'UNCLEAR_OWNER'
+        );
+      }
+    }
+    if (!own) return [];
+    const { stem, name, files: managed } = own;
+
+    // The same classification `listedAs` joined them by.
+    const layers = layerFilesOfVolume(this.filesInFolder(folderTitle), name);
     const swept = managed.filter((file) => !layers.some((l) => l.file === file));
 
     const providerType = this.getActiveProvider()?.type;
-    const uuids = volumeUuid
-      ? [volumeUuid]
-      : (await rowsNamedAlike()).map((row) => row.volume_uuid);
+    let uuids: string[] = [];
+    if (volumeUuid) {
+      uuids = [volumeUuid];
+    } else if (layers.length > 0) {
+      const key = normalizeVolumeTitleKey(volumeTitle);
+      uuids = (await volumesForFoldedSeriesTitle(folderTitle, normalizeSeriesKey))
+        .filter((row) => !row.isPlaceholder && normalizeVolumeTitleKey(row.volume_title) === key)
+        .map((row) => row.volume_uuid);
+    }
 
     // Corroboration is per LAYER, not per file: a layer can be listed as both
     // `.mokuro` and `.mokuro.gz` (the engine's original beside the plain file a
@@ -1044,15 +1100,170 @@ class UnifiedCloudManager {
     }
 
     for (const layer of layers) {
-      if (corroboratedIds.has(layer.layerId)) swept.push(layer.file);
-      else {
+      const { path } = layer.file;
+      if (!corroboratedIds.has(layer.layerId)) {
         console.debug(
-          `[cloud] leaving '${layer.file.path}' alone: no synced layer '${layer.layerId}' of ` +
+          `[cloud] leaving '${path}' alone: no synced layer '${layer.layerId}' of ` +
             `'${volumeTitle}' on this device vouches for it`
         );
+        continue;
+      }
+      // It can be spelled like the archive of another volume. Unclear, it stays: a
+      // change of case cut short has moved it already.
+      const layerStem = stripManagedFileExtension(normalizeCloudPath(path)).slice(
+        0,
+        -layer.layerId.length - 1
+      );
+      if (layerStem === stem || ((await ownsFilesAt(layerStem)) ?? (await isAlone()))) {
+        swept.push(layer.file);
       }
     }
     return swept;
+  }
+
+  /**
+   * Are the files at `stem` (`<folder>/<name>`, as the cloud spells it) those of
+   * the volume `volumeUuid`, which the folded lookup found there? The uuid in the
+   * main beside them tells, when it is one of a volume here. When it is not (an
+   * edited volume's newer main keeps the uuid a server gave it), or no main can be
+   * read, the volume here that is spelled so owns them: folder and title, else the
+   * title alone. `undefined` when that is none, or two. The main is not downloaded
+   * for a volume with exactly the title when no other one here folds alike.
+   */
+  private async ownsFilesAt(
+    stem: string,
+    seriesTitle: string,
+    volumeTitle: string,
+    volumeUuid: string
+  ): Promise<boolean | undefined> {
+    const folderTitle = stem.slice(0, stem.lastIndexOf('/'));
+    const isAt = (folder: string, title: string) =>
+      normalizeCloudPath(`${folder}/${title}`) === stem;
+    /** 2: folder and title, 1: the title in a folder that folds alike. */
+    const spelledSo = (row: Pick<VolumeMetadata, 'series_title' | 'volume_title'>) => {
+      if (isAt(row.series_title, row.volume_title)) return 2;
+      const foldsAlike =
+        normalizeVolumeTitleKey(row.series_title) === normalizeVolumeTitleKey(folderTitle);
+      return foldsAlike && isAt(folderTitle, row.volume_title) ? 1 : 0;
+    };
+    // The row's own titles: a rename passes the folder the cloud has. A placeholder
+    // has no row.
+    const row = (await db.volumes.get(volumeUuid)) ?? {
+      series_title: seriesTitle,
+      volume_title: volumeTitle
+    };
+    const own = spelledSo(row);
+    const others = await this.othersLike(seriesTitle, volumeTitle, volumeUuid);
+    if (own > 0 && others.length === 0) return true;
+
+    const main = this.mainAt(stem);
+    // A failed download stops the call: the main may name any volume here, for a
+    // rename cut short leaves its files under a name its row does not have.
+    const uuid = main && (await this.uuidOfMain(main));
+    if (uuid === volumeUuid) return true;
+    if (uuid && (await db.volumes.get(uuid))) return false;
+    const other = Math.max(0, ...others.map(spelledSo));
+    // Two rows with one series and title: either may take the backup of both.
+    const sameTitles = others.every(
+      (o) => o.series_title === row.series_title && o.volume_title === row.volume_title
+    );
+    if (own === 2 || own > other || (own > 0 && sameTitles)) return true;
+    return own < other ? false : undefined;
+  }
+
+  /**
+   * Refuse a name for a volume that has no files of its own to move there, when
+   * the archive under it is, or may be, another volume's of this device: once the
+   * volume had that name, its backup would read as done. Where nothing tells, it is
+   * free when each volume that folds alike has its archive under another name: a
+   * rename whose last answer was lost has moved the volume's own there.
+   */
+  private async assertNameIsFree(
+    provider: SyncProvider,
+    seriesTitle: string,
+    volumeTitle: string,
+    volumeUuid: string
+  ): Promise<void> {
+    const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
+    const basePath = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
+    const files = this.getCloudVolumesBySeries(folderTitle);
+    const nameOf = await this.nameFoldAt(provider, basePath, files);
+    const stem = files
+      .filter((file) => isCbzFile(file.path))
+      .map((file) => stripManagedFileExtension(normalizeCloudPath(file.path)))
+      .find((base) => nameOf(base) === nameOf(basePath));
+    if (!stem) return;
+    const isElsewhere = async (other: VolumeMetadata) =>
+      (
+        await this.getSweepableCloudFilesForVolume(
+          other.series_title,
+          other.volume_title,
+          other.volume_uuid
+        )
+      ).some(
+        ({ path }) =>
+          isCbzFile(path) && stripManagedFileExtension(normalizeCloudPath(path)) !== stem
+      );
+    let isOwn = await this.ownsFilesAt(stem, seriesTitle, volumeTitle, volumeUuid);
+    if (isOwn === undefined) {
+      const others = await this.othersLike(seriesTitle, volumeTitle, volumeUuid);
+      isOwn = (await Promise.all(others.map(isElsewhere))).every(Boolean);
+    }
+    if (isOwn) return;
+    throw new ProviderError(
+      `Couldn't rename: '${stem}' in the cloud is, or may be, the backup of another volume ` +
+        `on this device. Choose another name, or rename that volume first.`,
+      provider.type,
+      'UNCLEAR_OWNER'
+    );
+  }
+
+  /**
+   * The other volumes of this device whose series and title fold like these. Not one
+   * with its archive in another folder; without it there, a move cut short may have
+   * brought it here.
+   */
+  private async othersLike(
+    seriesTitle: string,
+    volumeTitle: string,
+    volumeUuid: string
+  ): Promise<VolumeMetadata[]> {
+    const key = normalizeVolumeTitleKey(volumeTitle);
+    const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
+    return (await volumesForFoldedSeriesTitle(seriesTitle, normalizeVolumeTitleKey)).filter(
+      (other) =>
+        !other.isPlaceholder &&
+        other.volume_uuid !== volumeUuid &&
+        normalizeVolumeTitleKey(other.volume_title) === key &&
+        (this.resolveCloudFolderTitle(other.series_title) === folderTitle ||
+          !this.existsInCloud(other.series_title, other.volume_title))
+    );
+  }
+
+  /** The main sidecar listed at `stem`: the plain one, which every reader takes, before a `.gz`. */
+  private mainAt(stem: string): CloudFileMetadata | undefined {
+    return this.getAllCloudVolumes()
+      .filter(
+        ({ path }) =>
+          isMokuroSidecarPath(path) && stripManagedFileExtension(normalizeCloudPath(path)) === stem
+      )
+      .sort((a, b) => a.path.length - b.path.length)[0];
+  }
+
+  /** The volume uuid in a listed main sidecar; undefined when it cannot be read as one. */
+  private async uuidOfMain(main: CloudFileMetadata): Promise<string | undefined> {
+    return this.uuidInMain(main.path, await this.downloadFile(main));
+  }
+
+  private async uuidInMain(path: string, blob: Blob): Promise<string | undefined> {
+    // Lazily: the OCR-upgrade module sits on top of the sync stack.
+    const { decodeMokuroSidecar } = await import('#lib/catalog/cloud-ocr-upgrade.js');
+    try {
+      const json = JSON.parse((await (await decodeMokuroSidecar(path, blob))?.text()) ?? '');
+      return typeof json?.volume_uuid === 'string' ? json.volume_uuid : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -1083,39 +1294,45 @@ class UnifiedCloudManager {
     // writes the folder that exists rather than the caller's local spelling of
     // it (see `resolveCloudFolderTitle`).
     const oldFolderTitle = this.resolveCloudFolderTitle(oldSeriesTitle);
-    if (this.getManagedCloudFilesForVolume(oldFolderTitle, oldVolumeTitle).length === 0) {
+    let changed = 0;
+    if (this.getManagedCloudFilesForVolume(oldFolderTitle, oldVolumeTitle).length > 0) {
+      // The remote rename GATES the local commit (caller updates the DB only if
+      // this resolves). A read-only provider cannot perform it, so fail loudly
+      // rather than let the caller commit a local rename that diverges from the
+      // unchanged remote.
+      this.assertWritable(provider);
+
+      changed = await this.renameVolumeFiles(
+        provider,
+        oldFolderTitle,
+        oldVolumeTitle,
+        newSeriesTitle,
+        newVolumeTitle,
+        volumeUuid,
+        options
+      );
+    }
+    if (changed === 0) {
+      const staysPut =
+        newVolumeTitle === oldVolumeTitle &&
+        this.resolveCloudFolderTitle(newSeriesTitle) === oldFolderTitle;
+      if (volumeUuid && !staysPut) {
+        await this.assertNameIsFree(provider, newSeriesTitle, newVolumeTitle, volumeUuid);
+      }
       return 0;
     }
 
-    // The remote rename GATES the local commit (caller updates the DB only if
-    // this resolves). A read-only provider cannot perform it, so fail loudly
-    // rather than let the caller commit a local rename that diverges from the
-    // unchanged remote.
-    this.assertWritable(provider);
-
-    const changed = await this.renameVolumeFiles(
-      provider,
-      oldFolderTitle,
-      oldVolumeTitle,
-      newSeriesTitle,
-      newVolumeTitle,
-      volumeUuid,
-      options
-    );
-
-    if (changed > 0 && oldFolderTitle !== newSeriesTitle) {
+    if (oldFolderTitle !== newSeriesTitle) {
       // Sidecar first: while `series.json` is still there the old directory can
       // never be empty, so the prune below would always no-op.
       await this.cleanupSeriesFileIfFolderEmptied(oldFolderTitle);
       await this.pruneSeriesDirectoryIfEmpty(provider, oldFolderTitle);
     }
 
-    if (changed > 0) {
-      // The old folder's series.json still lists the moved volume (when other
-      // volumes kept the folder alive), the new folder's needs the arrival —
-      // and a plain retitle stales the entry in place. Rewrite both sides.
-      await this.scheduleMetadataMaintenance([oldFolderTitle, newSeriesTitle]);
-    }
+    // The old folder's series.json still lists the moved volume (when other
+    // volumes kept the folder alive), the new folder's needs the arrival —
+    // and a plain retitle stales the entry in place. Rewrite both sides.
+    await this.scheduleMetadataMaintenance([oldFolderTitle, newSeriesTitle]);
 
     return changed;
   }
@@ -1161,9 +1378,10 @@ class UnifiedCloudManager {
    * Move/regenerate ONE volume's managed cloud files into a new series/volume
    * name. Assumes the caller already checked write access and refreshed the
    * cache, so a series rename can fan this out over many volumes on a single
-   * fetch. Idempotent + destructive-last → converges on retry. Returns the
-   * number of remote files changed. Provider-agnostic: only the SyncProvider
-   * interface (uploadFile/renameFile/deleteFile + optional removeDirectoryIfEmpty).
+   * fetch, and resolved `oldSeriesTitle` to the folder the cloud has.
+   * Idempotent + destructive-last → converges on retry. Returns the number of
+   * remote files changed. Provider-agnostic: only the SyncProvider interface
+   * (uploadFile/renameFile/deleteFile + optional removeDirectoryIfEmpty).
    */
   private async renameVolumeFiles(
     provider: SyncProvider,
@@ -1187,13 +1405,19 @@ class UnifiedCloudManager {
     if (oldBasePath === newBasePath) {
       return 0;
     }
+    // The folder a series rename moves is empty once its last file has left. Looked
+    // up again, its title would fold on to another folder (`s` to `S`).
+    if (this.getCloudVolumesBySeries(oldSeriesTitle).length === 0) {
+      return 0;
+    }
 
     // Sweepable, not merely managed: a file that only LOOKS like one of this
     // volume's layers is neither moved nor mistaken for the stale `.mokuro`.
     const managedFiles = await this.getSweepableCloudFilesForVolume(
       oldSeriesTitle,
       oldVolumeTitle,
-      volumeUuid
+      volumeUuid,
+      { refuseUnclear: true, newBasePath }
     );
     if (managedFiles.length === 0) {
       return 0;
@@ -1202,13 +1426,34 @@ class UnifiedCloudManager {
     // OCR layer files (`<title>.<id>.mokuro`) are content-agnostic to the
     // rename (attachment is by filename) and are MOVED like the archive and
     // cover — never regenerated, never deleted as "the stale .mokuro".
+    //
+    // They are found by the name the cloud has: another volume's may fold alike.
+    const pathOf = (file: CloudFileMetadata) => normalizeCloudPath(file.path);
+    const listedBase = stripManagedFileExtension(pathOf(managedFiles[0]));
+    const listedName = listedBase.slice(normalizeCloudPath(oldSeriesTitle).length + 1);
     const layerDestinations = new Map<CloudFileMetadata, string>();
-    for (const layer of layerFilesOfVolume(this.filesInFolder(oldSeriesTitle), oldVolumeTitle)) {
-      if (!managedFiles.includes(layer.file)) continue;
+    const unvouchedLayers = new Set<CloudFileMetadata>();
+    for (const layer of layerFilesOfVolume(this.filesInFolder(oldSeriesTitle), listedName)) {
+      if (!managedFiles.includes(layer.file)) {
+        unvouchedLayers.add(layer.file);
+        continue;
+      }
       layerDestinations.set(
         layer.file,
         `${newBasePath}.${layer.layerId}.mokuro${layer.gz ? '.gz' : ''}`
       );
+    }
+    // A Local Folder that could not remove the original left a layer's copy at the new
+    // name. It is nothing to move, but in the way there, as the copy of a cover is.
+    for (const [copy, path] of layerDestinations) {
+      const isCopy =
+        pathOf(copy) === path &&
+        [...layerDestinations].some(
+          ([file, to]) => to === path && pathOf(file) !== path && file.size === copy.size
+        );
+      if (!isCopy) continue;
+      layerDestinations.delete(copy);
+      managedFiles.splice(managedFiles.indexOf(copy), 1);
     }
     const isLayerFile = (file: CloudFileMetadata) => layerDestinations.has(file);
     const isPrimaryMokuro = (file: CloudFileMetadata) =>
@@ -1283,9 +1528,14 @@ class UnifiedCloudManager {
     const destinations = moves.map(destinationOf);
     const duplicate = moves.find((file, i) => destinations.indexOf(destinationOf(file)) !== i);
     if (duplicate) {
+      const name = basenameOfPath(duplicate.path);
+      const first = basenameOfPath(moves[destinations.indexOf(destinationOf(duplicate))].path);
       throw new ProviderError(
-        `Couldn't rename: the cloud holds two copies of '${basenameOfPath(duplicate.path)}'. ` +
-          `Remove one ("Clean Duplicates" in the series' list view), then rename again.`,
+        first === name
+          ? `Couldn't rename: the cloud holds two copies of '${name}'. ` +
+              `Remove one ("Clean Duplicates" in the series' list view), then rename again.`
+          : `Couldn't rename: '${first}' and '${name}' in the cloud would get the same name. ` +
+              `Remove one of them there, then rename again.`,
         provider.type,
         'DUPLICATE_FILES'
       );
@@ -1296,8 +1546,7 @@ class UnifiedCloudManager {
     // land on ANOTHER volume's backup. Step 1's .mokuro upload is an overwrite
     // on every provider, so proceeding would corrupt that volume's sidecar
     // before the cbz move could fail with TARGET_EXISTS. A retry of a partial
-    // rename does not trip this: its already-moved sources are gone from the
-    // old path, so they no longer pair with the destination files.
+    // rename does not trip this: see `continues`.
     //
     // Two views of the destination, on purpose. What an overwrite may CLEAR
     // is only the sweepable set. OCCUPANCY of a moved layer's destination is
@@ -1314,69 +1563,114 @@ class UnifiedCloudManager {
     // Both compare names as the store does: where it ignores case, `Vol 2.cbz`
     // is the file a rename to `vol 2` lands on, elsewhere it is not in the way.
     // Two unicode forms of one name are the same name everywhere.
-    const pathOf = (file: CloudFileMetadata) => normalizeCloudPath(file.path);
     const ownIds = new Set(managedFiles.map((f) => f.fileId));
     const others = this.getCloudVolumesBySeries(newFolderTitle).filter(
       (file) => !ownIds.has(file.fileId)
     );
     const newStem = `${newBasePath}.`;
-    const respelled = others.find(
-      (file) =>
-        !pathOf(file).startsWith(newStem) && foldStem(pathOf(file)).startsWith(foldStem(newStem))
-    );
-    const nameOf =
-      respelled && (await this.ignoresCase(provider, respelled))
-        ? foldStem
-        : (path: string) => path.normalize('NFC');
+    const nameOf = await this.nameFoldAt(provider, newBasePath, others);
 
     // The sweepable set is found by a wider fold (spaces too), so it is kept to
-    // the files at the new name.
+    // the files at the new name. A layer of this volume no row here vouches for
+    // stays where it is, though the row of a volume that folds alike may.
     const sweepablePaths = new Set(
       (await this.getSweepableCloudFilesForVolume(newSeriesTitle, newVolumeTitle)).map(pathOf)
     );
     const destinationFiles = others.filter(
       (file) =>
         nameOf(stripManagedFileExtension(pathOf(file))) === nameOf(newBasePath) ||
-        (sweepablePaths.has(pathOf(file)) && nameOf(pathOf(file)).startsWith(nameOf(newStem)))
+        (sweepablePaths.has(pathOf(file)) &&
+          nameOf(pathOf(file)).startsWith(nameOf(newStem)) &&
+          !(unvouchedLayers.has(file) && pathOf(file).startsWith(`${listedBase}.`)))
     );
     const occupantsOf = (path: string) =>
       others.filter((file) => nameOf(pathOf(file)) === nameOf(path));
-    const blockedLayer = [...layerDestinations.values()].find((path) =>
-      occupantsOf(path).some((file) => !destinationFiles.includes(file))
+
+    // Whose files are they? A rename writes the main first, so the uuid in it
+    // tells: this volume's, and a rename that was cut short goes on. What stands
+    // there is its own then, perhaps the only copy. Any other main, or one that
+    // cannot be read, is another volume's.
+    const newMainPath = `${newBasePath}.mokuro`;
+    const mainsThere = [newMainPath, `${newMainPath}.gz`].flatMap(occupantsOf);
+    let continues = false;
+    if (volumeUuid && mainsThere.length > 0) {
+      const ownUuids = [volumeUuid];
+      // An edited volume's newer cloud main keeps the uuid a server gave it.
+      const written = freshMokuroBlob && (await this.uuidInMain(newMainPath, freshMokuroBlob));
+      if (written) ownUuids.push(written);
+      for (const main of mainsThere) {
+        const uuid = await this.uuidOfMain(main);
+        if (uuid !== undefined && ownUuids.includes(uuid)) continues = true;
+      }
+    }
+
+    // With no main there, a file as large as the one to move may be its copy.
+    const mayBeCopy = (there: CloudFileMetadata, file: CloudFileMetadata) =>
+      mainsThere.length === 0 && there.size === file.size;
+    const blockedLayer = [...layerDestinations].find(([layer, path]) =>
+      occupantsOf(path).some((file) => !destinationFiles.includes(file) && !mayBeCopy(file, layer))
     );
-    if (blockedLayer) {
+    if (blockedLayer && !continues) {
       throw new ProviderError(
-        `A file already exists at '${blockedLayer}' in the cloud`,
+        `A file already exists at '${blockedLayer[1]}' in the cloud`,
         provider.type,
         'TARGET_EXISTS'
       );
     }
-    // An archive there is another volume's even when no file of this one lands
-    // on it: a rename moves its own archive last, so not while a layer or the
-    // cover has yet to move. The main says nothing: it is regenerated, and a
-    // rename cut short before the last step leaves the old one behind. Nor does
-    // an archive under another spelling of this volume's name: it may be its own.
     const toMove = managedFiles.filter(
       (file) => !isPrimaryMokuro(file) && pathOf(file) !== destinationOf(file)
     );
+    const landsOn = (file: CloudFileMetadata) => occupantsOf(destinationOf(file));
+    // Going on, a file as large as the one to move is its copy, whose original
+    // could not be removed (Local Folder). Any other may be another volume's yet.
+    const inTheWay = toMove.flatMap((file) =>
+      landsOn(file).filter((there) => !continues || there.size !== file.size)
+    );
+    const archiveThere = destinationFiles.some((file) => isCbzFile(file.path));
+    if (continues && archiveThere && inTheWay.length > 0) {
+      // This volume's archive has moved already. Files its title only folds onto
+      // stood beside it, unless the main there names this volume too.
+      const localStem = `${volumeRow?.series_title}/${volumeRow?.volume_title}.`;
+      const main = managedFiles.find(isPrimaryMokuro);
+      if (
+        !managedFiles.some((file) => pathOf(file).startsWith(localStem)) &&
+        (main && (await this.uuidOfMain(main))) !== volumeUuid
+      ) {
+        return 0;
+      }
+    }
+    // An archive there is another volume's even when no file of this one lands on
+    // it: a rename moves its own archive last, and a main alone would replace that
+    // volume's OCR. Only with no main there may an archive under another spelling
+    // of this volume's name be its own, for then the main moves last.
+    const isRespelling = isSameNameFolded(listedBase, newBasePath);
     const collision =
-      toMove.some((file) => occupantsOf(destinationOf(file)).length > 0) ||
-      (toMove.length > 0 &&
-        !isSameNameFolded(oldBasePath, newBasePath) &&
-        destinationFiles.some((file) => isCbzFile(file.path)));
-    if (collision) {
-      if (!options?.overwrite) {
-        throw new ProviderError(
-          `A backup already exists at '${newBasePath}' in the cloud`,
-          provider.type,
-          'TARGET_EXISTS'
-        );
-      }
-      // Explicit, user-confirmed overwrite: clear the occupant's files so the
-      // moves below land cleanly.
-      for (const file of destinationFiles) {
-        if (await this.deleteFileIdempotent(file)) changed++;
-      }
+      inTheWay.length > 0 ||
+      (archiveThere && !continues && !(mainsThere.length === 0 && isRespelling));
+    if (collision && !options?.overwrite) {
+      throw new ProviderError(
+        `A backup already exists at '${newBasePath}' in the cloud`,
+        provider.type,
+        'TARGET_EXISTS'
+      );
+    }
+    // Clear the names the moves below take. Confirmed by the user, all of another
+    // volume's backup goes; of this volume's own only what is replaced. Its own it
+    // is by the main, or with none there by a file as large as the one to move.
+    //
+    // The main there stays until the new one is written over it. Else an overwrite
+    // cut short can leave the folder empty, and the next try would fold its name on
+    // to another folder (`s` to `S`) and ask to replace a volume of that one.
+    const mainThere = freshMokuroBlob && others.find((file) => pathOf(file) === newMainPath);
+    const ownThere =
+      continues || toMove.some((file) => landsOn(file).some((there) => mayBeCopy(there, file)));
+    const cleared = ownThere
+      ? toMove.flatMap(landsOn)
+      : collision
+        ? destinationFiles.filter((file) => file !== mainThere)
+        : [];
+    for (const file of cleared) {
+      if (await this.deleteFileIdempotent(file)) changed++;
     }
 
     // 1. The MAIN first: PUT the regenerated .mokuro at the new path
@@ -1397,20 +1691,32 @@ class UnifiedCloudManager {
     //    A main the new name only respells (`Vol 1` to `vol 1`) is written
     //    over where it is listed, and step 3 moves it instead of deleting it:
     //    a case-insensitive store has ONE file for both names. Unless the
-    //    store lists another file at the new name, so holds both.
-    const newMainPath = `${newBasePath}.mokuro`;
+    //    store lists another file at the new name, so holds both. With no plain
+    //    main listed it is written beside the other files, which such a store
+    //    leaves at the old spelling: apart, no lookup finds both.
+    const respells = isRespelling && !mainThere;
     const respelledMain =
-      freshMokuroBlob && !others.some((file) => pathOf(file) === newMainPath)
+      freshMokuroBlob && respells
         ? managedFiles.find((f) => isPrimaryMokuro(f) && isSameNameFolded(f.path, newMainPath))
         : undefined;
     let writtenMain: CloudFileMetadata | undefined;
     if (freshMokuroBlob) {
-      const mainPath = respelledMain ? normalizeCloudPath(respelledMain.path) : newMainPath;
+      const mainPath = respelledMain
+        ? normalizeCloudPath(respelledMain.path)
+        : respells
+          ? `${listedBase}.mokuro`
+          : newMainPath;
       const uploaded = await this.uploadFile(mainPath, freshMokuroBlob);
       writtenMain = uploadCacheEntry(provider.type, mainPath, freshMokuroBlob.size, uploaded);
-      if (respelledMain && respelledMain.fileId !== uploaded.fileId) {
+      const writtenOver = respelledMain ?? mainThere;
+      if (
+        writtenOver &&
+        writtenOver.fileId !== uploaded.fileId &&
+        provider.type !== 'google-drive'
+      ) {
         // MEGA replaces a file by a new one: the old entry names nothing now.
-        cacheManager.getCache(provider.type)?.removeById?.(respelledMain.fileId);
+        // On Drive another id is a second copy, still there until step 3.
+        cacheManager.getCache(provider.type)?.removeById?.(writtenOver.fileId);
       }
       changed++;
       if (volumeUuid && cloudMain) {
@@ -1466,11 +1772,16 @@ class UnifiedCloudManager {
     // 3. DESTRUCTIVE, LAST: drop the stale .mokuro now that the fresh one is
     //    up and everything else has moved. Never the file step 1 wrote: that
     //    one takes the new spelling. By its path, since the upload kept that
-    //    file's id or replaced it.
+    //    file's id or replaced it; on Drive by its id, which an upload keeps,
+    //    since a second main can stand at the same path.
     if (writtenMain) {
       for (const file of managedFiles) {
         if (!isPrimaryMokuro(file)) continue;
-        if (normalizeCloudPath(file.path) === writtenMain.path) continue;
+        const isWritten =
+          provider.type === 'google-drive'
+            ? file.fileId === writtenMain.fileId
+            : normalizeCloudPath(file.path) === writtenMain.path;
+        if (isWritten) continue;
         if (await this.deleteFileIdempotent(file)) changed++;
       }
       if (writtenMain.path !== newMainPath) {
@@ -1482,6 +1793,25 @@ class UnifiedCloudManager {
     // a rename's volumes are processed — see pruneSeriesDirectoryIfEmpty.)
 
     return changed;
+  }
+
+  /**
+   * How the store compares names, for one volume name among `files`. It is asked only
+   * when a file there has that name in another case. Two unicode forms are one name
+   * everywhere.
+   */
+  private async nameFoldAt(
+    provider: SyncProvider,
+    basePath: string,
+    files: CloudFileMetadata[]
+  ): Promise<(path: string) => string> {
+    const stem = `${basePath}.`;
+    const respelled = files
+      .map((file) => ({ file, path: normalizeCloudPath(file.path) }))
+      .find(({ path }) => !path.startsWith(stem) && foldStem(path).startsWith(foldStem(stem)));
+    return respelled && (await this.ignoresCase(provider, respelled.file))
+      ? foldStem
+      : (path) => path.normalize('NFC');
   }
 
   /**
@@ -1632,6 +1962,9 @@ class UnifiedCloudManager {
     if (existingFiles.length === 0) {
       // Nothing backed up under the old title — decided BEFORE the read-only
       // gate so a read-only provider never blocks a purely-local rename.
+      for (const { volumeUuid, volumeTitle } of volumes ?? []) {
+        await this.assertNameIsFree(provider, newSeriesTitle, volumeTitle, volumeUuid);
+      }
       return allRenamed();
     }
 
@@ -1659,37 +1992,120 @@ class UnifiedCloudManager {
       // metadata-persistence data update (metadata surviving volume deletion,
       // see PR #201). Until then we fail loudly and ask the user to download
       // the missing volumes first.
-      const knownBases = new Set(
-        volumes.map((v) => normalizeCloudPath(`${oldFolderTitle}/${v.volumeTitle}`))
+      //
+      // Each volume is known by the name its own rename will find it under, which
+      // is asked here: an unclear one would stop the series half way. A store that
+      // ignores case keeps the listed spelling when a volume is renamed.
+      const baseOf = (file: CloudFileMetadata) =>
+        stripManagedFileExtension(normalizeCloudPath(file.path));
+      const ownBases = await Promise.all(
+        volumes.map(async ({ volumeUuid, volumeTitle }) => {
+          const [own] = await this.getSweepableCloudFilesForVolume(
+            oldFolderTitle,
+            volumeTitle,
+            volumeUuid,
+            { refuseUnclear: true }
+          );
+          if (own) return baseOf(own);
+          if (this.resolveCloudFolderTitle(newSeriesTitle) !== oldFolderTitle) {
+            await this.assertNameIsFree(provider, newSeriesTitle, volumeTitle, volumeUuid);
+          }
+        })
       );
+      const cloudBases = ownBases.map(
+        (own, index) => own ?? normalizeCloudPath(`${oldFolderTitle}/${volumes[index].volumeTitle}`)
+      );
+      const knownBases = new Set(cloudBases);
+      const nameAt = (base: string) => base.slice(normalizeCloudPath(oldFolderTitle).length + 1);
       // A layer file (`<Volume>.<id>.mokuro`) strips to `<Volume>.<id>`, which
       // names no volume: placed by the folder's archives — or, with its
       // archive unlisted, by the LOCAL title — as the per-volume rename places
       // it, it is its volume's, never a cloud-only one.
       const directFiles = this.filesInFolder(oldFolderTitle);
       const knownLayerFiles = new Set(
-        volumes.flatMap((v) => layerFilesOfVolume(directFiles, v.volumeTitle).map((l) => l.file))
+        cloudBases.flatMap((base) =>
+          layerFilesOfVolume(directFiles, nameAt(base)).map((l) => l.file)
+        )
       );
+      // Nor is one that an earlier try left behind, since no row here vouches for it:
+      // files of its volume stand in the new folder already.
+      const movedKeys = new Set(
+        this.filesInFolder(this.resolveCloudFolderTitle(newSeriesTitle)).map((file) =>
+          normalizeVolumeTitleKey(stripManagedFileExtension(basenameOfPath(file.path)))
+        )
+      );
+      const wasLeftBehind = (file: CloudFileMetadata) => {
+        const layer = splitLayerSidecarName(basenameOfPath(file.path));
+        return layer !== null && movedKeys.has(normalizeVolumeTitleKey(layer.stem));
+      };
       const cloudOnlyBases = [
         ...new Set(
           existingFiles
             // The series' own sidecar belongs to no volume — it is rewritten at
             // the new title below, so it must not read as a cloud-only volume.
-            .filter((file) => !isSeriesFilePath(file.path) && !knownLayerFiles.has(file))
-            .map((file) => stripManagedFileExtension(normalizeCloudPath(file.path)))
+            .filter(
+              (file) =>
+                !isSeriesFilePath(file.path) && !knownLayerFiles.has(file) && !wasLeftBehind(file)
+            )
+            .map(baseOf)
             .filter((base) => !knownBases.has(base))
         )
       ];
       if (cloudOnlyBases.length > 0) {
-        const names = cloudOnlyBases.map((base) =>
-          base.slice(normalizeCloudPath(oldFolderTitle).length + 1)
-        );
+        const names = cloudOnlyBases.map(nameAt);
         const shown = names.slice(0, 3).join(', ') + (names.length > 3 ? ', …' : '');
         throw new ProviderError(
           `Series not renamed: ${names.length} backed-up volume(s) in this series ` +
             `are not in your local library (${shown}). Download them first, then rename the series.`,
           provider.type,
           'CLOUD_ONLY_VOLUMES'
+        );
+      }
+
+      // GATE (before any remote write): Drive and MEGA can hold two files of one name.
+      // Their volume would be refused (`renameVolumeFiles`) after others had moved.
+      const listedOnce = new Set<string>();
+      for (const file of existingFiles) {
+        if (isMokuroSidecarPath(file.path) || isSeriesFilePath(file.path)) continue;
+        const path = normalizeCloudPath(file.path);
+        if (listedOnce.has(path)) {
+          throw new ProviderError(
+            `Series not renamed: the cloud holds two copies of '${basenameOfPath(path)}'. ` +
+              `Remove one ("Clean Duplicates" in the series' list view), then rename again.`,
+            provider.type,
+            'DUPLICATE_FILES'
+          );
+        }
+        listedOnce.add(path);
+      }
+
+      // GATE (before any remote write): two volumes whose titles are one name to the
+      // store, or differ only in unicode form (see `nameOf` in `renameVolumeFiles`).
+      // The second would be refused after the first had moved. Two of one title pass
+      // when they share one backup.
+      const backedUp = volumes
+        .map(({ volumeTitle: title }, index) => ({ title, base: ownBases[index] }))
+        .filter(({ base }) => base !== undefined);
+      const twinBy = (nameOf: (title: string) => string) =>
+        backedUp.find(({ title, base }, index) =>
+          backedUp
+            .slice(0, index)
+            .some(
+              (other) =>
+                (other.title !== title || other.base !== base) &&
+                nameOf(other.title) === nameOf(title)
+            )
+        )?.title;
+      let twin = twinBy((title) => title.normalize('NFC'));
+      if (!twin && twinBy(foldStem) && (await this.ignoresCase(provider, existingFiles[0]))) {
+        twin = twinBy(foldStem);
+      }
+      if (twin) {
+        throw new ProviderError(
+          `Series not renamed: another of its volumes has almost the same name as '${twin}', ` +
+            `and they can't be told apart. Rename one of them first, then rename the series.`,
+          provider.type,
+          'DUPLICATE_FILES'
         );
       }
 
@@ -1707,11 +2123,8 @@ class UnifiedCloudManager {
           if (!row || !isMetadataOnly(row)) return false;
           // Image-only volumes have no sidecar to regenerate — they move fine.
           if (!row.mokuro_version?.trim()) return false;
-          const base = normalizeCloudPath(`${oldFolderTitle}/${volume.volumeTitle}`);
           return existingFiles.some(
-            (file) =>
-              isMokuroSidecarPath(file.path) &&
-              stripManagedFileExtension(normalizeCloudPath(file.path)) === base
+            (file) => isMokuroSidecarPath(file.path) && baseOf(file) === ownBases[index]
           );
         })
         .map((volume) => volume.volumeTitle);
@@ -2627,17 +3040,15 @@ class UnifiedCloudManager {
   /**
    * Carry a series' `series.json` to a renamed folder: write it at the new
    * title (merging whatever the old cached/cloud copy held) and drop the stale
-   * file. Best-effort — the volumes are already renamed at this point, and the
-   * index is a rebuildable convenience.
+   * file. `oldFolderTitle` is the folder as the cloud spells it, not looked up
+   * again: emptied, it would fold on to another one and retire that one's file.
+   * Best-effort — the volumes are already renamed at this point, and the index
+   * is a rebuildable convenience.
    */
   private async moveSeriesFileAfterRename(
-    oldSeriesTitle: string,
+    oldFolderTitle: string,
     newSeriesTitle: string
   ): Promise<void> {
-    // The OLD folder as the cloud spells it — the sidecar being retired is its
-    // file, and the "does it still hold archives?" test below reads the same
-    // folder. Resolved once so the two cannot disagree.
-    const oldFolderTitle = this.resolveCloudFolderTitle(oldSeriesTitle);
     const staleFile = this.getCloudSeriesFile(oldFolderTitle);
     try {
       // Move the cache first so the write below merges the OLD index instead of
@@ -2652,7 +3063,7 @@ class UnifiedCloudManager {
         console.debug(`Could not move the cached catalog entry to '${newSeriesTitle}':`, error);
       }
       const outcome = await this.writeSeriesFile(newSeriesTitle, {
-        localSeriesTitle: oldSeriesTitle
+        localSeriesTitle: oldFolderTitle
       });
       // Retire the old file once the new one exists — or when the old folder
       // holds no archive any more (a stale sidecar with nothing to index). A
@@ -2860,8 +3271,7 @@ class UnifiedCloudManager {
     // whole library under a case-merged folder) both cost O(1), never a
     // series filter over the listing per volume. The picks among the
     // candidates are `getManagedCloudFilesForVolume`'s: the folder the cloud
-    // spells this series with, the exact filename in it, else the ordered
-    // folded pick.
+    // spells this series with, then the nearest filename in it.
     const candidates = this.listingFolderIndex().foldedArchives.get(
       `${normalizeVolumeTitleKey(seriesTitle)}\n${normalizeVolumeTitleKey(volumeTitle)}`
     );
@@ -2870,18 +3280,10 @@ class UnifiedCloudManager {
     const inFolder = candidates.filter((file) =>
       normalizeCloudPath(file.path).startsWith(`${folderTitle}/`)
     );
-    if (inFolder.length === 0) return null;
-    const basePath = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
-    const exactName = inFolder.find(
-      (file) => stripManagedFileExtension(normalizeCloudPath(file.path)) === basePath
-    );
-    if (exactName) return exactName;
-    return [...inFolder].sort((a, b) =>
-      naturalSort(
-        stripManagedFileExtension(normalizeCloudPath(a.path)),
-        stripManagedFileExtension(normalizeCloudPath(b.path))
-      )
-    )[0];
+    const nearest = nearestNameFirst(normalizeCloudPath(`${folderTitle}/${volumeTitle}`));
+    const nameOf = (file: CloudFileMetadata) =>
+      stripManagedFileExtension(normalizeCloudPath(file.path));
+    return inFolder.sort((a, b) => nearest(nameOf(a), nameOf(b)))[0] ?? null;
   }
 
   /**
