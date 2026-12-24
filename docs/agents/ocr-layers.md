@@ -490,15 +490,50 @@ volume (`volumeUuid`):
 2. Else the volume here that is spelled like them: folder and title, then the title
    alone (plain storage keeps a row's own spelling of the folder). Any other uuid proves
    nothing (an edited volume's newer main keeps the one a server gave it).
-3. Else they are this volume's when no other one here folds alike. When one does, a
-   delete takes nothing, and a rename is refused before the first write
-   (`UNCLEAR_OWNER`), since it might leave its own files behind; only a layer whose owner
-   is unclear stays where it is.
+3. Else they are this volume's when no other one here folds alike, and the main there is
+   not of a volume elsewhere (`isOfNoVolumeHere`): `vol 1` in the cloud can be another
+   device's, though only `Vol 1` is here. Otherwise a delete takes nothing (the app says
+   that the volume has no backup of its own), and a rename is refused before the first
+   write (`UNCLEAR_OWNER`), since it might leave its own files behind.
 
-The main costs one download, spared to a volume with exactly the title when no other one
-here folds alike. A failed download stops the delete or rename: that main may name any
-volume here. A volume with its archive in a folder of its own (`s` beside `S`) does not
-count as folding alike.
+A layer is asked about by the name it stands at, for without its own archive it reads as
+one of the nearest. Beside the main of a volume elsewhere a delete leaves it, and a rename
+is refused. One that may be of another volume here only stays where it is, and one at the
+new name already does not move.
+
+**A main with the uuid of no volume here** is of a volume elsewhere, unless one of these
+shows it to be this volume's:
+
+- its name in another unicode form;
+- the title inside: a store that ignores case keeps the old name of a renamed file, and a
+  server's uuid stays in an edited volume's newer main;
+- for an edited volume, what a rename cut short left. A change of case writes the main
+  with the new title first, which only the same rename again knows. A main without an
+  archive beside it has the hash that rename filed (`updated_ocr_sha256`). Beside an
+  archive a hash shows nothing: the OCR upgrade pass files it for every row that folds
+  alike.
+
+So two backups are not found, by a delete or a rename, until their files have the volume's
+exact name: one that a server respelled and whose text it then made anew, and an edited
+volume's after a change of case or spaces that was not confirmed. The second needs only
+the same rename again, which ends it.
+
+Once the volume's archive and main stand at the new name (`hasMovedTo`), that rename ends
+without a change, whatever else still folds like the old title. There the filed hash does
+count, for nothing is written on its word. When the answer to the main's own PUT was lost
+the hash is the one from before: that of the same main with the titles the row still has.
+
+A series whose folder stays, for only the case of its title changes, moves no file: a
+volume elsewhere is no matter then (`stays`).
+
+Two more writes ask whose the archive is: a new cover (`volume-editor.ts`) goes up beside
+the volume's own only, and so does a layer that would replace a listed file it was not
+synced with (`isOwnArchive`, `layer-sync.ts`). Neither tells the user.
+
+The main costs one download, more where the uuid does not tell, and none for a volume
+with exactly the title when no other one here folds alike. A failed download stops the
+delete or rename: that main may name any volume here. A volume with its archive in a
+folder of its own (`s` beside `S`) does not count as folding alike.
 
 A volume with no files of its own has nothing to write at a new name, nor to overwrite a
 backup with. Where the archive there is another volume's by that rule, or may be, the

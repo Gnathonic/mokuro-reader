@@ -27,6 +27,14 @@ vi.mock('#lib/util/sync/cache-manager.js', () => ({
   }
 }));
 
+/** The cloud files the manager finds to be the volume's own. */
+const ownFiles = vi.fn();
+vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
+  unifiedCloudManager: {
+    getSweepableCloudFilesForVolume: (...args: unknown[]) => ownFiles(...args)
+  }
+}));
+
 import { db } from '#lib/catalog/db.js';
 import { forksOnEdit } from '#lib/reader/edit/layer-kind.js';
 import { layerDisplayName } from '#lib/reader/edit/ocr-label.js';
@@ -50,6 +58,7 @@ import {
   publishCuratedLayer,
   pullLayersForVolume,
   pullOwnEditLayerBeforeEdit,
+  resetRefusedLayerPushesForTest,
   unpublishCuratedLayer,
   stampLayersSynced,
   syncLayersFromListing
@@ -151,6 +160,8 @@ beforeEach(async () => {
   deleteFile.mockReset();
   cacheAdd.mockReset();
   cacheRemove.mockReset();
+  ownFiles.mockReset();
+  resetRefusedLayerPushesForTest();
   cachedFiles = [];
   readOnly = false;
   canAddFiles = undefined;
@@ -769,6 +780,54 @@ describe('syncLayersFromListing', () => {
       'mega'
     );
     expect(downloadFile).not.toHaveBeenCalled();
+  });
+});
+
+// `Vol 1`'s own backup is gone, and `vol 1.cbz` may be another volume's.
+describe('a newer layer whose file is listed beside an archive that only folds alike', () => {
+  const archive = cloudFile('Series/vol 1.cbz');
+  const files = (size: number) => listing(archive, cloudFile('Series/vol 1.fix.mokuro', { size }));
+
+  beforeEach(async () => {
+    await seedRow();
+    await putLayerWithPages(db, {
+      volume_uuid: 'v1',
+      layer_id: 'fix',
+      name: 'Fix',
+      kind: 'edit',
+      created_at: '2026-09-01T00:00:00.000Z',
+      updated_at: '2026-09-17T00:00:00.000Z',
+      cloud: { provider: 'webdav', size: 55, synced_at: '2026-09-01T00:00:00.000Z' },
+      pages: [pg('ここ')]
+    });
+  });
+
+  it('is not written over the one of another volume, and that is asked once', async () => {
+    ownFiles.mockResolvedValue([]);
+    await syncLayersFromListing(files(66), 'webdav');
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile).not.toHaveBeenCalled();
+    expect(ownFiles.mock.calls).toEqual([['Series', 'Vol 1', 'v1']]);
+  });
+
+  it('nor while the main that would tell cannot be read; then it is asked again', async () => {
+    ownFiles.mockRejectedValueOnce(new Error('offline')).mockResolvedValue([archive]);
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile).not.toHaveBeenCalled();
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual(['Series/vol 1.fix.mokuro']);
+  });
+
+  it('goes up when the archive is its own', async () => {
+    ownFiles.mockResolvedValue([archive]);
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual(['Series/vol 1.fix.mokuro']);
+  });
+
+  it('goes up unasked over the very file it was synced with', async () => {
+    await syncLayersFromListing(files(55), 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual(['Series/vol 1.fix.mokuro']);
+    expect(ownFiles).not.toHaveBeenCalled();
   });
 });
 

@@ -1077,6 +1077,29 @@ export function resetRefusedLayerPushesForTest(): void {
   refusedPushes.clear();
 }
 
+/**
+ * Is the archive listed as `<folderTitle>/<stem>` this volume's own? One whose name only
+ * folds like the title can be another volume's (`ownsFilesAt`, `unified-cloud-manager.ts`).
+ * Undefined when the main that would tell cannot be downloaded.
+ */
+async function isOwnArchive(
+  row: VolumeMetadata,
+  folderTitle: string,
+  stem: string
+): Promise<boolean | undefined> {
+  if (stem === row.volume_title) return true;
+  // Lazily: that module runs this one after each listing.
+  const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+  const { series_title, volume_title, volume_uuid } = row;
+  const own = await unifiedCloudManager
+    .getSweepableCloudFilesForVolume(series_title, volume_title, volume_uuid)
+    .catch(() => undefined);
+  return own?.some(
+    ({ path }) =>
+      isCbzFile(path) && normalizeCloudPath(path).slice(0, -4) === `${folderTitle}/${stem}`
+  );
+}
+
 async function pushOne(
   provider: SyncProvider,
   folderTitle: string,
@@ -1300,6 +1323,12 @@ async function planFolder(
         layerNeedsPush(layer, listedLayer?.file, providerType, gate.target, gate.account) &&
         !refusedPushes.has(refusedPushKey(layer))
       ) {
+        // Not the copy this row was synced with: beside a look-alike it is another volume's.
+        if (listedLayer && cloudCopyMoved(layer, listedLayer.file)) {
+          const isOwn = await isOwnArchive(row, folderTitle, archiveStem);
+          if (isOwn === false) refusedPushes.add(refusedPushKey(layer));
+          if (!isOwn) continue;
+        }
         transfers.push({ kind: 'push', folderTitle, stem: archiveStem, row, layer, gzSiblings });
       } else if (
         // The retry of a sibling delete that failed (here or on another

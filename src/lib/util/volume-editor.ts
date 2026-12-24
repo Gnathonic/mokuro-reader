@@ -50,6 +50,16 @@ async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File):
   const archive = unifiedCloudManager.getCloudFile(volume.series_title, volume.volume_title);
   const stem = archive?.path.replace(/\.cbz$/i, '') ?? `${folderTitle}/${volume.volume_title}`;
 
+  // An archive whose name only folds like the title can be another volume's: it keeps its cover.
+  if (archive) {
+    const own = await unifiedCloudManager.getSweepableCloudFilesForVolume(
+      volume.series_title,
+      volume.volume_title,
+      volumeUuid
+    );
+    if (!own.some(({ path }) => path === archive.path)) return;
+  }
+
   const coverWebP = await convertToWebP(thumbnailFile);
   try {
     await unifiedCloudManager.uploadFile(`${stem}.webp`, coverWebP);
