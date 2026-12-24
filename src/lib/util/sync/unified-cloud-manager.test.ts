@@ -3460,6 +3460,57 @@ describe('UnifiedCloudManager series.json on rename and delete', () => {
     expect(provider.deleteFile).toHaveBeenCalledWith(sidecar);
   });
 
+  it('a rename to another case keeps the series.json it writes: the folder is the same one', async () => {
+    const provider = makeRenameProvider({
+      uploadFile: vi.fn(async (path: string) => ({ fileId: path }))
+    });
+    const file = (path: string): CloudFileMetadata => ({
+      provider: 'webdav',
+      fileId: path,
+      path,
+      modifiedTime: 't',
+      size: 20
+    });
+    const state = [file('One Piece/Volume 1.cbz'), file('One Piece/series.json')];
+    getActiveProvider.mockReturnValue(provider);
+    const cache = mutableCache(state);
+    // An upload onto a listed path is that entry again, as every cache keeps it.
+    cache.add.mockImplementation((path: string, meta: CloudFileMetadata) => {
+      const held = state.findIndex((f) => f.path === path);
+      state.splice(held < 0 ? state.length : held, held < 0 ? 0 : 1, { ...meta, path });
+    });
+    getAllFiles.mockImplementation(() => state);
+    generateSidecars.mockResolvedValue({});
+    localVolumes.mockResolvedValue([
+      {
+        volume_uuid: 'uuid-1',
+        series_uuid: 's',
+        series_title: 'One Piece',
+        volume_title: 'Volume 1',
+        mokuro_version: '0.4.11',
+        page_count: 1,
+        character_count: 1,
+        page_char_counts: [1]
+      }
+    ]);
+
+    const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+    const result = await unifiedCloudManager.renameSeries('One Piece', 'one piece', [
+      { volumeUuid: 'uuid-1', volumeTitle: 'Volume 1' }
+    ]);
+
+    expect(result.renamedVolumeUuids).toEqual(['uuid-1']);
+    expect(provider.uploadFile).toHaveBeenCalledWith(
+      'One Piece/series.json',
+      expect.any(Blob),
+      undefined,
+      undefined
+    );
+    expect(provider.deleteFile).not.toHaveBeenCalled();
+    expect(state.map((f) => f.path)).toEqual(['One Piece/Volume 1.cbz', 'One Piece/series.json']);
+    getAllFiles.mockReturnValue([]);
+  });
+
   it('on a server that compiles series.json, a series rename never DELETEs the old file', async () => {
     // The server refuses a DELETE of a compiled path and retires the orphan
     // left in the old folder itself.

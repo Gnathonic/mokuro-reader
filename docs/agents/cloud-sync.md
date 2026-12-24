@@ -192,6 +192,12 @@ series pairs with that series' volumes, and same-named subfolders of two series
 takes the files of both. Only a path built from the folder ancestry would tell
 them apart.
 
+**A rename to another spelling of one name** (`Vol 1.cbz` to `vol 1.cbz`) must never
+copy and then delete: on a case-insensitive store both are one file. The Local Folder
+provider asks the folder's own listing (`isListedExactly`), since a lookup by name
+answers for any spelling there, and keeps the file and its spelling. What the volume
+rename does with it: `ocr-layers.md`.
+
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 
 - **Write root.** Of several `mokuro-reader` folders, one directly in My Drive /

@@ -87,6 +87,7 @@ import { sha256Hex } from '#lib/catalog/mokuro-hash.js';
 import {
   cbzStemsOf,
   classifyMokuroSidecar,
+  foldStem,
   isCbzFile,
   isDirectlyInFolder,
   layerOwnerArchive,
@@ -97,6 +98,14 @@ import {
 function isMokuroSidecarPath(path: string): boolean {
   const lower = normalizeCloudPath(path).toLowerCase();
   return lower.endsWith('.mokuro') || lower.endsWith('.mokuro.gz');
+}
+
+/**
+ * Do two paths name one file on a store that compares names without case (or
+ * without unicode form)? On any other store they are two, or one respelled.
+ */
+function isSameNameFolded(a: string, b: string): boolean {
+  return foldStem(normalizeCloudPath(a)) === foldStem(normalizeCloudPath(b));
 }
 
 /** One listed layer file of a volume, with the id a rename rebuilds its name from. */
@@ -1269,13 +1278,20 @@ class UnifiedCloudManager {
     // layer destination held by a file nothing here vouches for can be neither
     // overwritten nor deleted, and the rename refuses while nothing has
     // changed, overwrite or not.
-    const destinationFiles = await this.getSweepableCloudFilesForVolume(
-      newSeriesTitle,
-      newVolumeTitle
-    );
+    //
+    // Neither view holds the volume's OWN files: the destination is looked up
+    // by the folded title too, so a volume renamed to another spelling of its
+    // name finds itself there.
+    const ownIds = new Set(managedFiles.map((f) => f.fileId));
+    const notOwn = (file: CloudFileMetadata) => !ownIds.has(file.fileId);
+    const destinationFiles = (
+      await this.getSweepableCloudFilesForVolume(newSeriesTitle, newVolumeTitle)
+    ).filter(notOwn);
     const destinationPaths = new Set(destinationFiles.map((f) => normalizeCloudPath(f.path)));
     const listedPaths = new Set(
-      this.getCloudVolumesBySeries(newFolderTitle).map((f) => normalizeCloudPath(f.path))
+      this.getCloudVolumesBySeries(newFolderTitle)
+        .filter(notOwn)
+        .map((f) => normalizeCloudPath(f.path))
     );
     const blockedLayer = [...layerDestinations.values()].find(
       (path) => listedPaths.has(path) && !destinationPaths.has(path)
@@ -1321,8 +1337,25 @@ class UnifiedCloudManager {
     //    library waits 120 s before acting on arrivals; a local DAV library is
     //    not known to wait), so the archive moves only once every sidecar is
     //    in place at the new name.
+    //
+    //    A main the new name only respells (`Vol 1` to `vol 1`) is written
+    //    over where it is listed, and step 3 moves it instead of deleting it:
+    //    a case-insensitive store has ONE file for both names. Unless the
+    //    store lists another file at the new name, so holds both.
+    const newMainPath = `${newBasePath}.mokuro`;
+    const respelledMain =
+      freshMokuroBlob && !listedPaths.has(newMainPath)
+        ? managedFiles.find((f) => isPrimaryMokuro(f) && isSameNameFolded(f.path, newMainPath))
+        : undefined;
+    let writtenMain: CloudFileMetadata | undefined;
     if (freshMokuroBlob) {
-      await this.uploadFile(`${newBasePath}.mokuro`, freshMokuroBlob);
+      const mainPath = respelledMain ? normalizeCloudPath(respelledMain.path) : newMainPath;
+      const uploaded = await this.uploadFile(mainPath, freshMokuroBlob);
+      writtenMain = uploadCacheEntry(provider.type, mainPath, freshMokuroBlob.size, uploaded);
+      if (respelledMain && respelledMain.fileId !== uploaded.fileId) {
+        // MEGA replaces a file by a new one: the old entry names nothing now.
+        cacheManager.getCache(provider.type)?.removeById?.(respelledMain.fileId);
+      }
       changed++;
       if (volumeUuid && cloudMain) {
         // The cloud's newer main, retitled: not the base this device's
@@ -1375,11 +1408,17 @@ class UnifiedCloudManager {
     }
 
     // 3. DESTRUCTIVE, LAST: drop the stale .mokuro now that the fresh one is
-    //    up and everything else has moved.
-    if (freshMokuroBlob) {
+    //    up and everything else has moved. Never the file step 1 wrote: that
+    //    one takes the new spelling. By its path, since the upload kept that
+    //    file's id or replaced it.
+    if (writtenMain) {
       for (const file of managedFiles) {
         if (!isPrimaryMokuro(file)) continue;
+        if (normalizeCloudPath(file.path) === writtenMain.path) continue;
         if (await this.deleteFileIdempotent(file)) changed++;
+      }
+      if (writtenMain.path !== newMainPath) {
+        await this.moveFile(provider, writtenMain, newMainPath);
       }
     }
 
@@ -1423,13 +1462,29 @@ class UnifiedCloudManager {
    * absent from the fresh source listing and never reaches here; WebDAV
    * additionally converges internally), so nothing may be swallowed — the
    * destructive delete step must never run after a failed move.
+   *
+   * One answer is no failure: TARGET_EXISTS for another spelling of the file's
+   * own name while the listing shows no file spelled so. What the store found
+   * is the file itself (a WebDAV server that compares names without case). It
+   * keeps its listed spelling, which every lookup folds.
    */
   private async moveFile(
     provider: SyncProvider,
     file: CloudFileMetadata,
     newPath: string
   ): Promise<void> {
-    const updated = await provider.renameFile(file, newPath);
+    let updated: CloudFileMetadata;
+    try {
+      updated = await provider.renameFile(file, newPath);
+    } catch (error) {
+      const foundItself =
+        error instanceof ProviderError &&
+        error.code === 'TARGET_EXISTS' &&
+        isSameNameFolded(file.path, newPath) &&
+        !this.getAllCloudVolumes().some((other) => normalizeCloudPath(other.path) === newPath);
+      if (foundItself) return;
+      throw error;
+    }
     this.replaceCachedFile(file, updated);
   }
 
@@ -2536,7 +2591,10 @@ class UnifiedCloudManager {
       const oldFolderStillHasArchive = this.getCloudVolumesBySeries(oldFolderTitle).some((file) =>
         normalizeCloudPath(file.path).toLowerCase().endsWith('.cbz')
       );
-      if (staleFile && (outcome === 'written' || !oldFolderStillHasArchive)) {
+      // Another spelling of the title resolves to the SAME folder: the file
+      // there is the one just written, not a stale one.
+      const movedFolder = this.resolveCloudFolderTitle(newSeriesTitle) !== oldFolderTitle;
+      if (movedFolder && staleFile && (outcome === 'written' || !oldFolderStillHasArchive)) {
         await this.deleteFileIdempotent(staleFile);
       }
     } catch (error) {

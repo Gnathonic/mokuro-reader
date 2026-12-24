@@ -415,6 +415,16 @@ archive without its main may be treated as owing OCR by a server that acts on
 what it finds (a cloud library waits 120 s before acting on arrivals; a local
 DAV library is not known to wait). The stale main is deleted last either way.
 
+A rename to another spelling of the volume's own name (`Vol 1` to `vol 1`, or to
+the spelling the cloud already has) finds the volume's own files at the
+destination, for every lookup folds. They are no occupants: the collision gate
+leaves them out by file id, so an overwrite never clears them. The main is then
+written over where it is listed and moved LAST instead of deleted, since a
+case-insensitive store has one file for both names; only a store that lists
+another file at the new name gets the PUT there and the delete. A store that
+refuses the move because it finds the file itself (`moveFile`) keeps the listed
+spelling, and the rename is done.
+
 `.mokuro` files themselves stay upstream format regardless of which layer
 produced them, plus the provenance blocks above. A layer that carries an
 `ocr_engine` (`servedEngineOf`) is a server's OCR and is filed as `ocr` whatever
