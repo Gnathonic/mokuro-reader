@@ -18,7 +18,6 @@ import type {
 } from '../../provider-interface';
 import { isLoginCancelled, LOGIN_CANCELLED, ProviderError } from '../../provider-interface';
 import {
-  foldFolderName,
   isCbzFile,
   isDirectlyInFolder,
   isRootConfigFile,
@@ -745,19 +744,19 @@ class GoogleDriveProvider implements SyncProvider {
     return this.quickReaderFolderIds();
   }
 
-  /** The page folders of one series, as listed. */
+  /**
+   * The page folders of one series, as listed. By the exact name: two folders whose
+   * names only fold alike are two series.
+   */
   private pageFoldersIn(series: string): PageFolder[] {
-    const key = foldFolderName(series);
-    return (driveFilesCache.listing?.getPageFolders() ?? []).filter(
-      ({ path }) => foldFolderName(path.split('/')[0]) === key
-    );
+    return driveFilesCache.listing?.getPageFolders(series) ?? [];
   }
 
   /** The listed page folder this path lies in. */
   private pageFolderAround(path: string): PageFolder | undefined {
-    const folded = foldFolderName(path.replace(/^\/+|\/+$/g, ''));
-    return this.pageFoldersIn(path.split('/')[0]).find((folder) =>
-      folded.startsWith(`${foldFolderName(folder.path)}/`)
+    const trimmed = path.replace(/^\/+|\/+$/g, '');
+    return this.pageFoldersIn(trimmed.split('/')[0]).find((folder) =>
+      trimmed.startsWith(`${folder.path}/`)
     );
   }
 
@@ -2006,8 +2005,10 @@ class GoogleDriveProvider implements SyncProvider {
     };
   }
 
-  async prepareUploadTarget(seriesTitle: string): Promise<Record<string, any>> {
-    const seriesFolderId = await this.ensureSeriesFolder(seriesTitle);
+  async prepareUploadTarget(seriesTitle: string, parentId?: string): Promise<Record<string, any>> {
+    const seriesFolderId = parentId
+      ? await this.findOrCreateFolder(parentId, seriesTitle)
+      : await this.ensureSeriesFolder(seriesTitle);
     return { seriesFolderId };
   }
 

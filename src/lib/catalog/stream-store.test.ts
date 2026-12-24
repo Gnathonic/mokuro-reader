@@ -24,7 +24,12 @@ import type { ProcessedVolume } from '#lib/import/types.js';
 import { deleteVolumeCompletely, removeVolumeFiles, saveVolume } from '#lib/import/database.js';
 import { generateDeterministicUUID } from '#lib/util/series-extraction.js';
 import { db } from './db';
-import { commitStreamOpen, dropStreamText, type StreamOpenInput } from './stream-store';
+import {
+  commitStreamOpen,
+  dropStreamText,
+  saveLocations,
+  type StreamOpenInput
+} from './stream-store';
 
 const SCOPE = 'webdav:a';
 const PATH = 'Series/Vol 1';
@@ -323,6 +328,50 @@ describe('an open that races', () => {
       installed: false
     });
     expect((await db.volumes.get('held'))?.stream?.path).toBe(PATH);
+  });
+});
+
+describe('saveLocations', () => {
+  const scans = input({ ocr: null });
+  scans.volume = { ...scans.volume, mokuro_version: '', mokuro_sha256: undefined };
+  scans.volume.page_char_counts = [2];
+  const three = [page('001.jpg'), page('002.jpg'), page('003.jpg')];
+  const save = (pages = three) =>
+    saveLocations({ scope: SCOPE, path: PATH, volumeUuid: 'from-mokuro' }, { pages });
+  const stored = () => db.volumes.get('from-mokuro');
+
+  it('a volume that is only images has the pages its folder has', async () => {
+    await commitStreamOpen(scans);
+    await save();
+    expect((await db.page_locations.get([SCOPE, PATH]))?.pages).toHaveLength(3);
+    // The characters of an OCR layer stay those of the pages it was made of.
+    expect(await stored()).toMatchObject({ page_count: 3, page_char_counts: [2, 2, 2] });
+    await save([page('001.jpg'), page('002.jpg')]);
+    expect(await stored()).toMatchObject({ page_count: 2, page_char_counts: [2, 2] });
+  });
+
+  it('a volume with text has the pages of its text', async () => {
+    await commitStreamOpen(input());
+    await save();
+    expect(await stored()).toMatchObject({ page_count: 1, page_char_counts: [2] });
+  });
+
+  it.each([
+    ['installed since', { metadata_only: undefined, stream: undefined }],
+    ['of another folder', { stream: { account_scope: SCOPE, provider: 'webdav', path: 'S/V' } }],
+    ['of another account', { stream: { account_scope: 'b', provider: 'webdav', path: PATH } }]
+  ] as [string, Partial<VolumeMetadata>][])('a row that is %s stays as it is', async (_, is) => {
+    await commitStreamOpen(scans);
+    await db.volumes.update('from-mokuro', is);
+    const before = await snapshot();
+    await save();
+    expect(await snapshot()).toBe(before);
+  });
+
+  it('brings no row back', async () => {
+    await save();
+    expect(await db.volumes.count()).toBe(0);
+    expect(await db.page_locations.count()).toBe(0);
   });
 });
 

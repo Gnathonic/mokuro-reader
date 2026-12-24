@@ -2,6 +2,7 @@
   import { devices } from '#lib/reading-history/device-stats.js';
   import { offerDeviceName } from '#lib/reading-history/position-offer.js';
   import { answerPosition, positionPlan, showsChip } from '#lib/reading-history/position-store.js';
+  import type { PageTotal } from '#lib/catalog/volume-state.js';
 
   /**
    * The volume card's reminder of an unanswered cross-device position offer,
@@ -10,10 +11,7 @@
    * that reading happened (phase 4). The chip's own text stays short, so
    * nothing on the card moves when the device list loads.
    */
-  let {
-    volumeId,
-    pageCount
-  }: { volumeId: string; /** `pageCountToFinish` of the volume. */ pageCount: number } = $props();
+  let { volumeId, pageCount }: { volumeId: string; pageCount: PageTotal } = $props();
 
   let plan = $derived(positionPlan(volumeId));
   let answered = $state<number | null>(null);

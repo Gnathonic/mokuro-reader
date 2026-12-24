@@ -230,6 +230,30 @@ describe('listSeriesFolder and listRoot', () => {
     expect(listing.otherFolders).toEqual(['more']);
   });
 
+  it('load once after a rename that got no answer: megajs has written the new name already', async () => {
+    await library(['S/a.cbz', 'T/v.cbz']);
+    await megaCache.fetch();
+    const real = provider.storage.api.request;
+    vi.spyOn(provider.storage.api, 'request').mockImplementation((...args: unknown[]) => {
+      const [body, answer] = args as [{ a: string }, (error: Error) => void];
+      if (body.a === 'a') setTimeout(() => answer(new TypeError('Failed to fetch')));
+      else return real.apply(provider.storage.api, args);
+    });
+    const file = megaCache.get('S/a.cbz')!;
+    for (const rename of [
+      () => megaProvider.renameFile(file, 'S/b.cbz'),
+      () => megaProvider.renameFolder('S', 'U')
+    ]) {
+      await expect(rename()).rejects.toThrow('Failed to fetch');
+      expect(
+        await loadsDuring(async () => {
+          expect(pathsOf((await megaProvider.listSeriesFolder('S')).files)).toEqual(['S/a.cbz']);
+          expect((await megaProvider.listRoot()).folders.sort()).toEqual(['S', 'T']);
+        })
+      ).toBe(1);
+    }
+  });
+
   it('load once when nothing follows the server, and reject when that load fails', async () => {
     await library(['S/v.cbz']);
     provider.stopServerChanges();

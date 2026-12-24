@@ -3,8 +3,7 @@ import {
   closestPageToCenter,
   detectHorizontalPage,
   horizontalVisibilityRatio,
-  visiblePageRange,
-  wholePages
+  visiblePageRange
 } from './page-detection';
 import type { RectLike } from './zoom-math';
 
@@ -61,39 +60,6 @@ describe('closestPageToCenter', () => {
 
   it('returns 0 when no rects are usable', () => {
     expect(closestPageToCenter(container, [undefined, undefined], 'y')).toBe(0);
-  });
-});
-
-describe('wholePages', () => {
-  const across = (rects: RectLike[]) =>
-    rects.map(({ left, top, width, height }) => ({
-      left: top,
-      top: left,
-      width: height,
-      height: width
-    }));
-
-  it('counts what stands whole on screen, and names the last of it, on both axes', () => {
-    // 0–500, 500–1000 and 1000–1500 of 800, then moved up.
-    for (const [scrollTop, answer] of [
-      [0, { count: 1, last: 1 }],
-      [500, { count: 1, last: 2 }],
-      [100, { count: 0, last: 0 }]
-    ] as const) {
-      const rects = verticalStrip(3, 500, scrollTop);
-      expect(wholePages(container, rects, 'y')).toEqual(answer);
-      expect(wholePages(across([container])[0], across(rects), 'x')).toEqual(answer);
-    }
-    const short = [...verticalStrip(2, 500, 0), { left: 0, top: 500, width: 1000, height: 200 }];
-    expect(wholePages(container, [undefined, ...short.slice(1)], 'y')).toEqual({
-      count: 1,
-      last: 3
-    });
-    expect(wholePages(container, [short[0], short[2]], 'y')).toEqual({ count: 2, last: 2 });
-  });
-
-  it('does not count a page nobody has laid out', () => {
-    expect(wholePages(container, [undefined, { ...container, height: 0 }], 'y').count).toBe(0);
   });
 });
 

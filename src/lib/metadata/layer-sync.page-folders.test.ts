@@ -233,6 +233,33 @@ describe('a layer deleted on this device', () => {
     }
   });
 
+  it.each([
+    ['with a layer', { 's/Vol 2.cbz': '', 's/Vol 2.other.mokuro': mokuro('他') }],
+    ['without one', { 's/Vol 2.cbz': '' }]
+  ])('nor when a folder of the same name, %s, does not list it', async (_what, twin) => {
+    for (const library of [
+      { ...LIBRARY, ...twin },
+      { ...twin, ...LIBRARY }
+    ]) {
+      const cloud = await connect(new MemoryCloud(library));
+      await seed(2);
+      await pullLayersForVolume('v2', 'webdav');
+      expect(await textOf(2, 'gcv')).toBe('二二');
+      expect(await deleteCloudLayerFile('v2', 'gcv')).toBe('kept-shared');
+      await db.volume_ocr_layers.clear();
+      await sync();
+      await sync();
+      expect(await getLayerWithPages(db, 'v2', 'gcv')).toBeUndefined();
+
+      // Gone from every folder: nothing is left to come back, and the note goes.
+      cloud.remove('S/Vol 2.gcv.mokuro');
+      await cacheManager.fetchAll();
+      await sync();
+      expect(localStorage.getItem('layer-sync:pending-deletes')).toBeNull();
+      await db.volume_ocr_layers.clear();
+    }
+  });
+
   it('leaves the cloud as before when its volume is an archive alone', async () => {
     const cloud = await connect(new MemoryCloud(LIBRARY));
     await seed(1);

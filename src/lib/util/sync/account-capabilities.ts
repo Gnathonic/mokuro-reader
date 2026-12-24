@@ -17,7 +17,7 @@ import {
   type CuratedVolume,
   type ProviderStatus
 } from './provider-interface';
-import { LISTING_FAILED_CODE, PAGE_FOLDER_CODE, SAME_NAME_CODE } from './page-folder-guard';
+import { isRefusal, SAME_NAME_CODE } from './page-folder-guard';
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 
 type Capabilities = Pick<ProviderStatus, 'canAddFiles' | 'canModifyDelete'>;
@@ -163,6 +163,7 @@ export function canPublishCuratedVolume(
  * A refusal is not a connection problem and must never be reported as one.
  */
 export function renameRefusalMessage(error: unknown): string | null {
+  if (isRefusal(error)) return error.message; // written for the user
   if (!(error instanceof ProviderError)) return null;
   switch (error.code) {
     case 'NOT_PERMITTED':
@@ -170,10 +171,8 @@ export function renameRefusalMessage(error: unknown): string | null {
       return `Couldn't rename: ${CANNOT_RENAME_MESSAGE.charAt(0).toLowerCase()}${CANNOT_RENAME_MESSAGE.slice(1)}. Nothing was changed.`;
     case 'READ_ONLY':
       return `Couldn't rename: the cloud provider is read-only. Nothing was changed.`;
-    case PAGE_FOLDER_CODE:
-    case LISTING_FAILED_CODE:
     case SAME_NAME_CODE:
-      return error.message; // written for the user
+      return error.message; // this one too
     default:
       return null;
   }

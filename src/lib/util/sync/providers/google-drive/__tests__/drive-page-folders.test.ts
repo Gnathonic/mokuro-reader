@@ -118,10 +118,9 @@ describe('which folders are volumes', () => {
 
         await cache.fetch();
 
-        const blind = hinted && vector.untilOpened?.onDrive ? vector.untilOpened : vector;
-        expect(pages()).toEqual([...blind.pages].sort());
+        expect(pages()).toEqual([...vector.pages].sort());
         const inside = (path: string) =>
-          blind.pages.some((folder) => path.startsWith(`${folder}/`)) && isImageName(path);
+          vector.pages.some((folder) => path.startsWith(`${folder}/`)) && isImageName(path);
         // Whatever is no page is listed as ever.
         const kept = vector.files.filter((path) => !inside(path) && isSyncableFile(path));
         const names = new Set(cache.getAllFiles().map((file) => file.fileId));
@@ -129,11 +128,7 @@ describe('which folders are volumes', () => {
           .filter((node) => names.has(node.id))
           .map((node) => node.name);
         expect(idsOf.sort()).toEqual(
-          kept
-            .map((path) => path.slice(path.lastIndexOf('/') + 1))
-            // The cache knows an archive by `.cbz`, in lower case.
-            .filter((name) => !name.endsWith('.CBZ'))
-            .sort()
+          kept.map((path) => path.slice(path.lastIndexOf('/') + 1)).sort()
         );
       });
     }
@@ -445,6 +440,24 @@ describe('looks and what is stored of them', () => {
     expect(looks()).toHaveLength(1);
   });
 
+  it("looks once into a folder beside an archive, whose .mokuro may be that one's", async () => {
+    for (const name of ['Vol 2', 'Vol 3']) {
+      drive.file(`S/${name}.cbz`);
+      drive.file(`S/${name}.mokuro`);
+    }
+    drive.file('S/Vol 2/1.jpg');
+    drive.folder('S/Vol 3');
+    await cache.fetch();
+    await stored();
+    expect(pages()).toEqual(['S/Vol 1', 'S/Vol 2']);
+    expect([...verdicts.rows.keys()].sort()).toEqual(['S/Vol 1', 'S/Vol 2']);
+    drive.resetLog();
+    await cache.fetch();
+    expect(pages()).toEqual(['S/Vol 1', 'S/Vol 2']);
+    // `Notes` and the empty one.
+    expect(looks()).toHaveLength(2);
+  });
+
   it('looks again when asked to, and when the folder has changed', async () => {
     await cache.fetch();
     await stored();
@@ -655,7 +668,7 @@ describe('listings beside the cache', () => {
         const readers = what.startsWith('is in a library') ? [] : ['reader'];
         change();
         const listing = await cache.listSeriesFolder('Series', readers);
-        expect(listing).toMatchObject({ files: [], otherFolders: [], moved: true });
+        expect(listing).toMatchObject({ files: [], filed: [], otherFolders: [] });
         await cache.replaceFolderEntries('Series', async () => listing);
         expect(files()).toEqual([]);
         // The feed moves only what the cache holds, so it could not bring it back.
@@ -671,17 +684,14 @@ describe('listings beside the cache', () => {
       await cache.fetch();
       expect((await one(composed)).files).toHaveLength(1);
       drive.folder(`Group/${composed}`).name = apart;
-      expect(await one(composed)).toMatchObject({ files: [], moved: true });
+      expect(await one(composed)).toMatchObject({ files: [], filed: [] });
     });
 
     it('is empty once it is gone, in the trash or for good', async () => {
       held().trashed = true;
-      const inTrash = await one('Series');
-      expect(inTrash.files).toEqual([]);
-      expect(inTrash.moved).toBeUndefined();
+      expect(await one('Series')).toMatchObject({ files: [], filed: [] });
       drive.trash(held());
-      expect((await one('Series')).files).toEqual([]);
-      expect((await one('Series')).moved).toBeUndefined();
+      expect(await one('Series')).toMatchObject({ files: [], filed: [] });
     });
 
     it('is not the new folder that took its name', async () => {
@@ -694,10 +704,7 @@ describe('listings beside the cache', () => {
         const listing = await one('Series');
         expect(listing.files).toHaveLength(1);
         expect(listing.files[0]).toMatchObject({ parentId: drive.folder('Series').id });
-        expect(listing.moved).toBe(true);
-        // Shown now, it is the series.
-        await refresh('Series');
-        expect((await one('Series')).moved).toBeUndefined();
+        expect(listing.filed).toEqual(listing.files);
       }
     });
 
@@ -705,7 +712,6 @@ describe('listings beside the cache', () => {
       drive.nodes.get('reader')!.parents = [outside().id];
       const listing = await one('Series');
       expect(listing.files).toHaveLength(3);
-      expect(listing.moved).toBeUndefined();
     });
 
     it('cannot be listed when Drive does not say what became of it', async () => {

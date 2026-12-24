@@ -42,7 +42,10 @@ vi.mock('#lib/util/sync/cache-manager.js', async () => {
 });
 vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar: h.showSnackbar }));
 vi.mock('#lib/catalog/page-folder-verdicts.js', () => ({ noteNestedFolder: h.noteNestedFolder }));
-vi.mock('#lib/catalog/stream-store.js', () => ({ dropStreamText: h.dropStreamText }));
+vi.mock('#lib/catalog/stream-store.js', async (original) => ({
+  ...(await original<typeof import('#lib/catalog/stream-store.js')>()),
+  dropStreamText: h.dropStreamText
+}));
 
 import { db } from '#lib/catalog/db.js';
 import { miscSettings } from '#lib/settings/misc.js';
@@ -561,6 +564,15 @@ describe('an image-only folder', () => {
 
   it('shows appended pages at once, and other changes at the next open', async () => {
     const { source, changes } = await open(pageFiles(2), { imageOnly: true });
+    await db.volumes.put({
+      volume_uuid: 'u',
+      mokuro_version: '',
+      metadata_only: true,
+      page_count: 2,
+      page_char_counts: [0, 0],
+      stream: { account_scope: scope, provider: 'webdav', path }
+    } as unknown as VolumeMetadata);
+    const counted = async () => (await db.volumes.get('u'))!.page_count;
     await idle();
     changes.length = 0;
     server.files = pageFiles(4);
@@ -569,6 +581,7 @@ describe('an image-only folder', () => {
     expect(source.count).toBe(4);
     expect(changes).toEqual([2, 3]);
     expect((await source.load(3)).name).toBe(nameOf(4));
+    expect(await counted()).toBe(4);
 
     server.files = [pageFile(0, { name: '000.jpg' }), ...pageFiles(4)];
     relist(path);
@@ -576,6 +589,8 @@ describe('an image-only folder', () => {
     expect(source.count).toBe(4);
     expect((await source.load(0)).name).toBe(nameOf(1));
     expect((await db.page_locations.get([scope, path]))!.pages).toHaveLength(5);
+    expect(await counted()).toBe(5);
+    await db.volumes.clear();
   });
 });
 

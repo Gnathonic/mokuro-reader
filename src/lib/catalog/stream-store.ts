@@ -1,5 +1,5 @@
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
-import type { Page, VolumeMetadata } from '#lib/types/index.js';
+import type { Page, PageLocationsRow, VolumeMetadata } from '#lib/types/index.js';
 import { generateDeterministicUUID } from '#lib/util/series-extraction.js';
 import type { PageFile, PageFolder } from '#lib/util/sync/provider-interface.js';
 import { db } from './db';
@@ -116,6 +116,30 @@ export async function commitStreamOpen(
       pages: withKnownSizes(input.pages, located?.pages)
     });
     return { uuid, installed: false };
+  });
+}
+
+/**
+ * What an open volume learnt of its folder. A volume that is only images has the pages
+ * its folder has, so its row is told of them. A row that is gone (installed, signed out,
+ * expired) stays gone.
+ */
+export async function saveLocations(
+  { scope, path, volumeUuid }: { scope: string; path: string; volumeUuid: string },
+  located: Pick<PageLocationsRow, 'pages'> & Partial<PageLocationsRow>
+): Promise<void> {
+  await db.transaction('rw', [db.volumes, db.page_locations], async () => {
+    await db.page_locations.update([scope, path], located);
+    const row = await db.volumes.get(volumeUuid);
+    const page_count = located.pages.length;
+    if (!row || !isMetadataOnly(row) || row.mokuro_version !== '') return;
+    if (row.stream?.account_scope !== scope || row.stream.path !== path) return;
+    if (row.page_count === page_count) return;
+    const counts = row.page_char_counts;
+    await db.volumes.update(volumeUuid, {
+      page_count,
+      page_char_counts: located.pages.map((_, i) => counts[i] ?? counts.at(-1) ?? 0)
+    });
   });
 }
 

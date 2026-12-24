@@ -48,19 +48,11 @@ describe('planPosition', () => {
     const events = [...run('phone', 0, [40, 41, 42, 120]), ...run('laptop', 10_000, [40, 41])];
     const plan = planPosition(events, { progress: 41 }, 'laptop');
     expect(plan).toEqual({
-      offer: { page: 120, last: 120, chars: 1210, at: 3000, device: 'phone', ownDevice: false }
+      offer: { page: 120, chars: 1210, at: 3000, device: 'phone', ownDevice: false }
     });
     expect(planPosition(events, { progress: 41 }, 'phone').offer).toMatchObject({
       page: 120,
       ownDevice: true
-    });
-  });
-
-  it('names the last page of a spread as well', () => {
-    const events = [view('phone', 0, 120, 121), ...run('laptop', 10_000, [40, 41])];
-    expect(planPosition(events, { progress: 41 }, 'laptop').offer).toMatchObject({
-      page: 120,
-      last: 121
     });
   });
 
@@ -125,7 +117,7 @@ describe('planPosition', () => {
     ];
     expect(planPosition(events, { progress: 61 }, 'laptop')).toEqual({
       reset: { at: 5_000, through: 11_000 },
-      offer: { page: 61, last: 61, chars: 620, at: 11_000, device: 'laptop', ownDevice: true }
+      offer: { page: 61, chars: 620, at: 11_000, device: 'laptop', ownDevice: true }
     });
   });
 
@@ -151,7 +143,7 @@ describe('planPosition', () => {
       answer(12_000, 5_000, 'reset')
     ];
     expect(planPosition(events, { progress: 0 }, 'phone')).toEqual({
-      offer: { page: 61, last: 61, chars: 620, at: 11_000, device: 'laptop', ownDevice: false }
+      offer: { page: 61, chars: 620, at: 11_000, device: 'laptop', ownDevice: false }
     });
   });
 
@@ -248,7 +240,7 @@ describe('planPosition', () => {
       answer(12_000, 5_000, 'reset')
     ];
     expect(planPosition(base, { progress: 0 }, 'laptop')).toEqual({
-      offer: { page: 61, last: 61, chars: 620, at: 11_000, device: 'laptop', ownDevice: true }
+      offer: { page: 61, chars: 620, at: 11_000, device: 'laptop', ownDevice: true }
     });
     // Answered: nothing more.
     expect(planPosition([...base, answer(15_000, 11_000)], { progress: 0 }, 'laptop')).toEqual({});
@@ -267,7 +259,7 @@ describe('planPosition', () => {
     ];
     const expected = {
       reset: { at: 5_000, through: 14_000 },
-      offer: { page: 63, last: 63, chars: 640, at: 14_000, device: 'laptop', ownDevice: true }
+      offer: { page: 63, chars: 640, at: 14_000, device: 'laptop', ownDevice: true }
     };
     expect(planPosition(events, { progress: 63 }, 'laptop')).toEqual(expected);
     expect(planPosition(events, { progress: 63 }, 'phone')).toEqual({
@@ -290,7 +282,7 @@ describe('planPosition', () => {
     ];
     // A view between the reset and the answer is not reading on: it is offered.
     expect(planPosition(base, { progress: 0 }, 'laptop')).toEqual({
-      offer: { page: 62, last: 62, chars: 630, at: 13_000, device: 'laptop', ownDevice: true }
+      offer: { page: 62, chars: 630, at: 13_000, device: 'laptop', ownDevice: true }
     });
     // A view after the answer is.
     const on = [...base, ...run('laptop', 17_000, [64])];

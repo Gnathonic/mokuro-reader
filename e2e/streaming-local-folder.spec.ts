@@ -326,9 +326,11 @@ for (const when of ['listed', 'added after the listing'] as const) {
       }
 
       for (const { series, name, run, archiveAfter, ...operation } of cases) {
-        // Nothing to refuse: this device does not know that volume at all.
+        // This device lists nothing of that name: whatever was shown is gone.
         const unknown = when !== 'listed' && !withArchive && name === 'delete the volume';
-        const refusal = unknown ? null : operation.answer;
+        const refusal = unknown
+          ? /^'Vol 1' is not there any more in Local Folder\./
+          : operation.answer;
         const before = await folderOnDisk(page, series);
         expect(Object.keys(before)).toHaveLength(FILES_OF_FOLDER);
         const said = await runOperation(page, run, series);

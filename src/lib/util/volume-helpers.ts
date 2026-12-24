@@ -1,6 +1,4 @@
-import { isStreamable } from '#lib/catalog/volume-state.js';
 import { READ_DWELL_MS, VISIT_GAP_MS } from '#lib/reading-history/visits.js';
-import type { VolumeMetadata } from '#lib/types/index.js';
 
 /**
  * Utility functions for volume state and display logic
@@ -143,23 +141,11 @@ export interface VolumeReadState {
 
 /**
  * Just enough of a volume to judge whether it is finished. `page_count` is 0 on a bare
- * cloud placeholder: the listing knows the volume exists and nothing else about it. The
- * rest says whether its pages are here ({@link pageCountToFinish}): pass the catalog's own
- * object, not a copy of two fields.
+ * cloud placeholder: the listing knows the volume exists and nothing else about it.
  */
-export type CompletableVolume = Pick<VolumeMetadata, 'volume_uuid'> &
-  Parameters<typeof pageCountToFinish>[0];
-
-/**
- * The page count a page NUMBER may be judged finished by ({@link isVolumeComplete}); 0 =
- * by none. It is 0 for a volume that is read page by page from its page folder: of its
- * last page nobody can say, from the number alone, whether it ever came. Who showed it
- * stores the flag (`docs/agents/streaming.md`), and only that counts.
- */
-export function pageCountToFinish(
-  volume: Partial<Pick<VolumeMetadata, 'page_count'>> & Parameters<typeof isStreamable>[0]
-): number {
-  return isStreamable(volume) ? 0 : (volume.page_count ?? 0);
+export interface CompletableVolume {
+  volume_uuid: string;
+  page_count?: number;
 }
 
 /**
@@ -179,7 +165,6 @@ export function pageCountToFinish(
  *   callers that only mean to move the page (`Reader.toggleHasCover`, the page input in
  *   reader settings) pass two arguments — so an ordinary page change can store
  *   `completed: false` over a volume that IS read through. Deriving beats trusting.
- *   Not for a volume that is not installed but streamed: see {@link pageCountToFinish}.
  *
  * A `false` flag therefore never overrides a derived "yes"; it only ever fails to add one.
  * Anything that genuinely un-reads a volume (`markVolumeAsUnread`, "restart series")
@@ -190,7 +175,7 @@ export function isVolumeFinished(
   state: VolumeReadState | undefined
 ): boolean {
   if (state?.completed) return true;
-  return isVolumeComplete(state?.progress ?? 0, pageCountToFinish(volume));
+  return isVolumeComplete(state?.progress ?? 0, volume.page_count ?? 0);
 }
 
 /**
@@ -229,15 +214,13 @@ export function getCurrentPage(
 
 /**
  * Formats the progress display string (e.g., "5 / 200")
- * Handles the edge case where page_count-1 should show as page_count: where that page
- * counts as the end (`finishedAt`: {@link pageCountToFinish}).
+ * Handles the edge case where page_count-1 should show as page_count
  */
 export function getProgressDisplay(
   currentPage: number,
   pageCount: number,
-  defaultPage: number = 1,
-  finishedAt: number = pageCount
+  defaultPage: number = 1
 ): string {
-  const displayPage = currentPage === finishedAt - 1 ? pageCount : currentPage || defaultPage;
+  const displayPage = currentPage === pageCount - 1 ? pageCount : currentPage || defaultPage;
   return `${displayPage} / ${pageCount}`;
 }

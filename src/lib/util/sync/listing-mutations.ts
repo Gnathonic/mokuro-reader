@@ -62,24 +62,27 @@ export function removeMutations(fileId: string): [live: Mutation, replay: Mutati
 }
 
 /**
- * Replace what is filed under `folder` (exactly as spelled) with `entries`, a
- * scoped listing of that folder; every other folder is left as it is, one called
- * `<folder>/more` too: a name in Google Drive may hold a `/`. Never a whole-listing
- * install: a series' scoped pull must not touch what other folders hold. The SAME
- * map when the folder already holds these entries: its identity makes the catalog
- * run again.
+ * Replace what the map holds of `folder` (exactly as spelled) with `entries`, a
+ * scoped listing of that folder; every other folder is left as it is. `key`: where
+ * the map files it, under the series for a folder inside one, or each file would be
+ * there twice. Never a whole-listing install: a series' scoped pull must not touch
+ * what other folders hold. The SAME map when the folder already holds these entries:
+ * its identity makes the catalog run again.
  */
-export function replaceFolderMutation<T extends CloudFileMetadata>(
+function replaceFolderMutation<T extends CloudFileMetadata>(
   folder: string,
-  entries: T[]
+  entries: T[],
+  key: string
 ): (map: Map<string, T[]>) => Map<string, T[]> {
-  const prefix = `${folder}/`;
-  const own = entries.filter((f) => f.path.startsWith(prefix));
+  const isOwn = (file: T) => file.path.startsWith(`${folder}/`);
+  const own = entries.filter(isOwn);
   return (map) => {
-    if (sameEntries(map.get(folder) ?? [], own)) return map;
+    const held = map.get(key) ?? [];
+    if (sameEntries(held.filter(isOwn), own)) return map;
+    const files = [...held.filter((file) => !isOwn(file)), ...own];
     const next = new Map(map);
-    if (own.length > 0) next.set(folder, own);
-    else next.delete(folder);
+    if (files.length > 0) next.set(key, files);
+    else next.delete(key);
     return next;
   };
 }
@@ -117,20 +120,21 @@ function withHalves<T>(
 /**
  * What a scoped listing of one folder found: its files alone (`listFolder`,
  * which cannot see page folders: the cached ones stay), or both halves
- * (`listSeriesFolder`).
+ * (`listSeriesFolder`; `filed`: see `SeriesListing`).
  */
-export type FolderEntries<T> = T[] | { files: T[]; pageFolders: PageFolder[] };
+export type FolderEntries<T> = T[] | { files: T[]; filed?: T[]; pageFolders: PageFolder[] };
 
 /** {@link replaceFolderMutation} for a listing that may tell about page folders too. */
 function replaceSeriesMutation<T extends CloudFileMetadata>(
   folder: string,
-  entries: FolderEntries<T>
+  entries: FolderEntries<T>,
+  key: string
 ): LibraryMutation<T[]> {
   if (Array.isArray(entries)) {
-    const files = replaceFolderMutation(folder, entries);
+    const files = replaceFolderMutation(folder, entries, key);
     return (library) => withHalves(library, files(library.files), library.pageFolders);
   }
-  const files = replaceFolderMutation(folder, entries.files);
+  const files = replaceFolderMutation(folder, entries.filed ?? entries.files, key);
   const own = groupPageFolders(entries.pageFolders).get(folder);
   return (library) => {
     const pageFolders = new Map(library.pageFolders);
@@ -172,17 +176,20 @@ export function replaceRootMutation<T extends CloudFileMetadata>(
 
 /**
  * `CloudCache.replaceFolderEntries` over a cache's store: list `folder`, then
- * apply the replacement with the writes made meanwhile replayed on top.
+ * apply the replacement with the writes made meanwhile replayed on top. A cache
+ * files by the first name of a path; Google Drive's, where a name may hold a `/`,
+ * passes its own `key`.
  */
 export function replaceFolderInStore<T extends CloudFileMetadata>(
   store: CoalescedCacheStore<T[]>,
   loaded: boolean,
   folder: string,
-  list: () => Promise<FolderEntries<T>>
+  list: () => Promise<FolderEntries<T>>,
+  key = folder.split('/')[0]
 ): Promise<boolean> {
   if (!folder) return Promise.resolve(false);
-  return replaceInStore(store, loaded, folder, async () =>
-    replaceSeriesMutation(folder, await list())
+  return replaceInStore(store, loaded, key, async () =>
+    replaceSeriesMutation(folder, await list(), key)
   );
 }
 

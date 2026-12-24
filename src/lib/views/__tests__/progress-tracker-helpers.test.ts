@@ -59,30 +59,6 @@ describe('computeVolumeStats', () => {
   });
 });
 
-describe('a volume read page by page, its last page never seen', () => {
-  const entries = (over = {}): [string, VolumeData][] => [['v', vol({ progress: 199, ...over })]];
-  const streamed = {
-    page_count: 200,
-    metadata_only: true as const,
-    stream: { account_scope: 'webdav:a', provider: 'webdav' as const, path: 'S/V' }
-  };
-  const bucketsOf = (row: object, over = {}) =>
-    bucketVolumes(
-      entries(over),
-      computeVolumeStats(entries(over), { v: row }, { v: 199 }),
-      null,
-      null,
-      NOW
-    );
-
-  it('is still being read, until the flag says otherwise', () => {
-    expect(bucketsOf(streamed).currentlyReading).toHaveLength(1);
-    expect(bucketsOf(streamed).completedVolumes).toEqual([]);
-    expect(bucketsOf(streamed, { completed: true }).completedVolumes).toHaveLength(1);
-    expect(bucketsOf({ page_count: 200 }).completedVolumes).toHaveLength(1);
-  });
-});
-
 describe('bucketVolumes', () => {
   const stats = (over: Partial<TrackerVolumeStats> = {}): TrackerVolumeStats => ({
     progressPercent: 0,

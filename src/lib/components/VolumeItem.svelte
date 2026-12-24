@@ -28,8 +28,7 @@
   import {
     getCurrentPage,
     getProgressDisplay,
-    isVolumeFinished,
-    pageCountToFinish
+    isVolumeFinished
   } from '#lib/util/volume-helpers.js';
   import { ListgroupItem, Dropdown, DropdownItem, Badge, Button, Spinner } from 'flowbite-svelte';
   import {
@@ -86,7 +85,7 @@
   import PlaceholderThumbnail from './PlaceholderThumbnail.svelte';
   import { createCoverClaims } from '#lib/catalog/cover-claims.svelte.js';
   import DownloadBadge from './DownloadBadge.svelte';
-  import { isStreamable, needsDownload } from '#lib/catalog/volume-state.js';
+  import { isStreamable, needsDownload, pageTotalOf } from '#lib/catalog/volume-state.js';
   import { openVolume } from '#lib/catalog/open-volume.js';
   import { miscSettings } from '#lib/settings/misc.js';
   import { PROVIDER_SHORT_LABELS } from '#lib/util/sync/provider-display.js';
@@ -134,9 +133,7 @@
   let hasCompleteOcrLayer = $state(false);
   let hasIncompleteOcrLayer = $state(false);
   let currentPage = $derived(getCurrentPage(volume.volume_uuid, $progress));
-  let progressDisplay = $derived(
-    getProgressDisplay(currentPage, volume.page_count, 1, pageCountToFinish(volume))
-  );
+  let progressDisplay = $derived(getProgressDisplay(currentPage, volume.page_count));
   // The app's one completion rule (isVolumeFinished): the stored flag, or the RAW page —
   // not the display default of 1, since "page 1 of 1" with no progress record at all is a
   // volume nobody has opened. The flag matters here: a finished volume the reader paged
@@ -939,7 +936,7 @@
               {#if isNotInstalled}
                 <Badge color="gray" class="text-xs">{absentBadge}</Badge>
               {/if}
-              <PositionOfferChip volumeId={volume_uuid} pageCount={pageCountToFinish(liveVolume)} />
+              <PositionOfferChip volumeId={volume_uuid} pageCount={pageTotalOf(liveVolume)} />
             </div>
             <div class="flex flex-wrap items-center gap-x-3">
               <p>{progressDisplay}</p>

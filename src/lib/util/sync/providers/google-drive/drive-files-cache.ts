@@ -4,6 +4,7 @@ import { GOOGLE_DRIVE_CONFIG } from './constants';
 import type { CacheAddMetadata, ChangeFeedResult, CloudCache } from '../../cloud-cache-interface';
 import { CoalescedCacheStore } from '../../coalesced-cache-store';
 import { replaceFolderInStore, type FolderEntries } from '../../listing-mutations';
+import { filesNotIn } from '../../page-folder-guard';
 import { findPageFolder, groupPageFolders, isImageName, samePageFolders } from '../../page-folders';
 import type {
   DriveFileMetadata,
@@ -480,13 +481,13 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   /** Bumped when a whole-account fetch starts: a feed read it overtook is dropped. */
   private fetchEpoch = 0;
   /**
-   * The {@link fetchEpoch} in which a series turned out to have moved, until a
-   * whole-account listing that BEGAN after that has landed. The series left the cache,
-   * and the feed moves only what the cache holds; a listing already under way may have
-   * read the old name. Not told by dropping {@link changesToken}: that listing, or a
+   * The {@link fetchEpoch} in which a listing of one series lacked an archive the cache
+   * had, until a whole-account listing that BEGAN after that has landed. What the archive
+   * is called now nothing says: it left the cache, and the feed moves only what the cache
+   * holds; a listing already under way may have read the old name. Not told by dropping {@link changesToken}: that listing, or a
    * feed read, puts one back.
    */
-  private movedInEpoch: number | null = null;
+  private archiveLeftInEpoch: number | null = null;
   private feedPromise: Promise<ChangeFeedResult> | null = null;
 
   get store() {
@@ -665,7 +666,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         void saveFound(readerFolderId, found.verdicts);
         this.changesToken = startToken;
         this.changesTokenGeneration = startedAtGeneration;
-        if (this.movedInEpoch !== null && this.movedInEpoch < epoch) this.movedInEpoch = null;
+        if (this.archiveLeftInEpoch !== null && this.archiveLeftInEpoch < epoch)
+          this.archiveLeftInEpoch = null;
         const next = listing.preview(cacheMap, groupPageFolders(pageFolders));
         // Compared against the STATE (which already holds the replayed
         // mutations), not the published side: when they agree, the listing
@@ -758,18 +760,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
 
   /** One series folder, listed now: see `DriveLister.listSeries`. */
   async listSeriesFolder(series: string, readerIds: string[]): Promise<DriveSeriesListing> {
-    const held = this.getDriveFilesBySeries(series).filter((f) =>
-      isDirectlyInFolder(f.path, series)
-    );
-    const foldersOf = (files: DriveFileMetadata[]) =>
-      new Set(files.flatMap(({ parentId }) => parentId ?? []));
+    const held = this.getDriveFilesBySeries(series);
+    const direct = held.filter((f) => isDirectlyInFolder(f.path, series));
     const generation = this.cacheGeneration;
     const found = await this.lister.listSeries(series, readerIds, this.readerFolderId, {
-      ids: foldersOf(held),
-      withArchives: foldersOf(held.filter((f) => isCbzFile(f.path))),
+      ids: new Set(direct.flatMap(({ parentId }) => parentId ?? [])),
       folders: this.folders
     });
-    if (found.moved && this.cacheGeneration === generation) this.movedInEpoch = this.fetchEpoch;
+    const archives = held.filter((f) => isCbzFile(f.path));
+    if (filesNotIn(archives, found.filed).length > 0 && this.cacheGeneration === generation) {
+      this.archiveLeftInEpoch = this.fetchEpoch;
+    }
     return found;
   }
 
@@ -836,10 +837,10 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    *   path with the same placement rule as the full listing (`placeFile`)
    *   and a receipt newer than the feed kept (`heldIsNewer`).
    * - `'reset'`: it listed in full instead — no position (never listed, an
-   *   account switch, a position Drive refused), a series found moved
-   *   (`movedInEpoch`), a log too long to be
-   *   cheaper, a failed feed read, the write root gone, or a last full
-   *   listing over a day old (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
+   *   account switch, a position Drive refused), an archive that has left its
+   *   place (`archiveLeftInEpoch`), a log too long to be cheaper, a failed feed
+   *   read, the write root gone, or a last full listing over a day old
+   *   (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
    *   listing overtook this read (the read is dropped: the listing is newer).
    * - `'failed'`: that listing did not arrive, and the cache is as old as it was.
    *
@@ -864,7 +865,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     if (this.fetchPromise) await this.fetchPromise;
     const generation = this.cacheGeneration;
     const arrived = this.cache.listingsArrived();
-    if (this.movedInEpoch !== null) return this.listInFull('a series was moved');
+    if (this.archiveLeftInEpoch !== null) return this.listInFull('an archive has left its place');
     if (this.feedUnavailable) {
       if (this.listedJustNow()) return 'unchanged';
       return this.listInFull('the change feed is unavailable');
@@ -1518,7 +1519,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     this.keepPlacement(NO_PAGES);
     this.lister.reset();
     this.changesToken = null;
-    this.movedInEpoch = null;
+    this.archiveLeftInEpoch = null;
     this.feedPromise = null;
     // The next login asks the feed again.
     this.feedUnavailable = false;
@@ -1683,12 +1684,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     folder: string,
     list: () => Promise<FolderEntries<DriveFileMetadata>>
   ): Promise<boolean> {
-    return replaceFolderInStore(this.cache, this.isLoaded(), folder, async () => {
-      const found = await list();
-      return 'filed' in found
-        ? { ...found, files: (found as unknown as DriveSeriesListing).filed }
-        : found;
-    });
+    return replaceFolderInStore(this.cache, this.isLoaded(), folder, list, folder);
   }
 
   /**
@@ -1699,7 +1695,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   changeFeedUsable(): boolean {
     return (
       !this.feedUnavailable &&
-      this.movedInEpoch === null &&
+      this.archiveLeftInEpoch === null &&
       this.changesToken !== null &&
       this.changesTokenGeneration === this.cacheGeneration &&
       this.isLoaded() &&

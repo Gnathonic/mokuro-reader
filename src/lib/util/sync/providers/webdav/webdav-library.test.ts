@@ -314,6 +314,18 @@ describe('stored verdicts, folder by folder', () => {
     });
   });
 
+  it("looks once into a folder beside an archive, whose .mokuro may be that one's", async () => {
+    await start(['S/V.cbz', 'S/V.mokuro', 'S/V/001.jpg']);
+    const files = ['S/V.cbz', 'S/V.mokuro'];
+    expect(await list()).toEqual({ looked: true, pages: ['S/V'], files });
+    expect(await list()).toEqual({ looked: false, pages: ['S/V'], files });
+    server.remove('S/V/001.jpg');
+    server.file('S/V/Ch 1.cbz');
+    const archives = [...files, 'S/V/Ch 1.cbz'];
+    expect(await list()).toEqual({ looked: true, pages: [], files: archives });
+    expect(await list()).toEqual({ looked: true, pages: [], files: archives });
+  });
+
   it('"no image inside" is not stored', async () => {
     await start(['S/V/readme.txt']);
     expect(await list()).toEqual({ looked: true, pages: [], files: [] });

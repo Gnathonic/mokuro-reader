@@ -2,7 +2,6 @@ import { VolumeData, calculatePagesReadInPeriod } from '#lib/settings/volume-dat
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
 import { lastReadTime, type LastRead } from '#lib/reading-history/last-read.js';
 import { isCompletedInPeriod, isFinished } from '#lib/goals/goal-counting.js';
-import { pageCountToFinish } from '#lib/util/volume-helpers.js';
 import { calculatePeriodPageTargetTotal } from '#lib/goals/progress-targets.js';
 import type { GoalPeriod, GoalSnapshot } from '#lib/goals/types.js';
 import type { ProgressTargetMode, ProgressTrackerSorting } from '#lib/settings/misc.js';
@@ -198,8 +197,6 @@ export type TrackerVolumeStats = {
   totalPages: number;
   /** No page count anywhere — not installed, and no index has supplied one. */
   lengthUnknown: boolean;
-  /** What a page is judged finished by, when not `totalPages` (`pageCountToFinish`). */
-  finishedAt?: number;
 };
 
 /**
@@ -213,14 +210,13 @@ export type TrackerVolumeStats = {
  */
 export function computeVolumeStats(
   volumeEntries: [string, VolumeData][],
-  catalog: Record<string, Parameters<typeof pageCountToFinish>[0]>,
+  catalog: Record<string, { page_count?: number }>,
   progressByVolume: Record<string, number>
 ): Record<string, TrackerVolumeStats> {
   const stats: Record<string, TrackerVolumeStats> = {};
 
   for (const [volumeId] of volumeEntries) {
-    const row = catalog[volumeId];
-    const totalPages = row?.page_count ?? 0;
+    const totalPages = catalog[volumeId]?.page_count ?? 0;
     let currentPage = progressByVolume[volumeId] ?? 0;
     // A reader who stopped on page 1 has not started; treat it as 0%.
     if (currentPage === 1) currentPage = 0;
@@ -233,8 +229,7 @@ export function computeVolumeStats(
       remainingPages: Math.max(0, totalPages - currentPage),
       currentPage,
       totalPages,
-      lengthUnknown: totalPages <= 0,
-      finishedAt: row ? pageCountToFinish(row) : 0
+      lengthUnknown: totalPages <= 0
     };
   }
 
@@ -377,13 +372,13 @@ export function bucketVolumes(
   const completedVolumes: [string, VolumeData][] = [];
 
   for (const [volumeId, volumeData] of volumeEntries) {
-    const { currentPage, totalPages, lengthUnknown, finishedAt } = stats[volumeId] ?? {
+    const { currentPage, totalPages, lengthUnknown } = stats[volumeId] ?? {
       currentPage: 0,
       totalPages: 0,
       lengthUnknown: true
     };
 
-    const finished = isFinished(volumeId, volumeData, finishedAt ?? totalPages);
+    const finished = isFinished(volumeId, volumeData, totalPages);
 
     // THE GOAL'S RECORD FIRST, current progress second.
     //

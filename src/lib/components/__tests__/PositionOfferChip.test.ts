@@ -25,7 +25,7 @@ vi.mock('#lib/reading-history/device-stats.js', () => ({
 
 import PositionOfferChip from '../PositionOfferChip.svelte';
 
-const offer = { page: 120, last: 120, chars: 1210, at: 1000, device: 'phone', ownDevice: false };
+const offer = { page: 120, chars: 1210, at: 1000, device: 'phone', ownDevice: false };
 
 const pixel: DeviceView = {
   id: 'phone',

@@ -10,12 +10,7 @@ vi.mock('#lib/catalog/db.js', () => ({
 }));
 
 import { get } from 'svelte/store';
-import {
-  VolumeData,
-  clearVolumes,
-  updateProgress,
-  volumesWithTrash
-} from '#lib/settings/volume-data.js';
+import { VolumeData, clearVolumes, volumesWithTrash } from '#lib/settings/volume-data.js';
 import { HistoryDexie } from './history-db';
 import { getOrCreateDeviceId, notifyEventsRecorded } from './record';
 import { _resetHistoryTurns, loadHistoryTurns } from './turns-store';
@@ -34,14 +29,14 @@ import type { ReadingEvent } from './types';
 let db: HistoryDexie;
 let own: string;
 let seq = 0;
-const view = (device: string, t: number, page: number, last = page): ReadingEvent => ({
+const view = (device: string, t: number, page: number): ReadingEvent => ({
   device,
   seq: ++seq,
   t,
   kind: 'page',
   volume: 'v',
   first_page: page,
-  last_page: last,
+  last_page: page,
   page_chars: [10],
   chars_before: page * 10,
   dwell_ms: 1000,
@@ -103,36 +98,14 @@ describe('position store', () => {
   });
 
   it.each([
-    [199, true],
-    [199, false],
-    [200, true],
-    [200, false]
-  ])('Jump to %i of a streamed volume keeps its flag (%s)', async (page, completed) => {
-    volumesWithTrash.set({ v: new VolumeData({ progress: 41, completed }) });
-    await store([view('phone', 0, page), view(own, 10_000, 41)]);
-    await answerPosition('v', positionPlanFor('v').offer!, 'jump', 0, db);
-    expect(get(volumesWithTrash).v).toMatchObject({ progress: page, completed });
-    expect(get(volumesWithTrash).v.completedAt).toBeUndefined();
-  });
-
-  it.each([
-    [199, false],
-    [200, true]
-  ])('a finish here after a Jump to 199 to %i of 200 is of that reading: %s', async (last, is) => {
+    [120, undefined],
+    [{ soFar: 120 }, 120]
+  ])('Jump to the end of %j pages finishes the volume', async (pageCount, finishedPages) => {
     volumesWithTrash.set({ v: new VolumeData({ progress: 41 }) });
-    await store([view('phone', 0, 199, last), view(own, 10_000, 41)]);
-    await answerPosition('v', positionPlanFor('v').offer!, 'jump', 0, db);
-    updateProgress('v', 199, 2000, true, 200);
-    const { completed, completedAt } = get(volumesWithTrash).v;
-    expect(completed).toBe(true);
-    expect(Date.parse(completedAt!) === 0).toBe(is);
-  });
-
-  it('Jump to the end finishes an installed volume', async () => {
-    volumesWithTrash.set({ v: new VolumeData({ progress: 41 }) });
-    await store([view('phone', 0, 199), view(own, 10_000, 41)]);
-    await answerPosition('v', positionPlanFor('v').offer!, 'jump', 200, db);
-    expect(get(volumesWithTrash).v).toMatchObject({ progress: 199, completed: true });
+    await store([view('phone', 0, 119), view(own, 10_000, 41)]);
+    await answerPosition('v', positionPlanFor('v').offer!, 'jump', pageCount, db);
+    expect(get(volumesWithTrash).v).toMatchObject({ progress: 119, completed: true });
+    expect(get(volumesWithTrash).v.finishedPages).toBe(finishedPages);
   });
 
   it('re-applies a restart the newest reading missed, once', async () => {
@@ -242,7 +215,7 @@ describe('position store', () => {
   });
 
   it('prompts at most once a session, in at most two sessions', () => {
-    const offer = { page: 120, last: 120, chars: 1, at: 777, device: 'phone', ownDevice: false };
+    const offer = { page: 120, chars: 1, at: 777, device: 'phone', ownDevice: false };
     expect(shouldPrompt('v', offer)).toBe(true);
     markPrompted('v', offer);
     expect(shouldPrompt('v', offer)).toBe(false);

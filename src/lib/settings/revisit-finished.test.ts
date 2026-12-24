@@ -21,9 +21,9 @@ import {
   clearVolumes,
   markVolumeAsComplete,
   adoptPosition,
+  jumpToPosition,
   registerCompletionListener,
   reopenGrownVolume,
-  restoreVolumePosition,
   updateProgress,
   volumes,
   volumesWithTrash
@@ -73,25 +73,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   _resetHistoryTurns();
-});
-
-it('a move that says nothing of the end leaves a finish, however young, and its date', () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(REVISIT);
-  volumesWithTrash.set({ v: new VolumeData({ progress: PAGES - 1 }) });
-  updateProgress('v', PAGES, 10, true, PAGES);
-  const { completedAt } = get(volumesWithTrash).v;
-  updateProgress('v', PAGES - 1, undefined, false, undefined, { onlyMoves: true });
-  expect(get(volumesWithTrash).v).toMatchObject({
-    progress: PAGES - 1,
-    chars: 10,
-    completed: true,
-    completedAt
-  });
-  updateProgress('v', PAGES - 2, undefined, false);
-  expect(get(volumesWithTrash).v.completed).toBe(false);
-  vi.useRealTimers();
-  clearVolumes();
 });
 
 describe('#304 revisiting a finished volume', () => {
@@ -395,34 +376,42 @@ describe('a folder that was still being filled when its last page was read', () 
     }
   });
 
-  it('nor one another device brings without knowing how many pages there are', () => {
+  it('nor one whose place is at the end now, as another device brings it', () => {
     finishAt(5, 5);
     adoptPosition('v', 200, 0, undefined, REVISIT + 1000);
     expect(record().completed).toBe(true);
     reopenGrownVolume('v', 201);
     expect(record().completed).toBe(true);
-
-    // A page that is not the end is no such finish.
-    clearVolumes();
-    finishAt(5, 5);
-    adoptPosition('v', 6, 0, false, REVISIT + 1000);
-    expect(record().finishedPages).toBe(5);
   });
 
-  it('is what a look-up puts back with the rest of the position', () => {
-    finishAt(5, 5);
-    const { progress, chars, completed, completedAt, finishedPages } = record();
-    updateProgress('v', 1, 0, false, 5, { mayGrow: true });
-    updateProgress('v', 5, 0, true, 5);
-    expect(record().finishedPages).toBeUndefined();
-    const before = { progress, chars, completed, completedAt, finishedPages };
-    restoreVolumePosition('v', before, REVISIT + 1000, { announce: false });
-    expect(record().finishedPages).toBe(5);
+  it('is not finished by a place beyond it, and that one short of the end', () => {
+    for (const completed of [undefined, false]) {
+      clearVolumes();
+      finishAt(5, 5);
+      adoptPosition('v', 7, 0, completed, REVISIT + 1000);
+      reopenGrownVolume('v', 40);
+      expect(record()).toMatchObject({ progress: 7, completed: false });
+    }
+  });
 
-    restoreVolumePosition('v', { progress: 2, chars: 0, completed: false }, REVISIT + 2000, {
-      announce: false
-    });
-    expect(JSON.stringify(record())).not.toContain('finishedPages');
+  it.each([
+    ['adopted', (soFar?: number) => adoptPosition('v', 5, 0, true, REVISIT + 1000, soFar)],
+    ['jumped to', (soFar?: number) => jumpToPosition('v', 5, 0, true, REVISIT - 1000, soFar)]
+  ])('is finished by a place %s at its end only until it has more', (_what, move) => {
+    move(5);
+    expect(record()).toMatchObject({ completed: true, completedAt: expect.any(String) });
+    reopenGrownVolume('v', 40);
+    expect(record()).toMatchObject({ progress: 5, completed: false });
+
+    // An archive's end, or a finish of the whole, is no such one.
+    clearVolumes();
+    move();
+    reopenGrownVolume('v', 40);
+    expect(record().completed).toBe(true);
+    finishedLastYear();
+    move(5);
+    reopenGrownVolume('v', 200);
+    expect(record()).toMatchObject({ completed: true, completedAt: FINISHED });
   });
 
   // Whatever the merge goes by, the taking back must be newer than the finish,

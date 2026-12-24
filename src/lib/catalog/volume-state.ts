@@ -43,6 +43,25 @@ export function isStreamable(
   return needsDownload(volume) && !!(volume.cloudPageFolder || volume.stream);
 }
 
+/**
+ * May the volume get more pages than it has? One read from a page folder without a
+ * `.mokuro`: the folder may still be uploading, and nothing says how many are to come.
+ */
+export function mayGrow(
+  volume: Parameters<typeof isStreamable>[0] & Pick<VolumeMetadata, 'mokuro_version'>
+): boolean {
+  return isStreamable(volume) && volume.mokuro_version === '';
+}
+
+/** A volume's page count, for judging a page by: `soFar` when it {@link mayGrow}. */
+export type PageTotal = number | { soFar: number };
+
+export function pageTotalOf(
+  volume: Parameters<typeof mayGrow>[0] & Pick<VolumeMetadata, 'page_count'>
+): PageTotal {
+  return mayGrow(volume) ? { soFar: volume.page_count } : volume.page_count;
+}
+
 /** May picking this volume open the reader at once? */
 export function canOpen(volume: VolumeMetadata): boolean {
   return isVolumeInstalled(volume) || isStreamable(volume);

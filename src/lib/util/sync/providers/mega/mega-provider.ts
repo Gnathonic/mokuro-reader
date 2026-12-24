@@ -2088,6 +2088,19 @@ export class MegaProvider implements SyncProvider {
     }
   }
 
+  /**
+   * megajs writes the new name into its tree before it asks, and leaves it there when
+   * the request fails: the next listing has to load the tree, or the file looks renamed.
+   */
+  private async renameNode(node: any, name: string): Promise<void> {
+    try {
+      await this.raceLogout(node.rename(name));
+    } catch (error) {
+      this.treeLoadedAt = 0;
+      throw error;
+    }
+  }
+
   async renameFile(file: CloudFileMetadata, newPath: string): Promise<CloudFileMetadata> {
     if (!this.isAuthenticated()) {
       throw new ProviderError('Not authenticated', 'mega', 'NOT_AUTHENTICATED', true);
@@ -2156,7 +2169,7 @@ export class MegaProvider implements SyncProvider {
             }
           }
           if (megaFile.name !== newFileName) {
-            await this.raceLogout(megaFile.rename(newFileName));
+            await this.renameNode(megaFile, newFileName);
           }
 
           const nextFileId = megaFile.nodeId || megaFile.id || file.fileId;
@@ -2251,7 +2264,7 @@ export class MegaProvider implements SyncProvider {
             await this.raceLogout(sourceFolder.moveTo(targetParent));
           }
           if (sourceFolder.name !== newFolderName) {
-            await this.raceLogout(sourceFolder.rename(newFolderName));
+            await this.renameNode(sourceFolder, newFolderName);
           }
         },
         `Rename series folder '${normalizedOldPath}' in MEGA`,

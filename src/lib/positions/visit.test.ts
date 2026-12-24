@@ -77,8 +77,6 @@ interface ViewOptions {
   last?: number;
   /** The position the reader reports (default: the first page). */
   progress?: number;
-  /** Default: on the last page. */
-  finishes?: boolean;
 }
 
 async function show(page: number, after = 0, options: ViewOptions = {}) {
@@ -86,11 +84,7 @@ async function show(page: number, after = 0, options: ViewOptions = {}) {
 }
 
 /** The turn alone: the ended view's event not landed yet. */
-async function turn(
-  page: number,
-  after = 0,
-  { last = page, progress = page, finishes = progress === LAST_PAGE }: ViewOptions = {}
-) {
+async function turn(page: number, after = 0, { last = page, progress = page }: ViewOptions = {}) {
   clock += after;
   vi.setSystemTime(clock);
   const ended = open;
@@ -108,7 +102,7 @@ async function turn(
     },
     since: clock
   });
-  updateProgress('v', progress, progress * 300, finishes);
+  updateProgress('v', progress, progress * 300, progress === LAST_PAGE);
   await flush();
   return ended && pageEvent(ended.page, ended.since, clock - ended.since, ended.last);
 }
@@ -180,18 +174,6 @@ describe('look-up visits (live)', () => {
       OLD
     ]);
     expect(ownChangedEntries(DEVICE)).toEqual({});
-  });
-
-  it('a peek at the end of a folder that has grown puts the count of its finish back too', async () => {
-    setRecord(40, OLD, true);
-    volumesWithTrash.update(({ v }) => ({ v: new VolumeData({ ...v, finishedPages: 40 }) }));
-    startVisit('v', clock);
-    await show(40);
-    await show(LAST_PAGE, QUICK);
-    expect(record().finishedPages).toBeUndefined();
-    await show(40, QUICK);
-    expect(record()).toMatchObject({ progress: 40, completed: true, finishedPages: 40 });
-    expect(record().lastProgressUpdate).toBe(OLD);
   });
 
   it('the ended view landing before the record moves: still nothing to push', async () => {
@@ -307,126 +289,6 @@ describe('look-up visits (live)', () => {
     expect(record().completed).toBe(false);
     endVisit('v');
     expect(completions).toEqual([]);
-  });
-
-  describe('beside the last page, which is looked up', () => {
-    // A turn to the page before the last one keeps a finish, and finishes an installed volume.
-    const lookUpTheEnd = async (streamed: boolean) => {
-      const home = LAST_PAGE - 1;
-      setRecord(home);
-      startVisit('v', clock, { streamed });
-      await show(home, 0, { finishes: false });
-      await show(LAST_PAGE, QUICK);
-      expect(completions).toEqual([]);
-      await show(home, QUICK, { finishes: true });
-    };
-
-    it('a streamed volume is finished by it, and says so once', async () => {
-      await lookUpTheEnd(true);
-      const finished = record();
-      expect(finished).toMatchObject({ progress: LAST_PAGE - 1, completed: true });
-      expect(completions).toEqual(['v']);
-      await show(3, QUICK);
-      await show(LAST_PAGE - 1, QUICK, { finishes: true });
-      expect(record()).toEqual(finished);
-      endVisit('v');
-      expect(completions).toEqual(['v']);
-    });
-
-    it('an installed one is not', async () => {
-      await lookUpTheEnd(false);
-      expect(record()).toMatchObject({ completed: false, lastProgressUpdate: OLD });
-      endVisit('v');
-      expect(completions).toEqual([]);
-    });
-
-    it('nor by the page before it, looked at from there', async () => {
-      setRecord(LAST_PAGE - 1);
-      startVisit('v', clock);
-      await show(LAST_PAGE - 1, 0, { finishes: false });
-      await show(LAST_PAGE - 2, QUICK);
-      await show(LAST_PAGE - 1, QUICK, { finishes: true });
-      expect(record()).toMatchObject({ completed: false, lastProgressUpdate: OLD });
-      endVisit('v');
-      expect(completions).toEqual([]);
-    });
-
-    it('one installed between two opens of a visit is installed from the second on', async () => {
-      setRecord(LAST_PAGE - 1);
-      startVisit('v', clock, { streamed: true });
-      await show(LAST_PAGE - 1, 0, { finishes: false });
-      await show(LAST_PAGE - 2, QUICK);
-      endVisit('v');
-      startVisit('v', clock);
-      await show(LAST_PAGE, QUICK);
-      await show(LAST_PAGE - 1, QUICK, { finishes: true });
-      expect(record()).toMatchObject({ completed: false, lastProgressUpdate: OLD });
-    });
-  });
-
-  describe('streamed, left on the last page before it came, and opened there', () => {
-    beforeEach(() => {
-      setRecord(LAST_PAGE);
-      startVisit('v', clock, { streamed: true });
-    });
-    const lookUp = async (page: number, finishes = true) => {
-      await show(page, QUICK);
-      await show(LAST_PAGE, QUICK, { finishes });
-    };
-
-    it('a finish there stands, whatever is looked up after it', async () => {
-      await show(LAST_PAGE);
-      const finished = record();
-      expect(finished).toMatchObject({ completed: true, completedAt: finished.lastProgressUpdate });
-      expect(completions).toEqual(['v']);
-      await lookUp(LAST_PAGE - 1);
-      await lookUp(3);
-      expect(record()).toEqual(finished);
-      endVisit('v');
-      expect(completions).toEqual(['v']);
-    });
-
-    it('so does one that comes with the return, and nothing of a look-up before it', async () => {
-      await show(LAST_PAGE, 0, { finishes: false });
-      await lookUp(3, false);
-      expect(record()).toMatchObject({ completed: false, lastProgressUpdate: OLD });
-      await lookUp(3);
-      expect(record()).toMatchObject({ progress: LAST_PAGE, completed: true });
-      const finished = record();
-      await lookUp(3);
-      expect(record()).toEqual(finished);
-      expect(completions).toEqual(['v']);
-    });
-
-    it('and one that was uploaded is not sent again after a look-up', async () => {
-      await show(LAST_PAGE);
-      const finished = record();
-      noteUploaded('v', Date.parse(finished.lastProgressUpdate));
-      await lookUp(3);
-      expect(record()).toEqual(finished);
-    });
-
-    it('so does one that another device made, with the stamp the visit began with', async () => {
-      await show(LAST_PAGE, 0, { finishes: false });
-      const finished = { progress: LAST_PAGE, completed: true, completedAt: OLD };
-      volumesWithTrash.set({
-        v: new VolumeData({ ...record(), ...finished, lastProgressUpdate: OLD })
-      });
-      await lookUp(3, false);
-      expect(record()).toMatchObject({ ...finished, lastProgressUpdate: OLD });
-      endVisit('v');
-      expect(completions).toEqual([]);
-    });
-
-    it('another device’s position is still never undone', async () => {
-      await show(LAST_PAGE);
-      await show(3, QUICK);
-      clock += 10;
-      vi.setSystemTime(clock);
-      expect(adoptPosition('v', 60, 18_000, false, clock)).toBe(true);
-      await show(LAST_PAGE, QUICK);
-      expect(Date.parse(record().lastProgressUpdate)).toBe(clock);
-    });
   });
 
   it('finish on the last page, hide the tab, then close: one completion notice', async () => {

@@ -170,7 +170,8 @@ pushed — by sync or by a backup's layer sidecars (`account` in
 only while it holds no unsynced edit. Its delete never touches the file at its
 path (that is the ACTIVE account's overlay): the tombstone carries the row's
 account (`PendingLayerDelete.account`), and only that account's listings
-retry, hide or spend it. **Accepted limit (owner, 2026-11-02):** signing out
+retry, hide or spend it. A folder of the series that does not list the file spends it only when no other one does
+(`listedInTwin`). **Accepted limit (owner, 2026-11-02):** signing out
 keeps the device's volumes and layers, and IndexedDB holds ONE `edit` row per
 volume, so after one account signs out and another signs in, the new account
 sees and edits the previous account's row. Those edits reach the previous

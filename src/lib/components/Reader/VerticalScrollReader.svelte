@@ -3,13 +3,14 @@
   import type { VolumeSettings } from '#lib/settings/volume-data.js';
   import { settings, imageFilter, updateSetting } from '#lib/settings/index.js';
   import { getCharCount } from '#lib/util/count-chars.js';
+  import { isVolumeComplete } from '#lib/util/volume-helpers.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import PageSlot from './PageSlot.svelte';
   import type { PageSourceView, StripPlace } from './page-source-view.svelte';
   import { ScrollAnimator } from '#lib/reader/scroll-animator.js';
   import { ContinuousZoomController, type SettleReason } from '#lib/reader/zoom-controller.js';
   import { applyVerticalZoomLayout } from '#lib/reader/zoom-layout.js';
-  import { closestPageToCenter, visiblePageRange, wholePages } from '#lib/reader/page-detection.js';
+  import { closestPageToCenter, visiblePageRange } from '#lib/reader/page-detection.js';
   import {
     GAP_WHEEL_STEP_SIZE,
     MAX_PAGE_GAP,
@@ -53,8 +54,6 @@
     onOverlayToggle?: () => void;
     /** The gap-adjust wheel chord changed the divider gap to this value (px). */
     onGapChange?: (px: number) => void;
-    /** How many pages are wholly on screen, and the last of them (1-based, 0 = none). */
-    onVisibleCountChange?: (count: number, last: number) => void;
     onContextMenu?: (data: any) => void;
     /** Pages with any part on screen, 1-based inclusive (reading history). */
     onVisibleRangeChange?: (first: number, last: number) => void;
@@ -71,7 +70,6 @@
     onVolumeNav,
     onOverlayToggle,
     onGapChange,
-    onVisibleCountChange,
     onContextMenu,
     onVisibleRangeChange
   }: Props = $props();
@@ -295,22 +293,14 @@
     if (pageNum !== lastReportedPage) {
       lastReportedPage = pageNum;
       const { charCount } = getCharCount(pages, pageNum);
-      onPageChange(pageNum, charCount, pageNum >= pages.length);
+      // The last two pages, as a paged page turn counts it (`recordPagedPageView`).
+      onPageChange(pageNum, charCount, isVolumeComplete(pageNum, pages.length));
     }
 
     reportOnScreen();
   }
 
   function reportOnScreen() {
-    if (onVisibleCountChange && scrollContainer) {
-      const { count, last } = wholePages(
-        scrollContainer.getBoundingClientRect(),
-        pageElements.map((el) => el?.getBoundingClientRect()),
-        'y'
-      );
-      onVisibleCountChange(Math.max(count, 1), last);
-    }
-
     if (onVisibleRangeChange && scrollContainer) {
       const range = visiblePageRange(
         scrollContainer.getBoundingClientRect(),

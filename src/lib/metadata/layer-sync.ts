@@ -1251,7 +1251,9 @@ async function planFolder(
   gate: PushGate,
   pendingDeletes: Map<string, Set<string>>,
   volumesWithLayers: Set<string>,
-  index: LocalSeriesIndex
+  index: LocalSeriesIndex,
+  /** Does another folder that names the same series list this layer of the volume? */
+  listedInTwin: (folderTitle: string, volumeTitle: string, layerId: string) => boolean
 ): Promise<Transfer[]> {
   // Nothing listed here, no local layer or tombstone in this series: done.
   if (layerFiles.length === 0 && !index.withLocalWork.has(normalizeSeriesKey(folderTitle))) {
@@ -1274,6 +1276,7 @@ async function planFolder(
     // listing no longer shows its file (the rule the loop below applies).
     for (const row of rows.values()) {
       for (const layerId of pendingDeletes.get(row.volume_uuid) ?? []) {
+        if (listedInTwin(folderTitle, row.volume_title, layerId)) continue;
         clearPendingLayerDelete(row.volume_uuid, layerId);
       }
     }
@@ -1308,6 +1311,14 @@ async function planFolder(
     const listed = listedByRow.get(row.volume_uuid) ?? new Map<string, ListedLayerFile>();
     const tombstoned = new Set<string>();
     for (const layerId of pendingDeletes.get(row.volume_uuid) ?? []) {
+      // The other folder's plan is the one that has to do with it.
+      if (
+        !localById.has(layerId) &&
+        !listed.has(layerId) &&
+        listedInTwin(folderTitle, row.volume_title, layerId)
+      ) {
+        continue;
+      }
       // A row under that id again means it was re-created (new layer, import,
       // promote) — and a listing that no longer shows the file has nothing
       // left to pull back. Either way the tombstone is spent. So is an
@@ -1415,6 +1426,19 @@ async function runSync(
     else byFolder.set(listed.folderTitle, [listed]);
   }
 
+  const foldersListing = new Map<string, Set<string>>();
+  const layerKey = (folderTitle: string, volumeTitle: string, layerId: string) =>
+    [normalizeSeriesKey(folderTitle), normalizeVolumeTitleKey(volumeTitle), layerId].join('\n');
+  // Only a deleted layer asks, and hardly a device has one.
+  for (const { folderTitle, stem, layerId } of pendingDeletes.size > 0 ? layerFiles : []) {
+    const key = layerKey(folderTitle, stem, layerId);
+    foldersListing.set(key, (foldersListing.get(key) ?? new Set()).add(folderTitle));
+  }
+  const listedInTwin = (folderTitle: string, volumeTitle: string, layerId: string) =>
+    [...(foldersListing.get(layerKey(folderTitle, volumeTitle, layerId)) ?? [])].some(
+      (other) => other !== folderTitle
+    );
+
   const transfers: Transfer[] = [];
   for (const files of cloudFilesMap.values()) {
     const first = files.find((f) => normalizeCloudPath(f.path).includes('/'));
@@ -1431,7 +1455,8 @@ async function runSync(
           gate,
           pendingDeletes,
           volumesWithLayers,
-          index
+          index,
+          listedInTwin
         ))
       );
     } catch (error) {

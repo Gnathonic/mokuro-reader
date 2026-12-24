@@ -325,12 +325,13 @@ export class FilesystemProvider implements SyncProvider {
     return new ProviderError(`${operation} failed: ${message}`, 'filesystem', 'OPERATION_FAILED');
   }
 
+  /** `root`: of a run of several steps, for another folder can be picked between two of them. */
   private async resolveDirectoryHandle(
     relativePath: string,
-    options: { create: boolean }
+    options: { create: boolean; root?: FileSystemDirectoryHandle }
   ): Promise<FileSystemDirectoryHandle> {
     const segments = splitPathSegments(relativePath);
-    let handle: FileSystemDirectoryHandle = this.requireRoot();
+    let handle: FileSystemDirectoryHandle = options.root ?? this.requireRoot();
     for (const segment of segments) {
       handle = await handle.getDirectoryHandle(segment, { create: options.create });
     }
@@ -339,16 +340,14 @@ export class FilesystemProvider implements SyncProvider {
 
   private async resolveFileHandle(
     relativePath: string,
-    options: { create: boolean }
+    options: { create: boolean; root?: FileSystemDirectoryHandle }
   ): Promise<FileSystemFileHandle> {
     const parentPath = getParentPath(relativePath);
     const filename = getBasename(relativePath);
     if (!filename) {
       throw new ProviderError(`Invalid file path '${relativePath}'`, 'filesystem', 'INVALID_PATH');
     }
-    const parent = parentPath
-      ? await this.resolveDirectoryHandle(parentPath, { create: options.create })
-      : this.requireRoot();
+    const parent = await this.resolveDirectoryHandle(parentPath, options);
     return parent.getFileHandle(filename, { create: options.create });
   }
 
@@ -775,14 +774,19 @@ export class FilesystemProvider implements SyncProvider {
    * spelled like, is another spelling of one that is. `isSameEntry` cannot tell, it
    * compares the paths the handles were asked for.
    */
-  async isSameFile(path: string, other: string): Promise<boolean> {
+  async isSameFile(
+    path: string,
+    other: string,
+    root?: FileSystemDirectoryHandle
+  ): Promise<boolean> {
     if (foldFolderName(path) !== foldFolderName(other)) return false;
     const held = splitPathSegments(path);
     const asked = splitPathSegments(other);
     for (const [i, name] of asked.entries()) {
       if (name === held[i]) continue;
       const parent = await this.resolveDirectoryHandle(held.slice(0, i).join('/'), {
-        create: false
+        create: false,
+        root
       });
       for await (const entry of parent.values()) if (entry.name === name) return false;
       try {
@@ -798,32 +802,41 @@ export class FilesystemProvider implements SyncProvider {
   }
 
   /** The last line of every rename here: it ends with deleting the file it copied. */
-  private async assertOtherName(path: string, newPath: string): Promise<void> {
-    if (await this.isSameFile(path, newPath)) {
+  private async assertOtherName(
+    path: string,
+    newPath: string,
+    root: FileSystemDirectoryHandle
+  ): Promise<void> {
+    if (await this.isSameFile(path, newPath, root)) {
       throw pageFolderRefusal.sameName(this, path, newPath);
     }
   }
 
-  async renameFile(file: CloudFileMetadata, newPath: string): Promise<CloudFileMetadata> {
+  /** Every step in one folder, `within` or the one picked now: the last deletes the old file. */
+  async renameFile(
+    file: CloudFileMetadata,
+    newPath: string,
+    within?: FileSystemDirectoryHandle
+  ): Promise<CloudFileMetadata> {
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
     try {
-      this.requireRoot();
+      const root = within ?? this.requireRoot();
       if (file.path === normalizedNewPath) {
         return file;
       }
-      await this.assertOtherName(file.fileId, normalizedNewPath);
+      await this.assertOtherName(file.fileId, normalizedNewPath, root);
 
       // Read source
       let sourceFile: File;
       try {
-        const sourceHandle = await this.resolveFileHandle(file.fileId, { create: false });
+        const sourceHandle = await this.resolveFileHandle(file.fileId, { create: false, root });
         sourceFile = await sourceHandle.getFile();
       } catch (error) {
         if (error instanceof Error && error.name === 'NotFoundError') {
           // Idempotent retry: copy-then-delete isn't atomic, so a prior attempt
           // may have completed. Source gone + destination matching the source's
           // recorded size = already renamed (same convergence rule as WebDAV).
-          const converged = await this.findConvergedRename(file, normalizedNewPath);
+          const converged = await this.findConvergedRename(root, file, normalizedNewPath);
           if (converged) return converged;
         }
         throw error;
@@ -836,7 +849,8 @@ export class FilesystemProvider implements SyncProvider {
       let existingDestFile: File | null = null;
       try {
         const existingDestHandle = await this.resolveFileHandle(normalizedNewPath, {
-          create: false
+          create: false,
+          root
         });
         existingDestFile = await existingDestHandle.getFile();
       } catch (error) {
@@ -853,7 +867,7 @@ export class FilesystemProvider implements SyncProvider {
       }
 
       // Write to destination
-      const destHandle = await this.resolveFileHandle(normalizedNewPath, { create: true });
+      const destHandle = await this.resolveFileHandle(normalizedNewPath, { create: true, root });
       const writable = await destHandle.createWritable();
       try {
         await writable.write(sourceFile);
@@ -862,10 +876,10 @@ export class FilesystemProvider implements SyncProvider {
       }
 
       // Delete source
-      const sourceParentPath = getParentPath(file.fileId);
-      const sourceParent = sourceParentPath
-        ? await this.resolveDirectoryHandle(sourceParentPath, { create: false })
-        : this.requireRoot();
+      const sourceParent = await this.resolveDirectoryHandle(getParentPath(file.fileId), {
+        create: false,
+        root
+      });
       await sourceParent.removeEntry(getBasename(file.fileId));
 
       console.log(`✅ Renamed ${file.path} → ${normalizedNewPath} in filesystem`);
@@ -888,11 +902,12 @@ export class FilesystemProvider implements SyncProvider {
    * metadata, or null when there is no matching destination.
    */
   private async findConvergedRename(
+    root: FileSystemDirectoryHandle,
     file: CloudFileMetadata,
     normalizedNewPath: string
   ): Promise<CloudFileMetadata | null> {
     try {
-      const destHandle = await this.resolveFileHandle(normalizedNewPath, { create: false });
+      const destHandle = await this.resolveFileHandle(normalizedNewPath, { create: false, root });
       const destFile = await destHandle.getFile();
       if (typeof file.size === 'number' && destFile.size === file.size) {
         console.log(`↩️ ${normalizedNewPath} already at destination (idempotent retry)`);
@@ -919,24 +934,24 @@ export class FilesystemProvider implements SyncProvider {
   }
 
   private async renameFolderInner(oldPath: string, newPath: string): Promise<CloudFileMetadata[]> {
-    this.requireRoot();
+    const root = this.requireRoot();
     const normalizedOld = oldPath.replace(/^\/+|\/+$/g, '');
     const normalizedNew = newPath.replace(/^\/+|\/+$/g, '');
     if (normalizedOld === normalizedNew) {
-      const all = await this.listCloudVolumes();
+      const all = await this.listDirectoryTree(root, '');
       return all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
     }
 
-    await this.assertOtherName(normalizedOld, normalizedNew);
+    await this.assertOtherName(normalizedOld, normalizedNew, root);
 
     // List all files currently under the old folder and rename each one
-    const all = await this.listCloudVolumes();
+    const all = await this.listDirectoryTree(root, '');
     const affected = all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
     const renamed: CloudFileMetadata[] = [];
     for (const file of affected) {
       const suffix = file.path.slice(normalizedOld.length);
       const target = `${normalizedNew}${suffix}`;
-      renamed.push(await this.renameFile(file, target));
+      renamed.push(await this.renameFile(file, target, root));
     }
 
     // Best-effort cleanup of the now-empty old folder. Only `affected` (the
@@ -947,7 +962,7 @@ export class FilesystemProvider implements SyncProvider {
     // "Series/Archive"): the renamed files now live under the old folder.
     const newNestsUnderOld = normalizedNew.startsWith(`${normalizedOld}/`);
     if (!newNestsUnderOld) {
-      await this.removeDirectoryIfEmpty(normalizedOld);
+      await this.removeDirectoryIfEmpty(normalizedOld, root);
     }
 
     console.log(`✅ Renamed folder ${normalizedOld} → ${normalizedNew} in filesystem`);
@@ -979,20 +994,23 @@ export class FilesystemProvider implements SyncProvider {
    * Remove a directory only if it is verifiably empty — never recursive.
    * Best-effort: an orphaned empty directory is harmless.
    */
-  async removeDirectoryIfEmpty(relativePath: string): Promise<void> {
-    if (!this.isAuthenticated()) return;
+  async removeDirectoryIfEmpty(
+    relativePath: string,
+    root: FileSystemDirectoryHandle | null = this.rootHandle
+  ): Promise<void> {
+    if (!root) return;
     const normalized = relativePath.replace(/^\/+|\/+$/g, '');
     if (!normalized) return;
     try {
-      const dir = await this.resolveDirectoryHandle(normalized, { create: false });
+      const dir = await this.resolveDirectoryHandle(normalized, { create: false, root });
       for await (const _entry of dir.values()) {
         void _entry;
         return; // any entry → not empty → keep
       }
-      const parentPath = getParentPath(normalized);
-      const parent = parentPath
-        ? await this.resolveDirectoryHandle(parentPath, { create: false })
-        : this.requireRoot();
+      const parent = await this.resolveDirectoryHandle(getParentPath(normalized), {
+        create: false,
+        root
+      });
       await parent.removeEntry(getBasename(normalized));
       console.log(`✅ Pruned empty folder '${normalized}' from filesystem`);
     } catch {

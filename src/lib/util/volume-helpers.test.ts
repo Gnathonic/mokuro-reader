@@ -5,8 +5,7 @@ import {
   isVolumeFinished,
   isSeriesFinished,
   getCurrentPage,
-  getProgressDisplay,
-  pageCountToFinish
+  getProgressDisplay
 } from './volume-helpers';
 
 describe('isVolumeComplete', () => {
@@ -165,45 +164,6 @@ describe('isVolumeFinished', () => {
     expect(isVolumeFinished(vol(200), { progress: 0, completed: false })).toBe(false);
     // Page 0 is "never opened", not "one from the end", even on a one-page volume.
     expect(isVolumeFinished(vol(1), undefined)).toBe(false);
-  });
-});
-
-describe('a volume read page by page from its page folder', () => {
-  const stream = { account_scope: 'webdav:a', provider: 'webdav' as const, path: 'S/V' };
-  const cloudPageFolder = { provider: 'webdav' as const, folderId: 'f', path: 'S/V' };
-  const NOT_HERE = [
-    ['opened here', { metadata_only: true as const, stream }],
-    [
-      'its files removed, its page folder listed',
-      { metadata_only: true as const, cloudPageFolder }
-    ],
-    ['never opened here', { isPlaceholder: true, cloudPageFolder }]
-  ] as const;
-  const count = { volume_uuid: 'v-1', page_count: 200 };
-
-  it.each(NOT_HERE)('%s: only the flag says it is finished', (_what, row) => {
-    const volume = { ...count, ...row };
-    // The last page may never have come, and nobody but the reader knows.
-    for (const progress of [199, 200]) {
-      expect(isVolumeFinished(volume, { progress })).toBe(false);
-      expect(isVolumeFinished(volume, { progress, completed: true })).toBe(true);
-      expect(isSeriesFinished([volume], { 'v-1': { progress } })).toBe(false);
-    }
-    expect(pageCountToFinish(volume)).toBe(0);
-    expect(getProgressDisplay(199, 200, 1, pageCountToFinish(volume))).toBe('199 / 200');
-    expect(getProgressDisplay(200, 200, 1, pageCountToFinish(volume))).toBe('200 / 200');
-  });
-
-  it.each([
-    ['installed', {}],
-    ['installed after it was streamed', { cloudPageFolder }],
-    ['of an archive, its files removed', { metadata_only: true as const }],
-    ['of an archive, never here', { isPlaceholder: true }]
-  ])('%s: its page says so, as ever', (_what, row) => {
-    const volume = { ...count, ...row };
-    expect(isVolumeFinished(volume, { progress: 199 })).toBe(true);
-    expect(isVolumeFinished(volume, { progress: 200 })).toBe(true);
-    expect(getProgressDisplay(199, 200, 1, pageCountToFinish(volume))).toBe('200 / 200');
   });
 });
 

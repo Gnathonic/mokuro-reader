@@ -9,10 +9,10 @@ import { downloadSourceOf, getCloudProvider } from './cloud-fields';
 import { promptConfirmationWith } from './modals';
 import { isBackedUpAsPages, queuePageFolderBackup } from './page-folder-upload';
 import { cacheManager } from './sync/cache-manager';
-import { LISTING_FAILED_CODE, PAGE_FOLDER_CODE, pageFolderRefusal } from './sync/page-folder-guard';
+import { isRefusal, pageFolderRefusal } from './sync/page-folder-guard';
 import type { PageFolderMap } from './sync/page-folders';
 import { PROVIDER_SHORT_LABELS } from './sync/provider-display';
-import { ProviderError, type PageFolder, type ProviderType } from './sync/provider-interface';
+import type { PageFolder, ProviderType } from './sync/provider-interface';
 import { isUploadUnfinished } from './sync/unfinished-uploads';
 import { unifiedCloudManager } from './sync/unified-cloud-manager';
 
@@ -105,12 +105,9 @@ export function folderDeleteRefusal(type: ProviderType): string {
   return pageFolderRefusal.deleteFolder({ type, name: PROVIDER_SHORT_LABELS[type] }).message;
 }
 
-/** The cloud manager's own words when it refused because of a page folder, else `otherwise`. */
+/** The cloud manager's own words when it refused, else `otherwise`. */
 export function deleteErrorMessage(error: unknown, otherwise: string): string {
-  const refused =
-    error instanceof ProviderError &&
-    (error.code === PAGE_FOLDER_CODE || error.code === LISTING_FAILED_CODE);
-  return refused ? error.message : otherwise;
+  return isRefusal(error) ? error.message : otherwise;
 }
 
 const ASKED_KEY = 'page_folder_backup_asked';

@@ -225,6 +225,17 @@ describe('a scoped listing replaces one folder (queue file v2: the scoped pull)'
     expect(paths()).toEqual(['Other/Other 01.cbz', 'Saga/Saga 01.cbz', 'Saga/Saga 01.mokuro']);
   });
 
+  it('replaces a folder inside a series where the series is filed: no file is held twice', async () => {
+    const inside = [file('Saga/Side/1.cbz'), file('Saga/Side/2.cbz')];
+    await replaceFolderInStore(store, true, 'Saga', async () => [file('Saga/3.cbz'), ...inside]);
+    const held = store.read();
+    await replaceFolderInStore(store, true, 'Saga/Side', async () => inside);
+    expect(store.read()).toBe(held);
+    await replaceFolderInStore(store, true, 'Saga/Side', async () => inside.slice(1));
+    expect([...store.read().keys()].sort()).toEqual(['Other', 'Saga']);
+    expect(paths()).toEqual(['Other/Other 01.cbz', 'Saga/3.cbz', 'Saga/Side/2.cbz']);
+  });
+
   it('an empty folder listing removes the folder', async () => {
     await replaceFolderInStore(store, true, 'Saga', async () => []);
     expect([...store.read().keys()]).toEqual(['Other']);

@@ -147,33 +147,34 @@ describe.skipIf(!cloudsimForSuite()).each(CLOUDS)('a page folder on $type', (clo
       .map((file) => `${file.path.replace('mokuro-reader/', '')} ${file.sha256}`)
       .sort();
 
-  it('completes a half upload beside an archive, then a second press sends nothing', async () => {
+  /** Installed volumes of the series `S`, each with these pages. */
+  async function install(pages: Record<string, Uint8Array<ArrayBuffer>>, ...titles: string[]) {
     const { db } = await import('#lib/catalog/db.js');
-    const { cacheManager } = await import('#lib/util/sync/cache-manager.js');
-    const upload = await import('#lib/util/page-folder-upload.js');
-    const volume = async (volume_title: string): Promise<VolumeMetadata> => {
-      const row: VolumeMetadata = {
-        volume_uuid: `uuid-${volume_title}`,
-        volume_title,
-        series_uuid: 'series',
-        series_title: 'S',
-        mokuro_version: '0.2.0',
-        page_count: NAMES.length,
-        character_count: 0,
-        page_char_counts: []
-      };
-      await db.volumes.put(row);
-      return row;
-    };
     const files = Object.fromEntries(
-      Object.entries(PAGES).map(([name, bytes]) => [name, new File([bytes], name)])
+      Object.entries(pages).map(([name, bytes]) => [name, new File([bytes], name)])
     );
     vi.spyOn(db.volume_files, 'get').mockImplementation((async (volume_uuid: string) => ({
       volume_uuid,
       files
     })) as never);
+    const volumes = titles.map((volume_title): VolumeMetadata => ({
+      volume_uuid: `uuid-${volume_title}`,
+      volume_title,
+      series_uuid: 'series',
+      series_title: 'S',
+      mokuro_version: '0.2.0',
+      page_count: NAMES.length,
+      character_count: 0,
+      page_char_counts: []
+    }));
+    await db.volumes.bulkPut(volumes);
+    return volumes;
+  }
 
-    const volumes = [await volume('Vol 1'), await volume('Vol 2')];
+  it('completes a half upload beside an archive, then a second press sends nothing', async () => {
+    const { cacheManager } = await import('#lib/util/sync/cache-manager.js');
+    const upload = await import('#lib/util/page-folder-upload.js');
+    const volumes = await install(PAGES, 'Vol 1', 'Vol 2');
     upload.queuePageFolderBackup(volumes);
     await upload.pageFolderBackupSettled();
     expect(ui.notifyError.mock.calls).toEqual([]);
@@ -210,5 +211,21 @@ describe.skipIf(!cloudsimForSuite()).each(CLOUDS)('a page folder on $type', (clo
     // The simulator refuses Drive's query by image type; the listing then does without it.
     const violations = await sim.takeViolations();
     expect(violations.filter((said) => !said.includes('mimeType'))).toEqual([]);
+  }, 60_000);
+
+  it('keeps pages that lie in folders of their own in one volume', async () => {
+    const { cacheManager } = await import('#lib/util/sync/cache-manager.js');
+    const upload = await import('#lib/util/page-folder-upload.js');
+    const names = ['a/001.jpg', 'a/002.jpg', 'b/001.jpg', 'b/002.jpg'];
+    const nested = Object.fromEntries(names.map((name, i) => [name, page(i + 20)]));
+    const [row] = await install(nested, 'Vol 3');
+    upload.queuePageFolderBackup([row]);
+    await upload.pageFolderBackupSettled();
+    expect(ui.notifyError.mock.calls).toEqual([]);
+    const own = cacheManager.getPageFolders('S').filter(({ path }) => path === 'S/Vol 3');
+    expect(own).toHaveLength(1);
+    const listed = await active.provider!.pages!.listPages(own[0]);
+    expect(listed.map((entry) => entry.name)).toEqual(names);
+    expect(upload.isBackedUpAsPages(row)).toBe(true);
   }, 60_000);
 });

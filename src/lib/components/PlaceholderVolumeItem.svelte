@@ -125,7 +125,7 @@
         const cloudFile: CloudFileMetadata = {
           provider: cloudProvider,
           fileId: cloudFileId,
-          path: `${volume.series_title}/${volume.volume_title}`,
+          path: volume.cloudPath ?? `${volume.series_title}/${volume.volume_title}.cbz`,
           modifiedTime: getCloudModifiedTime(volume) || new Date().toISOString(),
           size: cloudSize || 0
         };

@@ -27,6 +27,26 @@ export const LISTING_FAILED_CODE = 'LISTING_FAILED';
 /** A rename to a name the provider holds for the one the file has (`SyncProvider.isSameFile`). */
 export const SAME_NAME_CODE = 'SAME_NAME';
 
+/** Refused with a message for the user: show it as it is, never as a count or a failure. */
+export function isRefusal(error: unknown): error is ProviderError {
+  return (
+    error instanceof ProviderError &&
+    (error.code === PAGE_FOLDER_CODE || error.code === LISTING_FAILED_CODE)
+  );
+}
+
+/**
+ * Those of `shown` that `listed` does not have at their place: the same file by its id,
+ * under the same path. An id outlives a rename and a path outlives a replacement.
+ */
+export function filesNotIn<T extends Pick<CloudFileMetadata, 'fileId' | 'path'>>(
+  shown: readonly T[],
+  listed: readonly Pick<CloudFileMetadata, 'fileId' | 'path'>[]
+): T[] {
+  const pathOf = new Map(listed.map(({ fileId, path }) => [fileId, path]));
+  return shown.filter(({ fileId, path }) => pathOf.get(fileId) !== path);
+}
+
 type Listed = Pick<CloudFileMetadata, 'path'>;
 type Named = Pick<SyncProvider, 'name' | 'type'>;
 
@@ -213,11 +233,12 @@ export const pageFolderRefusal = {
       `This device is no longer signed in to that account in ${provider.name}. The rest was left as it was.`,
       LISTING_FAILED_CODE
     ),
-  /** A series or a volume. */
-  moved: (provider: Named, title: string) =>
+  /** `title`: of a volume that the user was shown and that is not listed at its place now. */
+  notThere: (provider: Named, title: string) =>
     refuse(
       provider,
-      `'${title}' was renamed, moved or replaced in ${provider.name} since it was listed. Nothing was deleted.`,
+      `'${title}' is not there any more in ${provider.name}. It was renamed, moved or deleted ` +
+        'since the list was made. Nothing was deleted. Look again.',
       LISTING_FAILED_CODE
     )
 };

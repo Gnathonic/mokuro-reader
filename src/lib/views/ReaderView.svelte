@@ -31,7 +31,7 @@
   // A volume whose pages are not here is opened from its page folder first, and
   // that can change its uuid. Nothing is started or stored under the routed one
   // before: `volumeId` is empty until the uuid is final.
-  let ready = $state.raw<{ id: string; opened: boolean; streamed?: boolean } | null>(null);
+  let ready = $state.raw<{ id: string; opened: boolean } | null>(null);
   let attempt = $state(0);
   $effect(() => {
     const id = routedId;
@@ -50,7 +50,7 @@
       (opened) => {
         if (control.signal.aborted) return;
         if (opened === 'not-streamable') notHere();
-        else ready = { id: opened.uuid, opened: true, streamed: !opened.installed };
+        else ready = { id: opened.uuid, opened: true };
       },
       () => {
         // Left, or `streamOpening` says what went wrong.
@@ -159,7 +159,7 @@
     let live = true;
     void checkPositionsOnOpen(id).finally(() => {
       if (!live) return;
-      startVisit(id, Date.now(), { streamed: !!ready?.streamed });
+      startVisit(id);
       positionsChecked = true;
     });
     return () => {

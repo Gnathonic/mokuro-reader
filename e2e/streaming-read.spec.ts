@@ -145,9 +145,7 @@ test.describe('1. a page folder never opened before', () => {
     expect(await storedRecord(page, uuid)).toMatchObject({ progress: 3, completed: false });
   });
 
-  test('read to its end elsewhere, and only the place has come: it was finished there and then', async ({
-    context
-  }) => {
+  test('read to its end elsewhere: with the place alone it is finished', async ({ context }) => {
     const stub = new WebDavStub();
     exploded(stub, SERIES, 'Vol 1', { pages: 6 });
     const uuid = uuidOf(SERIES, 'Vol 1');
@@ -156,19 +154,15 @@ test.describe('1. a page folder never opened before', () => {
     const page = await connected(context, stub);
     await settled(page, stub);
     elsewhereAt(stub, uuid, 6, elsewhere);
-    const progress = `${ROOT}/volume-data.json`;
-    stub.delays.set(progress, 3000);
-    const from = stub.log.length;
     await pick(page, 'Vol 1');
     await expectPage(page, 5);
-    const there = new Date(elsewhere).toISOString();
-    const place = { progress: 6, lastProgressUpdate: there };
-    expect(await storedRecord(page, uuid)).toMatchObject({ ...place, completed: false });
-    await expect
-      .poll(() => storedRecord(page, uuid), { timeout: 15_000 })
-      .toEqual({ ...place, completed: true, completedAt: there });
-    const asked = stub.log.slice(from).filter(({ path }) => path === progress);
-    expect(asked.some(({ method }) => method === 'GET')).toBe(true);
+    expect(await storedRecord(page, uuid)).toMatchObject({
+      progress: 6,
+      lastProgressUpdate: new Date(elsewhere).toISOString()
+    });
+    await page.goBack();
+    // The card says so by its colour, as of every finished volume.
+    await expect(counter(page, 6, 6).locator('..')).toHaveClass(/text-green-400/);
   });
 
   test('a press on the cover opens it, also when the cover arrives before the release', async ({
@@ -409,6 +403,39 @@ test.describe('a scroll strip and pages that are not here yet', () => {
   }
 });
 
+test.describe('horizontal, raw scans: page 1 is in the middle the first time too', () => {
+  for (const [what, size, shape, zoom] of [
+    ['tall ones on a phone', { width: 390, height: 844 }, [400, 2400], 'zoomFitToScreen'],
+    ['wide ones', { width: 1920, height: 1080 }, [1300, 900], 'zoomFitToScreen'],
+    ['wider than the window', { width: 390, height: 844 }, [600, 900], 'zoomOriginal']
+  ] as [string, { width: number; height: number }, [number, number], 'zoomOriginal'][]) {
+    test(what, async ({ context }) => {
+      const stub = new WebDavStub();
+      exploded(stub, SERIES, 'Scans', { pages: 6, mokuro: false });
+      for (let i = 0; i < 6; i++) {
+        stub.file(pagePath(SERIES, 'Scans', i), solidPng(...shape, colourOf(i)));
+      }
+      const page = await connected(context, stub);
+      await page.setViewportSize(size);
+      await readInStrip(page, 'horizontal', zoom);
+      const uuid = () => page.evaluate(() => location.hash.split('/').pop()!);
+      const places: number[][] = [];
+      for (let opening = 0; opening < 2; opening++) {
+        await pick(page, 'Scans');
+        await expectPage(page, 0);
+        await page.waitForTimeout(1500);
+        const { x, y, width, height } = (await page
+          .locator('[data-page-index="0"]')
+          .boundingBox())!;
+        places.push([x, y, width, height].map(Math.round));
+        expect((await storedRecord(page, await uuid()))?.completed ?? false).toBe(false);
+      }
+      const [first, second] = places;
+      first.forEach((at, i) => expect(Math.abs(at - second[i])).toBeLessThanOrEqual(1));
+    });
+  }
+});
+
 test.describe('a scroll strip and the end of a volume', () => {
   const left = async (page: Page, uuid: string) => {
     await openSeries(page, SERIES);
@@ -473,6 +500,114 @@ test.describe('a scroll strip and the end of a volume', () => {
       expect(await left(page, uuid)).toMatchObject({ progress: 6, completed: true });
     });
   }
+
+  const UPRIGHT = { width: 390, height: 844 };
+  const SIDEWAYS = { width: 844, height: 390 };
+  for (const [what, size, last] of [
+    ['upright', UPRIGHT, undefined],
+    ['upright, a last page wider than two screens', UPRIGHT, [1800, 900]],
+    ['on its side, three pages on screen', SIDEWAYS, undefined],
+    ['on its side, a short last page', SIDEWAYS, [300, 900]],
+    ['on its side, a last page wider than the screen', SIDEWAYS, [2100, 900]]
+  ] as [string, { width: number; height: number }, [number, number] | undefined][]) {
+    test(`horizontal, a phone ${what}: drawn to the end of the last page without a rest`, async ({
+      context
+    }) => {
+      const stub = new WebDavStub();
+      exploded(stub, SERIES, 'Vol 1', { pages: 7, last });
+      const page = await connected(context, stub);
+      await page.setViewportSize(size);
+      await readInStrip(page, 'horizontal');
+      await pick(page, 'Vol 1');
+      await expectPage(page, 0);
+      await page.waitForTimeout(500);
+      const uuid = uuidOf(SERIES, 'Vol 1');
+      expect((await storedRecord(page, uuid))?.completed ?? false).toBe(false);
+
+      /** How far the last page goes on beyond the left edge of the window. */
+      const beyond = () =>
+        page.evaluate(() => {
+          const pages = document.querySelectorAll('.scrollbar-hide > div > div > .relative');
+          return -pages[pages.length - 1].getBoundingClientRect().left;
+        });
+      const y = size.height / 2;
+      for (let far = await beyond(); far > 0; far -= size.width - 40) {
+        await page.mouse.move(20, y);
+        await page.mouse.down();
+        await page.mouse.move(20 + Math.min(far, size.width - 40), y, { steps: 2 });
+        await page.mouse.up();
+      }
+      expect(Math.abs(await beyond())).toBeLessThan(2);
+      await expect
+        .poll(() => storedRecord(page, uuid))
+        .toMatchObject({ completed: true, completedAt: expect.any(String) });
+      const record = await left(page, uuid);
+      expect(record).toMatchObject({ completed: true });
+      expect(record!.progress).toBeGreaterThanOrEqual(6);
+      await expect(page.getByText('7 / 7')).toBeVisible();
+    });
+  }
+
+  test.describe('horizontal, a phone: swiped to the end, the browser scrolling by itself', () => {
+    test.use({ hasTouch: true });
+    test.skip(({ browserName }) => browserName !== 'chromium', 'only Chromium takes real touches');
+
+    for (const [what, size, last] of [
+      ['upright', UPRIGHT, undefined],
+      ['upright, a last page wider than two screens', UPRIGHT, [1800, 900]],
+      ['on its side, a last page wider than the screen', SIDEWAYS, [2400, 900]]
+    ] as [string, { width: number; height: number }, [number, number] | undefined][]) {
+      for (const way of ['from a text box', 'with a rest on the way'] as const) {
+        test(`${what}, ${way}`, async ({ context }) => {
+          const stub = new WebDavStub();
+          exploded(stub, SERIES, 'Vol 1', { pages: 8, last });
+          const page = await connected(context, stub);
+          await page.setViewportSize(size);
+          await readInStrip(page, 'horizontal');
+          await pick(page, 'Vol 1');
+          await expectPage(page, 0);
+          await page.waitForTimeout(500);
+          const cdp = await context.newCDPSession(page);
+          const touch = (type: string, x?: number, y?: number) =>
+            cdp.send('Input.dispatchTouchEvent', {
+              type: type as 'touchStart',
+              touchPoints: x === undefined ? [] : [{ x, y: y! }]
+            });
+          /** The leftmost text box in the window, and how far the last page goes on beyond it. */
+          const look = () =>
+            page.evaluate(() => {
+              const pages = document.querySelectorAll('.scrollbar-hide > div > div > .relative');
+              const boxes = [...document.querySelectorAll('.textBox')]
+                .map((box) => box.getBoundingClientRect())
+                .filter((box) => box.left >= 0 && box.right < innerWidth - 40)
+                .sort((a, b) => a.left - b.left);
+              return {
+                beyond: -pages[pages.length - 1].getBoundingClientRect().left,
+                box: boxes[0] && { x: boxes[0].left + 5, y: boxes[0].top + 20 }
+              };
+            });
+          for (let i = 0; i < 60; i++) {
+            const { beyond, box } = await look();
+            if (beyond <= 0) break;
+            const from = way === 'from a text box' && box ? box : { x: 20, y: size.height - 20 };
+            const to = size.width - 10;
+            const middle = (from.x + to) / 2;
+            await touch('touchStart', from.x, from.y);
+            for (let x = from.x; x < middle; x += 30) await touch('touchMove', x, from.y);
+            if (way === 'with a rest on the way') await page.waitForTimeout(250);
+            for (let x = middle; x <= to; x += 30) await touch('touchMove', x, from.y);
+            await touch('touchEnd');
+            await page.waitForTimeout(400);
+          }
+          expect((await look()).beyond).toBeLessThanOrEqual(0);
+          await expect
+            .poll(() => storedRecord(page, uuidOf(SERIES, 'Vol 1')))
+            .toMatchObject({ completed: true, progress: expect.any(Number) });
+          expect(await storedProgress(page, uuidOf(SERIES, 'Vol 1'))).toBeGreaterThanOrEqual(7);
+        });
+      }
+    }
+  });
 
   for (const [mode, back] of [
     ['vertical', 'PageUp'],

@@ -190,9 +190,9 @@ test.describe('6. download for offline', () => {
         await page.waitForTimeout(600);
       }
       const { uuid } = await stored();
-      // Not the last page: a volume left there asks about a re-read when it opens.
+      // Before the last two pages: a volume left there asks about a re-read when it opens.
       const left = async () => pages - ((await storedProgress(page, uuid)) ?? 0);
-      await expect.poll(left).toBeGreaterThan(0);
+      await expect.poll(left).toBeGreaterThan(1);
       await expect.poll(left).toBeLessThan(8);
       await goHash(page, '#/catalog');
       await openSeries(page, SERIES);

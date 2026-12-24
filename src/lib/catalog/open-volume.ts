@@ -121,8 +121,8 @@ const runs = new Map<string, Run>();
  * `AbortError`; it rejects too when the volume could not be opened, with
  * `streamOpening` at `failed`. Another call tries again.
  *
- * `not-streamable` also for a folder that lists 0 pages beside an archive: a
- * leftover some providers cannot tell from a volume (`recogniseFolder`). If
+ * `not-streamable` also for a folder that lists 0 pages beside an archive: it
+ * was emptied since the library was listed (`recogniseFolder`). If
  * {@link openVolume} picked it, the archive's download is queued then, as the
  * pick would have; never `atEdge`, for a link or a reload. And for one whose
  * listing rejects with `nested` (`noteNestedFolder`). Without an archive,

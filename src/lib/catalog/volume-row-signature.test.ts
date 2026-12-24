@@ -47,6 +47,11 @@ describe('volumeRowSignature', () => {
     expect(volumeRowSignature(imageOnly({ character_count: 42, page_char_counts: [20, 42] }))).toBe(
       base
     );
+    // A streamed one lists its folder itself, and has the pages before its row tells of them.
+    const streamed = (over: Partial<VolumeMetadata> = {}) =>
+      volumeRowSignature(imageOnly({ metadata_only: true, ...over }));
+    expect(streamed({ page_count: 9 })).toBe(streamed());
+    expect(volumeRowSignature(imageOnly({ page_count: 9 }))).not.toBe(base);
     // Writing real primary OCR onto the same image-only row still invalidates the signature.
     expect(volumeRowSignature(imageOnly({ mokuro_version: '0.2.5' }))).not.toBe(base);
     expect(volumeRowSignature(imageOnly({ ocr_edited_at: '2026-12-13T00:00:00Z' }))).not.toBe(base);

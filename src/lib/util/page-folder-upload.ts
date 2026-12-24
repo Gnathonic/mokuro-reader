@@ -71,6 +71,14 @@ const SIGN_OUT_WAIT_MS = 10_000;
 
 /** Trying again would change nothing. The message is for the user. */
 class PageFolderRefused extends Error {}
+/** A listing lacks pages this run sent. It asks again; sent again, a page may be there twice. */
+class PagesGone extends Error {
+  constructor(count: number) {
+    super(
+      `${count} ${count === 1 ? 'page is' : 'pages are'} not in the folder any more. Back it up again.`
+    );
+  }
+}
 
 const FINAL_CODES = new Set([
   'QUOTA_EXCEEDED',
@@ -298,10 +306,11 @@ interface Place {
 }
 
 class PageFolderUpload {
-  /** The pages this run sent: a listing right after an upload may still lack them. */
+  /** The pages this run sent. A listing that lacks one lags, or another device took it away. */
   readonly sent = new Set<string>();
   /** Sent last in the next round, so that one bad page does not hold up the others. */
   private readonly failed = new Set<string>();
+  private folders: DriveFolders = new Map();
 
   constructor(
     private readonly job: Job,
@@ -325,10 +334,11 @@ class PageFolderUpload {
         const place = await this.findPlace();
         const listed = place.folder ? await this.listPages(place.folder) : [];
         const pages = pagesToSend(files, absent, listed, place.path);
-        const missing = missingPages(this.job.provider, pages, listed, place.path).filter(
-          (name) => !this.sent.has(name)
-        );
+        const unseen = missingPages(this.job.provider, pages, listed, place.path);
+        const missing = unseen.filter((name) => !this.sent.has(name));
         if (missing.length === 0) {
+          // The `.mokuro` says that every page is there, and only the listing knows.
+          if (unseen.length > 0) throw new PagesGone(unseen.length);
           const withText = await this.finish(row, place);
           noteUpload(this.job.provider, place.path, false);
           return withText;
@@ -432,7 +442,9 @@ class PageFolderUpload {
     missing: string[]
   ): Promise<void> {
     const { provider, series } = this.job;
-    const deliver = await pageSender(provider, place.path);
+    // By its id, not by its name: the listing knows a folder that Drive's search may not find yet.
+    if (place.folder) this.folders.set(place.path, Promise.resolve(place.folder.folderId));
+    const deliver = await pageSender(provider, place.path, this.folders);
     let done = pages.size - missing.length;
     const send = async (name: string) => {
       this.stopIfUnwanted();
@@ -442,6 +454,8 @@ class PageFolderUpload {
         await deliver(name, (await toRasterImageFile(page, name)) ?? displayableImageBlob(page));
       } catch (error) {
         this.failed.add(name);
+        // For the next round: what is under way goes where this round began.
+        this.folders = new Map();
         throw error;
       }
       this.sent.add(name);
@@ -451,7 +465,7 @@ class PageFolderUpload {
     if (!place.folder && this.sent.size === 0) {
       // One page makes the folder. The next round lists it, so that a provider
       // that guards the pages of listed folders knows this one.
-      await prepareSeriesUploadTarget(provider, series);
+      if (provider.type !== 'google-drive') await prepareSeriesUploadTarget(provider, series);
       return send(missing[0]);
     }
     // Two uploads that make one folder at once make two on Drive and MEGA.
@@ -570,28 +584,54 @@ function missingPages(
   });
 }
 
-/** Sends one page into the folder. Made anew for every round: a folder can be gone by then. */
+/**
+ * The ids of Google Drive's folders by path: the series, the volume and its subfolders.
+ * Kept from round to round: its search may not find a new folder yet, and a second of that
+ * name would be made. Not after an upload that failed: a folder may be in the trash.
+ */
+type DriveFolders = Map<string, Promise<string>>;
+
+/** One folder, found or made in the one above it, whose id is known by then. */
+function driveFolder(provider: SyncProvider, path: string, known: DriveFolders): Promise<string> {
+  const held = known.get(path);
+  if (held) return held;
+  const above = folderOf(path);
+  const found = (async () => {
+    const target = above
+      ? await provider.prepareUploadTarget?.(
+          basename(path),
+          await driveFolder(provider, above, known)
+        )
+      : await prepareSeriesUploadTarget(provider, path);
+    return (target as { seriesFolderId: string }).seriesFolderId;
+  })();
+  known.set(path, found);
+  return found;
+}
+
+/** Sends one page into the folder. */
 async function pageSender(
   provider: SyncProvider,
-  path: string
+  path: string,
+  folders: DriveFolders
 ): Promise<(name: string, page: Blob) => Promise<unknown>> {
   if (provider.type !== 'google-drive') {
     return (name, page) => provider.uploadFile(`${path}/${name}`, page);
   }
   // `uploadFile` would look up every folder on the way for every page.
   const { googleDriveCore } = await import('./sync/core/providers/google-drive-core');
-  const targets = new Map<string, Promise<Record<string, unknown> | void>>();
   return async (name, page) => {
     const folder = [path, folderOf(name)].filter(Boolean).join('/');
-    const target = targets.get(folder) ?? prepareSeriesUploadTarget(provider, folder);
-    targets.set(folder, target);
-    const [token, into] = await Promise.all([provider.getWorkerUploadCredentials?.(), target]);
+    const [token, seriesFolderId] = await Promise.all([
+      provider.getWorkerUploadCredentials?.(),
+      driveFolder(provider, folder, folders)
+    ]);
     return googleDriveCore.uploadFile({
       seriesTitle: folder,
       filename: basename(name),
       blob: page,
       mimeType: page.type,
-      credentials: { ...token, ...into },
+      credentials: { ...token, seriesFolderId },
       refreshAuth: async (staleAuthorization) => {
         const answer = await answerAuthRefresh({
           type: 'auth-refresh',

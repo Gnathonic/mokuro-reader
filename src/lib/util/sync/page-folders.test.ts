@@ -62,10 +62,7 @@ describe.each(PAGE_FOLDER_VECTORS)('recognition: $name', (vector) => {
 
   it.each(Object.keys(PROVIDERS))('on %s', (kind) => {
     const { pages, nested } = recogniseWithLooks(vector, kind);
-    const blind =
-      kind === 'OneDrive, WebDAV shallow' ||
-      (kind === 'Google Drive' && vector.untilOpened?.onDrive);
-    const expected = (blind && vector.untilOpened) || vector;
+    const expected = (kind === 'OneDrive, WebDAV shallow' && vector.untilOpened) || vector;
     expect(pages).toEqual([...expected.pages].sort());
     expect(nested).toEqual([...expected.nested].sort());
   });
@@ -81,11 +78,16 @@ describe('recogniseFolder', () => {
     expect(isPageFolderCandidate('S/@eaDir')).toBe(false);
   });
 
-  it('hides a folder beside its archive only when it was SEEN to hold no page', () => {
+  it('beside an archive the .mokuro says nothing of the folder: what is in it does', () => {
     const beside = { name, mokuroBeside: true, archiveBeside: true };
+    expect(recogniseFolder(beside)).toBe('look');
+    // Google Drive sees everything in it but the images.
+    expect(recogniseFolder({ ...beside, archiveInside: false, bookInside: true })).toBe('look');
     expect(recogniseFolder({ ...beside, imageInside: false })).toBe('hidden');
+    expect(recogniseFolder({ ...beside, bookInside: true, imageInside: false })).toBe('hidden');
     expect(recogniseFolder({ ...beside, imageInside: true })).toBe('pages');
-    expect(recogniseFolder(beside)).toBe('pages');
+    expect(recogniseFolder({ ...beside, bookInside: true, imageInside: true })).toBe('pages');
+    expect(recogniseFolder({ ...beside, stored: 'pages' })).toBe('pages');
     // Without the archive it is an upload that has just begun.
     expect(recogniseFolder({ name, mokuroBeside: true, imageInside: false })).toBe('pages');
   });

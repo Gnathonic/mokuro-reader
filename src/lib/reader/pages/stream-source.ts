@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { db } from '#lib/catalog/db.js';
+import { saveLocations } from '#lib/catalog/stream-store.js';
 import { noteNestedFolder } from '#lib/catalog/page-folder-verdicts.js';
 import { readImageSize } from '#lib/import/image-size.js';
 import { miscSettings } from '#lib/settings/misc.js';
@@ -77,6 +78,7 @@ interface Waiter {
 }
 
 export interface StreamSourceInput {
+  volumeUuid: string;
   scope: string;
   path: string;
   provider: ProviderType;
@@ -91,6 +93,7 @@ export class StreamPageSource implements PageSource, OpenSource {
   readonly scope: string;
   readonly path: string;
   private readonly provider: ProviderType;
+  private readonly volumeUuid: string;
   private readonly imageOnly: boolean;
   /** Grows when pages are appended to an image-only folder. */
   private readonly pages: Pick<Page, 'img_path'>[];
@@ -150,6 +153,7 @@ export class StreamPageSource implements PageSource, OpenSource {
   private readonly cleanup: (() => void)[] = [];
 
   constructor(input: StreamSourceInput) {
+    this.volumeUuid = input.volumeUuid;
     this.scope = input.scope;
     this.path = input.path;
     this.provider = input.provider;
@@ -948,19 +952,21 @@ export class StreamPageSource implements PageSource, OpenSource {
     this.saveTimer ??= setTimeout(() => void this.saveLocations(), SAVE_SIZES_MS);
   }
 
-  /** A row that is gone (installed, signed out, expired) stays gone. */
   private async saveLocations(listedAt?: number): Promise<void> {
     if (listedAt === undefined && !this.saveTimer) return;
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
-    const { files, folder } = this;
+    const { scope, path, volumeUuid, files, folder } = this;
     if (!files || !folder) return;
     try {
-      await db.page_locations.update([this.scope, this.path], {
-        folder_id: folder.folderId,
-        pages: files,
-        ...(listedAt === undefined ? {} : { listed_at: listedAt })
-      });
+      await saveLocations(
+        { scope, path, volumeUuid },
+        {
+          folder_id: folder.folderId,
+          pages: files,
+          ...(listedAt === undefined ? {} : { listed_at: listedAt })
+        }
+      );
     } catch (error) {
       console.warn('[Streaming] page locations not saved:', error);
     }

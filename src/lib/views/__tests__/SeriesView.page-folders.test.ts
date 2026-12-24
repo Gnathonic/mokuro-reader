@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
   queueSeriesVolumes: vi.fn(),
   queueSeriesVolumesForBackup: vi.fn(),
   backUpAsPageFolders: vi.fn(),
+  deleteFiles: vi.fn(),
   promptConfirmation: vi.fn(),
   showSnackbar: vi.fn()
 }));
@@ -62,6 +63,7 @@ vi.mock('#lib/util/sync/cache-manager.js', () => {
 const files = () => get(h.library).files;
 vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
   unifiedCloudManager: {
+    deleteFiles: h.deleteFiles,
     get cloudFiles() {
       return { subscribe: (fn: (v: unknown) => void) => h.library.subscribe((l) => fn(l.files)) };
     },
@@ -125,6 +127,7 @@ vi.mock('#lib/components/VolumeItem.svelte', () => ({
 vi.mock('#lib/components/PlaceholderVolumeItem.svelte', () => ({ default: () => ({}) }));
 
 import SeriesView from '../SeriesView.svelte';
+import { ProviderError } from '#lib/util/sync/provider-interface.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
 const folderOf = (title: string) => {
@@ -158,7 +161,9 @@ const streamed = (title: string, o: Partial<VolumeMetadata> = {}) =>
 function list(names: string[], folders: string[] = []) {
   h.library.set({
     files: new Map(
-      names.length ? [['One Piece', names.map((n) => ({ path: `One Piece/${n}` }))]] : []
+      names.length
+        ? [['One Piece', names.map((n, i) => ({ fileId: `${i}`, path: `One Piece/${n}` }))]]
+        : []
     ),
     pageFolders: new Map(folders.length ? [['One Piece', folders.map(folderOf)]] : [])
   });
@@ -317,6 +322,46 @@ describe('duplicates in the cloud', () => {
     list(twice, ['1']);
     const container = await show([volume('1'), volume('2')]);
     expect(container.textContent).toContain('Duplicates found in Google Drive (1)');
+    localStorage.removeItem('series-view-mode');
+  });
+
+  it('are not a file that is listed twice', async () => {
+    localStorage.setItem('series-view-mode', 'list');
+    const file = { fileId: 'x', path: 'One Piece/2.cbz' };
+    h.library.set({ files: new Map([['One Piece', [file, { ...file }]]]), pageFolders: new Map() });
+    const container = await show([volume('2')]);
+    expect(container.textContent).not.toContain('Duplicates found');
+    localStorage.removeItem('series-view-mode');
+  });
+
+  const refused = "'2' is not there any more in Google Drive. Nothing was deleted. Look again.";
+  it.each([
+    ['how many went', async () => ({ succeeded: 1, failed: 0 }), 'Cleaned up 1 duplicate(s)'],
+    ['how many did not', async () => ({ succeeded: 1, failed: 2 }), 'Cleaned up 1, 2 failed'],
+    [
+      'a refusal as its sentence',
+      () => Promise.reject(new ProviderError(refused, 'google-drive', 'LISTING_FAILED')),
+      refused
+    ],
+    [
+      'that it failed',
+      () => Promise.reject(new Error('Network')),
+      'Failed to clean up the duplicates'
+    ]
+  ])('cleaning says %s', async (_what, answer, said) => {
+    localStorage.setItem('series-view-mode', 'list');
+    h.deleteFiles.mockImplementation(answer);
+    list(['2.cbz', '2.cbz'], []);
+    const container = await show([volume('2')]);
+    const remove = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Clean Duplicates')
+    )!;
+    await fireEvent.click(remove);
+    await h.promptConfirmation.mock.calls[0][1]();
+    expect(h.deleteFiles.mock.calls).toEqual([
+      [[expect.objectContaining({ path: 'One Piece/2.cbz' })]]
+    ]);
+    expect(h.showSnackbar.mock.calls).toEqual([[said]]);
     localStorage.removeItem('series-view-mode');
   });
 });

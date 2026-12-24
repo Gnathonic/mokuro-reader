@@ -218,7 +218,7 @@ describe('the change feed and page folders', () => {
   });
 
   it('counts a book the cache does not hold, which came with the listing', async () => {
-    drive.file('S/Books/a.CBZ');
+    drive.file('S/Books/a.cbr');
     const cover = drive.file('S/Books/a.jpg');
     await cache.fetch();
     expect(pages()).toEqual(['S/Vol 1']);

@@ -46,7 +46,7 @@ vi.mock('#lib/catalog/page-folder-verdicts.js', () => ({
 import { generatePlaceholders } from '#lib/catalog/placeholders.js';
 import { findFile } from '#lib/util/backup.js';
 import { cacheManager } from '../../../cache-manager';
-import { LISTING_FAILED_CODE, PAGE_FOLDER_CODE } from '../../../page-folder-guard';
+import { filesNotIn, LISTING_FAILED_CODE, PAGE_FOLDER_CODE } from '../../../page-folder-guard';
 import { providerManager } from '../../../provider-manager';
 import { unifiedCloudManager, type CloudVolumeWithProvider } from '../../../unified-cloud-manager';
 import { FakeDrive, refusal } from '../__fixtures__/fake-drive';
@@ -59,6 +59,9 @@ const writes = {
   delete: vi.fn(async (_params: { fileId: string }) => ({ result: {} })),
   create: vi.fn(async () => ({ result: { id: 'made' } }))
 };
+/** The refusal of a delete of what was shown and is not at its place now. */
+const NOT_THERE =
+  /^'Vol 1' is not there any more in Google Drive\. .* Nothing was deleted\. Look again\.$/;
 const wrote = () =>
   [writes.update, writes.delete, writes.create].flatMap((write) => write.mock.calls);
 
@@ -122,17 +125,30 @@ afterEach(() => {
 });
 
 describe('what it never does to a page folder', () => {
-  it('refuses to trash a series that holds one, in either unicode form, and says so', async () => {
-    const [composed, decomposed] = ['\u304c', '\u304b\u3099'];
-    drive.file(`${decomposed}/Vol 1/1.jpg`);
-    drive.file(`${composed}/Vol 1.cbz`);
-    await driveFilesCache.fetch();
-    for (const series of ['S', composed, decomposed]) {
-      await expect(provider.deleteSeriesFolder(series)).rejects.toMatchObject({
-        code: PAGE_FOLDER_CODE
-      });
-    }
+  it('refuses to trash a series that holds one, and says so', async () => {
+    await expect(provider.deleteSeriesFolder('S')).rejects.toMatchObject({
+      code: PAGE_FOLDER_CODE
+    });
     expect(wrote()).toEqual([]);
+  });
+
+  it.each([
+    ['in the other unicode form', '\u304c', '\u304b\u3099'],
+    ['in capitals', 'old', 'Old']
+  ])('goes by the exact name of a series: another has it %s', async (_what, series, other) => {
+    drive.file(`${other}/Vol 1/1.jpg`);
+    drive.file(`${series}/Vol 1.cbz`);
+    await driveFilesCache.fetch();
+    await expect(provider.deleteSeriesFolder(other)).rejects.toMatchObject({
+      code: PAGE_FOLDER_CODE
+    });
+    expect(wrote()).toEqual([]);
+    useManager();
+    expect(await unifiedCloudManager.deleteSeriesFolder(series)).toEqual({
+      succeeded: 1,
+      failed: 0
+    });
+    expect(wrote()).toEqual([[expect.objectContaining({ fileId: drive.folder(series).id })]]);
   });
 
   it('refuses to rename a series that holds one', async () => {
@@ -261,6 +277,11 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
     'trashed, and a new one has its name': () => {
       drive.trash(old());
       drive.file('Old/Vol 1.cbz');
+    },
+    gone: () => drive.trash(old()),
+    'gone, beside one that only folds alike': () => {
+      for (const name of ['Vol 1.cbz', 'Vol 1.mokuro', 'series.json']) drive.file(`old/${name}`);
+      drive.trash(old());
     }
   };
 
@@ -270,17 +291,17 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
         make();
         await expect(run()).rejects.toMatchObject({
           code: LISTING_FAILED_CODE,
-          message: expect.stringMatching(
-            /^'Old' was renamed, moved or replaced .* Nothing was deleted/
-          )
+          message: expect.stringMatching(NOT_THERE)
         });
         expect(wrote()).toEqual([]);
       });
     }
 
-    it(`${what}: gone: there is nothing to delete`, async () => {
+    it(`${what}: gone, beside a listed one that only folds alike: that one stays`, async () => {
+      drive.file('old/Vol 1.cbz');
+      await driveFilesCache.fetch();
       drive.trash(old());
-      await run();
+      await expect(run()).rejects.toThrow(NOT_THERE);
       expect(wrote()).toEqual([]);
       expect(driveFilesCache.getBySeries('Old')).toEqual([]);
     });
@@ -298,16 +319,6 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
     it(`${what}: as it was: it goes`, async () => {
       await run();
       expect(wrote()).not.toEqual([]);
-    });
-
-    it(`${what}: gone, beside one that only folds alike: that one stays`, async () => {
-      drive.file('old/Vol 1.cbz');
-      drive.file('old/Vol 1.mokuro');
-      drive.file('old/series.json');
-      await driveFilesCache.fetch();
-      drive.trash(old());
-      await run();
-      expect(wrote()).toEqual([]);
     });
 
     it(`${what}: another account is signed in by the time Drive answers`, async () => {
@@ -344,7 +355,7 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
   }
 });
 
-describe('after a series was found moved', () => {
+describe('after an archive was found to have left its place', () => {
   beforeEach(async () => {
     drive.file('Old/Vol 1.cbz');
     await driveFilesCache.fetch();
@@ -357,11 +368,18 @@ describe('after a series was found moved', () => {
   it.each([
     ['the feed usable', () => {}],
     ['the feed refused', () => Object.assign(driveFilesCache, { feedUnavailable: true })]
-  ])('the next refresh lists in full, %s', async (_what, prepare) => {
+  ])('the library is listed in full, %s', async (_what, prepare) => {
     prepare();
     drive.folder('Old').name = 'New';
-    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(/was renamed/);
+    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(NOT_THERE);
     expect(paths()).not.toContain('Old/Vol 1.cbz');
+    await vi.waitFor(() => expect(paths()).toContain('New/Vol 1.cbz'));
+    expect(wrote()).toEqual([]);
+  });
+
+  it('nobody else asks the feed, which could not bring it back', async () => {
+    drive.folder('Old').name = 'New';
+    await driveFilesCache.listSeriesFolder('Old', ['reader']);
     expect(driveFilesCache.changeFeedUsable()).toBe(false);
     expect(await driveFilesCache.refreshFromChanges()).toBe('reset');
     expect(paths()).toContain('New/Vol 1.cbz');
@@ -374,13 +392,11 @@ describe('after a series was found moved', () => {
     drive.beforeList = () => {};
     drive.beforeGet = () => {};
     drive.folder('Old').name = 'New';
-    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(/was renamed/);
+    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(NOT_THERE);
     release.now();
     await listing;
-    expect(driveFilesCache.changeFeedUsable()).toBe(false);
-    expect(await driveFilesCache.refreshFromChanges()).toBe('reset');
-    expect(paths()).toContain('New/Vol 1.cbz');
-    expect(driveFilesCache.changeFeedUsable()).toBe(true);
+    await vi.waitFor(() => expect(paths()).toContain('New/Vol 1.cbz'));
+    await vi.waitFor(() => expect(driveFilesCache.changeFeedUsable()).toBe(true));
     expect(await driveFilesCache.refreshFromChanges()).toBe('unchanged');
   });
 });
@@ -791,27 +807,146 @@ describe('a volume that is not where its card had it', () => {
   const remove = () => unifiedCloudManager.deleteManagedVolume('Old', 'Vol 1');
   const archive = () => drive.childrenOf(drive.folder('Old').id)[0];
 
-  it('is not said to be deleted while Drive still has it', async () => {
-    archive().parents = [drive.folder('New').id];
+  it.each([
+    ['moved', () => void (archive().parents = [drive.folder('New').id])],
+    ['renamed', () => void (archive().name = 'Vol 01.cbz')],
+    ['in the trash', () => drive.trash(archive())]
+  ])('is not said to be deleted: %s', async (_what, change) => {
+    change();
+    const before = drive.nodes.size;
     await expect(remove()).rejects.toMatchObject({
       code: LISTING_FAILED_CODE,
-      message: expect.stringMatching(/^'Vol 1' was renamed, moved .* Nothing was deleted/)
+      message: expect.stringMatching(NOT_THERE)
     });
-    expect(names('New')).toEqual(['Vol 1.cbz']);
+    expect(drive.nodes.size).toBe(before);
+    expect(wrote()).toEqual([]);
   });
 
-  it('nor when Drive cannot say so', async () => {
-    const { id } = archive();
-    archive().parents = [drive.folder('New').id];
-    drive.beforeGet = (asked) => {
-      if (asked === id) throw refusal(403, 'cannotSay');
-    };
-    await expect(remove()).rejects.toMatchObject({ code: LISTING_FAILED_CODE });
-  });
-
-  it('is gone when Drive has it no more', async () => {
+  it('a second try goes by the list as it is by then', async () => {
     drive.trash(archive());
+    drive.file('Old/Vol 1.cbz');
+    await expect(remove()).rejects.toThrow(NOT_THERE);
     await remove();
+    expect(names('Old')).toEqual(['Vol 2.cbz']);
+  });
+
+  it.each(['Old', 'Old, and one of its name beside it'])(
+    'an archive in capitals (`.CBZ`) is one, in %s',
+    async (where) => {
+      const twin = where === 'Old' ? drive.folder('Old') : drive.twin('Old');
+      drive.fileIn(twin, 'Vol 7.CBZ');
+      await driveFilesCache.fetch();
+      expect(driveFilesCache.getBySeries('Old')).toHaveLength(3);
+      await unifiedCloudManager.deleteManagedVolume('Old', 'Vol 7');
+      expect(driveFilesCache.getBySeries('Old')).toHaveLength(2);
+      expect(await unifiedCloudManager.deleteSeriesFolder('Old')).toEqual({
+        succeeded: 2,
+        failed: 0
+      });
+    }
+  );
+});
+
+describe('the listing of one series, and the cache', () => {
+  /** The same numbers for the same seed (mulberry32). */
+  const numbersOf = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const FOLDERS = ['Old', 'old', 'Group', 'Vol 1', 'Vol 2', 'mokuro-reader', 'A/B', 'history'];
+  const FILES = ['Vol 1.cbz', 'Vol 1.CBZ', 'Vol 2.cbz', 'Vol 1.mokuro', 'Vol 1.webp', '1.jpg'];
+  const OTHERS = ['a.cbr', 'series.json', 'notes.txt', '._Vol 1.cbz'];
+
+  /** Where they differ, a delete of what is shown is refused for ever. */
+  const SEEDS = Number(process.env.DRIVE_SEEDS ?? 60);
+  it(`have the same archives at the same place (${SEEDS} libraries)`, async () => {
+    const differs: string[] = [];
+    let compared = 0;
+    for (let seed = 1; seed <= SEEDS; seed++) {
+      const next = numbersOf(seed);
+      const pick = <T>(from: readonly T[]) => from[Math.floor(next() * from.length)];
+      drive = new FakeDrive();
+      vi.stubGlobal('gapi', drive.gapi);
+      const folders = [drive.nodes.get('reader')!];
+      for (let i = 0; i < 9; i++) {
+        folders.push(outsideOf(pick(FOLDERS), next() < 0.12 ? undefined : pick(folders).id));
+      }
+      for (let i = 0; i < 18; i++) {
+        drive.fileIn(pick(folders), pick(next() < 0.85 ? FILES : OTHERS));
+      }
+      driveFilesCache.clear();
+      forgetLookups();
+      await driveFilesCache.fetch();
+      for (const [series, held] of driveFilesCache.listing.read()) {
+        const archives = held.filter(({ path }) => /\.cbz$/i.test(path));
+        if (archives.length === 0) continue;
+        compared += archives.length;
+        const { filed } = await provider.listSeriesFolder(series);
+        const missing = filesNotIn(archives, filed!).map(({ path }) => path);
+        if (missing.length > 0) differs.push(`${seed}: ${series}: ${missing}`);
+      }
+    }
+    expect(differs).toEqual([]);
+    expect(compared).toBeGreaterThan(SEEDS);
+  });
+});
+
+describe('duplicates: files of one path, of which one stays', () => {
+  carryOut();
+  let copies: ReturnType<typeof drive.file>[];
+  beforeEach(async () => {
+    copies = ['Vol 1.cbz', 'Vol 1.cbz', 'Vol 2.cbz', 'Vol 2.cbz'].map((name) =>
+      drive.fileIn(drive.folder('Old'), name)
+    );
+    await driveFilesCache.fetch();
+    useManager();
+    drive.resetLog();
+  });
+  /** The second copy of each volume, as the series page takes them. */
+  const duplicates = () => {
+    const ids = [copies[1].id, copies[3].id];
+    return driveFilesCache.getBySeries('Old').filter((file) => ids.includes(file.fileId));
+  };
+
+  it('go after one listing', async () => {
+    forgetLookups();
+    await provider.listSeriesFolder('Old');
+    const perListing = drive.lists.length;
+    drive.resetLog();
+    forgetLookups();
+    expect(await unifiedCloudManager.deleteFiles(duplicates())).toEqual({
+      succeeded: 2,
+      failed: 0
+    });
+    expect(drive.childrenOf(drive.folder('Old').id)).toEqual([copies[0], copies[2]]);
+    expect(drive.lists).toHaveLength(perListing);
+  });
+
+  it('counts one that Drive would not delete', async () => {
+    writes.delete.mockRejectedValueOnce(refusal(403, 'forbidden'));
+    expect(await unifiedCloudManager.deleteFiles(duplicates())).toEqual({
+      succeeded: 1,
+      failed: 1
+    });
+  });
+
+  it.each([
+    ['one of them', 3],
+    ['the copy that would stay', 0]
+  ])('none goes when %s has left', async (_what, index) => {
+    const shown = duplicates();
+    drive.trash(copies[index]);
+    await expect(unifiedCloudManager.deleteFiles(shown)).rejects.toThrow(
+      /^'Vol [12]' is not there any more .* Nothing was deleted/
+    );
+    if (index === 0) {
+      await driveFilesCache.fetch();
+      drive.trash(copies[2]);
+      const [, second] = shown;
+      await expect(unifiedCloudManager.deleteFile(second)).rejects.toThrow(/^'Vol 2' is not/);
+    }
     expect(wrote()).toEqual([]);
   });
 });
@@ -899,6 +1034,19 @@ describe('the library half', () => {
     expect(series.otherFolders).toEqual([]);
 
     expect((await provider.listRoot()).folders.sort()).toEqual(['Archives', 'S']);
+  });
+
+  it('finds or makes a folder in the one it is given, and looks for none above it', async () => {
+    const volume = drive.folder('S/Vol 1');
+    const inside = drive.folder('S/Vol 1/a');
+    expect(await provider.prepareUploadTarget('a', volume.id)).toEqual({
+      seriesFolderId: inside.id
+    });
+    expect(await provider.prepareUploadTarget('b', volume.id)).toEqual({ seriesFolderId: 'made' });
+    expect(writes.create).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ resource: expect.objectContaining({ parents: [volume.id] }) })
+    );
+    expect(drive.lists.filter(({ q }) => !q.includes(`'${volume.id}' in parents`))).toEqual([]);
   });
 
   it('answers an account without a reader folder with nothing', async () => {

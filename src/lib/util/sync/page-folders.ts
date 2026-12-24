@@ -148,10 +148,10 @@ export function recogniseFolder(evidence: FolderEvidence): FolderRecognition {
   if (archiveInside) return 'nested';
   // Only where nobody looked: what a whole tree shows is newer than any row.
   if (archiveInside === undefined && stored === 'nested') return 'nested';
-  // Emptied, and its volume is the archive: a page folder would open 0 pages
-  // instead of downloading it. Without an archive it is an upload just begun.
-  if (mokuroBeside) return archiveBeside && imageInside === false ? 'hidden' : 'pages';
-  if (bookInside) return 'nested';
+  // Beside an archive too, the `.mokuro` may be the archive's: then only a page
+  // inside makes the folder a volume. Else an empty one is an upload just begun.
+  if (mokuroBeside && (imageInside || !archiveBeside)) return 'pages';
+  if (bookInside && !mokuroBeside) return 'nested';
   if (imageInside === false) return 'hidden';
   if (stored === 'pages') return 'pages';
   return archiveInside === undefined || imageInside === undefined ? 'look' : 'pages';

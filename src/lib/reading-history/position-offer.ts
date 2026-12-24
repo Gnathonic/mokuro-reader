@@ -40,8 +40,6 @@ import { eventKey, lookupVisits } from './visits';
 
 export interface PositionOffer {
   page: number;
-  /** The last page of that view: another one than `page` in a spread. */
-  last: number;
   /** Characters through that page, for the jump. */
   chars: number;
   /** When that reading stopped (the answer's `through`). */
@@ -91,7 +89,6 @@ export function planPosition(
 
   const offerOf = (view: PageEvent): PositionOffer => ({
     page: view.first_page,
-    last: view.last_page,
     chars: view.chars_before + (view.page_chars[0] ?? 0),
     at: view.t,
     device: view.device,

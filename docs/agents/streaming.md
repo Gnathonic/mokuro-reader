@@ -21,9 +21,10 @@ it page by page without installing it. Design:
   even with 0 images inside (an upload that has begun): whoever opens a page folder must handle 0
   pages. Else a book of another format inside (`.cbr`, `.zip`, `.pdf`, `.epub`, …) means `nested`:
   the images are its covers.
-- **A leftover beside its archive is `hidden`** once it was SEEN to hold no page: the archive is the
-  volume. Drive, OneDrive and shallow WebDAV do not look there and say `pages`; `ensureStreamOpen`
-  then finds 0 pages and falls back to the archive.
+- **Beside an archive too, the `.mokuro` may be the archive's**, and only a page inside makes the folder a
+  volume. Drive, OneDrive and shallow WebDAV look: once where there are pages, at every listing where there
+  are none. Without that look a folder of chapters would vanish from the list, and its neighbour's
+  rename and delete be refused, for people who have no page folder at all.
 - Evidence comes from `evidenceInside(paths)` and `evidenceBeside(name, volumeNamesOf(names))`, never
   from a provider's own test. `recogniseTree` does both for a tree whose paths are unique (WebDAV
   deep, Local Folder). Pages are always `pagesOf(files)`: natural order, `MAX_PAGE_DEPTH`,
@@ -73,7 +74,7 @@ cannot see their images once the first query leaves them out.
 
 **OneDrive, MEGA and Local Folder** (`listLibrary` and `pages` of each).
 
-- OneDrive does not enter a folder with its `.mokuro` beside it, or with a stored `pages` whose stamp
+- OneDrive does not enter a folder with its `.mokuro` and no archive beside it, or with a stored `pages` whose stamp
   (`lastModifiedDateTime|childCount`) stands. One stored as `nested` is entered on every listing and
   judged by what is in it now. The verdict table is read only once a listing met a candidate.
 - A OneDrive page refused with a 401 goes through `renewAccessToken(refused)`: one forced refresh per
@@ -84,6 +85,8 @@ cannot see their images once the first query leaves them out.
   followed tree at any size and reject (`STALE_TREE`, `no-answer`) when a load they needed failed.
 - What asks for one series or the root goes down from the `mokuro-reader` folders, never over every node:
   a refresh asks for one series after another. `mega-library.test.ts` holds it to the whole listing's answer.
+- megajs writes a new name into its tree before it asks, and keeps it when the request fails: rename through
+  `renameNode`, which has the tree loaded again then. Else a second try finds the file renamed already.
 - MEGA pages download through `downloadMegaPage`, never `node.download()`: that one cannot be aborted
   and retries for minutes.
 - Local Folder reads the names of every folder on every listing and calls `getFile()` only for listed
@@ -116,7 +119,7 @@ cannot see their images once the first query leaves them out.
   cache's own rule: `replaceFolderEntries` takes that. There is no `replaceRootEntries`: the feed is Drive's refresh.
 - A series can lie in several folders. `listSeriesFolder` lists those outside the library's top too, by the ids the
   cache holds: looked for in the reader folders alone, such a series seems empty. No page folder can be in one. One
-  that holds images alone, and held no archive when it was listed, is not the series' and says nothing.
+  that holds images alone is not the series' and says nothing.
 - One folder can hold several series. Archives that lie loose in the reader folder are the series `mokuro-reader`. A
   listing says `shared` where the folder is not the series' alone: a file the app lists lies deeper in it, or a
   `mokuro-reader` does (a library of its own, whose files are listed as its own: nothing else tells of it), or it goes
@@ -125,14 +128,14 @@ cannot see their images once the first query leaves them out.
   `otherFolders`, and its folder delete refuses a series that is not in the library it writes to.
 - Two folders of one name are one series, so two files can have ONE path. `PageFolder.parentId` says which of them lies
   beside a page folder: `sidecarsOfVolume` and `isInNamesake` (`cloud-sidecar-stamps.ts`) take that one first.
-- **A held id says where a folder WAS.** It counts only after `whereIsFolder` has looked it up: it is there, is still
-  named like the series, and it and every known folder above it have the name and the parent they were listed with.
-  Anything else is a series that was renamed, moved or replaced since: its files are not this series', the
-  listing says `moved`, and the next refresh lists in full (`movedInEpoch`: until a whole listing that BEGAN
-  after that is in; one that was under way knows nothing of it). A folder that is gone or in the trash counts
-  as empty. One that cannot be looked up fails the listing.
+- **A held id says where a folder WAS.** It counts only while `isInPlace` says that it and every known folder above it
+  have the name and the parent they were listed with; else it holds nothing of this series. One that cannot be looked
+  up fails the listing.
+- When a listing of one series lacks an archive the cache had, the next refresh lists in full (`archiveLeftInEpoch`,
+  until a whole listing that BEGAN after that is in): the feed moves only what the cache holds.
+- The cache and `filed` must agree on what an archive is (`fileKind`), or a delete of what is shown is refused for ever.
 - The provider refuses (`PAGE_FOLDER`, `TARGET_EXISTS`) what would trash, move or overwrite a listed page
-  folder, its series or a page. Never with `FOLDER_DELETE_REFUSED`: that has the files deleted one by one.
+  folder, its series or a page, by the exact name: `old` beside `Old` is another series. Never with `FOLDER_DELETE_REFUSED`: that has the files deleted one by one.
 - The app sees only files it made (`drive.file`): a folder dropped in through Drive's own page is invisible.
 
 **WebDAV and Bunko** (`providers/webdav/`). No flag of a server is used; a Bunko is listed like any other.
@@ -198,36 +201,43 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
 - Whose a sidecar is has one answer, `pageFolderUsing`; what an upload may replace,
   `pageFolderHarmedByUpload`. Never compare names yourself. Code that calls a provider past the
   manager (the upload worker, layer sync) asks them itself.
-- A refusal is a `ProviderError` with code `PAGE_FOLDER` or `LISTING_FAILED` and a message for the user:
-  show it as it is. Nothing was changed, unless the account went away half-way: its message says that the
-  rest was left.
+- A refusal (`isRefusal`) is a `ProviderError` with code `PAGE_FOLDER` or `LISTING_FAILED` and a message for the user:
+  show it as it is, never as a count of failures. One in the middle of a delete is thrown once the rest was tried.
+- **A delete takes what the screen showed, or nothing.** Every delete lists the series afresh first
+  (`checkBeforeDelete`). When that fails, or lacks an archive that was shown for that volume or series (the same file
+  under the same path), nothing is deleted; the fresh list replaces the shown one, and the user reads that it is not
+  there any more (`notThere`). Nobody asks where it went: it is not what was agreed to. A second try goes by the fresh
+  list. `deleteFile` (a cloud-only volume) and `deleteFiles` (the duplicates of a series) take those files and nothing
+  beside them, by the same rule: the copy that is to stay must still be there too, or nothing goes. One `fileId` listed
+  twice is ONE file. A folder inside a series (`Fate/Zero`, a title from before slashes were taken out) is replaced
+  where the series is filed (`replaceFolderInStore`), or each file in it would be listed, and deleted, twice.
 - **What the user named is settled once.** Folder and volume title as the cloud spells them (`spellingOf`) are
   looked up BEFORE the listing that a delete or a rename asks for (a rename without any list yet: after the first).
-  After it only files of exactly those titles are touched, and none left means that nothing is. A second look-up
-  by fold would take the neighbour (`vol 1` beside `Vol 1`, a double space, another unicode form) once the named
-  one is gone.
-- **Files that were shown and are not listed any more are not simply deleted.** `deleteManagedVolume` asks for each
-  of them by its id first (`assertGone`): one that is still there was moved, and one that cannot be asked for is
-  not known. Both are a refusal with a message.
+  A title means the ARCHIVE that its card shows (`getCloudFile`): how a sidecar is spelled says nothing while there
+  is one, or what is shown could never be deleted. After it only the volume of exactly that title is touched, and
+  none left means that nothing is. A second look-up by fold would take the neighbour (`vol 1` beside `Vol 1`, a
+  double space, another unicode form) once the named one is gone.
+- **So is whose each sidecar is**, before the first change: a run that moves or deletes an archive before a sidecar hands
+  down the archives there were (`archivesBefore`). `Vol 1.5.mokuro` is a layer of the page folder `Vol 1` as soon as no
+  archive `Vol 1.5` is listed. An archive goes after its sidecars, so that a run that stopped can be repeated.
+- An archive without a `.mokuro` or a cover of its exact name has the one that folds alike and is no other archive's
+  (`sidecarsSpelledOtherwise`), as in the catalog: a delete and a rename take it along. It may have the new name of a
+  rename already, and then it is no other volume's backup.
 - **Every delete, move and rename belongs to one sign-in.** `openLibrary(provider)` is taken before the first
   listing and handed down; `assertOpen` stands before each file and folder. Another provider, account or
   listing session (`ListingStore.session`, new with every sign-out) since then: the rest is left. Never ask
   `getActiveProvider()` again half-way. Drive names its account only once a listing has landed: the first name
   after null is still this library's. What was done is written into the cache only while the library is open
-  (`cacheOf`), or it would change the list of the next account.
-- Every delete of a volume or series lists that series afresh first and deletes nothing when that fails.
-  The page folder may have come from another device since the last listing. When the listing says `moved`, nothing is
-  deleted either: what the user named is something else by now. The exception is `deleteFile` (one
-  archive by its id: a cloud-only volume, a duplicate), which takes that file and nothing beside it, and lists
-  first only on a Bunko, whose server would take the sidecars too.
+  (`cacheOf`), or it would change the list of the next account. Nor is a `series.json` put together from its listing
+  written then. On Local Folder every step of one rename is in the folder it began in.
 - A volume with both copies loses only its `.cbz`, and only once `holdsEveryPage` (`page-folder-complete.ts`)
   has counted the folder's pages against the `.mokuro`, the installed copy or `series.json`: an upload may have
   stopped half-way on any device. An empty page, or pages that together are under 0.9 of the archive's listed
   size, are a cut-off copy whatever the count says. `unknown` is refused like `no`. On Bunko over WebDAV it is
   always refused, because the server deletes the sidecars with it. A series with a page folder, or with a folder the listing cannot
   account for (`otherFolders`), loses its archives one by one, never the folder, and a volume with both copies
-  stays whole; `pageFoldersKept` says how many stayed. Two archives of one path share their sidecars: one that
-  is gone already is deleted.
+  stays whole; `pageFoldersKept` says how many stayed. Two archives of one name share their sidecars, which go
+  with the first.
 - A volume with a page folder, and a series that holds one, are not renamed. The check is a fresh
   listing too, and nothing is renamed when none arrived (`listBeforeRename`).
 - A rename is a copy and a delete on Local Folder. Where its disk takes both names for one file (`vol 1`, `Vol 1` on
@@ -332,56 +342,32 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
   `pages` has a likely size instead and is for layout only. A guess in the first would split spreads.
 - In a strip, new sizes go through `StripPlace`: one batch per frame, only while the strip rests, and the page
   being read keeps its place (`keepInPlace`), both ways: a page of another shape makes the strip itself wider or
-  taller, and every page in its middle moves. The scroll event of that is no reading and turns no page.
+  taller, and every page in its middle moves. The scroll event of that is no reading and turns no page. Sideways, a
+  page that gets its own size while it stands where a turn puts it is put there again (`isCentred`).
 - Only `setView` makes a page load. Ink, Anki and the image cache take what `peek` has. A strip calls it through
   `PageDemand` (`reader/page-window.ts`): while a jump runs, for the page it leads to and none that it passes.
 - An install that ends while its volume is read swaps the source through `PageSourceView.handOver`: once the
   strip rests, and the page being read keeps its place. Until then the stream keeps the text it had: the
   installed copy's knows every size, and would move the strip where nothing holds it.
+- The row of a volume that is only images has the pages its folder has: every listing of the open volume tells it
+  (`saveLocations`, `stream-store.ts`).
 - Saved progress can lie past the last page (an image-only folder still being uploaded, or read further
   elsewhere). The reader SHOWS the last page there is and never saves that: only a turn moves the place.
-- Such a folder can be finished and then grow. `finishedPages` in the progress says with how many pages it was
-  finished, and `reopenGrownVolume` takes `completed` back when there are more. Volumes with text have neither.
-  It belongs to ONE finish: a finish that has none was of the whole volume and never gets one, and whatever
-  copies, restores or merges a finish takes it along. Known limit: an app from before it drops the field, so a
-  finish that went through one may stay, and the two may each upload the record once more.
-- **When a streamed volume is finished**, in every mode: its recorded place shows its last page, or it is left
-  forward past its end, and that last page is here (`ready`) or never will be (`missing`). One that is `loading`,
-  `waiting` or `failed` is neither.
-  - The place shows the last page when it is that page, or when that page is the other half of its spread: in a
-    two-page view, and in a strip when the last page stands whole on screen beside the page being read. The strip can
-    rest there: Space goes by spreads in the horizontal one, and in the vertical one a short last page fits under the
-    one before. Both strips report it (`wholePages`, `page-detection.ts`).
-    So the second-to-last page alone, which finishes an installed volume, finishes none.
-  - Once finished it stays so on the second-to-last page, in every mode: one page back takes nothing away, nor does
-    the cover toggle, which moves the place by a page (`onlyMoves` of `updateProgress`). Further back takes a finish of the last minutes away, as of an installed volume. A strip passes that page as an end
-    for a finished stream only (`handleContinuousPageChange`); an installed volume keeps the strips' own rule.
-  - What brought it about makes no difference: a turn, the arrival of the page, opening the volume there, an install
-    that took over while it was read. So `finishAtEnd` (`Reader.svelte`) is asked when that state begins and on
-    leaving, never by a turn as such.
-  - A place past the folder's last page is not its end: nothing finishes there, and leaving keeps the place.
-  - Opening alone finishes nothing while another device can still prove to have read elsewhere since, or to have
-    finished the volume itself: not before `positions.json` AND `volume-data.json` were asked for after the open and
-    answered, or that failed (`unansweredOpen`, `positions/reader-open.ts`). A finish is stamped now, and would win.
-    When only that holds it back, the reader asks for `volume-data.json` itself (`askWhetherFinished`), since no sync is
-    due before the next turn. A turn, or leaving past the end, waits for nothing. Without a session or a listing
-    nobody can be asked, so it waits for these.
-  - **A finish on a place that another device reached is that reading's.** A position names a page and not whether
-    the volume was finished, and that device's `volume-data.json` can come hours later. So the finish made here takes
-    the time of that reading, leaves the record's stamp alone and tells nobody (`updateProgress`), after an adoption
-    and after a Jump. A Jump knows more than a position does, the whole view that reading ended on (`PositionOffer.last`):
-    when the last page was not in it, the finish is this device's own, now, and is announced.
-    `positions/read-elsewhere.ts` knows such places; a turn here, or `volume-data.json` with that very reading in it,
-    finished or not, ends that.
-  - A finish lasts as an installed volume's does, and a look-up takes none back that the visit has brought home
-    (`positions/visit.ts`): that one is announced at once, wherever the last page was seen. `startVisit` is told
-    whether the volume is `streamed`; an installed one keeps no finish that way.
-  - The table in `Reader.streamed.test.ts` ("when a streamed volume is finished") is this rule: change both.
-- **Everywhere else only the stored flag says that a streamed volume is finished**, never the page: at N-1 or N the
-  last page may not have come. `pageCountToFinish(volume)` (`util/volume-helpers.ts`) is 0 for it, and is what
-  `isVolumeFinished`, "N / N" on a volume, the goals, the tracker, a jump and an adopted position judge a page by.
-  Give it the catalog's own object. With 0 a jump or an adoption keeps the flag; another device's comes with
-  `volume-data.json`, where of two records with one stamp the finished one wins. After a sign-out the marker is void (`streamOf`) and the row is judged by its page again.
+- **A streamed volume is finished exactly as an installed one: by its place**, on the last page or the one before it
+  (`isVolumeComplete`), in every mode, here and on every other surface. Whether those pages are here makes no
+  difference. Write no other test for a streamed volume.
+- What comes late finishes nothing and moves no place: a page, or a size that lays a strip out anew.
+- A folder that is only images may still be uploading (`mayGrow`, `volume-state.ts`): finished at the end it has now, it
+  can grow. Whatever finishes one (a turn, a Jump, an adopted position) stores the page count it was judged by,
+  `finishedPages`, and `reopenGrownVolume` takes `completed` back once the open volume has more pages and its place is
+  not at their end. Volumes with text have neither. It belongs to ONE finish: a finish without it was of the whole
+  volume and never gets one, and whatever copies or merges a finish takes it along. Known limit: an app from before it
+  drops the field, so a finish that went through one may stay.
+- A sideways strip that is moved by hand to the end of a streamed volume reports the last page or the one before it,
+  whatever their shapes (`detectPageToTheEnd`, `page-detection.ts`). Its middle does not: a last page wider than two
+  screens never has its centre on screen, and behind short pages the middle one is further back. Whatever moves it by
+  hand calls `movedByHand`, `touchmove` too: a browser scrolls it without a pan of ours. An installed volume keeps
+  the plain detection.
 - A page that is not here is a `PageNotice` of the page's size. Until every page on screen is here,
   `currentView` is null: no view, no time, no pause prompt. A page that arrives does not resume a paused timer;
   only a turn does (`openPages`).
@@ -396,13 +382,18 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
 - Order: one page alone (it makes the folder; so does the first page of every subfolder), then 3 at once, then
   the cover, then the `.mokuro`. The last says that the upload is complete, so it never goes up while a page
   is missing.
+- Only a listing says that every page is there, never what this run sent: another device can take pages away meanwhile.
+  Then the upload waits for a listing that lags, and ends with a message (`PagesGone`); it does not send them again by
+  itself, or a slow listing would get them twice.
 - Nothing there is replaced. A page of the same name with another size, a page this volume does not have, an
   archive inside, two folders of one path: the upload stops with a message and changes nothing. Only on Local
   Folder an EMPTY page file is written again: a cut-off write leaves one.
 - Sidecars go through `uploadMissingSidecars`, which asks `pageFolderHarmedByUpload`. No OCR layers: they are
   layer sync's.
 - Pages go to the provider, never through the cloud manager or into the file cache. On Drive they go to the
-  upload core with a prepared folder: `uploadFile` would look every folder up again for every page.
+  upload core with a prepared folder: `uploadFile` would look every folder up again for every page. Each folder is
+  looked up once in a run, in the one above it (`driveFolder`), and a listed volume folder never, for its id is known:
+  Drive's search may not find a new folder yet, and would make a second. After a failed upload the next round asks anew.
 - At the end of a run one `refreshListingFor(series)`. A page folder alone writes no `series.json`.
 - `isBackedUpAsPages` is the one test of "whole in the cloud as pages". A listing does not show that pages
   are missing, so an unfinished upload is noted in localStorage (`unfinished-uploads.ts`), with its account,

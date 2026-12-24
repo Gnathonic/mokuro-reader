@@ -478,6 +478,62 @@ describe('failures', () => {
     expect(ui.notifyError).not.toHaveBeenCalled();
   });
 
+  /** A provider that runs `meanwhile` once the page 003 is up. */
+  function interrupted(cloud: MemoryCloud, meanwhile: () => void): SyncProvider {
+    const provider = connectable(cloud);
+    const { uploadFile } = provider;
+    provider.uploadFile = async (path, blob) => {
+      const sent = await uploadFile(path, blob);
+      if (path.endsWith('003.jpg')) meanwhile();
+      return sent;
+    };
+    return provider;
+  }
+
+  it.each([
+    ['one page', (cloud: MemoryCloud) => cloud.remove('S/Vol 1/001.jpg'), '1 page is'],
+    ['the folder', (cloud: MemoryCloud) => cloud.move('S/Vol 1', 'S/Vol One'), '3 pages are'],
+    ['the series', (cloud: MemoryCloud) => cloud.move('S', 'Series'), '3 pages are']
+  ])('another device takes %s away: not backed up, and it says so', async (_w, take, what) => {
+    const cloud = new MemoryCloud([]);
+    let taken = false;
+    const provider = interrupted(cloud, () => {
+      if (!taken) take(cloud);
+      taken = true;
+    });
+    await connect(cloud, provider);
+    const volume = await install(THREE);
+    await backUpWithTime(volume);
+    expect(uploads(cloud).filter((path) => path.endsWith('.mokuro'))).toEqual([]);
+    expect(ui.notify).not.toHaveBeenCalledWith(expect.stringMatching(/^Backed up/));
+    expect(ui.notifyError).toHaveBeenCalledWith(
+      `Page folder of Vol 1 not finished: ${what} not in the folder any more. Back it up again.`
+    );
+    expect(isBackedUpAsPages(volume)).toBe(false);
+
+    await backUpWithTime(volume);
+    expect(cloud.paths()).toEqual(
+      expect.arrayContaining([...Object.keys(THREE).map((n) => `S/Vol 1/${n}`), 'S/Vol 1.mokuro'])
+    );
+    expect(isBackedUpAsPages(volume)).toBe(true);
+  });
+
+  it('waits for a listing that lags, and sends nothing twice', async () => {
+    const cloud = new MemoryCloud([]);
+    const provider = connectable(cloud);
+    const listPages = provider.pages!.listPages;
+    let short = 2;
+    provider.pages!.listPages = async (folder, options) => {
+      const listed = await listPages(folder, options);
+      return listed.length === 3 && short-- > 0 ? listed.slice(0, 1) : listed;
+    };
+    await connect(cloud, provider);
+    await backUpWithTime(await install(THREE));
+    expect(uploads(cloud)).toHaveLength(5);
+    expect(uploads(cloud).at(-1)).toBe('S/Vol 1.mokuro');
+    expect(ui.notifyError).not.toHaveBeenCalled();
+  });
+
   it('gives up on a page that never goes, after the others went, and without the .mokuro', async () => {
     const cloud = new MemoryCloud([]);
     let tries = 0;
@@ -682,10 +738,33 @@ describe('failures', () => {
 });
 
 describe('Google Drive', () => {
-  it('sends pages into the prepared folder, without uploadFile', async () => {
-    const cloud = new MemoryCloud([], 'google-drive', 'Google Drive');
+  interface DriveFolder {
+    id: string;
+    name: string;
+    parentId?: string;
+  }
+  /**
+   * A provider whose search finds no folder made since the test began, as Drive's may for a
+   * while: whoever looks one up makes another. `folders`: every one that was made.
+   */
+  function drive(cloud: MemoryCloud) {
     const provider = connectable(cloud);
-    const prepareUploadTarget = vi.fn(async (path: string) => ({ seriesFolderId: `id:${path}` }));
+    const folders: DriveFolder[] = [];
+    const prepareUploadTarget = async (name: string, parentId?: string) => {
+      const id = `${name} #${folders.length + 1}`;
+      folders.push({ id, name, ...(parentId ? { parentId } : {}) });
+      return { seriesFolderId: id };
+    };
+    const { listSeriesFolder } = provider;
+    provider.listSeriesFolder = async (series) => {
+      const listing = await listSeriesFolder!(series);
+      const idOf = (path: string) => folders.filter(({ name }) => path.endsWith(`/${name}`)).at(-1);
+      const pageFolders = listing.pageFolders.map((folder) => ({
+        ...folder,
+        folderId: idOf(folder.path)?.id ?? folder.folderId
+      }));
+      return { ...listing, pageFolders };
+    };
     Object.assign(provider, {
       prepareUploadTarget,
       getWorkerUploadCredentials: async () => ({ accessToken: 'token' })
@@ -694,6 +773,131 @@ describe('Google Drive', () => {
       cloud.put(`${args.seriesTitle as string}/${args.filename as string}`, bodyOf(12));
       return { fileId: 'x' };
     });
+    return { provider, folders };
+  }
+  const driveCloud = (paths: string[] | Record<string, string> = []) =>
+    new MemoryCloud(paths, 'google-drive', 'Google Drive');
+  /** The folder each page went to, by its id. */
+  const sentTo = () =>
+    driveUpload.mock.calls.map(([{ filename, credentials }]) => [
+      filename,
+      (credentials as { seriesFolderId: string }).seriesFolderId
+    ]);
+
+  it('makes each folder once, though the search does not find it yet', async () => {
+    const cloud = driveCloud();
+    const { provider, folders } = drive(cloud);
+    await connect(cloud, provider);
+    await backUp(await install(THREE));
+    expect(folders).toEqual([
+      { id: 'S #1', name: 'S' },
+      { id: 'Vol 1 #2', name: 'Vol 1', parentId: 'S #1' }
+    ]);
+    expect(sentTo()).toEqual(Object.keys(THREE).map((name) => [name, 'Vol 1 #2']));
+    expect(ui.notifyError).not.toHaveBeenCalled();
+  });
+
+  it('nor two of one volume for pages in folders of their own', async () => {
+    const cloud = driveCloud();
+    // The listing lags too: nothing but this run knows of the folder.
+    const { provider, folders } = drive(cloud);
+    const list = provider.listSeriesFolder!;
+    provider.listSeriesFolder = async (series) => {
+      const listing = await list(series);
+      return cloud.files.size < 6 ? { ...listing, pageFolders: [] } : listing;
+    };
+    await connect(cloud, provider);
+    const names = [
+      'a/001.jpg',
+      'a/002.jpg',
+      'b/001.jpg',
+      'c/d/001.jpg',
+      'c/e/001.jpg',
+      'c/002.jpg'
+    ];
+    await backUp(await install(pagesNamed(...names)));
+    const [series, volume, ...inside] = folders;
+    expect(series).toMatchObject({ name: 'S' });
+    expect(volume).toMatchObject({ name: 'Vol 1', parentId: series.id });
+    const pathOf = (id: string): string => {
+      const { name, parentId } = folders.find((folder) => folder.id === id)!;
+      return parentId === volume.id ? name : `${pathOf(parentId!)}/${name}`;
+    };
+    expect(inside.map(({ id }) => pathOf(id)).sort()).toEqual(['a', 'b', 'c', 'c/d', 'c/e']);
+    expect(
+      sentTo()
+        .map(([page, id]) => `${pathOf(id)}/${page}`)
+        .sort()
+    ).toEqual(names.sort());
+    expect(ui.notifyError).not.toHaveBeenCalled();
+  });
+
+  it('goes on in the folder that is listed, and looks for no other', async () => {
+    const cloud = driveCloud({ 'S/Vol 1/a/001.jpg': bodyOf(12), 'S/Vol 1/b/001.jpg': bodyOf(12) });
+    const { provider, folders } = drive(cloud);
+    await connect(cloud, provider);
+    await backUp(await install(pagesNamed('a/001.jpg', 'b/001.jpg', 'a/002.jpg', 'b/002.jpg')));
+    expect(folders).toEqual([
+      { id: 'a #1', name: 'a', parentId: 'folder:S/Vol 1' },
+      { id: 'b #2', name: 'b', parentId: 'folder:S/Vol 1' }
+    ]);
+    expect(sentTo()).toEqual([
+      ['002.jpg', 'a #1'],
+      ['002.jpg', 'b #2']
+    ]);
+  });
+
+  it('looks for its folders again once an upload failed: they may be in the trash', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const cloud = driveCloud();
+    const { provider, folders } = drive(cloud);
+    await connect(cloud, provider);
+    const upload = driveUpload.getMockImplementation()!;
+    let trashed = '';
+    driveUpload.mockImplementation(async (args: Record<string, unknown>) => {
+      const { seriesFolderId } = args.credentials as { seriesFolderId: string };
+      if (args.filename !== '001.jpg' && !trashed) {
+        trashed = seriesFolderId;
+        cloud.remove('S/Vol 1/001.jpg');
+      }
+      if (seriesFolderId === trashed) throw new Error('its folder is in the trash');
+      return upload(args);
+    });
+    queuePageFolderBackup([await install(THREE)]);
+    while (get(pageFolderBackups).size > 0) await vi.advanceTimersByTimeAsync(1000);
+    const again = folders.filter(({ name }) => name === 'Vol 1').at(-1)!.id;
+    expect(again).not.toBe(trashed);
+    expect(sentTo()).toContainEqual(['002.jpg', again]);
+    expect(sentTo()).toContainEqual(['003.jpg', again]);
+    expect(ui.notifyError).toHaveBeenCalledWith(expect.stringContaining('1 page is not in'));
+  });
+
+  it('a page that fails beside others: they go where the round began', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const cloud = driveCloud();
+    const { provider, folders } = drive(cloud);
+    await connect(cloud, provider);
+    const names = ['001.jpg', '002.jpg', '003.jpg', '004.jpg', '005.jpg'];
+    const upload = driveUpload.getMockImplementation()!;
+    let failing = true;
+    driveUpload.mockImplementation(async (args: Record<string, unknown>) => {
+      if (failing && args.filename === '002.jpg') {
+        failing = false;
+        throw new Error('offline');
+      }
+      await Promise.resolve();
+      return upload(args);
+    });
+    queuePageFolderBackup([await install(pagesNamed(...names))]);
+    while (get(pageFolderBackups).size > 0) await vi.advanceTimersByTimeAsync(1000);
+    expect(folders.map(({ name }) => name)).toEqual(['S', 'Vol 1']);
+    expect(new Set(sentTo().map(([, id]) => id))).toEqual(new Set(['Vol 1 #2']));
+    expect(ui.notifyError).not.toHaveBeenCalled();
+  });
+
+  it('sends pages into the prepared folder, without uploadFile', async () => {
+    const cloud = driveCloud();
+    const { provider } = drive(cloud);
     await connect(cloud, provider);
     await backUp(await install({ '001.jpg': page('001.jpg', PNG), ...pagesNamed('002.jpg') }));
 
@@ -701,7 +905,7 @@ describe('Google Drive', () => {
     expect(driveUpload.mock.calls[0][0]).toMatchObject({
       filename: '001.jpg',
       mimeType: 'image/png',
-      credentials: { accessToken: 'token', seriesFolderId: 'id:S/Vol 1' }
+      credentials: { accessToken: 'token', seriesFolderId: 'Vol 1 #2' }
     });
     expect(driveUpload.mock.calls[0][0].existingFileId).toBeUndefined();
     expect(uploads(cloud)).toEqual(['S/Vol 1.webp', 'S/Vol 1.mokuro']);

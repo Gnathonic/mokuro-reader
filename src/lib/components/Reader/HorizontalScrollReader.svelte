@@ -3,6 +3,7 @@
   import type { VolumeSettings } from '#lib/settings/volume-data.js';
   import { settings, imageFilter, updateSetting } from '#lib/settings/index.js';
   import { getCharCount } from '#lib/util/count-chars.js';
+  import { isVolumeComplete } from '#lib/util/volume-helpers.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import PageSlot from './PageSlot.svelte';
   import type { PageSourceView, StripPlace } from './page-source-view.svelte';
@@ -11,8 +12,9 @@
   import { applyHorizontalAlignment, applyHorizontalZoomLayout } from '#lib/reader/zoom-layout.js';
   import {
     detectHorizontalPage,
-    visiblePageRange,
-    wholePages
+    detectPageToTheEnd,
+    horizontalVisibilityRatio,
+    visiblePageRange
   } from '#lib/reader/page-detection.js';
   import {
     GAP_WHEEL_STEP_SIZE,
@@ -58,8 +60,7 @@
     onOverlayToggle?: () => void;
     /** The gap-adjust wheel chord changed the divider gap to this value (px). */
     onGapChange?: (px: number) => void;
-    /** How many pages are wholly on screen, and the last of them (1-based, 0 = none). */
-    onVisibleCountChange?: (count: number, last: number) => void;
+    onVisibleCountChange?: (count: number) => void;
     onContextMenu?: (data: any) => void;
     /** Pages with any part on screen, 1-based inclusive (reading history). */
     onVisibleRangeChange?: (first: number, last: number) => void;
@@ -169,8 +170,10 @@
     // and 'reset' settles have stale scroll geometry the caller re-anchors
     // next — detection on either would land on a garbage page.
     if (reason === 'gesture' || reason === 'interrupt') {
+      movedByHand();
       navTarget = detectCurrentPage();
       navIsKeyboard = false;
+      byHand = false;
       reportProgress();
     }
   }
@@ -235,6 +238,7 @@
     prevLayoutKey = layoutKey;
 
     const pageIdx = lastReportedPage - 1;
+    byHand = false;
     zoomController.reset();
     tick().then(() => {
       applyAlignment(1);
@@ -253,6 +257,8 @@
   // svelte-ignore state_referenced_locally
   let navTarget = $state(currentPage - 1);
   let navIsKeyboard = false; // true when navTarget was set by keyboard, not scroll
+  /** A streamed volume's strip was moved by hand: where it comes to rest is what is read. */
+  let byHand = false;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   /** Scrolled a moment ago: where the reader is has not been reported yet. */
   let settling = false;
@@ -270,11 +276,26 @@
    */
   function detectCurrentPage(): number {
     if (!scrollContainer) return navTarget;
-    return detectHorizontalPage(
-      scrollContainer.getBoundingClientRect(),
-      pageElements.map((el) => el?.getBoundingClientRect()),
-      navTarget
+    const view = scrollContainer.getBoundingClientRect();
+    const rects = pageElements.map((el) => el?.getBoundingClientRect());
+    if (!byHand) return detectHorizontalPage(view, rects, navTarget);
+    return detectPageToTheEnd(
+      view,
+      rects.slice(0, pages.length),
+      navTarget,
+      rtl ? 'left' : 'right'
     );
+  }
+
+  /**
+   * An installed volume's page is found as ever: see `detectPageToTheEnd`. A touch tells
+   * of itself (`touchmove`): the browser may scroll the strip without a pan of ours, from
+   * a text box or once the finger has rested.
+   */
+  function movedByHand() {
+    if (!source.streamed) return;
+    byHand = true;
+    navIsKeyboard = false;
   }
 
   function reportProgress() {
@@ -284,20 +305,24 @@
     if (pageNum !== lastReportedPage) {
       lastReportedPage = pageNum;
       const { charCount } = getCharCount(pages, pageNum);
-      onPageChange(pageNum, charCount, pageNum >= pages.length);
+      // The last two pages, as a paged page turn counts it (`recordPagedPageView`).
+      onPageChange(pageNum, charCount, isVolumeComplete(pageNum, pages.length));
     }
 
     reportOnScreen();
   }
 
   function reportOnScreen() {
+    // Report how many pages are visible for the page counter display
     if (onVisibleCountChange && scrollContainer) {
-      const { count, last } = wholePages(
-        scrollContainer.getBoundingClientRect(),
-        pageElements.map((el) => el?.getBoundingClientRect()),
-        'x'
-      );
-      onVisibleCountChange(Math.max(count, 1), last);
+      const containerRect = scrollContainer.getBoundingClientRect();
+      let count = 0;
+      for (let i = 0; i < pageElements.length; i++) {
+        const el = pageElements[i];
+        if (!el) continue;
+        if (horizontalVisibilityRatio(el.getBoundingClientRect(), containerRect) > 0.95) count++;
+      }
+      onVisibleCountChange(Math.max(count, 1));
     }
 
     if (onVisibleRangeChange && scrollContainer) {
@@ -335,6 +360,7 @@
         navTarget = detectCurrentPage();
       }
       navIsKeyboard = false;
+      byHand = false;
       reportProgress();
     }, 150);
   }
@@ -352,8 +378,10 @@
 
   /**
    * A page's size can arrive after the page was laid out with a likely one: the
-   * page being read stays where it is, and no page is turned by it. Only while
-   * the strip rests: motions compute positions ahead, in the layout they began in.
+   * page being read stays where it is, and no page is turned by it. When it is this
+   * page's own size, and it stands where a turn puts it, it is put there again: its
+   * edge alone would leave it off the middle. Only while the strip rests: motions
+   * compute positions ahead, in the layout they began in.
    */
   const place: StripPlace = {
     isMoving() {
@@ -367,9 +395,12 @@
       if (!scrollContainer) return change();
       const { scrollLeft, scrollTop } = scrollContainer;
       const read = lastReportedPage;
+      const page = pageElements[navTarget];
+      const [width, height] = [page?.offsetWidth, page?.offsetHeight];
+      const centred = isCentred(navTarget);
       off = keepInPlace(
         scrollContainer,
-        pageElements[navTarget],
+        page,
         rtl ? 'right' : 'left',
         () => {
           change();
@@ -380,8 +411,9 @@
         off
       );
       scroller?.sync();
-      if (lastReportedPage !== read) {
-        // The change itself moved the reader on: the page read elsewhere is here now.
+      const resized = page?.offsetWidth !== width || page?.offsetHeight !== height;
+      // Also when the change itself moved the reader on: the page read elsewhere is here now.
+      if (lastReportedPage !== read || (centred && resized)) {
         navigateToPage(lastReportedPage - 1, { instant: true });
         off = { x: 0, y: 0 };
       }
@@ -485,6 +517,21 @@
       fits: width <= scrollContainer.clientWidth + 2,
       tall: bottom - top > scrollContainer.clientHeight + PAGE_KEY_EPSILON_PX
     };
+  }
+
+  /** Does the page stand where {@link navigateToPage} puts it? */
+  function isCentred(pageIdx: number): boolean {
+    const spread = measureSpread(pageIdx);
+    if (!spread || !scrollContainer) return false;
+    const view = scrollContainer.getBoundingClientRect();
+    const { left, right, top, bottom } = pageElements[pageIdx].getBoundingClientRect();
+    const { span, cross } = spread.fits
+      ? spread
+      : { span: readingSpan(left, right, rtl), cross: { start: top, end: bottom } };
+    const { start, end } = readingSpan(view.left, view.right, rtl);
+    const across = span.start + span.end - start - end;
+    const down = cross.start + cross.end - view.top - view.bottom;
+    return Math.abs(across) < 2 && Math.abs(down) < 2;
   }
 
   /**
@@ -673,6 +720,7 @@
     e.preventDefault();
     motion.beforeAnimatedScroll();
     const delta = normalizeWheelDelta(e.deltaY, e.deltaMode);
+    movedByHand();
     scrollContainer.scrollLeft += rtl ? -delta : delta;
   }
 
@@ -710,6 +758,7 @@
     },
     onPanMove: (_p, d) => {
       if (!scrollContainer) return;
+      movedByHand();
       scrollContainer.scrollLeft = dragScrollLeft - d.totalDx;
       if (isZoomed || scrollContainer.scrollHeight > scrollContainer.clientHeight + 1) {
         scrollContainer.scrollTop = dragScrollTop - d.totalDy;
@@ -747,6 +796,7 @@
   function handleResize() {
     const wasLandscape = viewportWidth > viewportHeight;
     const pageIdx = lastReportedPage - 1;
+    byHand = false;
     zoomController.reset();
     viewportWidth = window.innerWidth;
     viewportHeight = window.innerHeight;
@@ -770,6 +820,7 @@
       scroller = new ScrollAnimator(scrollContainer);
     }
     outerDiv?.addEventListener('wheel', handleWheel, { passive: false });
+    outerDiv?.addEventListener('touchmove', movedByHand, { passive: true });
     tracker.attach();
     opening.schedule(() => {
       applyAlignment(1);
@@ -791,6 +842,7 @@
     pageWindow.detach();
     demand.stop();
     outerDiv?.removeEventListener('wheel', handleWheel);
+    outerDiv?.removeEventListener('touchmove', movedByHand);
     tracker.detach();
     taps.cancel();
     if (settleTimer) clearTimeout(settleTimer);

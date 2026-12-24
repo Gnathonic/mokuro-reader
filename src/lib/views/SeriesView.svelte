@@ -48,6 +48,7 @@
   import { getCloudFileId } from '#lib/util/cloud-fields.js';
   import {
     backUpAsPageFolders,
+    deleteErrorMessage,
     isInCloudAsPages,
     isDownloadable,
     listedPageFolders,
@@ -234,8 +235,8 @@
           : 'unread-first';
   }
 
-  /** Read through? The app's one completion rule. */
-  function isReadThrough(vol: VolumeMetadata): boolean {
+  /** Read through? The app's one completion rule, as the volume's own card asks it. */
+  function isReadThrough(vol: { volume_uuid: string; page_count: number }): boolean {
     return isVolumeFinished(vol, $volumes?.[vol.volume_uuid]);
   }
 
@@ -578,6 +579,8 @@
     const pathGroups = new Map<string, typeof cloudFilesForSeries>();
     for (const cloudFile of cloudFilesForSeries) {
       const existing = pathGroups.get(cloudFile.path);
+      // One file that is listed twice is no duplicate.
+      if (existing?.some((file) => file.fileId === cloudFile.fileId)) continue;
       if (existing) {
         existing.push(cloudFile);
       } else {
@@ -627,23 +630,16 @@
     promptConfirmation(
       `Remove ${duplicateCloudFiles.length} duplicates from ${providerDisplayName}?\n\nWe'll keep one copy of each volume and remove the duplicates.`,
       async () => {
-        let successCount = 0;
-        let failCount = 0;
-
-        for (const duplicate of duplicateCloudFiles) {
-          try {
-            await unifiedCloudManager.deleteFile(duplicate);
-            successCount++;
-          } catch (error) {
-            console.error(`Failed to delete ${duplicate.path}:`, error);
-            failCount++;
-          }
-        }
-
-        if (failCount === 0) {
-          showSnackbar(`Cleaned up ${successCount} duplicate(s)`);
-        } else {
-          showSnackbar(`Cleaned up ${successCount}, ${failCount} failed`);
+        try {
+          const { succeeded, failed } = await unifiedCloudManager.deleteFiles(duplicateCloudFiles);
+          showSnackbar(
+            failed === 0
+              ? `Cleaned up ${succeeded} duplicate(s)`
+              : `Cleaned up ${succeeded}, ${failed} failed`
+          );
+        } catch (error) {
+          console.error('Failed to clean up duplicates:', error);
+          showSnackbar(deleteErrorMessage(error, 'Failed to clean up the duplicates'));
         }
       }
     );

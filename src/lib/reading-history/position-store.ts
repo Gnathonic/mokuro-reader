@@ -1,6 +1,7 @@
 import { derived, get, writable, type Readable } from 'svelte/store';
 import { applyMissedRestart, jumpToPosition, volumesWithTrash } from '#lib/settings/volume-data.js';
 import { isVolumeComplete } from '#lib/util/volume-helpers.js';
+import type { PageTotal } from '#lib/catalog/volume-state.js';
 import type { HistoryDexie } from './history-db';
 import { planPosition, type PositionOffer, type PositionPlan } from './position-offer';
 import type { ReadingEvent } from './types';
@@ -102,24 +103,23 @@ export function positionPlan(volume: string): Readable<PositionPlan> {
  * Answer an offer. `jump` moves to the offered page (not a page view, no
  * completion notice); `stay` keeps the current one. Either way the answer is a
  * history event, so it syncs and is never asked again for that reading.
- * `pageCount` is what the page may be judged finished by: 0 for a volume that is
- * streamed (`pageCountToFinish`), whose flag then stays as it is.
  */
 export async function answerPosition(
   volume: string,
   offer: PositionOffer,
   answer: 'jump' | 'stay',
-  pageCount: number,
+  pageCount: PageTotal,
   db?: HistoryDexie
 ): Promise<void> {
   if (answer === 'jump') {
+    const pages = typeof pageCount === 'number' ? pageCount : pageCount.soFar;
     jumpToPosition(
       volume,
       offer.page,
       offer.chars,
-      pageCount > 0 ? isVolumeComplete(offer.page, pageCount) : undefined,
+      isVolumeComplete(offer.page, pages),
       offer.at,
-      offer.last
+      typeof pageCount === 'number' ? undefined : pages
     );
   }
   await recordEvent(

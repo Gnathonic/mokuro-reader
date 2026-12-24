@@ -542,8 +542,8 @@ export class OneDriveProvider implements SyncProvider {
 
   /**
    * The walk of {@link listCloudVolumes} from `start`, without entering a
-   * folder known to be a page folder: its `.mokuro` is beside it, or an
-   * earlier look said so and its stamp stands. A folder once found to hold
+   * folder known to be a page folder: its `.mokuro` is beside it and no archive,
+   * or an earlier look said so and its stamp stands. A folder once found to hold
    * archives is entered whatever its stamp: it is listed on every listing
    * anyway, and what is inside then tells what it is now.
    */

@@ -77,9 +77,6 @@
   import TextBoxPicker from './TextBoxPicker.svelte';
   import SettingsButton from './SettingsButton.svelte';
   import { getCharCount } from '#lib/util/count-chars.js';
-  import { stampMs } from '#lib/util/volume-helpers.js';
-  import { askWhetherFinished } from '#lib/positions/positions-sync.js';
-  import { unansweredOpen } from '#lib/positions/reader-open.js';
   import { recordPagedPageView } from '#lib/reader/paged-progress.js';
   import QuickActions from './QuickActions.svelte';
   import EditToolbar from './Edit/EditToolbar.svelte';
@@ -121,7 +118,7 @@
   import { onMount, onDestroy, untrack } from 'svelte';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
-  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { mayGrow, needsDownload } from '#lib/catalog/volume-state.js';
   import { calculateForwardTarget, calculateBackwardTarget } from '#lib/reader/page-nav.js';
   import { ImageCache } from '#lib/reader/image-cache.js';
   import {
@@ -200,8 +197,6 @@
     if (!v || seriesVolumes.length === 0 || rereadCheckedFor === v.volume_uuid) return;
     rereadCheckedFor = v.volume_uuid;
     const seriesKey = normalizeSeriesKey(v.series_title);
-    // As it was opened: a volume that this opening finishes was not read before.
-    const volumesData = get(volumes);
     // The record read is for the display title only; the suppression flag comes
     // from the reading-state store, which is synchronous and therefore always
     // current (a just-finished restartSeries() has already cleared it).
@@ -211,14 +206,12 @@
         // read was in flight — don't prompt (or set the display title) for a
         // series that's no longer the one open in the reader.
         if (volume?.volume_uuid !== v.volume_uuid) return;
-        // Its folder may turn out to have grown: then it was not finished.
-        if (!get(volumes)[v.volume_uuid]?.completed) return;
         rereadDisplayTitle = resolveDisplayTitle(v.series_title, meta, get(preferredTitleLanguage));
         if (
           shouldOfferReread({
             volumeUuid: v.volume_uuid,
             seriesVolumes,
-            volumesData,
+            volumesData: get(volumes),
             suppressed: getSeriesReadingState(seriesKey).reread_prompt_suppressed === true,
             seriesKey
           })
@@ -243,7 +236,7 @@
   export function toggleHasCover(volumeId: string) {
     updateVolumeSetting(volumeId, 'hasCover', !volumeSettings.hasCover);
     const pageClamped = Math.max($volumes[volumeId].progress - 1, 1);
-    updateProgress(volumeId, pageClamped, undefined, false, undefined, { onlyMoves: true });
+    updateProgress(volumeId, pageClamped);
     // The paged viewport re-applies its base when the displayed content
     // changes (hasCover flows into the content-size prop).
   }
@@ -340,7 +333,6 @@
           (v) => v.volume_uuid === volume.volume_uuid
         );
         const nextVolume = seriesVolumes[currentVolumeIndex + 1];
-        finishAtEnd();
         if (nextVolume) openVolume(nextVolume, { atEdge: true });
         else nav.toSeries(volume.series_uuid);
         return;
@@ -350,23 +342,8 @@
       // Set page direction BEFORE the page changes (for animations)
       pageDirection = pageClamped > page ? 'forward' : 'backward';
 
-      recordPagedPageView(volume.volume_uuid, pageClamped, statPages, {
-        mayGrow,
-        mayFinish: turnFinishes()
-      });
+      recordPagedPageView(volume.volume_uuid, pageClamped, statPages, { mayGrow: growing });
     }
-  }
-
-  /** May a turn itself finish the volume? Not a stream's; what is finished stays so as ever. */
-  function turnFinishes(): boolean {
-    return !streamSource || !!$volumes[volumeUuid!]?.completed;
-  }
-
-  /** The volume is at its end, or is left past it: finished, unless its last page is still to come. */
-  function finishAtEnd(): void {
-    if (!volumeUuid || !isLastPageHere() || place > pages.length) return;
-    const { charCount } = getCharCount(statPages, page);
-    updateProgress(volumeUuid, page, charCount, true, pages.length, { mayGrow });
   }
 
   function onInputClick(this: any) {
@@ -799,8 +776,6 @@
     volumeData && !volumeData.files && volumeData.volume_uuid === volumeUuid ? volumeUuid : null
   );
   let streaming = $state.raw<{ uuid: string; source: PageSourceView } | null>(null);
-  /** The volume streamed here last: an install that ends while it is read changes nothing in that. */
-  let streamedHere = $state.raw<string | null>(null);
   $effect(() => {
     const uuid = streamedUuid;
     const before = untrack(() => streaming);
@@ -824,7 +799,6 @@
           }
         : null
     );
-    if (untrack(() => streaming)) streamedHere = uuid;
   });
   onDestroy(() => streaming?.source.dispose());
   let streamSource = $derived(streaming && streaming.uuid === volumeUuid ? streaming.source : null);
@@ -872,7 +846,7 @@
   });
   let index = $derived(page - 1);
   /** Without a `.mokuro` nobody can say how many pages a page folder will have. */
-  let mayGrow = $derived(!!streamSource && volume?.mokuro_version === '');
+  let growing = $derived(!!volume && mayGrow(volume));
   $effect(() => {
     if (!volumeUuid || volumeData?.volume_uuid !== volumeUuid) return;
     // "You've finished it", the re-read prompt says: not when it has grown.
@@ -890,54 +864,6 @@
     }
     return [index];
   });
-
-  /** Is the last page on screen: the page being read, or whole beside it as the other half of its spread? */
-  let lastPageShows = $derived.by(
-    () =>
-      visiblePageIndices.includes(pages.length - 1) ||
-      (!!$settings.continuousScroll &&
-        page === pages.length - 1 &&
-        wholeInStrip.page === page &&
-        wholeInStrip.last === pages.length)
-  );
-
-  /** Is the volume's last page here, or will it never come because the folder has none? */
-  function isLastPageHere(): boolean {
-    if (!pageSource || pages.length === 0) return false;
-    const kind = streamSource?.state(pages.length - 1).kind ?? 'ready';
-    return kind === 'ready' || kind === 'missing';
-  }
-
-  /**
-   * No page was turned since the open, and what other devices did in the volume is still
-   * to be heard: one can prove to have read elsewhere since, or to have finished it.
-   */
-  let isUnanswered = $derived(
-    !!$unansweredOpen &&
-      $unansweredOpen.volume === volumeUuid &&
-      stampMs($volumes[volumeUuid]?.lastProgressUpdate) < $unansweredOpen.openedAt
-  );
-  // When a streamed volume is finished (`docs/agents/streaming.md`): the recorded
-  // place shows its last page, and that page is here. Whether a turn, the page's
-  // arrival or the opening of the volume brought this about makes no difference.
-  // It runs once for each place: a finish that is taken back there stays so.
-  let endShownAt = $derived(
-    streamedHere === volumeUuid &&
-      place > 0 &&
-      place <= pages.length &&
-      lastPageShows &&
-      isLastPageHere()
-      ? `${volumeUuid} ${place}`
-      : ''
-  );
-  let endReadAt = $derived(isUnanswered ? '' : endShownAt);
-  $effect(() => {
-    if (endReadAt) untrack(finishAtEnd);
-    else if (endShownAt) untrack(askWhetherFinishedElsewhere);
-  });
-  function askWhetherFinishedElsewhere(): void {
-    if (!$volumes[volumeUuid!]?.completed) void askWhetherFinished();
-  }
 
   // Tell the universal OCR pool which volume is currently open so its pages
   // are always prioritized ahead of other queued volumes.
@@ -1646,12 +1572,6 @@
     manualPage = page;
   });
   let continuousVisibleCount = $state(1);
-  /** The strip, at rest on `page`, shows the pages up to `last` whole. */
-  let wholeInStrip = $state.raw({ page: 0, last: 0 });
-  function handleVisibleCount(count: number, last: number) {
-    continuousVisibleCount = count;
-    wholeInStrip = { page, last };
-  }
   let pageDisplay = $derived.by(() => {
     if ($settings.continuousScroll) {
       // Continuous mode: use actual visible count from the scroll reader.
@@ -2052,19 +1972,15 @@
     // Left past the end of a folder that was read further: no turn, so the place stays.
     if (newPage === page && place > pages.length) return;
     const { charCount } = getCharCount(statPages, newPage);
-    // As in paged mode, a finished stream stays so on the page before its last.
-    const isEnd = isComplete || (!!streamSource && newPage === pages.length - 1);
-    const finishes = isEnd && turnFinishes();
-    updateProgress(volume.volume_uuid, newPage, charCount, finishes, pages.length || undefined, {
-      mayGrow
+    updateProgress(volume.volume_uuid, newPage, charCount, isComplete, pages.length || undefined, {
+      mayGrow: growing
     });
     activityTracker.recordActivity();
   }
 
   // Callback for scroll reader completion — navigate back to series page
-  function handleContinuousVolumeNav(direction: 'prev' | 'next') {
+  function handleContinuousVolumeNav(_direction: 'prev' | 'next') {
     if (!volume) return;
-    if (direction === 'next') finishAtEnd();
     nav.toSeries(volume.series_uuid);
   }
 
@@ -2231,7 +2147,7 @@
   {#if volume && pages?.length}
     <PositionOfferBanner
       volumeId={volume.volume_uuid}
-      pageCount={streamSource ? 0 : pages.length}
+      pageCount={growing ? { soFar: pages.length } : pages.length}
       currentPage={page}
     />
     <BrowserOcrOfferModal
@@ -2270,7 +2186,6 @@
         onPageChange={handleContinuousPageChange}
         onVisibleRangeChange={handleVisibleRange}
         onVolumeNav={handleContinuousVolumeNav}
-        onVisibleCountChange={handleVisibleCount}
         onOverlayToggle={() => (overlaysVisible = !overlaysVisible)}
         onGapChange={handleGapChange}
         onContextMenu={handleTextBoxContextMenu}
@@ -2287,7 +2202,7 @@
         onPageChange={handleContinuousPageChange}
         onVisibleRangeChange={handleVisibleRange}
         onVolumeNav={handleContinuousVolumeNav}
-        onVisibleCountChange={handleVisibleCount}
+        onVisibleCountChange={(count) => (continuousVisibleCount = count)}
         onOverlayToggle={() => (overlaysVisible = !overlaysVisible)}
         onGapChange={handleGapChange}
         onContextMenu={handleTextBoxContextMenu}

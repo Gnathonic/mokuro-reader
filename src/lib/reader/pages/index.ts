@@ -43,6 +43,7 @@ export function openPageSource(volume: VolumeMetadata, data: VolumeData): PageSo
   if (!stream || !volume.stream) return new LocalPageSource(data.files ?? {}, data.pages);
   return new StreamPageSource({
     ...stream,
+    volumeUuid: volume.volume_uuid,
     provider: volume.stream.provider,
     pages: data.pages,
     imageOnly: volume.mokuro_version === ''

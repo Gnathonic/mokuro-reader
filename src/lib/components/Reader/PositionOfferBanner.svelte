@@ -5,6 +5,7 @@
 
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import type { PageTotal } from '#lib/catalog/volume-state.js';
   import { devices } from '#lib/reading-history/device-stats.js';
   import { offerDeviceName, type PositionOffer } from '#lib/reading-history/position-offer.js';
   import {
@@ -30,12 +31,7 @@
     volumeId,
     pageCount,
     currentPage
-  }: {
-    volumeId: string;
-    /** What a page is judged finished by: 0 while the volume is streamed. */
-    pageCount: number;
-    currentPage: number;
-  } = $props();
+  }: { volumeId: string; pageCount: PageTotal; currentPage: number } = $props();
 
   let plan = $derived(positionPlan(volumeId));
   /** The offer (by its `at`) this banner is showing; null when hidden. */

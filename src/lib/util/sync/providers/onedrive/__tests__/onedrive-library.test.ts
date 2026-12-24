@@ -234,6 +234,21 @@ describe('listLibrary', () => {
     expect(await looked()).toBe(false);
   });
 
+  it("looks once into a folder beside an archive, whose .mokuro may be that one's", async () => {
+    library(['S/V.cbz', 'S/V.mokuro', 'S/V/1.jpg', 'S/W.cbz', 'S/W.mokuro', 'S/W/Ch 1.cbz']);
+    const listed = async () => {
+      graph.requests.length = 0;
+      const { files, pageFolders } = await provider.listLibrary();
+      expect(pathsOf(pageFolders)).toEqual(['S/V']);
+      expect(pathsOf(files)).toContain('S/W/Ch 1.cbz');
+      return listedFolders();
+    };
+    expect(await listed()).toEqual(['', 'S', 'S/V', 'S/W']);
+    expect(await listed()).toEqual(['', 'S', 'S/W']);
+    const { otherFolders } = await provider.listSeriesFolder('S');
+    expect(otherFolders).toEqual([]);
+  });
+
   it('never stores that a folder holds no page', async () => {
     library(['S/Up.mokuro'], ['S/Empty', 'S/Up']);
     await provider.listLibrary({ lookAgain: true });

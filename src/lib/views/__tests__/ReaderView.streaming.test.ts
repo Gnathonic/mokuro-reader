@@ -134,27 +134,6 @@ describe('ReaderView', () => {
     expect(h.opens).toHaveLength(1);
   });
 
-  it('says which visit is one of a streamed volume: not that of one found installed', async () => {
-    const streamed = () => h.started.mock.lastCall![2];
-    await open();
-    h.opens[0].resolve({ uuid: routed });
-    await settle();
-    expect(streamed()).toEqual({ streamed: true });
-
-    cleanup();
-    await open();
-    h.opens[1].resolve({ uuid: routed, installed: true });
-    await settle();
-    expect(h.started).toHaveBeenCalledTimes(2);
-    expect(streamed()).toEqual({ streamed: false });
-
-    cleanup();
-    h.catalog.set(installed(routed));
-    await open();
-    expect(h.started).toHaveBeenCalledTimes(3);
-    expect(streamed()).toEqual({ streamed: false });
-  });
-
   it.each(['before', 'after'] as const)(
     'begins only under the final uuid, when the route moves %s the open ends',
     async (order) => {

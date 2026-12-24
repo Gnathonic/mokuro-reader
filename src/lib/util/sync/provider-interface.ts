@@ -491,12 +491,10 @@ export interface SeriesListing extends LibraryListing {
    */
   shared?: true;
   /**
-   * The series does not lie where this device had it listed: a folder of it was
-   * renamed or moved since, or another one of its name has come. What the user
-   * was shown is not what is here now, so nothing may be deleted by this listing.
-   * Told by a provider that knows a series by the ids of its folders (Drive).
+   * What the cache holds of the series, where that is not `files`: a provider that
+   * names a series after the folder its files lie in (Drive) has files of it anywhere.
    */
-  moved?: true;
+  filed?: CloudFileMetadata[];
 }
 
 /** The direct children of `mokuro-reader` (`listRoot`). */
@@ -919,8 +917,9 @@ export interface SyncProvider extends Partial<LibraryProvider> {
   /**
    * Optional: Ensure upload target (e.g., series folder) exists before worker upload starts.
    * Returns provider-specific fields that should be merged into worker credentials.
+   * `parentId` (Google Drive): the folder is one in that folder, not a series.
    */
-  prepareUploadTarget?(seriesTitle: string): Promise<Record<string, any> | void>;
+  prepareUploadTarget?(seriesTitle: string, parentId?: string): Promise<Record<string, any> | void>;
 
   /**
    * Optional: Return provider-specific credentials needed by download workers.

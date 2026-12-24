@@ -2186,7 +2186,9 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     it('a volume found only there is not backed up, and a delete of it touches nothing', async () => {
       const { provider, unifiedCloudManager } = await managerOver(files.slice(0, 3));
       expect(unifiedCloudManager.existsInCloud('S', 'Vol 1')).toBe(false);
-      await unifiedCloudManager.deleteManagedVolume('S', 'Vol 1');
+      await expect(unifiedCloudManager.deleteManagedVolume('S', 'Vol 1')).rejects.toThrow(
+        /is not there any more/
+      );
       expect(provider.deleteFile).not.toHaveBeenCalled();
     });
 

@@ -13,8 +13,7 @@
 import { promptConfirmation } from '#lib/util/modals.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
-import { LISTING_FAILED_CODE, PAGE_FOLDER_CODE } from '#lib/util/sync/page-folder-guard.js';
-import { ProviderError } from '#lib/util/sync/provider-interface.js';
+import { isRefusal } from '#lib/util/sync/page-folder-guard.js';
 import { isMetadataOnly } from './volume-state';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
@@ -176,12 +175,8 @@ export async function deleteSeriesFromCloudByTitle(
     showSnackbar(kept ? `${deleted}. ${kept}` : deleted);
   } catch (error) {
     console.error(`Failed to delete series from ${providerDisplayName}:`, error);
-    // Refused before anything was deleted: the message is for the user, and the
-    // view shows nothing that changed.
-    if (
-      error instanceof ProviderError &&
-      (error.code === PAGE_FOLDER_CODE || error.code === LISTING_FAILED_CODE)
-    ) {
+    // The message is for the user, and the manager has brought its list up to date.
+    if (isRefusal(error)) {
       showSnackbar(error.message);
       return;
     }

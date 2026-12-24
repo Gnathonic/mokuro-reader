@@ -16,9 +16,8 @@ export interface PageFolderVector {
   /**
    * What a provider that cannot see the inside without a look (OneDrive, WebDAV
    * in shallow mode) says before the folder was opened once, when it differs.
-   * `onDrive`: Google Drive says so too (it sees archives, but no images).
    */
-  untilOpened?: { pages: string[]; nested: string[]; onDrive?: true };
+  untilOpened?: { pages: string[]; nested: string[] };
 }
 
 export const PAGE_FOLDER_VECTORS: PageFolderVector[] = [
@@ -130,8 +129,20 @@ export const PAGE_FOLDER_VECTORS: PageFolderVector[] = [
     ],
     emptyFolders: ['S/Vol 1'],
     pages: [],
-    nested: [],
-    untilOpened: { pages: ['S/Vol 1', 'S/Vol 2'], nested: [], onDrive: true }
+    nested: []
+  },
+  {
+    name: 'a folder of anything else beside an archive with its .mokuro: only pages make it a volume',
+    files: [
+      ...['1', '2', '3', '4'].flatMap((n) => [`S/Vol ${n}.cbz`, `S/Vol ${n}.mokuro`]),
+      'S/Vol 1/Ch 1.cbz',
+      'S/Vol 2/raw.zip',
+      'S/Vol 3/notes.txt',
+      'S/Vol 4/001.jpg',
+      'S/Vol 4/credits.pdf'
+    ],
+    pages: ['S/Vol 4'],
+    nested: ['S/Vol 1']
   },
   {
     name: 'books of other formats with their covers',

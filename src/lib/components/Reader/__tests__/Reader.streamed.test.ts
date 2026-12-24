@@ -3,13 +3,6 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { flushSync, tick } from 'svelte';
 import { get, writable } from 'svelte/store';
 import { keepInPlace } from '#lib/reader/page-window.js';
-import { _resetReadElsewhereForTests } from '#lib/positions/read-elsewhere.js';
-import {
-  askingForOpen,
-  noteReaderClosed,
-  noteReaderOpened,
-  type AskedFile
-} from '#lib/positions/reader-open.js';
 import type { PageSource } from '#lib/reader/pages/types.js';
 import { endedView, liveView, readingPaused } from '#lib/reading-history/live-view.js';
 import {
@@ -19,14 +12,12 @@ import {
   volumes
 } from '#lib/settings/index.js';
 import {
-  adoptPosition,
   clearVolumes,
-  jumpToPosition,
-  registerCompletionListener,
   VolumeData as Progress,
   volumesWithTrash
 } from '#lib/settings/volume-data.js';
 import type { Page, VolumeData, VolumeMetadata } from '#lib/types/index.js';
+import { isVolumeFinished } from '#lib/util/volume-helpers.js';
 import { currentView, nav } from '#lib/util/hash-router.js';
 import { FakePageSource } from '../__fixtures__/fake-page-source';
 
@@ -57,7 +48,6 @@ const h = vi.hoisted(() => {
     queueVolume: vi.fn(),
     showSnackbar: vi.fn(),
     coverFromFirstPage: vi.fn(async () => {}),
-    askWhetherFinished: vi.fn(async () => {}),
     provider: null as null | { type: string; scope: string }
   };
 });
@@ -93,7 +83,6 @@ vi.mock('#lib/reader/page-window.js', async (original) => {
 vi.mock('#lib/metadata/store.js', () => ({
   getSeriesMetadataForTitle: vi.fn(async () => undefined)
 }));
-vi.mock('#lib/positions/positions-sync.js', () => ({ askWhetherFinished: h.askWhetherFinished }));
 vi.mock('#lib/util/download-queue.js', () => ({ queueVolume: h.queueVolume }));
 vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar: h.showSnackbar }));
 vi.mock('#lib/util/sync/active-provider-status.js', () => ({
@@ -195,10 +184,8 @@ beforeEach(() => {
   h.queueVolume.mockClear();
   h.showSnackbar.mockClear();
   h.coverFromFirstPage.mockClear();
-  h.askWhetherFinished.mockClear();
   h.provider = null;
   clearVolumes();
-  _resetReadElsewhereForTests();
   vi.stubGlobal(
     'IntersectionObserver',
     class {
@@ -407,7 +394,7 @@ describe('Reader on a folder without a .mokuro, whose pages may still be coming'
     expect(screen.queryByText('Start a re-read?')).toBeNull();
   });
 
-  it('is not finished by turning back into what is left of it', async () => {
+  it('is finished at the end of what is there so far, until there is more', async () => {
     const { source } = await open({
       source: new FakePageSource(5, Array(5).fill(SIZE)),
       pages: unread(5),
@@ -415,15 +402,10 @@ describe('Reader on a folder without a .mokuro, whose pages may still be coming'
       view: 'single',
       volume: scans
     });
-    source.arrive(3);
-    source.arrive(4);
     await press('PageUp');
+    expect(get(volumes)[UUID]).toMatchObject({ progress: 4, completed: true, finishedPages: 5 });
+    await grow(source, 40);
     expect(get(volumes)[UUID]).toMatchObject({ progress: 4, completed: false });
-    await press('PageDown');
-    expect(get(volumes)[UUID]).toMatchObject({ progress: 5, completed: true });
-    // Back from the end: it was read to there.
-    await press('PageUp');
-    expect(get(volumes)[UUID]).toMatchObject({ progress: 4, completed: true });
   });
 });
 
@@ -577,9 +559,8 @@ describe('Reader: a page that never appeared was not read', () => {
 });
 
 /**
- * The rule of `docs/agents/streaming.md`: a streamed volume is finished while its place
- * shows its last page and that page is here, or when it is left past the end with that
- * page here. Six pages; what counts is where the reader is and what became of 5 and 6.
+ * The rule of `docs/agents/streaming.md`: a streamed volume is finished as an installed
+ * one is, by its place alone, on the last page or the one before it. Six pages.
  */
 describe('when a streamed volume is finished', () => {
   /** `pair`, `stack`: the horizontal and the vertical strip where two pages fit on the screen. */
@@ -588,351 +569,231 @@ describe('when a streamed volume is finished', () => {
   const isStrip = (mode: Mode) => mode !== 'single' && mode !== 'spread';
   const isVertical = (mode: Mode) => mode === 'vertical' || mode === 'stack';
   const showsTwo = (mode: Mode) => mode === 'pair' || mode === 'stack';
-  type Is = 'here' | 'missing' | 'failed' | 'loading';
-  type Step = 'to 5' | 'to 6' | 'back' | '5 comes' | '6 comes' | 'reopen' | 'leave';
-  const YES = [...MODES];
-  const NO: Mode[] = [];
-  const TWO: Mode[] = ['spread', 'pair', 'stack'];
-  /** 5 and 6 at first, what happens, and in which modes that finishes the volume. */
-  const TABLE: [five: Is, six: Is, steps: Step[], finishes: Mode[]][] = [
-    // At 5 the last page shows only beside it.
-    ['here', 'here', ['to 5'], TWO],
-    ['here', 'loading', ['to 5'], NO],
-    ['here', 'failed', ['to 5'], NO],
-    ['here', 'missing', ['to 5'], TWO],
-    ['loading', 'here', ['to 5'], TWO],
-    ['loading', 'loading', ['to 5', '5 comes'], NO],
-    ['loading', 'loading', ['to 5', '6 comes'], TWO],
-    ['here', 'loading', ['to 5', 'reopen', '6 comes'], TWO],
-    // At 6 every mode does.
-    ['here', 'here', ['to 6'], YES],
-    ['here', 'missing', ['to 6'], YES],
-    ['loading', 'here', ['to 6'], YES],
-    ['here', 'failed', ['to 6'], NO],
-    ['here', 'loading', ['to 6'], NO],
-    ['loading', 'loading', ['to 6', '5 comes'], NO],
-    ['here', 'loading', ['to 6', '6 comes'], YES],
-    ['here', 'failed', ['to 6', '6 comes'], YES],
-    // It came only when the reader was away from it.
-    ['here', 'loading', ['to 6', 'back', '6 comes'], NO],
-    ['here', 'loading', ['to 6', 'back', '6 comes', 'to 6'], YES],
-    // The place was kept, and the page came to it later.
-    ['here', 'loading', ['to 6', 'reopen'], NO],
-    ['here', 'loading', ['to 6', 'reopen', '6 comes'], YES],
-    ['here', 'loading', ['to 6', 'reopen', '6 comes', 'leave'], YES],
-    // On to the next volume.
-    ['here', 'here', ['to 6', 'leave'], YES],
-    ['here', 'loading', ['to 6', 'leave'], NO],
-    ['here', 'failed', ['to 6', 'leave'], NO],
-    ['here', 'loading', ['to 6', 'leave', 'reopen', '6 comes'], YES]
-  ];
   const record = () => get(volumes)[UUID];
 
-  async function start(mode: Mode, source: FakePageSource, at: number | null, more: Open = {}) {
+  /**
+   * jsdom lays nothing out: how long each page is along the strip, of the screen, and how
+   * far the end of the last one is past that of the screen. Null: `mode` at the page read.
+   */
+  let strip: { mode: Mode; lies: { page: number | number[]; past: number } | null };
+  const [WIDTH, HEIGHT] = [1024, 768];
+  function lieAt(mode: Mode, page: number) {
+    // Two pages fill the screen, one does in `vertical`.
+    const long = mode === 'vertical' ? 1 : 0.5;
+    const middle = page + (showsTwo(mode) && page < 6 ? 0.5 : 0);
+    return { page: long, past: (6 - middle + 0.5) * long - 0.5 };
+  }
+  function rectOf(this: Element): DOMRect {
+    if (this.matches('.scrollbar-hide')) return new DOMRect(0, 0, WIDTH, HEIGHT);
+    const pages = [...(this.parentElement?.children ?? [])].filter((el) =>
+      el.matches('.scrollbar-hide > div > div > .relative')
+    );
+    const index = pages.indexOf(this);
+    if (index < 0) return new DOMRect();
+    const { page, past } = strip.lies ?? lieAt(strip.mode, record().progress || 1);
+    const long = pages.map((_, i) => (typeof page === 'number' ? page : (page[i] ?? page[0])));
+    // From the end of the screen, where 1 is all of it: `to` of this page.
+    const to = past - long.slice(index + 1).reduce((sum, size) => sum + size, 0);
+    return isVertical(strip.mode)
+      ? new DOMRect(0, HEIGHT * (1 + to - long[index]), WIDTH, HEIGHT * long[index])
+      : new DOMRect(-WIDTH * to, 0, WIDTH * long[index], HEIGHT);
+  }
+  beforeEach(() => {
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(rectOf);
+  });
+
+  /** How its pages are: not one here, all here, or installed. */
+  const KINDS = ['no page here', 'every page here', 'installed'] as const;
+  type Kind = (typeof KINDS)[number];
+  async function start(mode: Mode, kind: Kind, at: number, lies: typeof strip.lies = null) {
+    strip = { mode, lies };
     updateSetting('continuousScroll', isStrip(mode));
     if (isStrip(mode)) updateSetting('scrollMode', isVertical(mode) ? 'vertical' : 'horizontal');
-    await open({ source, at, view: mode === 'spread' ? 'dual' : 'single', ...more });
-  }
-  /** Scrolls a strip to `page`, and until it rests; jsdom lays nothing out, so here is where all is. */
-  async function lookAt(mode: Mode, page: number) {
-    const [across, along] = [1024, 768];
-    const strip = document.querySelector<HTMLElement>('.scrollbar-hide')!;
-    strip.getBoundingClientRect = () => new DOMRect(0, 0, across, along);
-    const middle = page - 1 + (showsTwo(mode) && page < 6 ? 0.5 : 0);
-    // Two pages fill the screen, one does in `vertical`.
-    const tall = mode === 'vertical' ? along : along / 2;
-    [...strip.querySelectorAll<HTMLElement>(':scope > div > div > .relative')].forEach((el, i) => {
-      const from = (i - middle) * (isVertical(mode) ? tall : across / 2);
-      el.getBoundingClientRect = () =>
-        isVertical(mode)
-          ? new DOMRect(0, (along - tall) / 2 + from, across, tall)
-          : new DOMRect(across / 4 + from, 0, across / 2, along);
-    });
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    // The first rest can be that of a key or of the opening, which says itself where it went.
-    for (let i = 0; i < 2; i++) {
-      strip.dispatchEvent(new Event('scroll'));
-      vi.advanceTimersByTime(150);
-    }
-    vi.useRealTimers();
-    flushSync();
-    await settle();
-    expect(record().progress).toBe(page);
-  }
-  /** `go` leaves the volume; the route changes at once, so by then it is finished or is not. */
-  async function leaving(go: () => Promise<unknown>) {
-    let finished: boolean | undefined;
-    const left = vi.spyOn(nav, 'toSeries').mockImplementation(() => {
-      finished = record().completed;
-      cleanup();
-    });
-    await go();
-    left.mockRestore();
-    expect(finished).toBe(record().completed);
-  }
-  /** Past the end: a strip goes there from its last page, and jsdom scrolls none. */
-  async function leave(mode: Mode) {
-    if (isStrip(mode)) await press('End');
-    await leaving(() => press(isStrip(mode) && !isVertical(mode) ? 'ArrowLeft' : 'PageDown'));
-  }
-  async function change(source: FakePageSource, index: number, is: Is) {
-    if (is === 'here') source.arrive(index);
-    else if (is === 'failed') source.set(index, { kind: 'failed', reason: 'server' });
-    else source.set(index, { kind: is });
-    flushSync();
-    await settle();
-  }
-
-  for (const mode of MODES) {
-    it.each(TABLE)(`${mode}: 5 %s, 6 %s: %j`, async (five, six, steps, finishes) => {
-      const source = () => new FakePageSource(6, Array(6).fill(SIZE));
-      let shown = source();
-      const now: Record<number, Is> = { 4: five, 5: six };
-      const fill = async () => {
-        for (const index of [4, 5]) await change(shown, index, now[index]);
-      };
-      await fill();
-      await start(mode, shown, mode === 'spread' ? 3 : 4);
-      for (const step of steps) {
-        if (step === 'to 5' || step === 'to 6') {
-          const to = Number(step.slice(3));
-          if (isStrip(mode)) await lookAt(mode, to);
-          else while (record().progress < to) await press('PageDown');
-          expect(record().progress).toBe(to);
-        } else if (step === 'back') {
-          if (isStrip(mode)) await lookAt(mode, showsTwo(mode) ? 4 : 5);
-          else await press('PageUp');
-          expect(record().progress).toBeLessThan(6);
-        } else if (step === 'leave') await leave(mode);
-        else if (step === 'reopen') {
-          cleanup();
-          shown = source();
-          await start(mode, shown, null);
-          if (showsTwo(mode)) await lookAt(mode, record().progress);
-          await fill();
-        } else {
-          now[Number(step[0]) - 1] = 'here';
-          await change(shown, Number(step[0]) - 1, 'here');
-        }
-      }
-      expect(record().completed).toBe(finishes.includes(mode));
-    });
-
-    it(`${mode}: a volume of one page is finished when it is left`, async () => {
-      const source = new FakePageSource(1, [SIZE]);
-      source.arrive(0);
-      await start(mode, source, 0, { pages: text(1) });
-      expect(record().completed).toBe(false);
-      await leave(mode);
-      expect(record()).toMatchObject({ progress: 1, completed: true });
-    });
-
-    it(`${mode}: what was read further than its folder goes keeps its place`, async () => {
-      const source = new FakePageSource(6, Array(6).fill(SIZE));
-      source.arrive(5);
-      await start(mode, source, 12);
-      expect(record()).toMatchObject({ progress: 12, completed: false });
-      await leave(mode);
-      expect(record()).toMatchObject({ progress: 12, completed: false });
-    });
-
-    it(`${mode}: an install that brings the last page finishes it too`, async () => {
-      await start(mode, new FakePageSource(6, Array(6).fill(SIZE)), 6);
-      expect(record().completed).toBe(false);
-      h.source = Object.assign(new FakePageSource(6), { streamed: false });
-      h.volume.set(row(UUID));
-      const files = Object.fromEntries(
-        text(6).map((_, i) => [`${i}.jpg`, new File([], `${i}.jpg`)])
-      );
-      h.data.set({ volume_uuid: UUID, pages: text(6), files });
-      await vi.waitFor(() => expect(record().completed).toBe(true));
-    });
-  }
-
-  const STRIPS = ['vertical', 'stack', 'horizontal', 'pair'] as const;
-  it.each(STRIPS)('%s: one page back from the end it stays finished', async (mode) => {
-    for (const from of [1, 5]) {
-      clearVolumes();
-      const source = new FakePageSource(6, Array(6).fill(SIZE));
-      source.arrive(4);
-      source.arrive(5);
-      await start(mode, source, 1);
-      for (let page = from; page <= 6; page++) await lookAt(mode, page);
-      const { completed, completedAt } = record();
-      expect(completed).toBe(true);
-      await lookAt(mode, 5);
-      cleanup();
-      expect(record()).toMatchObject({ progress: 5, completed: true, completedAt });
-    }
-  });
-
-  it.each(MODES)('%s: shifting the spreads by a page takes no finish away', async (mode) => {
     const source = new FakePageSource(6, Array(6).fill(SIZE));
-    source.arrive(5);
-    await start(mode, source, 6);
-    const { completed, completedAt } = record();
-    expect(completed).toBe(true);
-    await press('KeyO');
-    cleanup();
-    expect(record()).toMatchObject({ progress: 5, completed: true, completedAt });
-  });
-
-  it.each(STRIPS)('%s: two pages back it was not read to its end after all', async (mode) => {
-    const source = new FakePageSource(6, Array(6).fill(SIZE));
-    source.arrive(5);
-    await start(mode, source, 5);
-    await lookAt(mode, 6);
-    expect(record().completed).toBe(true);
-    await lookAt(mode, 4);
-    expect(record().completed).toBe(false);
-  });
-
-  it.each(STRIPS)('%s: an installed volume is finished on its last page alone', async (mode) => {
-    const source = Object.assign(new FakePageSource(6, Array(6).fill(SIZE)), { streamed: false });
+    const view = mode === 'spread' ? 'dual' : 'single';
+    if (kind !== 'installed') {
+      const opened = await open({ source, at, view });
+      await placed();
+      if (kind === 'every page here') for (let i = 0; i < 6; i++) source.arrive(i);
+      flushSync();
+      await settle();
+      return opened;
+    }
     const files = Object.fromEntries(text(6).map((_, i) => [`${i}.jpg`, new File([], `${i}.jpg`)]));
-    h.source = source;
-    updateSetting('continuousScroll', true);
-    updateSetting('scrollMode', isVertical(mode) ? 'vertical' : 'horizontal');
-    updateProgress(UUID, 4);
+    h.source = Object.assign(source, { streamed: false });
+    updateSetting('singlePageView', view);
+    updateProgress(UUID, at);
     nav.toReader('s', UUID);
     h.volume.set(row(UUID));
     h.series.set([row(UUID)]);
     h.data.set({ volume_uuid: UUID, pages: text(6), files });
-    render(Reader, { props: { volumeSettings: { rightToLeft: true, hasCover: false } } });
+    const props = { volumeSettings: { rightToLeft: true, hasCover: false } };
+    const opened = { ...render(Reader, { props }), source };
+    await placed();
+    return opened;
+  }
+  /** A strip places itself a frame after it opened. */
+  async function placed() {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
     await settle();
-    await lookAt(mode, 5);
-    expect(record().completed).toBe(false);
-    await lookAt(mode, 6);
-    expect(record().completed).toBe(true);
-    await lookAt(mode, 5);
-    expect(record().completed).toBe(false);
+  }
+  const HANDS = {
+    wheel: () => new WheelEvent('wheel', { deltaY: 9, bubbles: true }),
+    // A browser that scrolls by itself, as from a text box, tells of nothing else.
+    touch: () => new Event('touchmove', { bubbles: true })
+  };
+  /** Scrolls a strip there, by hand or not (null), and until it rests. */
+  async function scrollTo(lies: typeof strip.lies, by: keyof typeof HANDS | null = 'wheel') {
+    strip.lies = lies;
+    const element = document.querySelector<HTMLElement>('.scrollbar-hide')!;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    if (by) element.querySelector('.relative')!.dispatchEvent(HANDS[by]());
+    element.dispatchEvent(new Event('scroll'));
+    vi.advanceTimersByTime(150);
+    vi.useRealTimers();
+    flushSync();
+    await settle();
+  }
+  async function turn(mode: Mode, to: number) {
+    if (isStrip(mode)) {
+      await scrollTo(lieAt(mode, to));
+      strip.lies = null;
+    } else {
+      while (record().progress < to) await press('PageDown');
+      while (record().progress > to) await press('PageUp');
+    }
+    expect(record().progress).toBe(to);
+  }
+  /** The strips' own settling event of the opening, which is no reading. */
+  const opened = (mode: Mode) => (isStrip(mode) ? scrollTo(strip.lies, null) : settle());
+
+  describe.each(MODES)('%s', (mode) => {
+    // A spread shows 5 and 6 at once, and turns from 3 to them.
+    const before = mode === 'spread' ? 3 : 4;
+
+    it.each(KINDS)('by coming to the last page but one; %s', async (kind) => {
+      await start(mode, kind, before);
+      await opened(mode);
+      expect(record()).toMatchObject({ progress: before, completed: false });
+      await turn(mode, 5);
+      expect(record()).toMatchObject({ completed: true, completedAt: expect.any(String) });
+      expect(record().finishedPages).toBeUndefined();
+    });
+
+    it.each(KINDS)('it stays so between the last two, and not further back; %s', async (kind) => {
+      await start(mode, kind, before);
+      await opened(mode);
+      if (mode !== 'spread') await turn(mode, 6);
+      await turn(mode, 5);
+      expect(record().completed).toBe(true);
+      await turn(mode, before);
+      expect(record().completed).toBe(false);
+    });
+
+    it.each([5, 6])(
+      'opened and left at %i: the place says it, and nothing is stored',
+      async (at) => {
+        await start(mode, 'no page here', at);
+        const stored = record();
+        await opened(mode);
+        cleanup();
+        expect(record()).toEqual(stored);
+        expect(isVolumeFinished(streamed, stored)).toBe(true);
+      }
+    );
+
+    it('a page or a size that comes late moves nothing and finishes nothing', async () => {
+      // In a strip five pages are on screen, the last one too, and 4 is in the middle.
+      const lies = isStrip(mode) ? { page: 0.2, past: 0 } : null;
+      const { source } = await start(mode, 'no page here', before, lies);
+      await opened(mode);
+      const stored = record();
+      for (let i = 0; i < 6; i++) source.arrive(i, { width: 600 + i, height: 900 });
+      flushSync();
+      await opened(mode);
+      expect(record()).toEqual(stored);
+      expect(stored).toMatchObject({ progress: before, completed: false });
+    });
+
+    it('what was read further than its folder goes keeps its place', async () => {
+      await start(mode, 'every page here', 12);
+      const left = vi.spyOn(nav, 'toSeries').mockImplementation(() => cleanup());
+      if (isStrip(mode)) await press('End');
+      await press(isStrip(mode) && !isVertical(mode) ? 'ArrowLeft' : 'PageDown');
+      expect(left).toHaveBeenCalled();
+      left.mockRestore();
+      expect(record()).toMatchObject({ progress: 12, completed: false });
+    });
   });
 
-  it.each(['here', 'loading'] as const)(
-    'horizontal: a step over the last page, which is %s, is past it',
-    async (six) => {
-      const source = new FakePageSource(6, Array(6).fill(SIZE));
-      await change(source, 5, six);
-      await start('horizontal', source, 5);
-      await leaving(() => press('PageDown'));
-      expect(record()).toMatchObject({ progress: 6, completed: six === 'here' });
-    }
-  );
+  describe('a strip moved sideways by hand to the end of its last page', () => {
+    // Of the screen: how long the pages are, and where the reader began.
+    const SHAPES: [what: string, pages: number | number[], place: number][] = [
+      ['a last page like the others', 1.5, 6],
+      ['a last page wider than two screens', [1.5, 1.5, 1.5, 1.5, 1.5, 3], 6],
+      ['every page wider than two screens', 2.5, 6],
+      ['a last page that is short', [0.32, 0.32, 0.32, 0.32, 0.32, 0.14], 5],
+      ['three pages on screen', 0.33, 5],
+      ['five on screen', 0.2, 5],
+      ['spreads', 0.5, 5]
+    ];
+    it.each(SHAPES)('%s', async (_what, page, place) => {
+      await start('horizontal', 'no page here', 2);
+      await opened('horizontal');
+      await scrollTo({ page, past: 0 });
+      expect(record()).toMatchObject({ progress: place, completed: true });
+      // And on to where the strip itself ends, the last page in the middle.
+      await scrollTo({ page, past: -0.5 });
+      expect(record()).toMatchObject({ progress: 6, completed: true });
+    });
 
-  describe('what other devices did is asked, and has not been answered', () => {
-    const LEFT = '2026-10-01T00:00:00.000Z';
-    let answers: Record<AskedFile, () => void>;
-    /** Left at `at` long ago, and opened there again now; `here`: the pages that are. */
-    async function reopened(mode: Mode, at = 6, here = [4, 5]) {
-      volumesWithTrash.set({
-        [UUID]: new Progress({ progress: at, lastProgressUpdate: LEFT })
-      });
-      noteReaderOpened(UUID);
-      answers = { positions: askingForOpen('positions'), progress: askingForOpen('progress') };
-      const source = new FakePageSource(6, Array(6).fill(SIZE));
-      for (const index of here) source.arrive(index);
-      await start(mode, source, null);
-      return source;
-    }
-    const answer = async (...files: AskedFile[]) => {
-      for (const file of files.length ? files : (['positions', 'progress'] as const)) {
-        answers[file]();
-      }
-      flushSync();
+    it.each(SHAPES)('%s; by touch, scrolled by the browser itself', async (_what, page, place) => {
+      await start('horizontal', 'no page here', 2);
+      await opened('horizontal');
+      await scrollTo({ page, past: 0 }, 'touch');
+      expect(record()).toMatchObject({ progress: place, completed: true });
+    });
+
+    it('thrown past it, zoomed in, with no page left on screen', async () => {
+      await start('horizontal', 'no page here', 2);
+      await opened('horizontal');
+      await scrollTo({ page: 3, past: -1.2 });
+      expect(record()).toMatchObject({ progress: 6, completed: true });
+    });
+
+    it('nor is it a move by hand when the window turns after a touch that moved nothing', async () => {
+      const lies = { page: 0.2, past: 0 };
+      await start('horizontal', 'no page here', 4, lies);
+      await opened('horizontal');
+      document.querySelector('.scrollbar-hide')!.dispatchEvent(HANDS.touch());
+      window.dispatchEvent(new Event('resize'));
       await settle();
-    };
-    afterEach(() => noteReaderClosed(UUID));
-
-    it.each(MODES)('%s: opening alone finishes nothing before it is', async (mode) => {
-      await reopened(mode);
-      expect(record()).toMatchObject({ completed: false, lastProgressUpdate: LEFT });
-      await answer('positions');
-      expect(record()).toMatchObject({ completed: false, lastProgressUpdate: LEFT });
-      await answer('progress');
-      expect(record()).toMatchObject({ progress: 6, completed: true });
+      await scrollTo(lies, null);
+      expect(record()).toMatchObject({ progress: 4, completed: false });
     });
 
-    it('asks for the record of a finish itself, once it is all that is missing', async () => {
-      const source = await reopened('single', 6, [4]);
-      expect(h.askWhetherFinished).not.toHaveBeenCalled();
-      await change(source, 5, 'here');
-      expect(h.askWhetherFinished).toHaveBeenCalledTimes(1);
-      await answer('positions');
-      await answer('progress');
-      expect(h.askWhetherFinished).toHaveBeenCalledTimes(1);
-      // Finished now, and elsewhere in the volume: there is nothing to ask.
-      cleanup();
-      noteReaderOpened(UUID, Date.now() + 1000);
-      await start('single', source, null);
-      cleanup();
-      await reopened('single', 3, [2, 3, 4, 5]);
-      expect(h.askWhetherFinished).toHaveBeenCalledTimes(1);
+    it('nor is it the end before that edge is on screen', async () => {
+      await start('horizontal', 'no page here', 2);
+      await opened('horizontal');
+      await scrollTo({ page: 0.2, past: 0.1 });
+      expect(record()).toMatchObject({ progress: 4, completed: false });
     });
 
-    describe('and another device has read it to its end', () => {
-      const THERE = '2026-10-20T08:00:00.000Z';
-      const finished = { progress: 6, completed: true, completedAt: THERE };
-      let told = 0;
-      let stop: () => void;
-      beforeEach(() => {
-        told = 0;
-        stop = registerCompletionListener(() => told++);
-      });
-      afterEach(() => stop());
-
-      it.each(MODES)('%s: that is when it was finished, and it is no news', async (mode) => {
-        await reopened(mode, 3);
-        adoptPosition(UUID, 6, 6, undefined, Date.parse(THERE));
-        await answer('positions');
-        expect(record()).toMatchObject({ progress: 6, completed: false });
-        await answer('progress');
-        expect(record()).toMatchObject({ ...finished, lastProgressUpdate: THERE });
-        await leave(mode);
-        expect(record()).toMatchObject({ ...finished, lastProgressUpdate: THERE });
-        expect(told).toBe(0);
-      });
-
-      it.each(MODES)('%s: so it is after a Jump there', async (mode) => {
-        await reopened(mode, 3);
-        await answer();
-        jumpToPosition(UUID, 6, 6, undefined, Date.parse(THERE));
-        flushSync();
-        await settle();
-        expect(record()).toMatchObject(finished);
-        expect(told).toBe(0);
-      });
+    it('is where the reader is, although a key was pressed before', async () => {
+      await start('horizontal', 'no page here', 2);
+      await scrollTo({ page: 1.5, past: 0 });
+      expect(record().progress).toBe(6);
     });
 
-    it('nor does the page that comes meanwhile', async () => {
-      const source = await reopened('single', 6, [4]);
-      await change(source, 5, 'here');
-      expect(record().completed).toBe(false);
-      await answer();
-      expect(record().completed).toBe(true);
-    });
-
-    it('a newer page elsewhere is where the reader goes, unfinished', async () => {
-      await reopened('single');
-      const elsewhere = Date.now() - 60_000;
-      expect(adoptPosition(UUID, 3, 6, undefined, elsewhere)).toBe(true);
-      await answer();
-      expect(record()).toMatchObject({
-        progress: 3,
-        completed: false,
-        lastProgressUpdate: new Date(elsewhere).toISOString()
-      });
-    });
-
-    it('a turn here needs no answer: the reader is this device’s from then on', async () => {
-      await reopened('single', 5);
-      await press('PageDown');
-      expect(record()).toMatchObject({ progress: 6, completed: true });
-    });
-
-    it('nor does going on past the end', async () => {
-      await reopened('single');
-      await leave('single');
-      expect(record()).toMatchObject({ progress: 6, completed: true });
+    it('an installed volume is where it always was', async () => {
+      await start('horizontal', 'installed', 2);
+      await opened('horizontal');
+      await scrollTo({ page: 2.5, past: 0 });
+      expect(record().progress).toBe(2);
+      await scrollTo({ page: 0.2, past: 0 });
+      expect(record().progress).toBe(4);
+      await scrollTo({ page: 0.2, past: 0 }, 'touch');
+      expect(record().progress).toBe(4);
     });
   });
 });

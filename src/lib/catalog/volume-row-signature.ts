@@ -21,10 +21,10 @@ export function volumeRowSignature(row: VolumeMetadata): string {
   // For layer-only volumes these are live OCR stats. Updating them changes
   // neither the primary pages nor the images used by the reader.
   const layerOnly = !hasPrimaryOcrMetadata(row);
+  // Nor does the page count of a stream of images: its source lists the folder itself.
+  const told = ['character_count', 'page_char_counts', row.metadata_only ? 'page_count' : ''];
   return JSON.stringify(row, function (key, value) {
-    if (layerOnly && this === row && (key === 'character_count' || key === 'page_char_counts')) {
-      return undefined;
-    }
+    if (layerOnly && this === row && told.includes(key)) return undefined;
     return value instanceof Blob ? `blob:${value.size}:${value.type}` : value;
   });
 }

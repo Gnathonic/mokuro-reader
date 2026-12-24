@@ -17,6 +17,7 @@
 
 import { get } from 'svelte/store';
 import { db } from '#lib/catalog/db.js';
+import { mayGrow } from '#lib/catalog/volume-state.js';
 import { devices } from '#lib/reading-history/device-stats.js';
 import { historyDb } from '#lib/reading-history/history-db.js';
 import { offerDeviceName } from '#lib/reading-history/position-offer.js';
@@ -27,7 +28,7 @@ import {
   volumesWithTrash
 } from '#lib/settings/volume-data.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
-import { isVolumeComplete, pageCountToFinish, stampMs } from '#lib/util/volume-helpers.js';
+import { isVolumeComplete, stampMs } from '#lib/util/volume-helpers.js';
 import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { uploadCacheEntry } from '#lib/util/sync/cloud-cache-interface.js';
 import { noteRootFileUpload, readRootFile } from '#lib/util/sync/root-file-memo.js';
@@ -35,7 +36,6 @@ import { providerTokenValid, syncReady } from '#lib/util/sync/foreground-sync.js
 import { freshGateStatus } from '#lib/util/sync/identity-gates.js';
 import type { CloudFileMetadata, SyncProvider } from '#lib/util/sync/provider-interface.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
-import { unifiedSyncService } from '#lib/util/sync/unified-sync-service.js';
 import {
   POSITIONS_FILE_NAME,
   composePositionsFile,
@@ -50,7 +50,7 @@ import { noteUploaded } from './escapes';
 import { noteCloudPositions } from './positions-cloud';
 import { clearChanged, ownChangedEntries } from './positions-local';
 import { reconcilePositions, type LocalPosition } from './positions-reconcile';
-import { askingForOpen, noteReaderOpened, openReader, unansweredOpen } from './reader-open';
+import { noteReaderOpened, openReader } from './reader-open';
 import { rehomeVisit } from './visit';
 
 export interface PositionsSyncOutcome {
@@ -158,13 +158,12 @@ async function applyAdoptions(
     // Only the open volume's completion is judged here: a catalog row read
     // (thumbnail and all) per entry would eat the reader's 1000 ms wait on a
     // device picked up with a full file. A closed volume keeps its flag;
-    // volume-data.json brings the other device's `completed` with it, and that of a
-    // streamed volume, which no page number can judge.
+    // volume-data.json brings the other device's `completed` with it.
     const open = volume === openReader()?.volume;
     const row = open ? await db.volumes.get(volume).catch(() => undefined) : undefined;
-    const pageCount = row ? pageCountToFinish(row) : 0;
-    const completed = pageCount > 0 ? isVolumeComplete(entry.page, pageCount) : undefined;
-    if (!adoptPosition(volume, entry.page, entry.chars, completed, entry.t)) continue;
+    const completed = row?.page_count ? isVolumeComplete(entry.page, row.page_count) : undefined;
+    const soFar = row && mayGrow(row) ? row.page_count : undefined;
+    if (!adoptPosition(volume, entry.page, entry.chars, completed, entry.t, soFar)) continue;
     outcome.adopted.push(volume);
     // The other device's page turn: smart sort counts it as reading until
     // that device's own history events arrive and judge it.
@@ -305,18 +304,6 @@ async function runSync(
   }
 }
 
-/** One run, which is also the open reader's: it has its answer once this has ended. */
-async function start(
-  provider: SyncProvider,
-  mode?: 'auto' | 'probe'
-): Promise<PositionsSyncOutcome> {
-  const answered = askingForOpen('positions');
-  const outcome = await runSync(provider, mode);
-  // Not sent, for want of a session or a listing: whoever brings that asks again.
-  if (outcome.skipped !== 'not-ready') answered();
-  return outcome;
-}
-
 let running: Promise<PositionsSyncOutcome> | null = null;
 let followUp: Promise<PositionsSyncOutcome> | null = null;
 
@@ -327,7 +314,7 @@ let followUp: Promise<PositionsSyncOutcome> | null = null;
  */
 export function syncPositions(provider: SyncProvider): Promise<PositionsSyncOutcome> {
   if (!running) {
-    running = start(provider).finally(() => {
+    running = runSync(provider).finally(() => {
       running = null;
     });
     return running;
@@ -349,7 +336,7 @@ export function syncPositions(provider: SyncProvider): Promise<PositionsSyncOutc
  */
 export function probePositions(provider: SyncProvider): Promise<PositionsSyncOutcome> {
   if (running) return running;
-  running = start(provider, 'probe').finally(() => {
+  running = runSync(provider, 'probe').finally(() => {
     running = null;
   });
   return running;
@@ -366,8 +353,7 @@ export async function flushPositionPush(): Promise<void> {
  * The device-swap check: note the open volume, then ask the cloud. Resolves on
  * the answer or after `wait`, whichever is first, so the reader never waits
  * longer. A late answer still lands: the reconcile adopts it (with a toast)
- * while no page has been turned here, and leaves it to the offer after. Until it
- * has, the open is an `unansweredOpen`.
+ * while no page has been turned here, and leaves it to the offer after.
  */
 export function checkPositionsOnOpen(
   volume: string,
@@ -395,22 +381,6 @@ export function checkPositionsOnOpen(
     // The reader waits on this: it must open, whatever went wrong.
     console.warn('[positions] open check failed:', error);
     return Promise.resolve();
-  }
-}
-
-/**
- * The open volume stands on its last page, and what keeps it from being finished is that
- * another device may have done so: ask for `volume-data.json` now, by its path, unless it
- * has answered. A sync is due for that only with the next turn, and none may come.
- */
-export async function askWhetherFinished(): Promise<void> {
-  if (!get(unansweredOpen)?.waitsFor.includes('progress')) return;
-  const provider = unifiedCloudManager.getActiveProvider();
-  if (!provider || !(syncReady() || probeReady(provider))) return;
-  try {
-    await unifiedSyncService.quickMergeVolumeData(provider);
-  } catch (error) {
-    console.warn('[positions] volume-data.json was not read for the open volume:', error);
   }
 }
 

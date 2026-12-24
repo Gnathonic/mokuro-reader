@@ -167,7 +167,8 @@ fails the rig as the user would miss it.
   when the catalog would group it with the series (`normalizeSeriesKey` — a
   title differing only in unicode form folds alike but is ANOTHER catalog
   series) and it lists one of the series' own volumes. A delete resolves both
-  titles once, before it lists the series afresh, and then takes exact ones only
+  titles once, before it lists the series afresh, then takes exact ones only, and
+  takes nothing when an archive that was shown is not there any more
   (`streaming.md`, "Deletes, renames and uploads beside page folders"). Adoption itself skips
   a series with a volume open in the reader (`isVolumeOpen`, `hash-router.ts`,
   the OCR upgrade's deferral) — the row write would reload the open volume —
@@ -250,8 +251,8 @@ filed by its whole ancestry instead (`filedUnder`): it is no series' file.
 - **A trashed folder still takes uploads**, by its id and without an error
   (MEGA; assumed of Drive), so no folder id outlives the upload it was
   resolved for: `prepareSeriesUploadTarget` shares only a preparation that is
-  still running. A folder trashed while an upload is on its way fails that
-  upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
+  still running, and a page-folder upload drops its own once a page fails. A
+  folder trashed while an upload is on its way fails that upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
   "backed up"; MEGA's worker first falls back to the folder's name when its
   tree already shows the id in the bin. Trashed files still count against the
   account, and the storage-full wording says so.

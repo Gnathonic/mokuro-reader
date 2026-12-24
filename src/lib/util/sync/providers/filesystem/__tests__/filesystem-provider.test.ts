@@ -229,6 +229,52 @@ describe('a rename that changes only upper and lower case', () => {
   });
 });
 
+describe('another folder is picked while a rename runs', () => {
+  const NEW = 'Old/Vol 2.cbz';
+  const pathsOf = async (root: FakeDirHandle) =>
+    (await makeProvider(root).listCloudVolumes()).map((file) => file.path).sort();
+
+  /** A provider on `root` that is on `other` once it has asked for `step` handles. */
+  function switching(root: FakeDirHandle, other: FakeDirHandle, step: number) {
+    const provider = makeProvider(root);
+    let asked = 0;
+    const count = () => {
+      if (++asked === step) (provider as unknown as { rootHandle: unknown }).rootHandle = other;
+    };
+    for (const dir of [root, root.children.get('Old') as FakeDirHandle]) {
+      const { getDirectoryHandle, getFileHandle } = dir;
+      dir.getDirectoryHandle = (...args) => (count(), getDirectoryHandle.apply(dir, args));
+      dir.getFileHandle = (...args) => (count(), getFileHandle.apply(dir, args));
+    }
+    return { provider, asked: () => asked };
+  }
+
+  async function twoFolders() {
+    const [root, other] = [new FakeDirHandle('Manga'), new FakeDirHandle('Manga')];
+    await seedFile(root, 'Old/Vol 1.cbz', 'MINE');
+    await seedFile(other, 'Old/Vol 1.cbz', 'THEIRS');
+    return { root, other };
+  }
+
+  it.each(['renameFile', 'renameFolder'] as const)(
+    '%s: it ends in the folder it began in, and the other is not touched',
+    async (member) => {
+      let steps = 1;
+      for (let step = 1; step <= steps; step++) {
+        const { root, other } = await twoFolders();
+        const [file] = await makeProvider(root).listCloudVolumes();
+        const { provider, asked } = switching(root, other, step);
+        if (member === 'renameFile') await provider.renameFile(file, NEW);
+        else await provider.renameFolder('Old', 'New');
+        steps = asked();
+        expect(await pathsOf(other), `switched at ${step}`).toEqual(['Old/Vol 1.cbz']);
+        expect(await pathsOf(root)).toEqual([member === 'renameFile' ? NEW : 'New/Vol 1.cbz']);
+      }
+      expect(steps).toBeGreaterThan(3);
+    }
+  );
+});
+
 describe('error classification', () => {
   it('converts NotFoundError to a typed NOT_FOUND ProviderError with a sniffable message', async () => {
     const root = new FakeDirHandle('');

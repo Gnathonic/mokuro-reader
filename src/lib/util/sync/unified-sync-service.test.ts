@@ -109,12 +109,7 @@ import {
   type SyncOptions
 } from './unified-sync-service';
 import { _resetEscapesForTests, newestUploaded, watchEscapes } from '#lib/positions/escapes.js';
-import {
-  askingForOpen,
-  noteReaderClosed,
-  noteReaderOpened,
-  unansweredOpen
-} from '#lib/positions/reader-open.js';
+import { noteReaderClosed, noteReaderOpened } from '#lib/positions/reader-open.js';
 import {
   _resetCloudPositionsForTests,
   noteCloudPositions
@@ -2228,31 +2223,6 @@ describe('the tracking section of volume-data.json (idle cutoff)', () => {
   );
 });
 
-describe('the open reader waits for volume-data.json', () => {
-  it('until a full sync has merged it, or failed to read it', async () => {
-    const waits = () => get(unansweredOpen)?.waitsFor;
-    const provider = { type: 'webdav', name: 'WebDAV', getStatus: () => ({}) } as SyncProvider;
-    for (const fails of [false, true]) {
-      setLocalVolumes({});
-      noteReaderOpened('v');
-      const read = vi.spyOn(svc, 'downloadVolumeDataFile').mockImplementation(async () => {
-        expect(waits()).toEqual(['positions', 'progress']);
-        if (fails) throw new Error('503');
-        return null;
-      });
-      const merged = vi.spyOn(svc, 'applyCloudVolumeData').mockImplementation(() => {
-        expect(waits()).toEqual(['positions', 'progress']);
-        throw new Error('stop here');
-      });
-      await expect(svc.syncVolumeData(provider)).rejects.toThrow(fails ? '503' : 'stop here');
-      expect(waits()).toEqual(['positions']);
-      read.mockRestore();
-      merged.mockRestore();
-    }
-    noteReaderClosed('v');
-  });
-});
-
 describe('positions.json rides every sync', () => {
   function stubSteps(order: string[]) {
     return ['syncVolumeData', 'syncProfiles', 'syncGoals', 'syncReadingHistory'].map((name) =>
@@ -2427,31 +2397,6 @@ describe('quickMergeVolumeData — the quick tier, before any listing', () => {
     const local = get(volumesWithTrash) as Record<string, { progress: number }>;
     expect(local.shared.progress).toBe(47);
     expect(provider.deleteFile).not.toHaveBeenCalled();
-  });
-
-  it('answers the open reader once it is merged, is not there, or failed', async () => {
-    const waits = () => get(unansweredOpen)?.waitsFor;
-    let read: (blobs: Blob[]) => void = () => {};
-    for (const answer of [
-      () => read([jsonBlob({ shared: { lastProgressUpdate: '2026-01-03T00:00:00Z' } })]),
-      () => read([])
-    ]) {
-      noteReaderOpened('shared');
-      askingForOpen('positions')();
-      const provider = quickProvider([]);
-      provider.readRootFileCopies.mockReturnValue(new Promise((resolve) => (read = resolve)));
-      const merging = unifiedSyncService.quickMergeVolumeData(provider);
-      expect(waits()).toEqual(['progress']);
-      answer();
-      await merging;
-      expect(waits()).toBeUndefined();
-    }
-    noteReaderOpened('shared');
-    const failing = quickProvider([]);
-    failing.readRootFileCopies.mockRejectedValue(new Error('503'));
-    await expect(unifiedSyncService.quickMergeVolumeData(failing)).rejects.toThrow('503');
-    expect(waits()).toEqual(['positions']);
-    noteReaderClosed('shared');
   });
 
   it('no file, or a provider that cannot read by path: nothing merged', async () => {

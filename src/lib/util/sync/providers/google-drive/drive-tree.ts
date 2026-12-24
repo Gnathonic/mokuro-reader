@@ -17,7 +17,7 @@ import {
   type FolderRecognition,
   type VolumeNames
 } from '../../page-folders';
-import { isRootConfigFile, isSidecarFile } from '../../syncable-file';
+import { isCbzFile, isRootConfigFile, isSidecarFile } from '../../syncable-file';
 import { GOOGLE_DRIVE_CONFIG, type DriveFile } from './constants';
 import { driveHistoryPath } from './drive-history-path';
 
@@ -117,7 +117,7 @@ export type FileKind = 'archive' | 'history' | 'sidecar' | 'root-config';
 
 export function fileKind(file: { name: string; mimeType?: string }): FileKind | null {
   if (file.mimeType === FOLDER_MIME) return null;
-  if (file.name.endsWith('.cbz')) return 'archive';
+  if (isCbzFile(file.name)) return 'archive';
   // Reading history: placed by its full path, never by parent name.
   if (isHistoryFileName(file.name)) return 'history';
   // .mokuro / .mokuro.gz / cover images AND the per-series index
@@ -131,7 +131,7 @@ export function fileKind(file: { name: string; mimeType?: string }): FileKind | 
 }
 
 /**
- * Books and archives the cache does not hold (`.cbr`, `.pdf`, `.CBZ`), by file
+ * Books and archives the cache does not hold (`.cbr`, `.pdf`), by file
  * id. The feed needs them: a folder that holds one is no page folder.
  */
 export type BookMap = Map<string, TreeFile>;
@@ -274,7 +274,7 @@ export interface Recognised {
   kinds: ReadonlyMap<string, FolderRecognition>;
   /** Candidates only a look inside can tell, and both of two page folders of one path. */
   unsure: Candidate[];
-  /** Page folders by their images alone, without a `.mokuro` beside them. */
+  /** Page folders by their images alone: no `.mokuro` beside them, or one that may be an archive's. */
   byImages: Candidate[];
 }
 
@@ -326,7 +326,7 @@ export function recogniseFolders(
     if (kind === 'look') found.unsure.push(candidate);
     if (kind === 'look' || kind === 'pages') push(byPath, path, candidate);
     if (kind !== 'pages') continue;
-    if (!around.mokuroBeside) found.byImages.push(candidate);
+    if (!around.mokuroBeside || around.archiveBeside) found.byImages.push(candidate);
     found.pageFolders.push({
       provider: 'google-drive',
       folderId: id,

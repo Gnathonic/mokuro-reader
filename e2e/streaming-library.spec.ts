@@ -171,9 +171,9 @@ test.describe('7. deleting and renaming', () => {
         }
 
         for (const { series, name, run, archiveAfter, ...operation } of cases) {
-          // Nothing to refuse: this device does not know that volume at all.
+          // This device lists nothing of that name: whatever was shown is gone.
           const unknown = when !== 'listed' && !withArchive && name === 'delete the volume';
-          const answer = unknown ? null : operation.answer;
+          const answer = unknown ? /^'Vol 1' is not there any more in WebDAV\./ : operation.answer;
           const before = pageFoldersOf(stub, series);
           expect(Object.keys(before)).toHaveLength(FILES_OF_FOLDER);
           const from = stub.log.length;
@@ -198,6 +198,68 @@ test.describe('7. deleting and renaming', () => {
         }
       });
     }
+  }
+
+  for (const [server, infinity] of [
+    ['answers in one request', true],
+    ['is asked folder by folder', false]
+  ] as const) {
+    test(`beside an archive a folder without pages is no page folder (${server})`, async ({
+      context
+    }) => {
+      const stub = new WebDavStub();
+      stub.infinity = infinity;
+      // Archives, a book, a text; and one that holds nothing.
+      const inside: Record<string, string | null> = {
+        'Vol 1': 'Ch 1.cbz',
+        'Vol 2': 'raw.zip',
+        'Vol 3': 'notes.txt',
+        'Vol 4': null
+      };
+      for (const series of ['Renamed', 'Deleted', 'Series', 'Gone']) {
+        for (const [volume, file] of Object.entries(inside)) {
+          archived(stub, series, volume, { pages: 2 });
+          const folder = `${ROOT}/${series}/${volume}`;
+          stub.dir(folder);
+          if (file) stub.file(`${folder}/${file}`, pageImage(0), new Date().toUTCString());
+        }
+      }
+      const page = await connected(context, stub);
+      await settled(page, stub, 1500);
+      const listed = await page.evaluate(async () => {
+        const { unifiedCloudManager } = await import('/src/lib/util/sync/unified-cloud-manager.ts');
+        return unifiedCloudManager.getAllCloudVolumes().map(({ path }) => path);
+      });
+      expect(listed).toContain('Renamed/Vol 1/Ch 1.cbz');
+
+      for (const [volume, file] of Object.entries(inside)) {
+        const rename = (s: string): [string, ...unknown[]] => [
+          'renameVolume',
+          s,
+          volume,
+          s,
+          `New ${volume}`
+        ];
+        expect(await runOperation(page, rename, 'Renamed'), volume).toBeNull();
+        expect(
+          await runOperation(page, (s) => ['deleteManagedVolume', s, volume], 'Deleted'),
+          volume
+        ).toBeNull();
+        for (const series of ['Renamed', 'Deleted']) {
+          expect(stub.files.has(`${ROOT}/${series}/${volume}.cbz`)).toBe(false);
+          expect(stub.files.has(`${ROOT}/${series}/${volume}.mokuro`)).toBe(false);
+          if (file) expect(stub.files.has(`${ROOT}/${series}/${volume}/${file}`)).toBe(true);
+        }
+        expect(stub.files.has(`${ROOT}/Renamed/New ${volume}.cbz`)).toBe(true);
+        expect(stub.files.has(`${ROOT}/Renamed/New ${volume}.mokuro`)).toBe(true);
+      }
+      const series = (s: string): [string, ...unknown[]] => ['renameSeries', s, `New ${s}`];
+      expect(await runOperation(page, series, 'Series')).toBeNull();
+      expect(stub.files.has(`${ROOT}/New Series/Vol 1.cbz`)).toBe(true);
+      expect(stub.files.has(`${ROOT}/New Series/Vol 1/Ch 1.cbz`)).toBe(true);
+      expect(await runOperation(page, (s) => ['deleteSeriesFolder', s], 'Gone')).toBeNull();
+      expect([...stub.files.keys()].filter((path) => /\/Gone\/.*\.cbz$/.test(path))).toEqual([]);
+    });
   }
 
   test('nothing is deleted when the series cannot be listed first', async ({ context }) => {

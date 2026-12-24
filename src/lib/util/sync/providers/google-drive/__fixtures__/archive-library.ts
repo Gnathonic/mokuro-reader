@@ -40,6 +40,7 @@ export const ARCHIVE_LISTING: [key: string, files: string[]][] = [
     'Series A',
     [
       'Series A/Vol 1.cbz n5 10',
+      'Series A/Vol 2.CBZ n8 10',
       'Series A/Vol 9.cbz n23 10',
       'Series A/Vol 1.cbz n33 20',
       'Series A/Vol 1.mokuro n6 10',

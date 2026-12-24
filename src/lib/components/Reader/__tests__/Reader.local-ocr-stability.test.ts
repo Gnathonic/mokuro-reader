@@ -73,7 +73,6 @@ vi.mock('#lib/catalog/index.js', () => ({
   currentVolumeData: currentVolumeDataStore
 }));
 
-vi.mock('#lib/positions/positions-sync.js', () => ({ askWhetherFinished: vi.fn() }));
 vi.mock('#lib/catalog/db.js', () => ({
   db: {
     volumes: { get: vi.fn(async () => undefined) }

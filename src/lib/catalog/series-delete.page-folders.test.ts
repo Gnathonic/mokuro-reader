@@ -139,6 +139,17 @@ describe('removing a series that has page folders in the cloud', () => {
     ]);
   });
 
+  it('deletes nothing when a volume is not there any more, says so, and then goes on', async () => {
+    const cloud = await connect(new MemoryCloud([...LIBRARY, 'S/Vol 5.cbz']));
+    cloud.remove('S/Vol 5.cbz');
+    await cloud.keeps(cloud.paths(), () => deleteSeriesFromCloudByTitle('S', [volume(1)]));
+    expect(showSnackbar.mock.calls).toEqual([
+      [expect.stringMatching(/^'Vol 5' is not there any more in WebDAV\. .* Nothing was deleted\./)]
+    ]);
+    await deleteSeriesFromCloudByTitle('S', [volume(1)]);
+    expect(cloud.paths().filter((path) => path.endsWith('.cbz'))).toEqual([]);
+  });
+
   it('says nothing of page folders where there are none', async () => {
     const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 1.mokuro']));
     await promptSeriesRemoval([volume(1)]);

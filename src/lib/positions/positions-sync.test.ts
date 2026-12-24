@@ -27,10 +27,6 @@ vi.mock('#lib/util/sync/foreground-sync.js', () => ({
   syncReady: () => syncReady(),
   providerTokenValid: () => providerTokenValid()
 }));
-const quickMergeVolumeData = vi.hoisted(() => vi.fn());
-vi.mock('#lib/util/sync/unified-sync-service.js', () => ({
-  unifiedSyncService: { quickMergeVolumeData }
-}));
 vi.mock('#lib/util/snackbar.js', () => ({ showSnackbar: vi.fn() }));
 vi.mock('#lib/reading-history/history-db.js', () => ({ historyDb: () => ({}) }));
 vi.mock('#lib/reading-history/record.js', async (importOriginal) => ({
@@ -56,47 +52,27 @@ vi.mock('#lib/reading-history/device-stats.js', () => ({
 const rehomeVisit = vi.hoisted(() => vi.fn());
 vi.mock('./visit', () => ({ rehomeVisit: (volume: string) => rehomeVisit(volume) }));
 const pageCounts = vi.hoisted(() => new Map<string, number>());
-/** Volumes whose row is one that streams: nothing of them is installed. */
-const streamed = vi.hoisted(() => new Set<string>());
 vi.mock('#lib/catalog/db.js', () => ({
   db: {
     volumes: {
       get: vi.fn(async (uuid: string) =>
-        pageCounts.has(uuid)
-          ? {
-              page_count: pageCounts.get(uuid),
-              ...(streamed.has(uuid) && {
-                metadata_only: true,
-                stream: { account_scope: 'webdav:a', provider: 'webdav', path: 'S/V' }
-              })
-            }
-          : undefined
+        pageCounts.has(uuid) ? { page_count: pageCounts.get(uuid) } : undefined
       ),
       bulkGet: vi.fn(async () => [])
     }
   }
 }));
 
+import { db } from '#lib/catalog/db.js';
+import type { VolumeMetadata } from '#lib/types/index.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
-import {
-  clearVolumes,
-  updateProgress,
-  VolumeData,
-  volumesWithTrash
-} from '#lib/settings/volume-data.js';
+import { clearVolumes, updateProgress, volumesWithTrash } from '#lib/settings/volume-data.js';
 import { _resetEscapesForTests, newestUploaded, watchEscapes } from './escapes';
 import { _resetPositionTracking, changedVolumes, initPositionTracking } from './positions-local';
-import {
-  askingForOpen,
-  noteReaderClosed,
-  noteReaderOpened,
-  noteReaderTurned,
-  unansweredOpen
-} from './reader-open';
+import { noteReaderClosed, noteReaderOpened } from './reader-open';
 import { _resetCloudPositionsForTests, cloudPositionStamp } from './positions-cloud';
 import {
   _resetPositionsSyncForTests,
-  askWhetherFinished,
   checkPositionsOnOpen,
   flushPositionPush,
   requestPositionCheck,
@@ -170,7 +146,6 @@ beforeEach(() => {
   localStorage.clear();
   clearVolumes();
   pageCounts.clear();
-  streamed.clear();
   _resetPositionTracking();
   _resetPositionsSyncForTests();
   _resetEscapesForTests();
@@ -343,29 +318,28 @@ describe('syncPositions', () => {
     expect(get(volumesWithTrash).v.completed).toBe(true);
   });
 
-  it.each([119, 120])(
-    'page %i of 120, whose last page did not come over there: no streamed volume is finished by it',
-    async (page) => {
-      stubCache([listed('a')]);
-      pageCounts.set('v', 120);
-      streamed.add('v');
-      noteReaderOpened('v', Date.now());
-      let at = now - 2000;
-      const provider = makeProvider(async () => fileBlob({ v: [at, page, 12000, 'phone'] }));
-      await syncPositions(provider);
-      expect(get(volumesWithTrash).v).toMatchObject({ progress: page, completed: false });
-      expect(get(volumesWithTrash).v.completedAt).toBeUndefined();
-
-      // Nor is a finish taken back that volume-data.json brought.
-      volumesWithTrash.update(({ v }) => ({ v: new VolumeData({ ...v, completed: true }) }));
-      at = now - 1000;
-      await syncPositions(provider);
-      expect(get(volumesWithTrash).v).toMatchObject({
-        completed: true,
-        lastProgressUpdate: new Date(at).toISOString()
-      });
-    }
-  );
+  it.each([
+    ['is only images', '', 5],
+    ['has text', '0.2.1', undefined]
+  ])('a streamed volume that %s is finished by its place too', async (_what, version, pages) => {
+    stubCache([listed('a')]);
+    const stream = { account_scope: 'webdav:a', provider: 'webdav', path: 'S/V' };
+    vi.mocked(db.volumes.get).mockResolvedValueOnce({
+      page_count: 5,
+      metadata_only: true,
+      mokuro_version: version,
+      stream
+    } as VolumeMetadata);
+    noteReaderOpened('v', Date.now());
+    await syncPositions(makeProvider(async () => fileBlob({ v: [now - 1000, 4, 40, 'phone'] })));
+    expect(get(volumesWithTrash).v).toMatchObject({
+      progress: 4,
+      completed: true,
+      completedAt: new Date(now - 1000).toISOString()
+    });
+    // With how many pages, where more may come.
+    expect(get(volumesWithTrash).v.finishedPages).toBe(pages);
+  });
 
   it('uploads its own turn once, then a second run with nothing new uploads nothing', async () => {
     const cache = stubCache([]);
@@ -600,13 +574,6 @@ describe('the position push', () => {
 });
 
 describe('the reader-open check', () => {
-  /** What `volume-data.json` says is known already. */
-  const openAnswered = (volume = 'v') => {
-    const check = checkPositionsOnOpen(volume);
-    askingForOpen('progress')();
-    return check;
-  };
-
   it('resolves when the answer arrives', async () => {
     stubCache([listed('a')]);
     makeProvider(async () => {
@@ -640,104 +607,6 @@ describe('the reader-open check', () => {
     await vi.advanceTimersByTimeAsync(2000);
     await vi.waitFor(() => expect(get(volumesWithTrash).v.progress).toBe(120));
     expect(showSnackbar).toHaveBeenCalledWith('Continued from Pixel, p.120');
-  });
-
-  it('counts as answered when it is, not when the reader stops waiting for it', async () => {
-    stubCache([listed('a')]);
-    makeProvider(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 3000));
-      return fileBlob({ v: [now - 1000, 120, 12000, 'phone'] });
-    });
-    const seen: (number | undefined)[] = [];
-    const stop = unansweredOpen.subscribe((open) => {
-      if (!open) seen.push(get(volumesWithTrash).v?.progress);
-    });
-    seen.length = 0;
-    void openAnswered();
-    await vi.advanceTimersByTimeAsync(2999);
-    expect(get(unansweredOpen)).toMatchObject({ volume: 'v', openedAt: now });
-    await vi.advanceTimersByTimeAsync(1);
-    await vi.waitFor(() => expect(get(unansweredOpen)).toBeNull());
-    // By then the reader is where the answer has moved it.
-    expect(seen).toEqual([120]);
-    stop();
-  });
-
-  it('a request that fails is an answer, one that cannot be sent is none', async () => {
-    stubCache([listed('a')]);
-    makeProvider(async () => {
-      throw new Error('503');
-    });
-    syncReady.mockReturnValue(false);
-    await openAnswered();
-    await flushPositionPush();
-    expect(get(unansweredOpen)).not.toBeNull();
-    // Whoever asks next, asks for the reader too.
-    syncReady.mockReturnValue(true);
-    await flushPositionPush();
-    expect(get(unansweredOpen)).toBeNull();
-  });
-
-  it('is not answered by what was asked before the volume was opened', async () => {
-    stubCache([listed('a')]);
-    const answers: (() => void)[] = [];
-    const provider = makeProvider(async () => {
-      await new Promise<void>((resolve) => answers.push(resolve));
-      return fileBlob({});
-    });
-    void syncPositions(provider);
-    await vi.waitFor(() => expect(answers).toHaveLength(1));
-    void openAnswered();
-    answers[0]();
-    await vi.waitFor(() => expect(answers).toHaveLength(2));
-    expect(get(unansweredOpen)).not.toBeNull();
-    answers[1]();
-    await vi.waitFor(() => expect(get(unansweredOpen)).toBeNull());
-  });
-
-  it('waits for both files, in either order', () => {
-    for (const files of [
-      ['positions', 'progress'],
-      ['progress', 'positions']
-    ] as const) {
-      const before = askingForOpen(files[1]);
-      noteReaderOpened('v');
-      before();
-      askingForOpen(files[0])();
-      expect(get(unansweredOpen)).toMatchObject({ volume: 'v', waitsFor: [files[1]] });
-      askingForOpen(files[1])();
-      expect(get(unansweredOpen)).toBeNull();
-    }
-  });
-
-  it('asks for volume-data.json alone while that has not answered, when it can', async () => {
-    const provider = makeProvider(async () => fileBlob({}));
-    stubCache([]);
-    await askWhetherFinished();
-    expect(quickMergeVolumeData).not.toHaveBeenCalled();
-    noteReaderOpened('v');
-    syncReady.mockReturnValue(false);
-    await askWhetherFinished();
-    expect(quickMergeVolumeData).not.toHaveBeenCalled();
-    syncReady.mockReturnValue(true);
-    quickMergeVolumeData.mockRejectedValueOnce(new Error('503'));
-    await askWhetherFinished();
-    expect(quickMergeVolumeData.mock.calls).toEqual([[provider]]);
-    askingForOpen('progress')();
-    await askWhetherFinished();
-    expect(quickMergeVolumeData).toHaveBeenCalledTimes(1);
-  });
-
-  it('nobody waits for it once the volume is closed, or given its place back', () => {
-    noteReaderOpened('v');
-    noteReaderClosed('other');
-    noteReaderTurned('other');
-    expect(get(unansweredOpen)).not.toBeNull();
-    noteReaderTurned('v');
-    expect(get(unansweredOpen)).toBeNull();
-    noteReaderOpened('v');
-    noteReaderClosed('v');
-    expect(get(unansweredOpen)).toBeNull();
   });
 
   it('not ready (no provider / listing not loaded) → resolves at once, no request', async () => {

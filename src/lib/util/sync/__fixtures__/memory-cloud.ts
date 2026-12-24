@@ -41,6 +41,8 @@ export class MemoryCloud {
   calls: string[] = [];
   /** Every listing request rejects, as it does offline. */
   offline = false;
+  /** A server without ids (WebDAV, Local Folder) knows a file by its path alone. */
+  idsArePaths = false;
   status: Partial<ProviderStatus> = {};
   private clock = Date.parse('2026-12-01T00:00:00.000Z');
   private nextId = 1;
@@ -70,12 +72,30 @@ export class MemoryCloud {
     return file;
   }
 
+  /** A second file of one path, as Google Drive and MEGA can hold. The first is the older one. */
+  putAgain(path: string, body = ''): StoredFile {
+    const first = this.files.get(path)!;
+    this.files.delete(path);
+    this.files.set(`${path}#${first.id}`, first);
+    return this.put(path, body);
+  }
+
   remove(path: string): void {
     this.files.delete(path);
   }
 
+  /** A file, or a folder with all in it. */
+  move(from: string, to: string): void {
+    for (const file of [...this.files.values()]) {
+      if (file.path !== from && !file.path.startsWith(`${from}/`)) continue;
+      this.files.delete(file.path);
+      const path = to + file.path.slice(from.length);
+      this.files.set(path, { ...file, path });
+    }
+  }
+
   paths(): string[] {
-    return [...this.files.keys()].sort();
+    return [...this.files.values()].map((file) => file.path).sort();
   }
 
   /** The calls that change the cloud. */
@@ -90,15 +110,19 @@ export class MemoryCloud {
   private meta(file: StoredFile): CloudFileMetadata {
     return {
       provider: this.type,
-      fileId: file.id,
+      fileId: this.idOf(file),
       path: file.path,
       modifiedTime: file.modifiedTime,
       size: file.body.length || 10
     };
   }
 
+  private idOf(file: StoredFile): string {
+    return this.idsArePaths ? file.path : file.id;
+  }
+
   private byId(id: string): StoredFile | undefined {
-    return [...this.files.values()].find((file) => file.id === id);
+    return [...this.files.values()].find((file) => this.idOf(file) === id);
   }
 
   private log(op: string, detail = ''): void {
@@ -192,7 +216,11 @@ export class MemoryCloud {
       uploadFile: async (path: string, blob: Blob) => {
         this.log('upload', path);
         const file = this.put(path, await blob.text());
-        return { fileId: file.id, modifiedTime: file.modifiedTime, size: file.body.length || 10 };
+        return {
+          fileId: this.idOf(file),
+          modifiedTime: file.modifiedTime,
+          size: file.body.length || 10
+        };
       },
       pages: {
         concurrency: 4,
@@ -218,7 +246,7 @@ export class MemoryCloud {
       deleteFile: async (file: CloudFileMetadata) => {
         const held = this.byId(file.fileId);
         this.log('delete', held?.path ?? file.path);
-        if (held) this.files.delete(held.path);
+        for (const [key, file] of this.files) if (file === held) this.files.delete(key);
       },
       renameFile: async (file: CloudFileMetadata, newPath: string) => {
         const held = this.byId(file.fileId)!;
