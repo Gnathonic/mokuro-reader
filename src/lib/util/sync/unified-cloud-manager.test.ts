@@ -715,7 +715,7 @@ describe('UnifiedCloudManager rename operations', () => {
     });
   });
 
-  it('two spellings the fold joins never move onto one new name: one moves, the other stays', async () => {
+  it('two spellings the fold joins never move onto one new name: refused before the first write', async () => {
     const cache = loadedCache();
     const provider = makeRenameProvider();
     const file = (path: string): CloudFileMetadata => ({
@@ -738,16 +738,11 @@ describe('UnifiedCloudManager rename operations', () => {
     getCache.mockReturnValue(cache);
     generateSidecars.mockResolvedValue({ mokuro: null });
     const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
-    await unifiedCloudManager.renameVolume('S', 'Straße', 'S', 'Neu', 'uuid-1');
-    expect(
-      provider.renameFile.mock.calls.map(([f, to]) => `${(f as CloudFileMetadata).path} -> ${to}`)
-    ).toEqual([
-      // Neither layer is spelled like the archive: the code-point-smallest.
-      'S/STRASSE.gcv.mokuro -> S/Neu.gcv.mokuro',
-      // The cover spelled like the archive.
-      'S/Straße.webp -> S/Neu.webp',
-      'S/Straße.cbz -> S/Neu.cbz'
-    ]);
+    await expect(
+      unifiedCloudManager.renameVolume('S', 'Straße', 'S', 'Neu', 'uuid-1')
+    ).rejects.toMatchObject({ code: 'DUPLICATE_FILES' });
+    expect(provider.renameFile).not.toHaveBeenCalled();
+    expect(provider.uploadFile).not.toHaveBeenCalled();
     expect(provider.deleteFile).not.toHaveBeenCalled();
   });
 
@@ -1126,17 +1121,26 @@ describe('UnifiedCloudManager rename operations', () => {
   });
 
   it('converges on retry: files a prior run already moved are simply absent from the source set', async () => {
-    // State after a partial run (fresh fetch): the cbz+cover already sit at
-    // the new path; only the stale .mokuro remains at the old path. The retry
-    // must not re-move anything (and must not read the moved files as a
-    // TARGET_EXISTS collision — collisions require the SOURCE to still exist).
+    // State after a partial run (fresh fetch): the new .mokuro, written first,
+    // and the cbz already sit at the new path; only the stale .mokuro remains at
+    // the old path. The retry must not re-move anything (and must not read the
+    // moved files as a TARGET_EXISTS collision — the new .mokuro names this volume).
     const cache = loadedCache();
-    const provider = makeRenameProvider();
+    const provider = makeRenameProvider({
+      downloadFile: vi.fn(async () => new Blob(['{"volume_uuid":"uuid-1"}']))
+    });
     const state: CloudFileMetadata[] = [
       {
         provider: 'webdav',
         fileId: 'mokuro-1',
         path: 'Old Series/Volume 1.mokuro',
+        modifiedTime: 't',
+        size: 10
+      },
+      {
+        provider: 'webdav',
+        fileId: 'new-mokuro',
+        path: 'New Series/Volume X.mokuro',
         modifiedTime: 't',
         size: 10
       },
@@ -1439,7 +1443,7 @@ describe('UnifiedCloudManager rename operations', () => {
     getAllFiles.mockReturnValue([]);
   });
 
-  it('overwrite option deletes the occupant first, then renames cleanly', async () => {
+  it('overwrite option clears the occupant first and writes over its main', async () => {
     const cache = loadedCache();
     const provider = makeRenameProvider();
     const occupantCbz: CloudFileMetadata = {
@@ -1475,10 +1479,17 @@ describe('UnifiedCloudManager rename operations', () => {
       { overwrite: true }
     );
 
-    // occupants deleted (2) + upload (1) + cbz/webp moves (2) + stale mokuro delete (1)
-    expect(changed).toBe(6);
+    // occupant's cbz deleted (1) + upload (1) + cbz/webp moves (2) + stale mokuro delete (1)
+    expect(changed).toBe(5);
     expect(provider.deleteFile).toHaveBeenCalledWith(occupantCbz);
-    expect(provider.deleteFile).toHaveBeenCalledWith(occupantMok);
+    // Its main stays until the upload replaces it, so the folder is never empty.
+    expect(provider.deleteFile).not.toHaveBeenCalledWith(occupantMok);
+    expect(provider.uploadFile).toHaveBeenCalledWith(
+      occupantMok.path,
+      expect.any(Blob),
+      undefined,
+      undefined
+    );
     expect(provider.renameFile).toHaveBeenCalledTimes(2);
   });
 
@@ -2504,7 +2515,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
 
     it('deletes the layer this device synced and leaves the look-alike exactly where it is', async () => {
       const deleted = await deleteFoo([stampedLayer('uuid-foo', 'gcv', gcv)]);
-      expect(deleted).toEqual(['S/Foo.mokuro', 'S/Foo.gcv.mokuro', 'S/Foo.cbz']);
+      expect(deleted).toEqual(['S/Foo.gcv.mokuro', 'S/Foo.mokuro', 'S/Foo.cbz']);
       expect(deleted).not.toContain('S/Foo.5.mokuro');
     });
 
@@ -2587,27 +2598,71 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     });
   });
 
-  it('reports a summary on partial failure but still clears the successes', async () => {
-    const cache = { removeById: vi.fn() };
-    const provider = {
-      type: 'mega',
-      deleteFile: vi.fn(async (file: CloudFileMetadata) => {
-        if (file.path.endsWith('.mokuro')) throw new Error('boom');
-      })
-    };
-    const files = baseFiles();
-    getActiveProvider.mockReturnValue(provider);
-    getBySeries.mockImplementation((s: string) => files.filter((f) => f.path.startsWith(`${s}/`)));
-    getCache.mockReturnValue(cache);
+  describe('a file that cannot be deleted', () => {
+    /** Deletes `Vol 1`, whose files ending in `suffix` fail with `error`. */
+    async function deleteWith(suffix: string, error: unknown) {
+      const cache = { removeById: vi.fn() };
+      const asked: string[] = [];
+      const provider = {
+        type: 'mega',
+        deleteFile: vi.fn(async (file: CloudFileMetadata) => {
+          asked.push(file.path);
+          if (file.path.endsWith(suffix)) throw error;
+        })
+      };
+      const layer = {
+        provider: 'mega',
+        fileId: 'layer-1',
+        path: 'S/Vol 1.gcv.mokuro',
+        modifiedTime: '',
+        size: 3
+      } as CloudFileMetadata;
+      const files = [...baseFiles(), layer];
+      localVolumes.mockResolvedValue([
+        { volume_uuid: 'v1', series_title: 'S', volume_title: 'Vol 1' }
+      ]);
+      layerRows.mockResolvedValue([stampedLayer('v1', 'gcv', layer)]);
+      getActiveProvider.mockReturnValue(provider);
+      getBySeries.mockImplementation((s: string) =>
+        files.filter((f) => f.path.startsWith(`${s}/`))
+      );
+      getCache.mockReturnValue(cache);
+      const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+      const result = await unifiedCloudManager
+        .deleteManagedVolume('S', 'Vol 1')
+        .catch((e: Error) => e.message);
+      return { result, asked, forgotten: cache.removeById.mock.calls.map(([id]) => id) };
+    }
+    const all = ['S/Vol 1.gcv.mokuro', 'S/Vol 1.webp', 'S/Vol 1.mokuro', 'S/Vol 1.cbz'];
 
-    const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
-    await expect(unifiedCloudManager.deleteManagedVolume('S', 'Vol 1')).rejects.toThrow(
-      /Failed to delete 1 of 3/
-    );
-    // The .cbz and .webp still got removed from cache; only the .mokuro failed.
-    expect(cache.removeById).toHaveBeenCalledWith('cbz-1');
-    expect(cache.removeById).toHaveBeenCalledWith('thumb-1');
-    expect(cache.removeById).not.toHaveBeenCalledWith('mokuro-1');
+    it.each([
+      ['Vol 1.gcv.mokuro', 1],
+      ['.webp', 2],
+      ['Vol 1.mokuro', 3],
+      ['.cbz', 4]
+    ])('%s stops the delete, with the archive still there to try again', async (suffix, n) => {
+      const { result, asked, forgotten } = await deleteWith(suffix, new Error('boom'));
+      expect(result).toBe(`Failed to delete 1 of 4 file(s): ${all[n - 1]}: boom`);
+      expect(asked).toEqual(all.slice(0, n));
+      expect(forgotten).toEqual(['layer-1', 'thumb-1', 'mokuro-1', 'cbz-1'].slice(0, n - 1));
+    });
+
+    it('a layer the server refuses to delete is passed over, and reported', async () => {
+      const refused = Object.assign(new Error('403'), { status: 403 });
+      const { result, asked, forgotten } = await deleteWith('.gcv.mokuro', refused);
+      expect(result).toBe('Failed to delete 1 of 4 file(s): S/Vol 1.gcv.mokuro: 403');
+      expect(asked).toEqual(all);
+      expect(forgotten).toEqual(['thumb-1', 'mokuro-1', 'cbz-1']);
+    });
+
+    it('one that is gone already is no failure', async () => {
+      const { ProviderError } = await import('./provider-interface');
+      const gone = new ProviderError('gone', 'mega', 'NOT_FOUND');
+      const { result, asked, forgotten } = await deleteWith('.webp', gone);
+      expect(result).toBe(4);
+      expect(asked).toEqual(all);
+      expect(forgotten).toContain('thumb-1');
+    });
   });
 });
 
@@ -3752,6 +3807,48 @@ describe('UnifiedCloudManager series.json on rename and delete', () => {
     );
     expect(provider.deleteFile).not.toHaveBeenCalled();
     expect(state.map((f) => f.path)).toEqual(['One Piece/Volume 1.cbz', 'One Piece/series.json']);
+    getAllFiles.mockReturnValue([]);
+  });
+
+  it('keeps the series.json of a folder the emptied one folds on to', async () => {
+    const provider = makeRenameProvider({
+      uploadFile: vi.fn(async (path: string) => ({ fileId: path }))
+    });
+    const file = (path: string): CloudFileMetadata => ({
+      provider: 'webdav',
+      fileId: path,
+      path,
+      modifiedTime: 't',
+      size: 20
+    });
+    const state = ['s/Volume 1.cbz', 'S/Volume 1.cbz', 'S/series.json'].map(file);
+    getActiveProvider.mockReturnValue(provider);
+    mutableCache(state);
+    getAllFiles.mockImplementation(() => state);
+    generateSidecars.mockResolvedValue({});
+    localVolumes.mockResolvedValue([
+      {
+        volume_uuid: 'uuid-1',
+        series_uuid: 's',
+        series_title: 's',
+        volume_title: 'Volume 1',
+        mokuro_version: '0.4.11',
+        page_count: 1,
+        character_count: 1,
+        page_char_counts: [1]
+      }
+    ]);
+
+    const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+    const result = await unifiedCloudManager.renameSeries('s', 'New', [
+      { volumeUuid: 'uuid-1', volumeTitle: 'Volume 1' }
+    ]);
+
+    expect(result.renamedVolumeUuids).toEqual(['uuid-1']);
+    expect(state.map((f) => f.path)).toEqual(
+      expect.arrayContaining(['New/Volume 1.cbz', 'S/Volume 1.cbz', 'S/series.json'])
+    );
+    expect(provider.deleteFile).not.toHaveBeenCalled();
     getAllFiles.mockReturnValue([]);
   });
 

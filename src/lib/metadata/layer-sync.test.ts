@@ -1480,6 +1480,17 @@ describe('pending layer deletes (no resurrection)', () => {
       expect((await getLayerWithPages(db, 'v1', 'fix'))?.cloud?.size).toBe(55);
     });
 
+    it('with no archive spelled like its title, those of the one that differs only in case', async () => {
+      await seedRow();
+      downloadFile.mockResolvedValue(new Blob([mokuroJson('もど')]));
+      const spaced = ['Series/Vol  1.cbz', 'Series/Vol  1.fix.mokuro', 'Series/vol 1.cbz'];
+      await syncLayersFromListing(
+        listing(...spaced.map((path) => cloudFile(path)), cloudFile(otherPath, { size: 66 })),
+        'webdav'
+      );
+      expect(downloadFile.mock.calls.map(([file]) => file.path)).toEqual([otherPath]);
+    });
+
     it('an offline delete removes only the row’s own copy, and the other spelling never comes back as the layer', async () => {
       await seedSyncedLayer();
       cachedFiles = both();

@@ -315,6 +315,17 @@ export function cbzStemOf(name: string): string | null {
   return stripFolded(name, '.cbz')?.raw ?? null;
 }
 
+/**
+ * Sorts names that fold alike by how near they are to `title`: the name itself,
+ * one `foldName` joins with it, one that differs in spaces too; of equally near
+ * ones the code-point-smallest first (R6).
+ */
+export function nearestNameFirst(title: string): (a: string, b: string) => number {
+  const wanted = foldName(title);
+  const distance = (name: string) => (name === title ? 0 : foldName(name) === wanted ? 1 : 2);
+  return (a, b) => distance(a) - distance(b) || compareCodePoints(a, b);
+}
+
 /** Folded archive stems (`Vol 1.cbz` → `vol 1`) of a folder's basenames (R2). */
 export function cbzStemsOf(basenames: Iterable<string>): Set<string> {
   const stems = new Set<string>();
@@ -475,6 +486,11 @@ export class FolderNames {
     return this.cbz.map(({ stem }) => stem);
   }
 
+  /** Is no second archive listed whose stem folds like `stem` (R6: no fold group)? */
+  isAlone(stem: string): boolean {
+    return (this.stemSpellings.get(foldName(stem)) ?? 0) <= 1;
+  }
+
   /**
    * The listed files that belong to the archive `cbzName`: its primary, cover,
    * no-cover marker and layers, in listing order. Stricter than
@@ -497,7 +513,7 @@ export class FolderNames {
   }
 
   private fileOf(anchor: { raw: string; fold: string }, name: string): VolumeFileKind | null {
-    const alone = (this.stemSpellings.get(anchor.fold) ?? 0) <= 1;
+    const alone = this.isAlone(anchor.raw);
     const owns = (raw: string, fold: string) =>
       fold === anchor.fold && (raw === anchor.raw || alone);
     let cut: { raw: string; fold: string } | null;

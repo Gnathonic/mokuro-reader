@@ -495,6 +495,7 @@ export class MegaProvider implements SyncProvider {
     // newer entry).
     this.mokuroFolderPromise = null;
     this.seriesFolderPromises.clear();
+    this.ownDeletes.clear();
     // Control-file bodies and pending notifications belong to this session's
     // tree; logout and expiry both end here, so neither leaks into the next.
     this.controlCache.clear();
@@ -1328,9 +1329,10 @@ export class MegaProvider implements SyncProvider {
     );
   }
 
+  /** By `nodeId`: a megajs node has no `id`, which an entry without one would match. */
   private getNodeById(fileId: string): any | null {
-    const files = Object.values(this.storage.files || {});
-    return files.find((f: any) => (f.nodeId === fileId || f.id === fileId) && !f.directory) || null;
+    const files = Object.values(this.storage?.files || {});
+    return files.find((f: any) => f.nodeId === fileId && !f.directory) || null;
   }
 
   private async findFolderByPath(folderPath: string, rootFolder: any): Promise<any | null> {
@@ -1826,9 +1828,7 @@ export class MegaProvider implements SyncProvider {
         'STALE_TREE'
       );
     }
-    const node = (Object.values(this.storage?.files || {}) as any[]).find(
-      (f) => (f.nodeId === file.fileId || f.id === file.fileId) && !f.directory
-    );
+    const node = this.getNodeById(file.fileId);
     if (!node || !this.isLiveNode(node)) return null;
     const ts = node.timestamp;
     return {
@@ -1885,10 +1885,7 @@ export class MegaProvider implements SyncProvider {
 
     try {
       // Find the file by ID
-      const files = Object.values(this.storage.files || {});
-      const megaFile = files.find(
-        (f: any) => (f.nodeId === fileId || f.id === fileId) && !f.directory
-      );
+      const megaFile = this.getNodeById(fileId);
 
       if (!megaFile) {
         throw new Error('File not found');
@@ -1972,10 +1969,7 @@ export class MegaProvider implements SyncProvider {
       await retryWithCacheRefresh(
         async () => {
           // Find the file by ID
-          const files = Object.values(this.storage.files || {});
-          const megaFile = files.find(
-            (f: any) => (f.nodeId === fileId || f.id === fileId) && !f.directory
-          );
+          const megaFile = this.getNodeById(fileId);
 
           if (!megaFile) {
             // Typed: the shared layer treats an already-gone DELETE target as

@@ -411,41 +411,98 @@ archive without its main may be treated as owing OCR by a server that acts on
 what it finds (a cloud library waits 120 s before acting on arrivals; a local
 DAV library is not known to wait). The stale main is deleted last either way.
 
-A rename to another spelling of the volume's own name (`Vol 1` to `vol 1`) uploads the
-main onto the listed one, as every upload does: that file is moved to the new spelling
-after the upload and is never "the stale main". A store that answers `TARGET_EXISTS`
-there compares names without case: the file keeps its listed spelling, which is no
-failure. The collision gate runs before any write and asks by the fold, over every file
-of the destination folder but the volume's own (by `fileId`). Anything of another volume
-there, a main alone included, needs the user's overwrite, which deletes only that volume's
-sweepable files, its main last (while it is there, a retry knows whose the rest is). What
-no overwrite may clear refuses the rename even so: a file outside that set, the name of a
-`.cbr`/`.zip`/`.rar`, a file of the volume itself that leaves its name only later
-(`Vol 1.gcv.mokuro` for a volume renamed to `Vol 1.gcv`).
+Names in the rules below are compared by the fold (`cloud-sync.md`, "One rule for
+names"): `Vol 2` and `vol 2` are one name on every store, also on one that could hold
+both. A name that differs in spaces is another one.
 
-A retry finds the volume's own files at the new name, perhaps their only copy in the cloud.
-The main there tells (`whoseMain`): byte for byte the one this rename would upload (then it
-is not sent again), the last one this device uploaded for the volume (`mokuro_sha256` with
-its `mokuro_sha256_cloud`), or the newer cloud main of an edited volume
-(`updated_ocr_sha256`). Of several spellings of it the volume's own one counts, and the
-upload goes onto that. Then nothing is asked or cleared but an archive of another size.
-Another main with the volume's uuid still asks, and the overwrite clears only the files it
-replaces. A caller without a `volumeUuid` has no main to tell by: any occupant of a
-destination asks.
+**Whose files a delete or rename takes** (`ownFilesOf`, `ownsFilesAt`), when it knows its
+volume (`volumeUuid`):
 
-On a retry the old title can find a backup that stood beside the volume's (`STRASSE` for
-`Straße`, `Vol  1` for `Vol 1`), now that its own files are gone from there. So once the
-volume's main is at the new name, files in another spelling than the title's are taken only
-beside a main with the volume's uuid; one that cannot be read takes nothing. The other way
-round, a main written at a name that folds like the title (`VOL 1` to `vol 1`) makes the
-rest of a backup spelled `VOL  1` read as another volume's: the uuid in its main says whose
-it is (`titleLeftBehind`).
+1. The `volume_uuid` in the main beside them tells, when it is one of a volume here,
+   whatever that one is called: a store that ignores case keeps a renamed volume's old
+   spelling, and a move cut short leaves its files under the new name.
+2. Else the volume here that is spelled like them: folder and title, then the title
+   alone. Any other uuid proves nothing (an edited volume's newer main keeps the one a
+   server gave it).
+3. A main in another spelling than theirs only denies: when it names another volume here,
+   the files are no other one's. It is no proof that they are that volume's: a main alone
+   (an upload or a delete cut short) may stand beside another volume's archive.
+4. Else they are this volume's when no other one here folds alike, in spaces too. When
+   one does, a delete takes nothing and a rename is refused.
 
-Two of the volume's files can go to one new name (`Vol 1.webp` and `Vol 1.WEBP`, two copies
-of the archive on Drive or MEGA). Both move where the store holds both; else the second
-stays at the old name, which is no failure, and nothing is deleted for it. The newer cloud
-main of an edited volume that is only respelled is moved as it is, never uploaded over
-itself.
+An archive nothing tells about (rule 4) is never joined to files of the volume that have
+none: a delete leaves it, and a rename is refused when it has no main of its own. A layer
+file is nobody's while none of its volume's archive, main and cover is there: every move and
+delete takes the layers first, so it is a leftover, whatever layer rows this device has.
+
+**A delete** (`deleteManagedVolume`) takes the layers, then the cover, the main and the
+archive LAST, and stops at the first failure, so the volume still reads as backed up and the
+next try knows its files. Only a layer the server refuses to delete is passed over.
+
+The main is not downloaded for a volume with exactly the title when no other one here
+folds alike. A failed download stops the call. A volume with its archive in another folder
+(`s` beside `S`) does not count as folding alike. A layer no row here vouches for stays
+where it is.
+
+A move cut short leaves a volume under two names. Each is asked in turn until one is its
+own: the exact title, then those with an archive (it moves last), then those with a main,
+and the new name of a rename last. A lookup by title alone (`getCloudFile`, layer sync's
+`ownArchiveOfRow`) takes the nearest (`nearestNameFirst`).
+
+**What a rename refuses before its first write:**
+
+- `UNCLEAR_OWNER`: rule 4, and an archive nothing tells about beside files that have none.
+  Also a name for a volume with no files of its own to move, when the archive there is or
+  may be another volume's: its backup would read as done (`assertNameIsFree`). And a retry
+  that cannot tell whether what the old title still finds has yet to move (below).
+- `DUPLICATE_FILES`: two of the volume's files that would get one name, two copies of one
+  path (Drive, MEGA) or two spellings of a cover. Not mains: the new one replaces them all.
+- `SIDECAR_REGEN_FAILED`: a main in the cloud that cannot be rebuilt here.
+- `TARGET_EXISTS`: another volume's files at the new name. A lone main is no obstacle, it
+  is written over. An overwrite the user confirms goes ahead, but not when it would hit
+  something nobody agreed to lose: a layer no row here vouches for, a main that is another
+  archive's layer, the name of a `.cbr`/`.zip`/`.rar`, a second archive of that name, or a
+  file of the volume itself that leaves its name only later (`Vol 1.gcv.mokuro`, for a
+  volume renamed to `Vol 1.gcv`).
+
+**An overwrite clears** all of the one backup at the new name, its archive last, and nothing
+else: not a name that differs in spaces, not a layer spelled like the volume's own. A main
+there that has the new spelling stays until the new one is written over it, and so does the
+last file of a folder: emptied, its name would fold on to another folder (`s` to `S`) in the
+next try. The question names the backup as the cloud does (`VolumeEditorModal`).
+
+**An interrupted rename goes on** when the main at the new name is the volume's: by its
+uuid, or for an edited volume's newer cloud main, whose uuid a server gave, by its bytes: the
+hash filed here (`updated_ocr_sha256`, which the first try moved on to the retitled main), or
+the old main retitled, when the answer to that write was lost. For a file listed as a layer
+there (`Vol 1.gcv.mokuro`) only the bytes tell: the hash of the main this device uploaded, or
+those of the main it would write now. A layer keeps the uuid and the title it was written
+with, so neither is proof. What stands there is then its own, perhaps the only copy: nothing
+is asked, and nothing is cleared but the names its files move to. A file there as large as
+the one to move is its copy (a Local Folder that could not remove the original); one of
+another size asks. With no main there, whatever a file would land on asks.
+
+What the old title still finds in another spelling is the volume's by its main (the uuid of
+the main at the new name, or, unless it is a second archive, that one's seal or bytes), or
+without a main while the archive has yet to come. Else it is left when the archive has come,
+and refused (`UNCLEAR_OWNER`) when it has not: the volume never had one in the cloud, or this
+is it. It never ends as done with the archive behind.
+
+**A rename to another spelling of the volume's own name** (`Vol 1` to `vol 1`) finds its own
+files at the new name, which are no occupants. The new main is written onto the listed one,
+or beside the other files when there is none, and takes the new spelling LAST. The newer
+cloud main of an edited volume is moved as it is, never uploaded over itself. A WebDAV
+server that finds the file itself there answers `TARGET_EXISTS` (`moveFile`): the listed
+spelling stays, and the rename is done.
+
+**A series rename** looks its source folder up ONCE (`resolveCloudFolderTitle`): empty, `s`
+would fold on to `S`, another series. Its gates ask for each volume's files as the volume's
+own rename will, so what would refuse one volume for its owner or for duplicates refuses the
+whole series, never half of it. So do two backed-up volumes whose titles are one name
+(`DUPLICATE_FILES`), and files of no volume here (`CLOUD_ONLY_VOLUMES`); a layer an earlier
+try left behind, or a sidecar of a `.cbr`/`.zip`/`.rar` volume, is none and stays, whether a
+local volume has that name or not (its row may have moved in an earlier try). What only the
+main at the new name can tell (a retry, above) counts as that volume's failure.
 
 `.mokuro` files themselves stay upstream format regardless of which layer
 produced them, plus the provenance blocks above. A layer that carries an

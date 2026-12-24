@@ -42,6 +42,8 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   never does. A device sign-out that cannot neutralise copies (unbound session, `GDRIVE_POP=off`)
   answers `invalidated: false`, and the cloud page's snackbar says a copy could still work.
 - `escapeNameForDriveQuery()` must be used for file/folder names in API queries
+- `findFile` (`util/backup.ts`) takes only the file spelled exactly as asked: an upload
+  writes over what it returns, and a `name=` query may match another case
 - Broad queries + client-side filtering is the correct pattern (Google scopes by app permissions)
 - Every Drive HTTP failure is classified by `core/providers/drive-http.ts` from the body's
   `error.errors[0].reason` — by NAME, never by domain (`sharingRateLimitExceeded` and the
@@ -190,16 +192,14 @@ the same tables, so both sides see the same entries.
   there.
 - Of two listed folders of one fold (`STRASSE` and `Straße`) a row takes OCR and layers from
   the one its backups go to only (`resolveCloudFolderTitle`): the OCR upgrade pass and layer
-  sync ask `isFolderOf`, never the fold alone.
+  sync ask `isFolderOf`, never the fold alone. Nor does `getCloudFile` take an archive from
+  the other one: `cacheManager.get` folds the whole path, so only the exact path is taken
+  from it.
 - A cloud name only its whitespace tells apart from a volume's title (`Vol  1.cbz` for
-  `Vol 1`) is that volume's only while the folder lists nothing that folds like the title
-  (`volumeStemMatcher`: `getCloudFile`, delete, rename). Whatever deletes or moves also asks
-  this device's rows (`ownVolumeCloudFiles`): a name another local volume's title folds like
-  is that volume's, and this one has nothing in the cloud.
-- The series rename's gate asks the same lookup. It refuses every archive no volume's rename
-  would take ("Download them first"), and a lone `.mokuro` no local title names. A cover never
-  refuses it, nor does a sidecar of a volume whose archive is in the new folder already: a
-  volume's rename may leave a second copy of one behind (`mayStayBehind`).
+  `Vol 1`) counts as that volume's backup (`getCloudFile`) only while the folder lists
+  nothing that folds like the title. Whatever deletes or moves asks whose the files are,
+  by the main's uuid and this device's rows: `ocr-layers.md`, "Whose files a delete or
+  rename takes", with the rest of the rename rules.
 - A rename to another spelling of one name must never copy and then delete: on a
   case-insensitive store both are one file (`renameFile` of the Local Folder provider asks
   the folder's own listing, `isListedExactly`).

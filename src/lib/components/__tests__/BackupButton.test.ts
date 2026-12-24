@@ -20,7 +20,7 @@ const promptConfirmation = vi.hoisted(() =>
 );
 const deleteFile = vi.hoisted(() => vi.fn(async (_file: unknown) => {}));
 const deleteManagedVolume = vi.hoisted(() =>
-  vi.fn(async (_series: string, _volume: string, _uuid?: string) => {})
+  vi.fn(async (_series: string, _volume: string, _uuid?: string) => 4)
 );
 const canDeleteSeriesOnServer = vi.hoisted(() =>
   vi.fn((_series: string): { allowed: boolean; reason?: string } => ({ allowed: true }))
@@ -186,6 +186,15 @@ describe('BackupButton', () => {
       // Never the archive node alone: that orphans the .mokuro and cover.
       expect(deleteFile).not.toHaveBeenCalled();
       expect(showSnackbar).toHaveBeenCalledWith('Deleted from WebDAV');
+    });
+
+    it('says so when the backup there is another volume’s, and nothing was deleted', async () => {
+      deleteManagedVolume.mockResolvedValue(0);
+      const { getByRole } = render(BackupButton, { props: { volume } });
+      await fireEvent.click(getByRole('button', { name: /Delete from WebDAV/ }));
+      await promptConfirmation.mock.calls[0][1]?.();
+      expect(showSnackbar).toHaveBeenCalledWith('Volume 9 has no backup of its own on WebDAV');
+      expect(showSnackbar).toHaveBeenCalledTimes(1);
     });
 
     it('asks nothing and deletes nothing where the server would refuse this account', async () => {

@@ -79,6 +79,7 @@ vi.mock('#lib/catalog/db.js', () => ({
 const rows = vi.hoisted(() => ({
   volumes: [] as {
     volume_uuid: string;
+    series_title: string;
     volume_title: string;
     ocr_edited_at?: string;
     updated_ocr_sha256?: string;
@@ -115,8 +116,11 @@ vi.mock('#lib/util/sync/cloud-spelling-adoption.js', () => ({
 }));
 vi.mock('#lib/metadata/layer-sync.js', () => ({ syncLayersFromListing: vi.fn() }));
 
+/** A main as every reader writes it: the uuid in it tells whose it is. */
+const mainOf = (volume_uuid: string, page: string) =>
+  JSON.stringify({ volume_uuid, pages: [page] });
 /** The regenerated main of volume `uuid` under its new title. */
-const fresh = (uuid: string, title: string) => `fresh main of ${uuid} as ${title}`;
+const fresh = (uuid: string, title: string) => mainOf(uuid, `fresh main as ${title}`);
 
 interface Library {
   /** What the store holds: `path → content` (two copies of one path: `path#2`). */
@@ -128,8 +132,8 @@ interface Library {
    * verified PUTs does (`webdav-core.ts`): the file is deleted, the PUT fails.
    */
   losePut(): void;
-  /** Local Folder: copying the archive works, removing the old one fails once. */
-  lockArchive(): Promise<void>;
+  /** Local Folder: copying the file ending in `suffix` works, removing the old one fails once. */
+  lockArchive(suffix?: string): Promise<void>;
   /** Local Folder: the next copy to a name ending in `suffix` stops once the empty file is there. */
   stopCopy(suffix: string): Promise<void>;
 }
@@ -327,11 +331,11 @@ async function folderLibrary(insensitive: boolean, files: [string, string][]): P
     losePut: () => {
       throw new Error('a cloud store only');
     },
-    async lockArchive() {
+    async lockArchive(suffix = '.cbz') {
       const series = await root.getDirectoryHandle('S');
       const remove = series.removeEntry.bind(series);
       series.removeEntry = async (name: string) => {
-        if (!name.endsWith('.cbz')) return remove(name);
+        if (!name.endsWith(suffix)) return remove(name);
         series.removeEntry = remove;
         const error = new Error('The file is locked');
         error.name = 'NoModificationAllowedError';
@@ -369,6 +373,28 @@ async function manager() {
   return (await import('./unified-cloud-manager')).unifiedCloudManager;
 }
 
+/** Do the `n`th write from now (0 = the next), but lose its answer. */
+function loseAnswer(n: number) {
+  let left = n;
+  active.provider = new Proxy(active.provider as object, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return async (...args: unknown[]) => {
+        const result = await value.apply(target, args);
+        const isWrite = ['uploadFile', 'renameFile', 'deleteFile'].includes(String(key));
+        if (isWrite && left-- === 0) throw new Error('504 Gateway Timeout');
+        return result;
+      };
+    }
+  });
+}
+/** The two ways a write fails: not done, or done with its answer lost. */
+const FAILURES = [
+  ['not done', (lib: Library, n: number) => lib.failWrite(n)],
+  ['its answer lost', (_: Library, n: number) => loseAnswer(n)]
+] as const;
+
 /** A volume's files as a backup leaves them, each with content of its own. */
 function volume(base: string, name = base): Record<string, string> {
   return {
@@ -385,10 +411,11 @@ const folds = (contents: Record<string, string>) =>
     .map((path) => foldName(path))
     .sort();
 
-/** This device holds the volumes `titles`, each with a synced `gcv` layer. */
+/** This device holds the volumes `titles` of the series `S`, each with a synced `gcv` layer. */
 function installed(titles: Record<string, string>) {
   rows.volumes = Object.entries(titles).map(([volume_uuid, volume_title]) => ({
     volume_uuid,
+    series_title: 'S',
     volume_title
   }));
   rows.layers = Object.keys(titles).map((uuid) => ({ uuid, layerId: 'gcv' }));
@@ -490,46 +517,31 @@ describe('renaming a volume to another spelling of its own name', () => {
       'S/Vol 1.cbz': 'archive'
     });
     await (await manager()).renameVolume('S', 'Vol 1', 'S', 'vol 1', 'v');
-    // Written onto the listed spelling the fold picks (the code-point-smallest).
+    // Written onto the listed spelling the fold picks, which then takes the new one.
     expect(await lib.contents()).toEqual({
-      'S/VOL 1.mokuro': fresh('v', 'vol 1'),
+      'S/vol 1.mokuro': fresh('v', 'vol 1'),
       'S/vol 1.cbz': 'archive'
     });
   });
 
-  it.each(CASE_SENSITIVE)('two spellings of its cover are both kept (%s)', async (kind) => {
-    const lib = await library(kind, {
-      'S/VOL 1.cbz': 'archive',
-      'S/VOL 1.webp': 'cover A',
-      'S/Vol 1.webp': 'cover B'
-    });
-    await (await manager()).renameVolume('S', 'VOL 1', 'S', 'Vol 1');
-    expect(await lib.contents()).toEqual({
-      'S/Vol 1.cbz': 'archive',
-      'S/VOL 1.webp': 'cover A',
-      'S/Vol 1.webp': 'cover B'
-    });
-  });
+  it.each(CASE_SENSITIVE)(
+    'two spellings of its cover cannot both take the name: refused, both kept (%s)',
+    async (kind) => {
+      const files = {
+        'S/VOL 1.cbz': 'archive',
+        'S/VOL 1.webp': 'cover A',
+        'S/Vol 1.webp': 'the other cover'
+      };
+      const lib = await library(kind, files);
+      for (const to of ['Vol 1', 'Vol 2']) {
+        await expect((await manager()).renameVolume('S', 'VOL 1', 'S', to)).rejects.toMatchObject({
+          code: 'DUPLICATE_FILES'
+        });
+        expect(await lib.contents()).toEqual(files);
+      }
+    }
+  );
 });
-
-it.each(CASE_SENSITIVE)(
-  'of two covers whose suffix only case tells apart, both move where the store holds both names (%s)',
-  async (kind) => {
-    const lib = await library(kind, {
-      'S/Vol 1.cbz': 'archive',
-      'S/Vol 1.WEBP': 'cover A',
-      'S/Vol 1.webp': 'cover B'
-    });
-    await (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2');
-    // Drive and MEGA refuse the second: it stays, and the rename is done.
-    const second = REFUSES_VARIANTS.includes(kind) ? 'S/Vol 1.webp' : 'S/Vol 2.webp';
-    expect(await lib.contents()).toEqual({
-      'S/Vol 2.cbz': 'archive',
-      'S/Vol 2.WEBP': 'cover A',
-      [second]: 'cover B'
-    });
-  }
-);
 
 describe("renaming a volume onto another volume's name in another spelling", () => {
   const both = () => ({ ...volume('S/Vol 1', 'one'), ...volume('S/Vol 9', 'nine') });
@@ -697,31 +709,29 @@ describe('a rename that stopped half-way, tried again', () => {
     )
   ];
 
-  describe.each(SECOND_COVERS)('with a second cover (%s, %s)', (kind, _, spelled, copied) => {
-    // The PUT, the layer, the cover(s), the archive, the stale main's delete.
-    it.each([0, 1, 2, 3, 4, 5, 6])(
-      'write %i fails: nothing is asked, no file is lost',
-      async (n) => {
+  it.each(SECOND_COVERS)(
+    'with a second cover, or a second archive, it never starts (%s, %s)',
+    async (kind, _, spelled, copied) => {
+      for (const [more, copies] of [
+        [spelled, copied],
+        [{}, { 'S/Vol 1.cbz': 'archive, copy two' }]
+      ]) {
+        if (!REFUSES_VARIANTS.includes(kind) && Object.keys(copies).length > 0) continue;
+        const lib = await library(kind, { ...volume('S/Vol 1'), ...more }, copies);
+        const before = await lib.contents();
+        installed({ v: 'Vol 1' });
         for (const overwrite of [false, true]) {
-          const lib = await library(kind, { ...volume('S/Vol 1'), ...spelled }, copied);
-          installed({ v: 'Vol 1' });
-          lib.failWrite(n);
-          await rename('Vol 2').catch((error: Error) => expect(error.message).toContain('502'));
-          lib.failWrite(-1);
-          await rename('Vol 2', overwrite);
-          const after = await lib.contents();
-          expect(folds(after)).toEqual(expect.arrayContaining(folds(volume('S/Vol 2'))));
-          expect(Object.values(after).sort()).toEqual(
-            [...Object.values(complete('Vol 2')), 'second cover'].sort()
-          );
-          expect(after['S/Vol 1.cbz']).toBeUndefined();
-          expect(after['S/Vol 1.mokuro']).toBeUndefined();
+          await expect(rename('Vol 2', overwrite)).rejects.toMatchObject({
+            code: 'DUPLICATE_FILES'
+          });
+          expect(await lib.contents()).toEqual(before);
         }
       }
-    );
-  });
+    }
+  );
 
-  // `vol 1` on a case-sensitive disk: both archives are listed, and only the old one is the volume's.
+  // `vol 1` on a case-sensitive disk: both archives are listed, and the main, which moves
+  // last there, is still at the old name. Nothing tells whose the one at the new name is.
   it.each(['Vol 2', 'vol 1'])(
     'a locked archive on a local folder: copied to %s, removed the second time',
     async (to) => {
@@ -731,6 +741,10 @@ describe('a rename that stopped half-way, tried again', () => {
         await lib.lockArchive();
         await expect(rename(to)).rejects.toThrow();
         expect((await lib.contents())['S/Vol 1.cbz']).toBe('archive of S/Vol 1');
+        if (to === 'vol 1' && !overwrite) {
+          await expect(rename(to)).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+          continue;
+        }
         await rename(to, overwrite);
         expect(await lib.contents()).toEqual(complete(to));
       }
@@ -750,36 +764,8 @@ describe('a rename that stopped half-way, tried again', () => {
     expect(await lib.contents()).toEqual({ 'S/Vol 2.cbz': 'archive', 'S/Vol 2.webp': 'cover' });
   });
 
-  it.each(REFUSES_VARIANTS)(
-    'two copies of the archive: one moves, one stays, nothing is asked (%s)',
-    async (kind) => {
-      for (const n of [-1, 0, 1, 2, 3, 4, 5]) {
-        const lib = await library(kind, volume('S/Vol 1'), { 'S/Vol 1.cbz': 'archive, copy two' });
-        installed({ v: 'Vol 1' });
-        lib.failWrite(n);
-        const failed = await rename('Vol 2').then(
-          () => false,
-          (error: Error) => {
-            expect(error.message).toContain('502');
-            return true;
-          }
-        );
-        // The copy left over by a stopped attempt is of another size: it asks, and
-        // then replaces the moved copy and nothing else.
-        if (failed) await rename('Vol 2').catch(() => rename('Vol 2', true));
-        const { 'S/Vol 1.cbz': stayed, ...after } = await lib.contents();
-        expect({ ...after, 'S/Vol 2.cbz': 'any' }).toEqual({
-          ...complete('Vol 2'),
-          'S/Vol 2.cbz': 'any'
-        });
-        expect(['archive of S/Vol 1', 'archive, copy two']).toContain(after['S/Vol 2.cbz']);
-        if (!failed) expect(stayed).toBe('archive, copy two');
-      }
-    }
-  );
-
   it.each(KINDS)(
-    'its OCR replaced in between: asks, and an overwrite spares the archive that moved (%s)',
+    'its OCR replaced in between: goes on unasked, with the new OCR (%s)',
     async (kind) => {
       const main = (text: string) => JSON.stringify({ volume_uuid: 'v', pages: [text] });
       const lib = await library(kind, volume('S/Vol 1'));
@@ -794,8 +780,8 @@ describe('a rename that stopped half-way, tried again', () => {
         mokuro_sha256: 'f'.repeat(64),
         mokuro_sha256_cloud: undefined
       });
-      await expect(rename('Vol 2')).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
-      await rename('Vol 2', true);
+      // The main there names the volume, whatever OCR it holds.
+      await rename('Vol 2');
       expect(await lib.contents()).toEqual({
         ...complete('Vol 2'),
         'S/Vol 2.mokuro': main('replaced since')
@@ -894,14 +880,21 @@ describe('a retry beside a backup only case or whitespace tells apart from the o
     }
   );
 
+  // `v` never had an archive in the cloud, or has yet to move that one: its main at the
+  // new name says neither, nor does the uuid in the main there.
   it.each(cases)(
-    '%s beside %s, a volume that never had an archive in the cloud (%s)',
+    '%s beside %s, no archive at the new name: neither moved nor taken for done (%s)',
     async (title, sibling, kind) => {
       const other = volumeOf('w', `S/${sibling}`, 'another volume');
       const files = { ...other, 'S/Vol 9.mokuro': fresh('v', 'Vol 9') };
       const lib = await library(kind, files);
       installed({ v: title });
-      await rename(title);
+      for (const overwrite of [false, true]) {
+        await expect(rename(title, overwrite)).rejects.toMatchObject({
+          code: 'UNCLEAR_OWNER',
+          message: expect.stringContaining(`'S/${sibling}'`)
+        });
+      }
       expect(await lib.contents()).toEqual(files);
     }
   );
@@ -928,7 +921,8 @@ describe('a retry beside a backup only case or whitespace tells apart from the o
           updated_ocr_sha256: await sha256Hex(new Blob([newer('Vol 9')]))
         });
         await rename('Vol 1');
-        expect(await lib.contents()).toEqual(files);
+        const { 'S/Vol 1.mokuro': _stale, ...rest } = files as Record<string, string>;
+        expect(await lib.contents()).toEqual(rest);
       }
     }
   );
@@ -980,17 +974,11 @@ it.each(CASE_SENSITIVE)(
   async (kind) => {
     const files = {
       'S/Vol 2.mokuro': JSON.stringify({ volume_uuid: 'w' }),
-      'S/vol 2.mokuro': 'the main uploaded before',
+      'S/vol 2.mokuro': mainOf('v', 'the main uploaded before'),
       'S/Vol 1.mokuro': 'main'
     };
     const lib = await library(kind, files);
     installed({ v: 'Vol 1' });
-    const { sha256Hex } = await import('#lib/catalog/mokuro-hash.js');
-    const uploaded = new Blob([files['S/vol 2.mokuro']]);
-    Object.assign(rows.volumes[0], {
-      mokuro_sha256: await sha256Hex(uploaded),
-      mokuro_sha256_cloud: { provider: kind.split(',')[0], size: uploaded.size }
-    });
     await (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v');
     expect(await lib.contents()).toEqual({
       'S/Vol 2.mokuro': files['S/Vol 2.mokuro'],
@@ -1023,7 +1011,8 @@ describe('a main that names the one before it (an edited volume without a snapsh
   it.each([1, 2, 3, 4])('write %i fails: the retry knows the main it uploaded', async (n) => {
     const lib = await library('webdav', volume('S/Vol 1'));
     installed({ v: 'Vol 1' });
-    rows.generated = () => `edited main, base ${rows.volumes[0].mokuro_sha256 ?? 'x'.repeat(64)}`;
+    rows.generated = () =>
+      mainOf('v', `edited main, base ${rows.volumes[0].mokuro_sha256 ?? 'x'.repeat(64)}`);
     const rename = async () => (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v');
     lib.failWrite(n);
     await expect(rename()).rejects.toThrow('502');
@@ -1054,34 +1043,36 @@ describe('a series rename that failed for one volume, tried again', () => {
   }
   const files = () => ({ ...volume('S/Vol 1', 'one'), ...volume('S/Vol 2', 'two') });
 
-  it.each(CASE_SENSITIVE)(
-    'a second cover of the other volume refuses nothing (%s)',
+  it.each(REFUSES_VARIANTS)(
+    'second copies of a cover and a layer refuse the whole series, before anything moved (%s)',
     async (kind) => {
-      const lib = await library(kind, { ...files(), 'S/Vol 1.WEBP': 'second cover' });
-      // Volume one: the PUT, the layer, two covers (the second refused: no write), the archive, the delete.
-      const result = await retried(lib, 6);
-      expect(result).toMatchObject({ renamedVolumeUuids: ['two'], failures: [] });
-      const after = await lib.contents();
-      expect(folds(after)).toEqual(
-        expect.arrayContaining(folds({ ...volume('T/Vol 1'), ...volume('T/Vol 2') }))
-      );
-      expect(Object.values(after)).toContain('second cover');
+      const secondCopies: Record<string, string>[] = [
+        { 'S/Vol 2.webp': 'second cover' },
+        { 'S/Vol 2.gcv.mokuro': 'second layer' }
+      ];
+      for (const copies of secondCopies) {
+        const lib = await library(kind, files(), copies);
+        const before = await lib.contents();
+        installed({ one: 'Vol 1', two: 'Vol 2' });
+        await expect((await manager()).renameSeries('S', 'T', both)).rejects.toMatchObject({
+          code: 'DUPLICATE_FILES'
+        });
+        expect(await lib.contents()).toEqual(before);
+      }
     }
   );
 
-  it.each(REFUSES_VARIANTS)('nor second copies of its cover and its layer (%s)', async (kind) => {
-    const lib = await library(kind, files(), {
-      'S/Vol 1.webp': 'second cover',
-      'S/Vol 1.gcv.mokuro': 'second layer'
+  it.each(CASE_SENSITIVE)('and so does a second spelling of a cover (%s)', async (kind) => {
+    const before = { ...files(), 'S/Vol 2.WEBP': 'second cover' };
+    const lib = await library(kind, before);
+    installed({ one: 'Vol 1', two: 'Vol 2' });
+    await expect((await manager()).renameSeries('S', 'T', both)).rejects.toMatchObject({
+      code: 'DUPLICATE_FILES'
     });
-    const result = await retried(lib, 7);
-    expect(result).toMatchObject({ renamedVolumeUuids: ['two'], failures: [] });
-    expect(Object.keys(await lib.contents())).toEqual(
-      expect.arrayContaining(Object.keys({ ...volume('T/Vol 1'), ...volume('T/Vol 2') }))
-    );
+    expect(await lib.contents()).toEqual(before);
   });
 
-  it('nor a layer of it this device never synced', async () => {
+  it('a layer of the other volume this device never synced refuses nothing', async () => {
     const lib = await library('webdav', { ...files(), 'S/Vol 1.hayai.mokuro': 'their layer' });
     const result = await retried(lib, 5);
     expect(result).toMatchObject({ renamedVolumeUuids: ['two'], failures: [] });
@@ -1180,8 +1171,9 @@ describe('a volume with only a main in the cloud', () => {
         (await manager()).renameVolume('S', 'Vol 9', 'S', 'Vol 1', 'nine', { overwrite });
       lib.failWrite(n);
       await expect(rename(true)).rejects.toThrow('502');
-      await expect(rename(false)).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
-      await rename(true);
+      // Its archive goes last. The main stays to be written over, and alone it asks nothing.
+      if (n < 3) await expect(rename(false)).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+      await rename(n < 3);
       expect(await lib.contents()).toEqual({ 'S/Vol 1.mokuro': fresh('nine', 'Vol 1') });
     }
   );
@@ -1282,7 +1274,8 @@ describe('an edited volume whose cloud main is newer than the OCR it was edited 
     });
     return lib;
   }
-  const rename = async (to: string) => (await manager()).renameVolume('S', 'Vol 1', 'S', to, 'v');
+  const rename = async (to: string, overwrite = false) =>
+    (await manager()).renameVolume('S', 'Vol 1', 'S', to, 'v', { overwrite });
 
   it.each(KINDS)('respelled, that main is moved as it is (%s)', async (kind) => {
     const lib = await edited(kind);
@@ -1323,11 +1316,499 @@ describe('an edited volume whose cloud main is newer than the OCR it was edited 
       const lib = await edited('filesystem');
       await lib.lockArchive();
       await expect(rename(to)).rejects.toThrow();
-      await rename(to);
+      // With the main still at the old name, the archive at the new one asks.
+      await rename(to, to === 'vol 1');
       expect(await lib.contents()).toEqual({
         ...volume(`S/${to}`, 'S/Vol 1'),
         [`S/${to}.mokuro`]: to === 'vol 1' ? NEWER : retitled(to)
       });
     }
   );
+});
+
+describe('a retry for an edited volume whose backup is spelled unlike its title', () => {
+  const newer = (title: string, uuid?: string, series = 'S') =>
+    JSON.stringify({ title: series, volume: title, volume_uuid: uuid, pages: ['newer'] });
+  /** The cloud holds `vol 1` with a newer main than the row `Vol 1` was edited on. */
+  async function edited(kind: Kind, uuid?: string) {
+    const lib = await library(kind, {
+      ...volume('S/vol 1'),
+      'S/vol 1.mokuro': newer('vol 1', uuid)
+    });
+    installed({ v: 'Vol 1' });
+    const { sha256Hex } = await import('#lib/catalog/mokuro-hash.js');
+    Object.assign(rows.volumes[0], {
+      ocr_edited_at: '2026-10-01T00:00:00.000Z',
+      updated_ocr_sha256: await sha256Hex(new Blob([newer('vol 1', uuid)]))
+    });
+    return lib;
+  }
+  const rename = async (overwrite = false) =>
+    (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v', { overwrite });
+  const moved = (base: string, uuid?: string, series = 'S') => ({
+    ...volume(base, 'S/vol 1'),
+    [`${base}.mokuro`]: newer(base.split('/')[1], uuid, series)
+  });
+
+  describe.each(KINDS)('%s', (kind) => {
+    // The PUT, the layer, the cover, the archive, the stale main's delete.
+    it.each(
+      FAILURES.flatMap(([how, fail]) =>
+        ['of the server', undefined].flatMap((uuid) =>
+          [0, 1, 2, 3, 4].map((n) => ({ how, fail, uuid, n }))
+        )
+      )
+    )('write $n fails ($how, uuid $uuid): it goes on unasked', async ({ fail, uuid, n }) => {
+      const lib = await edited(kind, uuid);
+      fail(lib, n);
+      await expect(rename()).rejects.toThrow(/50[24]/);
+      await rename();
+      expect(await lib.contents()).toEqual(moved('S/Vol 2', uuid));
+    });
+
+    it.each([0, 1, 2, 3, 4])('a series rename, which cannot ask, write %i fails', async (n) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const lib = await edited(kind, 'of the server');
+      const toT = async () =>
+        (await manager()).renameSeries('S', 'T', [{ volumeUuid: 'v', volumeTitle: 'Vol 1' }]);
+      loseAnswer(n);
+      expect((await toT()).failures).toHaveLength(1);
+      expect((await toT()).failures).toEqual([]);
+      expect(await lib.contents()).toEqual(moved('T/Vol 1', 'of the server', 'T'));
+    });
+  });
+
+  it.each(
+    ['filesystem', 'filesystem, case-insensitive'].flatMap((kind) =>
+      ['.gcv.mokuro', '.webp', '.cbz'].map((suffix) => [suffix, kind as Kind] as const)
+    )
+  )('a locked %s on a local folder is replaced by itself (%s)', async (suffix, kind) => {
+    const lib = await edited(kind, 'of the server');
+    await lib.lockArchive(suffix);
+    await expect(rename()).rejects.toThrow('locked');
+    await rename();
+    expect(await lib.contents()).toEqual(moved('S/Vol 2', 'of the server'));
+  });
+
+  it('another volume at the new name still asks, whatever uuid the newer main has', async () => {
+    const lib = await edited('webdav', 'of the server');
+    const theirs = volumeOf('w', 'S/Vol 2', 'another volume');
+    const before = { ...(await lib.contents()), ...theirs };
+    const again = await library('webdav', before);
+    await expect(rename()).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+    expect(await again.contents()).toEqual(before);
+  });
+});
+
+describe('a delete that failed half-way beside a backup of almost the same name', () => {
+  const without = (files: Record<string, string>, ...suffixes: string[]) =>
+    Object.fromEntries(
+      Object.entries(files).filter(([path]) => !suffixes.some((suffix) => path.endsWith(suffix)))
+    );
+  const NAMES = [
+    ['Vol 1', 'VOL 1'],
+    ['vol 1', 'Vol 1'],
+    ['Vol 1', 'Vol  1'],
+    ['Straße', 'STRASSE']
+  ];
+  const del = async (title: string) => (await manager()).deleteManagedVolume('S', title, 'b');
+  /** What the volume of no row here has: an archive and a cover, and no main. */
+  const theirs = (title: string) =>
+    without(volume(`S/${title}`, 'the other'), '.gcv.mokuro', '.mokuro');
+
+  describe.each(CASE_SENSITIVE)('%s', (kind) => {
+    // The cover, the main and the archive of the volume, in that order; without a main two.
+    it.each(
+      NAMES.flatMap(([title, other]) =>
+        FAILURES.flatMap(([how, fail]) =>
+          ['a main', 'no main'].flatMap((main) =>
+            [0, 1, 2].map((n) => ({ title, other, how, fail, main, n }))
+          )
+        )
+      )
+    )('$title beside $other, $main, delete $n fails ($how)', async (names) => {
+      const { title, other, fail, main, n } = names;
+      const own = without(volumeOf('b', `S/${title}`), '.gcv.mokuro');
+      const lib = await library(kind, {
+        ...(main === 'a main' ? own : without(own, '.mokuro')),
+        ...theirs(other)
+      });
+      installed({ b: title });
+      fail(lib, n);
+      const failed = await del(title).then(
+        () => false,
+        () => true
+      );
+      lib.failWrite(-1);
+      // As the user would: again, while the listing shows the volume's own backup.
+      await active.list();
+      const left = Object.keys(await lib.contents()).some((path) => path.startsWith(`S/${title}.`));
+      if (failed && left) await del(title);
+      expect(await lib.contents()).toEqual(theirs(other));
+    });
+
+    it('a sidecar that cannot be deleted keeps the archive, so the volume stays backed up', async () => {
+      const lib = await library(kind, volumeOf('b', 'S/Vol 1'));
+      installed({ b: 'Vol 1' });
+      lib.failWrite(1);
+      await expect(del('Vol 1')).rejects.toThrow('502');
+      expect(Object.keys(await lib.contents())).toEqual(
+        expect.arrayContaining(['S/Vol 1.cbz', 'S/Vol 1.mokuro'])
+      );
+      await del('Vol 1');
+      expect(await lib.contents()).toEqual({});
+    });
+  });
+
+  describe.each(
+    CASE_SENSITIVE.flatMap((kind) => NAMES.map(([title, other]) => ({ kind, title, other })))
+  )('only $title without its archive is left, $other has one ($kind)', ({ kind, title, other }) => {
+    const LEFT: [string, () => Record<string, string>][] = [
+      ['its main', () => ({ [`S/${title}.mokuro`]: mainOf('b', 'own') })],
+      ['its cover', () => ({ [`S/${title}.webp`]: 'own cover' })]
+    ];
+
+    it.each(LEFT)('%s: a delete takes nothing else', async (_, left) => {
+      const lib = await library(kind, { ...left(), ...theirs(other) });
+      installed({ b: title });
+      await del(title);
+      expect(await lib.contents()).toEqual(theirs(other));
+    });
+
+    it.each(LEFT)('%s: a rename, or that of the series, is refused', async (_, left) => {
+      const files = { ...left(), ...theirs(other) };
+      const lib = await library(kind, files);
+      installed({ b: title });
+      const cloud = await manager();
+      const refusal = {
+        code: 'UNCLEAR_OWNER',
+        message: expect.stringContaining(`'S/${other}'`)
+      };
+      await expect(cloud.renameVolume('S', title, 'S', 'Vol 5', 'b')).rejects.toMatchObject(
+        refusal
+      );
+      await expect(
+        cloud.renameSeries('S', 'T', [{ volumeUuid: 'b', volumeTitle: title }])
+      ).rejects.toMatchObject(refusal);
+      expect(await lib.contents()).toEqual(files);
+    });
+
+    // Spelled `other` in the cloud, the volume has a title of its own here.
+    it.each(LEFT)('%s: nor when a volume here folds like both', async (_, left) => {
+      const third = [...title].map((c, i) => (i % 2 ? c.toLowerCase() : c.toUpperCase())).join('');
+      const lib = await library(kind, { ...left(), ...theirs(other) });
+      installed({ b: title, o: third === title || third === other ? title.toUpperCase() : third });
+      await del(title);
+      expect(await lib.contents()).toEqual(theirs(other));
+    });
+  });
+
+  it.each(CASE_SENSITIVE)(
+    'nor does the main left behind keep the other volume here from its own archive unsaid (%s)',
+    async (kind) => {
+      const files = { 'S/Vol 1.mokuro': mainOf('b', 'own'), ...theirs('VOL 1') };
+      const lib = await library(kind, files);
+      installed({ b: 'Vol 1', o: 'vol 1' });
+      const cloud = await manager();
+      // It may be the archive of either: `o` is told so, not renamed past it.
+      await expect(cloud.renameVolume('S', 'vol 1', 'S', 'Vol 5', 'o')).rejects.toMatchObject({
+        code: 'UNCLEAR_OWNER'
+      });
+      await expect(cloud.deleteManagedVolume('S', 'vol 1', 'o')).resolves.toBe(0);
+      expect(await lib.contents()).toEqual(files);
+    }
+  );
+});
+
+describe('a retry whose old main names no volume here, spelled unlike the title', () => {
+  const SEAL = `v1:${'a'.repeat(64)}`;
+  const sealed = (uuid: string, seal: string) =>
+    JSON.stringify({ volume_uuid: uuid, ocr_engine: { id: 'hayai', seal }, pages: [uuid] });
+  const MAINS = [
+    ['a uuid of no volume here', mainOf('of the server', 'main')],
+    ['no uuid', JSON.stringify({ pages: ['main'] })],
+    ['nothing that can be read', 'main']
+  ];
+  const files = (main: string) => ({ ...volume('S/vol 1'), 'S/vol 1.mokuro': main });
+  const rename = async (overwrite = false) =>
+    (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 2', 'v', { overwrite });
+
+  describe.each(KINDS)('%s', (kind) => {
+    // The PUT, the layer, the cover, the archive.
+    it.each(MAINS.flatMap(([what, main]) => [1, 2, 3].map((n) => ({ what, main, n }))))(
+      '$what, write $n fails: refused, not taken for done',
+      async ({ main, n }) => {
+        const lib = await library(kind, files(main));
+        installed({ v: 'Vol 1' });
+        lib.failWrite(n);
+        await expect(rename()).rejects.toThrow('502');
+        const half = await lib.contents();
+        for (const overwrite of [false, true]) {
+          await expect(rename(overwrite)).rejects.toMatchObject({
+            code: 'UNCLEAR_OWNER',
+            message: expect.stringContaining("'S/vol 1'")
+          });
+        }
+        expect(await lib.contents()).toEqual(half);
+        // As the message says: under its title the backup is the volume's.
+        const respelled = Object.fromEntries(
+          Object.entries(half).map(([path, content]) => [path.replace('vol 1', 'Vol 1'), content])
+        );
+        const again = await library(kind, respelled);
+        await rename();
+        expect(await again.contents()).toEqual({
+          ...volume('S/Vol 2', 'S/vol 1'),
+          'S/Vol 2.mokuro': fresh('v', 'Vol 2')
+        });
+      }
+    );
+
+    it('and in a series rename the volume counts as failed', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const lib = await library(kind, files(MAINS[0][1]));
+      installed({ v: 'Vol 1' });
+      const toT = async () =>
+        (await manager()).renameSeries('S', 'T', [{ volumeUuid: 'v', volumeTitle: 'Vol 1' }]);
+      lib.failWrite(2);
+      expect((await toT()).failures).toHaveLength(1);
+      expect(await toT()).toMatchObject({
+        renamedVolumeUuids: [],
+        failures: [{ volumeUuid: 'v', error: { code: 'UNCLEAR_OWNER' } }]
+      });
+    });
+
+    // A server read the images: the uuid is its own, the seal is that of the OCR here.
+    it.each([1, 2, 3, 4])('the seal of the OCR here tells, write %i fails', async (n) => {
+      const lib = await library(kind, files(sealed('of the server', SEAL)));
+      installed({ v: 'Vol 1' });
+      rows.generated = () => sealed('v', SEAL);
+      lib.failWrite(n);
+      await expect(rename()).rejects.toThrow('502');
+      await rename();
+      expect(await lib.contents()).toEqual({
+        ...volume('S/Vol 2', 'S/vol 1'),
+        'S/Vol 2.mokuro': sealed('v', SEAL)
+      });
+    });
+
+    it('but not once the archive has come: another copy of the book stays', async () => {
+      const both = {
+        ...files(sealed('of the server', SEAL)),
+        ...volume('S/Vol 2', 'the volume renamed'),
+        'S/Vol 2.mokuro': sealed('v', SEAL)
+      };
+      const lib = await library(kind, both);
+      installed({ v: 'Vol 1' });
+      rows.generated = () => sealed('v', SEAL);
+      for (const overwrite of [false, true]) {
+        await expect(rename(overwrite)).resolves.toBe(0);
+        expect(await lib.contents()).toEqual(both);
+      }
+    });
+
+    it('another seal does not', async () => {
+      const half = {
+        ...files(sealed('elsewhere', `v1:${'b'.repeat(64)}`)),
+        'S/Vol 2.mokuro': sealed('v', SEAL)
+      };
+      const lib = await library(kind, half);
+      installed({ v: 'Vol 1' });
+      rows.generated = () => sealed('v', SEAL);
+      await expect(rename()).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      expect(await lib.contents()).toEqual(half);
+    });
+  });
+});
+
+describe('a new title that reads as a layer of the volume beside it', () => {
+  const TITLES = ['Vol 1.5', 'Vol 1.gcv'];
+  /** A main as the app writes it, with the titles in it. */
+  const titled = (uuid: string, title: string) =>
+    JSON.stringify({ title: 'S', volume: title, volume_uuid: uuid, pages: [] });
+  const rename = async (to: string, overwrite = false) =>
+    (await manager()).renameVolume('S', 'Vol 2', 'S', to, 'v', { overwrite });
+
+  // The PUT, the layer, the cover, the archive, the stale main's delete.
+  it.each(
+    KINDS.flatMap((kind) =>
+      TITLES.flatMap((to) =>
+        ['Vol 1', 'vol 1'].flatMap((beside) =>
+          [0, 1, 2, 3, 4].map((n) => ({ kind, to, beside, n }))
+        )
+      )
+    )
+  )('$to beside $beside: the answer to write $n is lost ($kind)', async (names) => {
+    const { kind, to, beside, n } = names;
+    const other = { [`S/${beside}.cbz`]: 'archive of the other' };
+    const lib = await library(kind, { ...volumeOf('v', 'S/Vol 2'), ...other });
+    installed({ v: 'Vol 2' });
+    rows.generated = () => titled('v', to);
+    loseAnswer(n);
+    await expect(rename(to)).rejects.toThrow('504');
+    await rename(to);
+    expect(await lib.contents()).toEqual({
+      ...volume(`S/${to}`, 'S/Vol 2'),
+      [`S/${to}.mokuro`]: titled('v', to),
+      ...other
+    });
+  });
+
+  it.each(KINDS.flatMap((kind) => [0, 1, 2, 3].map((n) => ({ kind, n }))))(
+    'its own old name is the one before the dot: the answer to write $n is lost ($kind)',
+    async ({ kind, n }) => {
+      const { 'S/Vol 1.gcv.mokuro': _, ...files } = volumeOf('v', 'S/Vol 1');
+      const lib = await library(kind, files);
+      installed({ v: 'Vol 1' });
+      rows.generated = () => titled('v', 'Vol 1.gcv');
+      const own = async () => (await manager()).renameVolume('S', 'Vol 1', 'S', 'Vol 1.gcv', 'v');
+      loseAnswer(n);
+      await expect(own()).rejects.toThrow('504');
+      await own();
+      expect(await lib.contents()).toEqual({
+        'S/Vol 1.gcv.mokuro': titled('v', 'Vol 1.gcv'),
+        'S/Vol 1.gcv.webp': files['S/Vol 1.webp'],
+        'S/Vol 1.gcv.cbz': files['S/Vol 1.cbz']
+      });
+    }
+  );
+
+  // Of the volume beside it, or of this one: a layer keeps the title it was written
+  // with, so it may even hold the new one.
+  it.each([
+    ['w', 'Vol 1'],
+    ['v', 'Vol 1'],
+    ['v', 'the new title']
+  ])('a layer there is no main of it, with the uuid %s and %s', async (uuid, held) => {
+    for (const to of TITLES) {
+      const files = {
+        ...volumeOf('v', 'S/Vol 2'),
+        'S/Vol 1.cbz': 'archive of the other',
+        [`S/${to}.mokuro`]: JSON.stringify({
+          ...JSON.parse(titled(uuid, held === 'Vol 1' ? held : to)),
+          pages: ['of the layer']
+        })
+      };
+      const lib = await library('webdav', files);
+      installed({ v: 'Vol 2' });
+      rows.generated = () => titled('v', to);
+      for (const overwrite of [false, true]) {
+        await expect(rename(to, overwrite)).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+      }
+      expect(await lib.contents()).toEqual(files);
+    }
+  });
+});
+
+describe('a layer file with nothing else at its name', () => {
+  const layer = 'gcv layer of a volume that is gone';
+
+  it.each(KINDS)('is not taken by a volume that comes to have the name (%s)', async (kind) => {
+    const lib = await library(kind, { 'S/Vol 3.gcv.mokuro': layer });
+    installed({ b: 'Vol 1' });
+    const cloud = await manager();
+    await expect(cloud.renameVolume('S', 'Vol 1', 'S', 'Vol 3', 'b')).resolves.toBe(0);
+    installed({ b: 'Vol 3' });
+    await expect(cloud.renameVolume('S', 'Vol 3', 'S', 'Vol 4', 'b')).resolves.toBe(0);
+    await expect(cloud.deleteManagedVolume('S', 'Vol 3', 'b')).resolves.toBe(0);
+    expect(await lib.contents()).toEqual({ 'S/Vol 3.gcv.mokuro': layer });
+  });
+
+  it.each(KINDS)('nor by a series rename (%s)', async (kind) => {
+    const files = { 'S/Vol 3.gcv.mokuro': layer, ...volume('S/Vol 1', 'one') };
+    const lib = await library(kind, files);
+    installed({ b: 'Vol 3', one: 'Vol 1' });
+    const result = await (
+      await manager()
+    ).renameSeries('S', 'T', [
+      { volumeUuid: 'b', volumeTitle: 'Vol 3' },
+      { volumeUuid: 'one', volumeTitle: 'Vol 1' }
+    ]);
+    expect(result.failures).toEqual([]);
+    expect(await lib.contents()).toEqual({
+      'S/Vol 3.gcv.mokuro': layer,
+      ...volume('T/Vol 1', 'one'),
+      'T/Vol 1.mokuro': fresh('one', 'Vol 1')
+    });
+  });
+});
+
+describe('a series rename beside a .zip volume, tried again', () => {
+  const zip = {
+    'S/Vol 1.webp': 'cover of the .zip',
+    'S/Vol 1.mokuro': 'main of the .zip',
+    'S/Vol 1.gcv.mokuro': 'layer of the .zip'
+  };
+  const both = [
+    { volumeUuid: 'one', volumeTitle: 'Vol 1' },
+    { volumeUuid: 'two', volumeTitle: 'Vol 2' }
+  ];
+
+  it.each(KINDS.flatMap((kind) => [0, 1, 2, 3, 4].map((n) => [n, kind] as const)))(
+    'write %i fails: its files stay with it, and the rest moves (%s)',
+    async (n, kind) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const lib = await library(kind, { ...zip, ...volume('S/Vol 2', 'two') });
+      noteSkippedListedFile((active.provider as { type: string }).type, 'S/Vol 1.zip');
+      installed({ one: 'Vol 1', two: 'Vol 2' });
+      const cloud = await manager();
+      lib.failWrite(n);
+      const first = await cloud.renameSeries('S', 'T', both);
+      expect(first.renamedVolumeUuids).toEqual(['one']);
+      // Its row is `T`'s then.
+      installed({ two: 'Vol 2' });
+      const second = await cloud.renameSeries('S', 'T', [both[1]]);
+      expect(second.failures).toEqual([]);
+      expect(await lib.contents()).toEqual({
+        ...zip,
+        ...volume('T/Vol 2', 'two'),
+        'T/Vol 2.mokuro': fresh('two', 'Vol 2')
+      });
+    }
+  );
+
+  it('a .cbz only the cloud has still refuses, beside a .zip of its name too', async () => {
+    const files = { ...zip, 'S/Vol 1.cbz': 'archive', ...volume('S/Vol 2', 'two') };
+    const lib = await library('webdav', files);
+    noteSkippedListedFile('webdav', 'S/Vol 1.zip');
+    installed({ two: 'Vol 2' });
+    await expect((await manager()).renameSeries('S', 'T', [both[1]])).rejects.toMatchObject({
+      code: 'CLOUD_ONLY_VOLUMES'
+    });
+    expect(await lib.contents()).toEqual(files);
+  });
+});
+
+describe('a volume in one of two series folders the fold joins', () => {
+  // `Vol 1` of `S` has no backup; `s` has one of that name.
+  const theirs = volumeOf('w', 's/Vol 1', 'another volume');
+
+  it.each(CASE_SENSITIVE)('the backup in the other folder is not its own (%s)', async (kind) => {
+    const { 's/Vol 1.webp': _, ...rest } = theirs;
+    for (const files of [theirs, rest]) {
+      const lib = await library(kind, { ...files, ...volumeOf('x', 'S/Vol 2') });
+      installed({ v: 'Vol 1' });
+      const cloud = await manager();
+      expect(cloud.resolveCloudFolderTitle('S')).toBe('S');
+      for (const title of ['Vol 1', 'vol 1']) {
+        expect(cloud.getCloudFile('S', title)).toBeNull();
+        expect(cloud.existsInCloud('S', title)).toBe(false);
+      }
+      expect(cloud.getCloudFile('s', 'vol 1')?.path).toBe('s/Vol 1.cbz');
+      // Where a changed cover goes then (`volume-editor.ts`).
+      await cloud.uploadFile('S/Vol 1.webp', new Blob(['new cover']));
+      expect(await lib.contents()).toEqual({
+        ...files,
+        ...volumeOf('x', 'S/Vol 2'),
+        'S/Vol 1.webp': 'new cover'
+      });
+    }
+  });
+
+  it('of two spellings in its own folder the exact one is taken, by any spelling of the folder', async () => {
+    const files = { ...volumeOf('a', 'S/VOL 1'), ...volumeOf('b', 'S/Vol 1') };
+    await library('webdav', files);
+    const cloud = await manager();
+    expect(cloud.getCloudFile('s', 'Vol 1')?.path).toBe('S/Vol 1.cbz');
+    expect(cloud.getCloudFile('s', 'vol 1')?.path).toBe('S/VOL 1.cbz');
+  });
 });
