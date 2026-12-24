@@ -156,8 +156,8 @@ async function applyAdoptions(
   for (const { volume, entry, toast } of plan.adopt) {
     // Only the open volume's completion is judged here: a catalog row read
     // (thumbnail and all) per entry would eat the reader's 1000 ms wait on a
-    // device picked up with a full file. A closed volume keeps its flag;
-    // volume-data.json brings the other device's `completed` with it.
+    // device picked up with a full file. A closed volume keeps its flag, and one
+    // finished here its page; volume-data.json brings the other device's.
     const open = volume === openReader()?.volume;
     const row = open ? await db.volumes.get(volume).catch(() => undefined) : undefined;
     const completed = row?.page_count ? isVolumeComplete(entry.page, row.page_count) : undefined;

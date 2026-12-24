@@ -116,6 +116,18 @@ test('a finished volume left on an earlier page stays behind the unread ones', a
     const row = (await db.volumes.get(VOL))!;
     await db.volumes.put({ ...row, volume_uuid: 'e2e-swap-volume-2', volume_title: 'Vol 2' });
   }, VOL);
+  // Until the catalog holds it, every volume of the series is finished, and the
+  // reader would open with the offer of a re-read, which takes the key presses.
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const { volumes } = await import('/src/lib/catalog/index.ts');
+        let known: Record<string, unknown> = {};
+        volumes.subscribe((v) => (known = (v ?? {}) as Record<string, unknown>))();
+        return 'e2e-swap-volume-2' in known;
+      })
+    )
+    .toBe(true);
 
   await openVolume(page);
   await expect(counter(page, PAGES)).toBeVisible({ timeout: 20000 });

@@ -842,12 +842,29 @@ describe('position stamps (positions.json)', () => {
     stop();
   });
 
-  it('adoptPosition completed: undefined keeps the flag; true dates completedAt at setAt when absent', () => {
+  it('adoptPosition leaves a closed volume that is finished here as it is', () => {
     updateProgress('v', 200, 9000, true);
+    jumpToPosition('guess', 200, 9000, true);
+    const before = get(volumesWithTrash);
+    expect(before.guess.finishGuessedAt).toBeDefined();
     const at = Date.now() + 1000;
-    expect(adoptPosition('v', 199, 8900, undefined, at)).toBe(true);
-    expect(get(volumesWithTrash).v.completed).toBe(true);
+    let writes = -1;
+    const stop = volumesWithTrash.subscribe(() => writes++);
+    for (const volume of ['v', 'guess']) {
+      expect(adoptPosition(volume, 20, 900, undefined, at)).toBe(false);
+    }
+    stop();
+    // Asked again at every check until that device's record is here: no write.
+    expect(writes).toBe(0);
+    expect(get(volumesWithTrash)).toBe(before);
 
+    // Open, it moves, and the finish is borrowed. So it follows when closed again.
+    expect(adoptPosition('v', 20, 900, false, at)).toBe(true);
+    expect(adoptPosition('v', 21, 950, undefined, at + 1)).toBe(true);
+    expect(get(volumesWithTrash).v).toMatchObject({ progress: 21, completed: true });
+  });
+
+  it('adoptPosition completed: true dates completedAt at setAt when absent', () => {
     updateProgress('u', 10, 100, false);
     const later = Date.now() + 2000;
     expect(adoptPosition('u', 200, 9000, true, later)).toBe(true);
