@@ -177,7 +177,9 @@ to `forgotAt` is taken over.
   end unfinished (1 in about 460,000 random histories); and a date corrected in the
   volume editor can lose to the first one if another device turned a page and syncs first.
 - A tie (one page, one stamp) picks its record without the field, since an older
-  client does not see it and must pick the same one. Its finish has an order of
+  client does not see it and must pick the same one. `beforeMark` is left out for
+  the same reason and decides only between copies that are the same without it;
+  so must any field added later. Its finish has an order of
   its own where both copies carry the field (`lastWord`): the last thing that
   happened, a finish or its taking back. It must stay ONE order for every pair:
   a rule per pair let three devices overwrite each other until the next page turn.
