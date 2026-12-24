@@ -141,6 +141,14 @@ fails the rig as the user would miss it.
   in its `Allow` — a collection never lists PUT and lists MKCOL only while
   unmapped (RFC 4918), and PROPPATCH changes only properties, so it does not
   count. A real refusal still demotes through `handleWriteFailure`.
+- **A file is replaced in place, never deleted first.** Deleting an archive there
+  takes the volume's `.mokuro` and cover along (from 0.5.0 its layers too), those
+  only the cloud has as well, and a PUT that then fails leaves nothing. Every bunko
+  puts an ARCHIVE into place itself, also one from before `X-Mokuro-Put: verified`
+  (other files only since July 2026), so the upload core skips its
+  delete-before-PUT on either sign: `webdavPutVerified` (the header) or
+  `webdavReplacesInPlace` (`/login/api/me` or the header says it is a bunko; a
+  marker in the library does not, it can lie on a plain server).
 - **Case-variant series merge.** bunko folds `one piece/` into `One Piece/`. On
   a `serverCompilesMetadata` provider every listing runs
   `adoptCloudSeriesSpellings` (`util/sync/cloud-spelling-adoption.ts`): a local

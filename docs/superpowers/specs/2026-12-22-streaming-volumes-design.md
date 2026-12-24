@@ -1,6 +1,7 @@
 # Streaming volumes
 
-Status: design, not built. Base: `origin/develop` at v1.12.2. Revised after two reviews; every finding was
+Status: built. `docs/agents/streaming.md` has the rules that hold; where this document says otherwise,
+it is the plan as it was. Base: `origin/develop` at v1.12.2. Revised after two reviews; every finding was
 checked in the code first, and section 10 lists what was refused. No measurement was run for this
 document: every number marked (E) is an estimate from the stated assumption, and section 2.8 lists
 what must be measured before the matching constant is fixed.

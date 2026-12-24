@@ -150,6 +150,39 @@ describe('removing a series that has page folders in the cloud', () => {
     expect(cloud.paths().filter((path) => path.endsWith('.cbz'))).toEqual([]);
   });
 
+  describe('where a subfolder may hold other files', () => {
+    const NOTES = ['S/Notes/readme.txt'];
+    const STAYS = 'The series folder stays in WebDAV: a subfolder may hold other files.';
+
+    it('says that the folder stays', async () => {
+      const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 1.mokuro', ...NOTES]));
+      await cloud.keeps(NOTES, () => deleteSeriesFromCloudByTitle('S', [volume(1)]));
+      expect(cloud.writes()).toEqual(['delete S/Vol 1.mokuro', 'delete S/Vol 1.cbz']);
+      expect(showSnackbar.mock.calls).toEqual([[`Deleted 1 volume(s) from WebDAV. ${STAYS}`]]);
+    });
+
+    it('says so after the page folders that stay', async () => {
+      const cloud = await connect(new MemoryCloud([...LIBRARY, ...NOTES]));
+      await cloud.keeps([...FOLDER_FILES, ...NOTES], () =>
+        deleteSeriesFromCloudByTitle('S', [volume(1)])
+      );
+      expect(showSnackbar.mock.calls).toEqual([
+        [
+          'Deleted 1 volume(s) from WebDAV. ' +
+            `1 volume stored as a page folder stays in WebDAV. Delete it there. ${STAYS}`
+        ]
+      ]);
+    });
+
+    it('says only that when there was no archive', async () => {
+      const cloud = await connect(new MemoryCloud(['S/Vol 1.webp', ...NOTES]));
+      await cloud.keeps(['S/Vol 1.webp', ...NOTES], () =>
+        deleteSeriesFromCloudByTitle('S', [volume(1)])
+      );
+      expect(showSnackbar.mock.calls).toEqual([[STAYS]]);
+    });
+  });
+
   it('says nothing of page folders where there are none', async () => {
     const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 1.mokuro']));
     await promptSeriesRemoval([volume(1)]);

@@ -591,6 +591,67 @@ describe('a refusal in the middle of a delete', () => {
   });
 });
 
+/** A listing makes new records of the same files, whenever it lands. */
+describe('a listing that lands while a delete or a rename looks', () => {
+  const FILES = ['S/Vol 1.cbz', 'S/Vol 1.mokuro', 'S/Vol 1.gcv.mokuro', 'S/Vol 1.hayai.mokuro'];
+  let cloud: MemoryCloud;
+  beforeEach(async () => {
+    cloud = await connect(new MemoryCloud(FILES));
+    await install('S', 'Vol 1');
+    await vouchFor('S/Vol 1.hayai.mokuro', 'hayai');
+  });
+
+  it('a delete leaves the layer nobody here vouches for', async () => {
+    // Another volume that folds alike: the main is downloaded to tell whose they are.
+    await install('S', 'vol 1', 'other');
+    const provider = active.provider!;
+    provider.downloadFile = async () => {
+      await webdavCache.fetch();
+      return new Blob([JSON.stringify({ volume_uuid: UUID, pages: [] })]);
+    };
+    await cloud.keeps(['S/Vol 1.gcv.mokuro'], () =>
+      manager.deleteManagedVolume('S', 'Vol 1', UUID)
+    );
+    expect(cloud.paths()).toEqual(['S/Vol 1.gcv.mokuro']);
+  });
+
+  it('a rename moves the layers it has, and takes none for the old text', async () => {
+    // Between the look for its files and the look for its layers.
+    const look = vi.spyOn(
+      manager as unknown as { assertNoPageFolderAt: () => Promise<void> },
+      'assertNoPageFolderAt'
+    );
+    look.mockImplementation(async () => void (await webdavCache.fetch()));
+    await manager.renameVolume('S', 'Vol 1', 'S', 'New', UUID);
+    expect(look).toHaveBeenCalled();
+    expect(cloud.writes().filter((call) => call.startsWith('delete'))).toEqual([
+      'delete S/Vol 1.mokuro'
+    ]);
+    expect(cloud.paths()).toEqual(
+      ['S/New.cbz', 'S/New.mokuro', 'S/New.hayai.mokuro', 'S/Vol 1.gcv.mokuro'].sort()
+    );
+  });
+
+  it('a rename of the series takes no layer for a volume that is only in the cloud', async () => {
+    // Between the list of its files and the look for the layers among them.
+    const look = vi.spyOn(
+      manager as unknown as { assertNoPageFolderAt: () => Promise<void> },
+      'assertNoPageFolderAt'
+    );
+    look.mockImplementation(async () => void (await webdavCache.fetch()));
+    const volumes = [{ volumeUuid: UUID, volumeTitle: 'Vol 1' }];
+    const result = await manager.renameSeries('S', 'New', volumes);
+    expect(look).toHaveBeenCalled();
+    expect(result).toMatchObject({ renamedVolumeUuids: [UUID], failures: [] });
+    expect(cloud.paths().filter((path) => path !== 'New/series.json')).toEqual([
+      'New/Vol 1.cbz',
+      'New/Vol 1.hayai.mokuro',
+      'New/Vol 1.mokuro',
+      'S/Vol 1.gcv.mokuro'
+    ]);
+  });
+});
+
 describe('a delete beside a name that only folds alike', () => {
   /** What the user named, and what another device made. A backend can hold both. */
   const TWINS = [
@@ -1236,9 +1297,27 @@ describe('deleting a series from the cloud', () => {
   it('never deletes over a folder it was not told about', async () => {
     const cloud = await connect(new MemoryCloud([...ARCHIVES, 'S/Notes/readme.txt']));
     const result = await cloud.keeps(['S/Notes'], () => manager.deleteSeriesFolder('S'));
-    expect(result).toEqual({ succeeded: 1, failed: 0 });
+    expect(result).toEqual({ succeeded: 1, failed: 0, otherFoldersKept: true });
     // Nothing in the folder is a volume any more: its index goes, the notes stay.
     expect(cloud.paths()).toEqual(['S/Notes/readme.txt', 'T/Vol 1.cbz']);
+  });
+
+  it('leaves the text and the cover beside a folder that stays', async () => {
+    const BOOK = ['S/Vol 3/Vol 3.epub', 'S/Vol 3.jpg'];
+    const SCAN = ['S/.hack 02/001.jpg', 'S/.hack 02.webp'];
+    const STAY = [...BOOK, ...SCAN];
+    const cloud = await connect(new MemoryCloud([...ARCHIVES, ...STAY]));
+    await cloud.keeps(STAY, () => manager.deleteSeriesFolder('S'));
+    expect(cloud.paths()).toEqual([...STAY, 'T/Vol 1.cbz'].sort());
+  });
+
+  it('leaves the text and the cover of a scan in a series that lies in a group', async () => {
+    const SCAN = ['G/Fate/Vol 1/001.jpg', 'G/Fate/Vol 1.mokuro', 'G/Fate/Vol 1.webp'];
+    const cloud = await connect(
+      new MemoryCloud([...SCAN, 'G/Fate/Vol 2.cbz', 'G/Fate/Vol 2.mokuro'])
+    );
+    await cloud.keeps(SCAN, () => manager.deleteSeriesFolder('G/Fate'));
+    expect(cloud.paths()).toEqual([...SCAN].sort());
   });
 
   it('never deletes over images in a folder with a hidden name', async () => {

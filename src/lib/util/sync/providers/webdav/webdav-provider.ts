@@ -2699,7 +2699,11 @@ export class WebDAVProvider implements SyncProvider {
       ...this.workerAuthCredentials(),
       // Staged, verified PUTs: the upload core then skips its delete-before-PUT.
       webdavPutVerified:
-        !!serverUrl && localStorage.getItem(STORAGE_KEYS.PUT_VERIFIED) === serverUrl
+        !!serverUrl && localStorage.getItem(STORAGE_KEYS.PUT_VERIFIED) === serverUrl,
+      // Every mokuro-bunko replaces an archive in place, also one that has not said that
+      // it verifies PUTs; a delete before it would take the volume's other files along.
+      // Known by the server itself, not by a marker in its library.
+      webdavReplacesInPlace: this._serverCompilesMetadata
     };
   }
 

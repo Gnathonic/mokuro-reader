@@ -249,8 +249,11 @@ export class OneDriveProvider implements SyncProvider {
    * createFolder uses conflictBehavior 'fail'; if ANOTHER client (worker,
    * second tab) won the race, re-fetch and return the existing folder.
    */
-  private async createFolderTolerant(parentPath: string, name: string): Promise<string> {
-    const token = await onedriveTokenManager.getAccessToken();
+  private async createFolderTolerant(
+    token: string,
+    parentPath: string,
+    name: string
+  ): Promise<string> {
     try {
       const created = await createFolder(token, parentPath, name);
       return created.id;
@@ -264,15 +267,16 @@ export class OneDriveProvider implements SyncProvider {
     }
   }
 
-  private async ensureMokuroFolder(): Promise<string> {
-    const token = await onedriveTokenManager.getAccessToken();
+  /** `held`: the token of an operation that has to stay in ONE account. */
+  private async ensureMokuroFolder(held?: string): Promise<string> {
+    const token = held ?? (await onedriveTokenManager.getAccessToken());
     const existing = await getItemByPath(token, ONEDRIVE_CONFIG.MOKURO_FOLDER);
     if (existing) return existing.id;
 
     if (this.mokuroFolderPromise) return this.mokuroFolderPromise;
     this.mokuroFolderPromise = (async () => {
       try {
-        const id = await this.createFolderTolerant('', ONEDRIVE_CONFIG.MOKURO_FOLDER);
+        const id = await this.createFolderTolerant(token, '', ONEDRIVE_CONFIG.MOKURO_FOLDER);
         console.log(`Created ${ONEDRIVE_CONFIG.MOKURO_FOLDER} folder in OneDrive`);
         return id;
       } finally {
@@ -282,8 +286,8 @@ export class OneDriveProvider implements SyncProvider {
     return this.mokuroFolderPromise;
   }
 
-  private async ensureSeriesFolder(seriesTitle: string): Promise<string> {
-    const token = await onedriveTokenManager.getAccessToken();
+  private async ensureSeriesFolder(seriesTitle: string, held?: string): Promise<string> {
+    const token = held ?? (await onedriveTokenManager.getAccessToken());
     const path = `${ONEDRIVE_CONFIG.MOKURO_FOLDER}/${seriesTitle}`;
     const existing = await getItemByPath(token, path);
     if (existing) return existing.id;
@@ -293,20 +297,17 @@ export class OneDriveProvider implements SyncProvider {
 
     const promise = (async () => {
       try {
-        await this.ensureMokuroFolder();
+        await this.ensureMokuroFolder(token);
         // One folder per segment: Graph refuses a `/` in an item name, and
         // reading history lives two levels deep (history/<device>).
         let parent: string = ONEDRIVE_CONFIG.MOKURO_FOLDER;
         let id = '';
         for (const segment of seriesTitle.split('/')) {
           const here = `${parent}/${segment}`;
-          const existingSegment = await getItemByPath(
-            await onedriveTokenManager.getAccessToken(),
-            here
-          );
+          const existingSegment = await getItemByPath(token, here);
           id = existingSegment
             ? existingSegment.id
-            : await this.createFolderTolerant(parent, segment);
+            : await this.createFolderTolerant(token, parent, segment);
           parent = here;
         }
         return id;
@@ -418,15 +419,16 @@ export class OneDriveProvider implements SyncProvider {
     }
     const seriesTitle = path.split('/').slice(0, -1).join('/');
     const filename = path.split('/').pop() ?? path;
+    // First, and once: another account may be signed in after the folder's request.
+    const credentials = await this.getWorkerUploadCredentials();
     // A volume is hundreds of pages, and its folder is asked for once.
     const isPage = candidateOf(path) !== null;
     if (seriesTitle) {
       if (!isPage || !this.foldersWithPages.has(seriesTitle)) {
-        await this.ensureSeriesFolder(seriesTitle);
+        await this.ensureSeriesFolder(seriesTitle, credentials.accessToken);
       }
-    } else await this.ensureMokuroFolder();
+    } else await this.ensureMokuroFolder(credentials.accessToken);
 
-    const credentials = await this.getWorkerUploadCredentials();
     const blobToUpload =
       blob instanceof Blob
         ? blob

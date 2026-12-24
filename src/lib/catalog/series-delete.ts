@@ -47,6 +47,11 @@ export function pageFoldersStayNote(count: number, providerName: string): string
     : `${count} volumes stored as page folders stay in ${providerName}. Delete those there.`;
 }
 
+/** The same for a subfolder with other files, or a hidden one nobody looked into: it may be empty. */
+function otherFoldersStayNote(providerName: string): string {
+  return `The series folder stays in ${providerName}: a subfolder may hold other files.`;
+}
+
 /** The two titles a cloud lookup needs; real rows and placeholders both carry them. */
 type TitledVolume = Pick<VolumeMetadata, 'series_title' | 'volume_title'>;
 
@@ -161,9 +166,14 @@ export async function deleteSeriesFromCloudByTitle(
   try {
     // deleteSeriesFolder updates the manager's cache itself — no refetch needed.
     const result = await unifiedCloudManager.deleteSeriesFolder(seriesTitle);
-    const kept = result.pageFoldersKept
-      ? pageFoldersStayNote(result.pageFoldersKept, providerDisplayName)
-      : '';
+    const kept = [
+      result.pageFoldersKept
+        ? pageFoldersStayNote(result.pageFoldersKept, providerDisplayName)
+        : '',
+      result.otherFoldersKept ? otherFoldersStayNote(providerDisplayName) : ''
+    ]
+      .filter(Boolean)
+      .join(' ');
     if (kept && result.succeeded + result.failed === 0) {
       showSnackbar(kept);
       return;

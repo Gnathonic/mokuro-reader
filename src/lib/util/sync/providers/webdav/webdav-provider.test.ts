@@ -998,6 +998,17 @@ describe('WebDAVProvider staged, verified PUTs (X-Mokuro-Put)', () => {
     provider.notePutVerified();
     expect((await provider.getWorkerUploadCredentials()).webdavPutVerified).toBe(true);
   });
+
+  it('a mokuro-bunko that does not send it replaces files in place all the same', async () => {
+    optionsAnswer(null);
+    const provider = await freshProvider();
+    identityMock.mockResolvedValue(authenticatedIdentity());
+    await provider.login({ serverUrl: 'https://host', username: 'alice', password: 'pw' });
+    expect(await provider.getWorkerUploadCredentials()).toMatchObject({
+      webdavPutVerified: false,
+      webdavReplacesInPlace: true
+    });
+  });
 });
 /** A `webdav`-library failure: the status, and the Response it came from. */
 function davError(status: number, headers: Record<string, string> = {}) {
@@ -1503,6 +1514,8 @@ describe('WebDAVProvider.readControlFile()', () => {
     const status = provider.getStatus();
     expect(status.serverCompilesMetadata).toBe(true);
     expect(status.cloudBunko?.fresh).toBe(true);
+    // It says nothing of the server it lies on, which need not replace a file in place.
+    expect((await provider.getWorkerUploadCredentials()).webdavReplacesInPlace).toBe(false);
   });
 });
 

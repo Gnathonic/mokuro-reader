@@ -203,6 +203,17 @@ export const pageFolderRefusal = {
     refuse(provider, `A page folder in ${provider.name} uses this file, so it was not deleted.`),
   upload: (provider: Named) =>
     refuse(provider, `A page folder in ${provider.name} uses this file, so it was not replaced.`),
+  /**
+   * Queued for a folder that is not there; `series` is it in another spelling.
+   * `isBackedUp`: with an archive of the volume, so the app offers no backup of it.
+   */
+  uploadToOtherSpelling: (provider: Named, series: string, isBackedUp: boolean) =>
+    refuse(
+      provider,
+      isBackedUp
+        ? `The series is '${series}' in ${provider.name} now, and this volume is backed up there. Nothing was uploaded.`
+        : `The series is '${series}' in ${provider.name} now. Nothing was uploaded. Back it up again.`
+    ),
   renameVolume: (provider: Named) =>
     refuse(
       provider,

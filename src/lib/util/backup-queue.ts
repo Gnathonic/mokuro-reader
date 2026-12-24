@@ -9,7 +9,8 @@ import type {
   PageFolder,
   ProviderStatus,
   ServerOcrQueued,
-  SyncProvider
+  SyncProvider,
+  UploadFileResult
 } from './sync/provider-interface';
 import { isPseudoProvider, exportProvider } from './sync/provider-interface';
 import {
@@ -51,8 +52,10 @@ import { clearUploadFailure, recordUploadFailure } from './upload-failures';
 import { isStorageFullFailure, storageFullMessage } from './sync/core/storage-full';
 import { getUploadWorkerCredentials, prepareSeriesUploadTarget } from './upload-worker-credentials';
 import { cacheManager } from './sync/cache-manager';
+import { uploadCacheEntry } from './sync/cloud-cache-interface';
+import { libraryOf } from './sync/library-access';
 import { assertSignedInAs, isBackedUpAsPages, uploadMissingSidecars } from './page-folder-upload';
-import { pageFolderTitle } from './sync/page-folder-guard';
+import { pageFolderRefusal, pageFolderTitle } from './sync/page-folder-guard';
 
 export interface SidecarOptions {
   includeSidecars: boolean;
@@ -348,6 +351,16 @@ function pageFoldersOf(provider: SyncProvider | null, series?: string): PageFold
   return (provider && cacheManager.getCache(provider.type)?.listing?.getPageFolders(series)) || [];
 }
 
+const seriesOf = ({ path }: PageFolder) => path.slice(0, path.lastIndexOf('/'));
+
+/** Those of a series in every spelling of it: where names ignore case, `s/` is `S/`. */
+function pageFoldersAlike(provider: SyncProvider, series: string): PageFolder[] {
+  const key = normalizeVolumeTitleKey(series);
+  return pageFoldersOf(provider).filter(
+    (folder) => normalizeVolumeTitleKey(seriesOf(folder)) === key
+  );
+}
+
 /**
  * May the worker send this volume's sidecars, replacing those in the cloud as it
  * always does? Not where a page folder may use them: the volume's own, or one
@@ -355,39 +368,94 @@ function pageFoldersOf(provider: SyncProvider | null, series?: string): PageFold
  * one reads as a layer of the other). Those that are not listed yet are then sent
  * from here, before the archive; layer sync sees to the layers. Throws when the
  * series cannot be listed: nothing goes up unchecked.
+ *
+ * A backup goes to the folder it was queued for or nowhere. So this throws too when such a
+ * page folder lies in another spelling of the series and the root does not show the queued
+ * one beside it: another device made `S/` meanwhile, and where names ignore case the files
+ * of `s/` are those in `S/`. The list is new by then, and the next backup is queued for `S/`.
+ * Unless that list has an archive of the volume: then no backup is offered any more, and
+ * `onBackedUp` is told before the throw.
  */
 async function workerSendsSidecars(
   provider: SyncProvider,
-  item: BackupQueueItem
+  item: BackupQueueItem,
+  onBackedUp: () => void
 ): Promise<boolean> {
   if (!item.sidecarOptions.includeSidecars) return false;
   const { seriesTitle: series, volumeTitle: stem, volumeUuid } = item;
   // Before the first listing, or after one that failed, nobody knows of any page folder.
   const listing = cacheManager.getCache(provider.type)?.listing;
   if (!listing) return true;
+  // A sign-in can fall into every request here. An account may get its name by the first.
+  const session = listing.session();
+  let scope = streamScopeOf(provider);
   if (listing.hasListing() && pageFoldersOf(provider).length === 0) {
-    await unifiedCloudManager.lookForPageFolders(provider, series);
-    if (pageFoldersOf(provider).length === 0) return true;
+    // The cache takes nothing of a server that answers for `s` with what lies in `S`.
+    const seen = await unifiedCloudManager.lookForPageFolders(provider, series);
+    if (pageFoldersOf(provider).length === 0 && !seen?.pageFolders.length) return true;
   }
-  const fresh = await unifiedCloudManager.refreshListingFor([series], {
-    maxAgeMs: SIDECAR_LISTING_MAX_AGE_MS
-  });
-  if (!fresh) {
-    throw new Error(`Could not check the folder in ${provider.name}. Nothing was uploaded.`);
-  }
-  const pageFolders = pageFoldersOf(provider, series);
   const own = `${normalizeVolumeTitleKey(stem)}.`;
-  const sharesNames = pageFolders.some((folder) => {
-    const other = `${normalizeVolumeTitleKey(pageFolderTitle(folder))}.`;
-    return other.startsWith(own) || own.startsWith(other);
-  });
-  if (!sharesNames) return true;
+  /** The spellings of the series with a page folder that shares names with this volume. */
+  const foldersSharing = async (maxAgeMs: number): Promise<string[]> => {
+    const fresh = await unifiedCloudManager.refreshListingFor([series], { maxAgeMs });
+    if (!fresh || listing.session() !== session) {
+      throw pageFolderRefusal.notChecked(provider, 'uploaded');
+    }
+    scope ??= streamScopeOf(provider);
+    assertSignedInAs(provider, scope);
+    const sharing = pageFoldersAlike(provider, series).filter((folder) => {
+      const other = `${normalizeVolumeTitleKey(pageFolderTitle(folder))}.`;
+      return other.startsWith(own) || own.startsWith(other);
+    });
+    return sharing.map(seriesOf);
+  };
+  let sharing = await foldersSharing(SIDECAR_LISTING_MAX_AGE_MS);
+  if (sharing.length > 0 && !sharing.includes(series)) {
+    // The root itself is asked: in the list a receipt of an upload may stand for a folder `s`.
+    const root = await libraryOf(provider)
+      .listRoot()
+      .catch(() => null);
+    sharing = await foldersSharing(0);
+    if (sharing.length > 0 && !sharing.includes(series)) {
+      if (!root) throw pageFolderRefusal.notChecked(provider, 'uploaded');
+      // Two folders: what lies in the other one is not this series'.
+      if ([series, sharing[0]].every((folder) => root.folders.includes(folder))) return true;
+      const isBackedUp = unifiedCloudManager.existsInCloud(series, stem);
+      if (isBackedUp) onBackedUp();
+      throw pageFolderRefusal.uploadToOtherSpelling(provider, sharing[0], isBackedUp);
+    }
+  }
+  if (sharing.length === 0) return true;
   const files = unifiedCloudManager.getCloudVolumesBySeries(series);
-  const scope = streamScopeOf(provider);
+  const pageFolders = pageFoldersOf(provider, series);
   await uploadMissingSidecars(provider, { volumeUuid, series, stem }, { files, pageFolders }, () =>
     assertSignedInAs(provider, scope)
   );
   return false;
+}
+
+/**
+ * Put an uploaded archive into the list, by its receipt. But with a page folder in another
+ * spelling of the series the store may have put it there, and the receipt would show a folder
+ * `s` that does not exist: the next backup would be queued for it. Then the series is listed.
+ * `session`: the listing's when the upload began. The list of a later one is another account's.
+ */
+async function noteUploadedArchive(
+  provider: SyncProvider,
+  item: BackupQueueItem,
+  uploaded: UploadFileResult,
+  size: number,
+  session: object | undefined
+): Promise<void> {
+  const { seriesTitle: series, volumeTitle } = item;
+  const mayLieElsewhere =
+    pageFoldersAlike(provider, series).some((folder) => seriesOf(folder) !== series) &&
+    unifiedCloudManager.refreshesSeriesAlone();
+  if (mayLieElsewhere && (await unifiedCloudManager.refreshListingFor([series]))) return;
+  const cache = cacheManager.getCache(provider.type);
+  if (cache?.listing?.session() !== session) return;
+  const path = `${series}/${volumeTitle}.cbz`;
+  cache?.add?.(path, uploadCacheEntry(provider.type, path, size, uploaded));
 }
 
 /** What a series backup request did: volumes now in the queue, and those skipped as closed. */
@@ -651,6 +719,19 @@ function skipClosedSeriesItem(item: BackupQueueItem, processId: string): void {
     );
   }
   console.info(`[Backup] skipped ${item.volumeTitle}: another account owns ${item.seriesTitle}`);
+  dropItem(item, processId);
+}
+
+/** A queued item whose archive another device sent meanwhile: `reason` says so. Nothing failed. */
+function skipBackedUpItem(item: BackupQueueItem, processId: string, reason: string): void {
+  clearUploadFailure(item.volumeUuid);
+  getBackupUiBridge().notify(
+    `Skipped ${item.volumeTitle}: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}`
+  );
+  dropItem(item, processId);
+}
+
+function dropItem(item: BackupQueueItem, processId: string): void {
   queueStore.update((q) =>
     q.filter((i) => !(i.volumeUuid === item.volumeUuid && i.provider === item.provider))
   );
@@ -895,6 +976,14 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
   // pool: its throw reaches `onError` (the pool's contract), which must drop
   // the item instead of recording an upload failure.
   let closedWhileWaiting = false;
+  // The same for a volume that another device backed up meanwhile.
+  let backedUpMeanwhile = false;
+  const sendsSidecars = () =>
+    workerSendsSidecars(provider!, item, () => {
+      backedUpMeanwhile = true;
+    });
+  // The listing's session when the upload began (`noteUploadedArchive`).
+  let session: object | undefined;
 
   try {
     // Create worker task with lazy data loading
@@ -908,6 +997,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
       prepareData: async () => {
         getBackupUiBridge().updateProgress(processId, 'Preparing...', 5);
         await migrateLegacyBrowserOcr();
+        if (provider) session = cacheManager.getCache(provider.type)?.listing?.session();
 
         // Export-for-download (pseudo-provider) and main-thread-upload providers
         // both use the worker's "null provider" compress-only mode. For the
@@ -939,9 +1029,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
               isExport &&
               item.sidecarOptions.includeSidecars &&
               item.sidecarOptions.embedSidecarsInArchive,
-            includeSidecars: isExport
-              ? item.sidecarOptions.includeSidecars
-              : await workerSendsSidecars(provider!, item)
+            includeSidecars: isExport ? item.sidecarOptions.includeSidecars : await sendsSidecars()
           };
         }
 
@@ -958,7 +1046,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         // The pool has already rejected a cancelled task; this only keeps its
         // late `prepareData` from asking a logged-out provider for credentials.
         if (cancelledSinceStart()) throw new Error('Upload cancelled');
-        const includeSidecars = await workerSendsSidecars(provider!, item);
+        const includeSidecars = await sendsSidecars();
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);
 
         return {
@@ -1072,20 +1160,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
               }
             );
 
-            const cache = cacheManager.getCache(provider!.type);
-            if (cache?.add) {
-              // Server mtime when the upload response carried one; otherwise a
-              // client-clock fallback explicitly marked provisional so no stamp
-              // publisher treats it as a server fact (`cloud-sidecar-stamps.ts`).
-              cache.add(archivePath, {
-                provider: provider!.type,
-                fileId: uploaded.fileId,
-                path: archivePath,
-                modifiedTime: uploaded.modifiedTime ?? new Date().toISOString(),
-                modifiedTimeProvisional: !uploaded.modifiedTime,
-                size: uploaded.size ?? archiveBlob.size
-              });
-            }
+            await noteUploadedArchive(provider!, item, uploaded, archiveBlob.size, session);
 
             // The blob we just uploaded IS the archive, so its size is the one
             // fact about it nobody has to guess. Recorded before the index
@@ -1182,31 +1257,8 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
             throw new Error('Backup worker did not return cloud file ID');
           }
 
-          const cache = cacheManager.getCache(provider!.type);
-          const addToCache = (
-            path: string,
-            fileId: string,
-            size: number,
-            serverModifiedTime?: string
-          ): void => {
-            if (!cache || !cache.add) return;
-            // Server mtime when the worker's upload response carried one;
-            // otherwise a client-clock fallback explicitly marked provisional
-            // so no stamp publisher treats it as a server fact
-            // (`cloud-sidecar-stamps.ts`).
-            cache.add(path, {
-              provider: provider!.type,
-              fileId,
-              path,
-              modifiedTime: serverModifiedTime ?? new Date().toISOString(),
-              modifiedTimeProvisional: !serverModifiedTime,
-              size
-            });
-            console.log(`✅ Added ${path} to ${provider!.type} cache`);
-          };
-
-          const archivePath = `${item.seriesTitle}/${item.volumeTitle}.cbz`;
-          addToCache(archivePath, uploadedFileId, data.size || 0, data.modifiedTime);
+          const receipt = { ...data, fileId: uploadedFileId };
+          await noteUploadedArchive(provider!, item, receipt, 0, session);
           // Same fact the cache entry above carries: the bytes the worker sent.
           await recordArchiveSize(item.volumeUuid, data.size);
           // The worker uploaded the layer files with the other sidecars: stamp
@@ -1277,6 +1329,11 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         }
         if (closedWhileWaiting) {
           skipClosedSeriesItem(item, processId);
+          await checkAndTerminatePool();
+          return;
+        }
+        if (backedUpMeanwhile) {
+          skipBackedUpItem(item, processId, data.error);
           await checkAndTerminatePool();
           return;
         }

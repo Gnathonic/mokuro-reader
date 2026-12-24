@@ -8,18 +8,25 @@ import type { Transaction } from 'dexie';
  * `CatalogDexieV3` (db-v3.ts) owns it on the main thread, and
  * `compress-volume.ts` opens a SEPARATE connection to the same on-disk database
  * from a Web Worker. Nothing in IndexedDB reconciles two differing declarations
- * of one database, and the two ways they break are not symmetrical:
+ * of one database, and all but one of the ways they break are silent (Dexie 4.4.7):
  *
- * - a connection declaring an OLDER version than what is on disk throws
- *   `VersionError` on open (loud, harmless);
+ * - a connection declaring an OLDER version than what is on disk OPENS: Dexie
+ *   catches the `VersionError` and opens the database at the version it finds.
+ *   No store is deleted and no upgrade runs, but a store or index only the old
+ *   declaration has is added again. So nothing keeps an older build, or a tab
+ *   still running one, from reading and writing rows whose shape it does not know;
  * - a connection declaring a NEWER version with a SMALLER store set makes
- *   Dexie treat the missing stores as "added since" and recreate them, wiping
- *   every row in them — silent data loss, reproduced once on this branch when a
- *   worker mirror stuck on an old table list emptied `catalog_index` and
- *   `cloud_covers` the moment it opened after the main schema;
- * - and a SAME-version divergence in a primary key or an index list is quieter
- *   still: neither connection complains, they simply file rows under different
- *   key paths, and the damage surfaces later as reads that find nothing.
+ *   Dexie delete the stores it does not declare, with every row in them —
+ *   silent data loss, reproduced once when a worker mirror stuck on an old
+ *   table list emptied `catalog_index` and `cloud_covers` the moment it opened
+ *   after the main schema (which then added them again, empty);
+ * - a NEWER version with another primary key for a store is the loud one: the
+ *   open fails with an `UpgradeError`;
+ * - a SAME-version divergence in nothing but a primary key is quieter still:
+ *   neither connection complains, and the damage surfaces later as reads that find
+ *   nothing. A missing store or index is added, with a console warning. But
+ *   Dexie adds it by opening the database again one native version higher, and
+ *   that upgrade deletes any store this declaration lacks, with every row in it.
  *
  * A shared constant removes the whole class: there is one declaration, so there
  * is nothing to diverge. `compress-volume.db-mirror.test.ts` guards the only

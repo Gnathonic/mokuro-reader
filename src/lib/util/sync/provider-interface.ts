@@ -478,7 +478,8 @@ export interface LibraryListing {
 export interface SeriesListing extends LibraryListing {
   /**
    * Names of the direct subfolders that hold a file neither `files` nor
-   * `pageFolders` tells about: never delete over them. Decided by
+   * `pageFolders` tells about, or may hold one (a hidden folder nobody looked
+   * into, perhaps empty): never delete over them. Decided by
    * `isOtherFolder` (`page-folders.ts`) alone: known junk (`@eaDir`, `_ocr`) and
    * folders seen to be empty are not in here.
    */

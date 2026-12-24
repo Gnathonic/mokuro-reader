@@ -162,7 +162,7 @@ cannot see their images once the first query leaves them out.
   list the series first (`listSeriesFolder`).
 - A sign-out and a sign-in can fall between two requests of one operation. A delete or rename keeps the client it
   began with: the rest goes to that account or fails, never to the next one.
-- The upload core deletes a file before it sends it. For a page the provider has just asked whether its name
+- On a plain server the upload core deletes a file before it sends it. For a page the provider has just asked whether its name
   is free, and says so (`nameIsFree`, `folderIsThere`): the core then deletes and makes nothing, and a page
   costs two requests. Pass them only right after such an answer.
 
@@ -234,8 +234,13 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   and cannot be read: the message names it. On Bunko over WebDAV it is always refused, because the server deletes the
   sidecars with it (`assertArchiveMayGo` has both checks). A series
   with a page folder, or with a folder the listing cannot account for (`otherFolders`), loses its archives one by
-  one, never the folder, and a volume with both copies stays whole; `pageFoldersKept` says how many stayed. Two
-  archives of one name share their sidecars, which go with the first.
+  one, never the folder, and a volume with both copies stays whole; `pageFoldersKept` says how many stayed, and
+  `otherFoldersKept` that such a folder did: the user is told both. Two
+  archives of one name share their sidecars, which go with the first. A cover, main or
+  layer of no archive stays, though no card shows it: it can belong to a subfolder that stays.
+- **A listing can land in any `await`, and has new records of the same files.** Compare a file by its `fileId`,
+  never by its record, and ask what a file is of its name or of the list it came from, never of a later one:
+  a layer missing there would pass for a main, and be deleted.
 - A volume with a page folder, and a series that holds one, are not renamed. The check is a fresh listing, and no
   file is renamed when none arrived (`listBeforeRename`). No volume gets a name, for itself or a layer, that a page
   folder has or uses, whatever `overwrite` says: that answer was about a backup (`assertNoPageFolderAt`, asked with the
@@ -417,10 +422,29 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - Every sign-out cancels these uploads and waits for the requests under way (`cancelUploadsAtSignOut`, at most
   10 s), before the provider's own logout: the rest would go into the next account. Whatever sends a file for a
   page folder asks before EACH one whether the account is still the one it began in (`stopIfUnwanted`,
-  `assertSignedInAs`), and WebDAV's `uploadFile` takes its credentials before its first request.
+  `assertSignedInAs`), and `uploadFile` of WebDAV and OneDrive takes its credentials once, before its first request.
 - "Backup to cloud" makes archives. The worker REPLACES sidecars, so `workerSendsSidecars` lists the series
   first (up to 30 s old) and keeps them from it when a page folder may use one of those names. If that listing
-  fails, nothing goes up. A library without page folders is asked through `lookForPageFolders`.
+  fails, nothing goes up. A library without page folders is asked through `lookForPageFolders`. The account and the
+  listing's `session()` are noted first and compared after every listing of the series, so that no list of the next
+  account decides.
+- **A backup goes to the folder it was queued for, or nowhere.** Another device may have made the series in another
+  case since, and where names ignore case the files of `s/` are those in `S/`. So a page folder in ANY spelling of the
+  series that shares the volume's names counts. When it is not in the queued folder, the root and the series are listed
+  anew. If the root shows both folders, the backup keeps its own: where names respect case, `S/` is another series.
+  Else it is refused before anything is sent (`uploadToOtherSpelling`). The user presses again, and that backup is
+  queued for `S/`, because the list is new. When `S/` has an archive of the volume too, the app offers no backup of it
+  any more: the message says that it is backed up there, and no upload failure stays. Without such a page folder a
+  backup to `s/` goes on.
+- Ask the root itself which folders there are, never the list: a receipt for `s/Vol 1.cbz` stands there for a folder
+  `s`, also where the store put the file in `S/`. For the same reason an archive's receipt is not taken where a page
+  folder lies in another spelling of the series (`noteUploadedArchive`): the series is listed instead, or the next
+  backup would be queued for `s/` again. Not on Drive, where names respect case. A receipt goes
+  only into the list of the `session()` its upload began in: a sign-in can fall into the upload or into that listing.
+- The text and cover go up before the archive and not again, so its upload must not take them away. A mokuro-bunko
+  deletes them with an archive (from 0.5.0 the text of a page folder `Vol 1.5` too, as a layer of `Vol 1`): there the
+  upload core never deletes before a PUT (`webdavReplacesInPlace`, `cloud-sync.md`). A plain server deletes the
+  archive alone.
 
 **Installing a page folder** (`util/page-folder-download.ts`, `download-queue.ts`, `download-volume-repair.ts`).
 

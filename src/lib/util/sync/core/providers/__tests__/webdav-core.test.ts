@@ -118,6 +118,18 @@ describe('webdavCore.uploadFile delete-before-PUT', () => {
     expect(uploadFileWithClient).toHaveBeenCalledTimes(1);
   });
 
+  it('nor for one that replaces files in place without having announced verified PUTs', async () => {
+    await webdavCore.uploadFile({
+      seriesTitle: 'S',
+      filename: 'V.cbz',
+      blob: new Blob(['x']),
+      credentials: { ...credentials, webdavPutVerified: false, webdavReplacesInPlace: true }
+    });
+    expect(davClient.exists).not.toHaveBeenCalled();
+    expect(davClient.deleteFile).not.toHaveBeenCalled();
+    expect(uploadFileWithClient).toHaveBeenCalledTimes(1);
+  });
+
   it('still deletes an existing file first on any other server', async () => {
     await webdavCore.uploadFile({
       seriesTitle: 'S',

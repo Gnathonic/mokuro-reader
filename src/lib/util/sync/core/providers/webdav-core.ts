@@ -329,7 +329,12 @@ export const webdavCore: CloudProviderCore = {
       // overwrite on PUT. Never on a server that stages and verifies its PUTs
       // (`X-Mokuro-Put: verified`): there a PUT replaces the file in place only
       // once it verified, and deleting first would leave NO copy if it failed.
-      if (credentials.webdavPutVerified !== true && !nameIsFree) {
+      // Nor on a mokuro-bunko that did not say so (`webdavReplacesInPlace`).
+      if (
+        credentials.webdavPutVerified !== true &&
+        credentials.webdavReplacesInPlace !== true &&
+        !nameIsFree
+      ) {
         try {
           const exists = await client.exists(filePath);
           if (exists) {

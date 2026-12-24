@@ -134,6 +134,8 @@ interface ListedVolume {
   name: string;
   /** Archive, main and cover first, then the layer files. */
   files: CloudFileMetadata[];
+  /** Those of `files` that are layers: a listing that lands later has other records. */
+  layers: ReadonlySet<CloudFileMetadata>;
 }
 
 /** One listed layer file of a volume, with the id a rename rebuilds its name from. */
@@ -288,6 +290,8 @@ export interface SeriesDeleteResult {
   failed: number;
   /** Page folders of the series, which stay in the cloud. Absent when it has none. */
   pageFoldersKept?: number;
+  /** The folder stays for a subfolder that may hold other files (`SeriesListing.otherFolders`). */
+  otherFoldersKept?: true;
 }
 
 /** The library something was decided about, and whether the app still has it. */
@@ -1396,7 +1400,7 @@ class UnifiedCloudManager implements LibraryManager {
       // `<title>.<id>`, not `<title>` — so they are joined here by
       // classification against the folder's archives.
       const layers = layerFilesOfVolume(files, name).map((l) => l.file);
-      return { stem, name, files: [...byBase.get(stem)!, ...layers] };
+      return { stem, name, files: [...byBase.get(stem)!, ...layers], layers: new Set(layers) };
     });
   }
 
@@ -1474,11 +1478,11 @@ class UnifiedCloudManager implements LibraryManager {
       }
     }
     if (!own) return [];
-    const { stem, name, files: managed } = own;
+    const { stem, name } = own;
+    const swept = own.files.filter((file) => !own.layers.has(file));
 
-    // The same classification `listedAs` joined them by.
+    // The same classification `listedAs` joined them by, of the files listed now.
     const layers = layerFilesOfVolume(this.volumeFilesIn(folderTitle), name);
-    const swept = managed.filter((file) => !layers.some((l) => l.file === file));
 
     const providerType = this.getActiveProvider()?.type;
     let uuids: string[] = [];
@@ -1917,18 +1921,20 @@ class UnifiedCloudManager implements LibraryManager {
     const pathOf = (file: CloudFileMetadata) => normalizeCloudPath(file.path);
     const listedBase = stripManagedFileExtension(pathOf(managedFiles[0]));
     const listedName = listedBase.slice(normalizeCloudPath(oldSeriesTitle).length + 1);
+    // Which of the managed files are layers their names say, never the list: one that
+    // landed since has other records, and a layer missing there would pass for a main.
     const layerDestinations = new Map<CloudFileMetadata, string>();
-    const unvouchedLayers = new Set<CloudFileMetadata>();
-    for (const layer of layerFilesOfVolume(this.volumeFilesIn(oldSeriesTitle), listedName)) {
-      if (!managedFiles.includes(layer.file)) {
-        unvouchedLayers.add(layer.file);
-        continue;
-      }
-      layerDestinations.set(
-        layer.file,
-        `${newBasePath}.${layer.layerId}.mokuro${layer.gz ? '.gz' : ''}`
-      );
+    for (const file of managedFiles) {
+      const layer = splitLayerSidecarName(basenameOfPath(file.path));
+      if (!layer || stripManagedFileExtension(pathOf(file)) === listedBase) continue;
+      layerDestinations.set(file, `${newBasePath}.${layer.layerId}.mokuro${layer.gz ? '.gz' : ''}`);
     }
+    const managedIds = new Set(managedFiles.map((file) => file.fileId));
+    const unvouchedLayers = new Set(
+      layerFilesOfVolume(this.volumeFilesIn(oldSeriesTitle), listedName)
+        .map(({ file }) => file.fileId)
+        .filter((fileId) => !managedIds.has(fileId))
+    );
     // A Local Folder that could not remove the original left a layer's copy at the new
     // name. It is nothing to move, but in the way there, as the copy of a cover is.
     for (const [copy, path] of layerDestinations) {
@@ -2067,7 +2073,7 @@ class UnifiedCloudManager implements LibraryManager {
         nameOf(stripManagedFileExtension(pathOf(file))) === nameOf(newBasePath) ||
         (sweepablePaths.has(pathOf(file)) &&
           nameOf(pathOf(file)).startsWith(nameOf(newStem)) &&
-          !(unvouchedLayers.has(file) && pathOf(file).startsWith(`${listedBase}.`)))
+          !(unvouchedLayers.has(file.fileId) && pathOf(file).startsWith(`${listedBase}.`)))
     );
     const occupantsOf = (path: string) =>
       others.filter((file) => nameOf(pathOf(file)) === nameOf(path));
@@ -2522,7 +2528,7 @@ class UnifiedCloudManager implements LibraryManager {
       const directFiles = this.filesInFolder(oldFolderTitle);
       const knownLayerFiles = new Set(
         cloudBases.flatMap((base) =>
-          layerFilesOfVolume(directFiles, nameAt(base)).map((l) => l.file)
+          layerFilesOfVolume(directFiles, nameAt(base)).map((l) => l.file.fileId)
         )
       );
       // Nor is one that an earlier try left behind, since no row here vouches for it:
@@ -2543,7 +2549,9 @@ class UnifiedCloudManager implements LibraryManager {
             // the new title below, so it must not read as a cloud-only volume.
             .filter(
               (file) =>
-                !isSeriesFilePath(file.path) && !knownLayerFiles.has(file) && !wasLeftBehind(file)
+                !isSeriesFilePath(file.path) &&
+                !knownLayerFiles.has(file.fileId) &&
+                !wasLeftBehind(file)
             )
             .map(baseOf)
             .filter((base) => !knownBases.has(base))
@@ -3670,7 +3678,8 @@ class UnifiedCloudManager implements LibraryManager {
       const archives = shown.filter((file) => isCbzFile(file.path));
       const listing = await this.checkBeforeDelete(library, folderTitle, archives);
       if (holdsPages() || listing?.otherFolders.length || listing?.shared) {
-        return this.deleteArchivesOnly(library, folderTitle, listing?.shared);
+        const result = await this.deleteArchivesOnly(library, folderTitle, listing?.shared);
+        return listing?.otherFolders.length ? { ...result, otherFoldersKept: true } : result;
       }
     }
     const result = await this.deleteSeriesFolderFiles(library, folderTitle);

@@ -4,6 +4,7 @@
  * "Back up series" leaves out, and what the end of a run lists.
  */
 import 'fake-indexeddb/auto';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SyncProvider } from '#lib/util/sync/provider-interface.js';
 
@@ -70,10 +71,12 @@ import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 import {
   cancelBackupsForProvider,
   finishBackupRun,
+  isVolumeInBackupQueue,
   noteSeriesNeedingIndexWrite,
   queueSeriesVolumesForBackup,
   queueVolumeForBackup
 } from './backup-queue';
+import { recordUploadFailure, resetUploadFailuresForTest, uploadFailures } from './upload-failures';
 
 const volume = (volume_title: string, row: Partial<VolumeMetadata> = {}): VolumeMetadata => ({
   volume_uuid: `uuid-${volume_title}`,
@@ -112,6 +115,7 @@ beforeEach(() => {
     vi.spyOn(console, method).mockImplementation(() => {});
   }
   vi.clearAllMocks();
+  resetUploadFailuresForTest();
 });
 
 afterEach(async () => {
@@ -171,6 +175,442 @@ describe('"Backup to cloud" beside a page folder', () => {
     const message = await workerMessage('Vol 1');
     expect(message.includeSidecars).toBe(false);
     expect(cloud.writes()).toEqual(['upload S/Vol 1.webp', 'upload S/Vol 1.mokuro']);
+  });
+
+  const NOW_S = "The series is 'S' in WebDAV now. Nothing was uploaded. Back it up again.";
+  const BACKED_UP =
+    "The series is 'S' in WebDAV now, and this volume is backed up there. Nothing was uploaded.";
+  const UNRELATED = ['T/Vol 9/001.jpg'];
+  const OF_VOL_5 = ['S/Vol 5/001.jpg', 'S/Vol 5.mokuro', 'S/Vol 5.jpg'];
+  const waitSeconds = (seconds: number) => {
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now + seconds * 1000);
+  };
+  /** A press on Backup for volumes of the series `s`: their tasks in the pool. */
+  const press = async (...titles: string[]) => {
+    const before = pool.tasks.length;
+    for (const title of titles) {
+      expect(queueVolumeForBackup(volume(title, { series_title: 's' }))).toBe('added');
+    }
+    await vi.waitFor(() => expect(pool.tasks).toHaveLength(before + titles.length));
+    return pool.tasks.slice(before);
+  };
+  /** Volumes of the series `s` in the queue, and every listing so far too old. */
+  const queueOfOtherCase = async (...titles: string[]) => {
+    waitSeconds(31);
+    await press(...(titles.length > 0 ? titles : ['Vol 1']));
+  };
+  /** The pool runs one task to its end: the worker sends the files, or `onComplete` does. */
+  const runTask = async (task: Record<string, any>) => {
+    let message: Record<string, any>;
+    try {
+      message = await task.prepareData();
+    } catch (error) {
+      await task.onError({ error: (error as Error).message });
+      throw error;
+    }
+    const { seriesTitle, volumeTitle, includeSidecars } = message;
+    const mokuro = {
+      filename: `${volumeTitle}.mokuro`,
+      blob: new Blob(['text of this device'])
+    };
+    if (active.provider!.supportsWorkerUpload) {
+      const send = (name: string, blob: Blob) =>
+        active.provider!.uploadFile(`${seriesTitle}/${name}`, blob);
+      if (includeSidecars) await send(mokuro.filename, mokuro.blob);
+      const sent = await send(`${volumeTitle}.cbz`, new Blob(['archive']));
+      await task.onComplete({ ...sent, size: 7 }, () => {});
+    } else {
+      const sidecars = includeSidecars ? { mokuro } : undefined;
+      await task.onComplete({ data: new ArrayBuffer(7), sidecars }, () => {});
+    }
+    return message;
+  };
+  /** Refused, and no failure is left: the app offers no backup of a volume that has one. */
+  const expectBackedUp = async (cloud: MemoryCloud, paths: string[]) => {
+    recordUploadFailure({
+      volume_uuid: 'uuid-Vol 1',
+      volume_title: 'Vol 1',
+      series_title: 's',
+      provider: 'webdav',
+      reason: 'an earlier one'
+    });
+    await cloud.keeps(paths, () => expect(runTask(pool.tasks[0])).rejects.toThrow(BACKED_UP));
+    expect(cloud.writes()).toEqual([]);
+    expect(unifiedCloudManager.existsInCloud('s', 'Vol 1')).toBe(true);
+    expect(get(uploadFailures)).toEqual({});
+    expect(ui.notifyError).not.toHaveBeenCalled();
+    expect(ui.notify).toHaveBeenCalledWith(`Skipped Vol 1: t${BACKED_UP.slice(1)}`);
+    expect(ui.removeProgress).toHaveBeenCalledWith('backup-uuid-Vol 1');
+    expect(isVolumeInBackupQueue('uuid-Vol 1')).toBe(false);
+  };
+  const foldersInList = () =>
+    [...new Set(webdavCache.getAllFiles().map(({ path }) => path.split('/')[0]))].sort();
+
+  /** Another device made the series since this one listed, in another case. */
+  describe.each([
+    ['spells it as it is asked', true],
+    ['spells it as it is', false]
+  ])('in a store that ignores case, and %s', (_how, echoes) => {
+    /** Volumes of `s`, queued before `paths` were made in a library of `known`. */
+    const queuedBefore = async (
+      paths: string[],
+      known: string[],
+      { titles = [], workerUpload = true }: { titles?: string[]; workerUpload?: boolean } = {}
+    ) => {
+      const cloud = new MemoryCloud(known);
+      await connect(cloud, workerUpload);
+      const provider = active.provider!;
+      const upload = provider.uploadFile;
+      provider.uploadFile = async (path, ...rest) => ({
+        ...(await upload(path.replace(/^s\//, 'S/'), ...rest)),
+        fileId: path
+      });
+      const list = provider.listSeriesFolder!;
+      provider.listSeriesFolder = async (series) => {
+        const listing = await list(series === 's' ? 'S' : series);
+        if (series !== 's' || !echoes) return listing;
+        const asked = <T extends { path: string }>(entries: T[]) =>
+          entries.map((entry) => ({ ...entry, path: `s${entry.path.slice(1)}` }));
+        return {
+          ...listing,
+          files: asked(listing.files),
+          pageFolders: asked(listing.pageFolders)
+        };
+      };
+      await queueOfOtherCase(...titles);
+      for (const path of paths) cloud.put(path);
+      return cloud;
+    };
+
+    describe.each([[[]], [UNRELATED]])('known: %j', (known) => {
+      it.each([true, false])(
+        'sends nothing to s/, and to S/ at the next press (worker upload: %s)',
+        async (workerUpload) => {
+          const cloud = await queuedBefore(FOLDER, known, { workerUpload });
+          await cloud.keeps(FOLDER, () => expect(runTask(pool.tasks[0])).rejects.toThrow(NOW_S));
+          expect(cloud.writes()).toEqual([]);
+          expect(ui.notifyError).toHaveBeenCalledWith(`Upload failed: Vol 1 — ${NOW_S}`);
+
+          const message = await cloud.keeps(FOLDER, async () => runTask((await press('Vol 1'))[0]));
+          expect(message).toMatchObject({ includeSidecars: false, seriesTitle: 'S' });
+          expect(cloud.writes()).toEqual(['upload S/Vol 1.cbz']);
+        }
+      );
+
+      // To this store the second is the same file.
+      it.each(['S/Vol 1.cbz', 'S/VOL 1.cbz'])('sends nothing over %s', async (archive) => {
+        const paths = [...FOLDER, archive];
+        const cloud = await queuedBefore(paths, known);
+        await expectBackedUp(cloud, paths);
+      });
+
+      // Their receipts name a folder `s`, which the store does not have.
+      describe.each([
+        ['the worker', true],
+        ['the main thread', false]
+      ])('beside other volumes of the run, sent by %s', (_who, workerUpload) => {
+        const titles = ['Vol 1', 'Vol 5', 'Vol 7', 'Vol 8'];
+
+        it.each([1, 40])('goes to S/ at the next press, %i s after the first', async (s) => {
+          const cloud = await queuedBefore(OF_VOL_5, known, { titles, workerUpload });
+          await cloud.keeps(OF_VOL_5, async () => {
+            const [first, fifth, seventh] = pool.tasks;
+            expect(await runTask(first)).toMatchObject({ includeSidecars: true, seriesTitle: 's' });
+            waitSeconds(s);
+            await expect(runTask(fifth)).rejects.toThrow(NOW_S);
+            // One that was under way already. The run goes on after it.
+            await runTask(seventh);
+            const [again] = await press('Vol 5');
+            expect(await runTask(again)).toMatchObject({
+              includeSidecars: false,
+              seriesTitle: 'S'
+            });
+          });
+          expect(cloud.writes()).toEqual([
+            'upload S/Vol 1.mokuro',
+            'upload S/Vol 1.cbz',
+            'upload S/Vol 7.mokuro',
+            'upload S/Vol 7.cbz',
+            'upload S/Vol 5.cbz'
+          ]);
+          expect(foldersInList()).toEqual(['S']);
+        });
+
+        it('nor does a receipt from before S/ was known keep it from there', async () => {
+          const cloud = await queuedBefore([], known, { titles, workerUpload });
+          await runTask(pool.tasks[0]);
+          expect(foldersInList()).toEqual(['s']);
+          for (const path of OF_VOL_5) cloud.put(path);
+          waitSeconds(40);
+          await cloud.keeps(OF_VOL_5, async () => {
+            await expect(runTask(pool.tasks[1])).rejects.toThrow(NOW_S);
+            const [again] = await press('Vol 5');
+            expect(await runTask(again)).toMatchObject({
+              includeSidecars: false,
+              seriesTitle: 'S'
+            });
+          });
+        });
+      });
+
+      it('nor is misled by a receipt that comes while it asks', async () => {
+        const cloud = await queuedBefore(FOLDER, known);
+        const { listRoot } = active.provider!;
+        active.provider!.listRoot = async () => {
+          const root = await listRoot!();
+          const path = 's/Vol 2.cbz';
+          webdavCache.add(path, {
+            provider: 'webdav',
+            fileId: path,
+            path,
+            modifiedTime: new Date().toISOString(),
+            modifiedTimeProvisional: true,
+            size: 7
+          });
+          return root;
+        };
+        await cloud.keeps(FOLDER, () => expect(pool.tasks[0].prepareData()).rejects.toThrow(NOW_S));
+        expect(cloud.writes()).toEqual([]);
+      });
+    });
+
+    it.each([
+      ['uploads', true],
+      ['uploads', false],
+      ['lists the series', true],
+      ['lists the series', false]
+    ])(
+      'puts no receipt into the list of the next account, signed in while it %s (worker upload: %s)',
+      async (when, workerUpload) => {
+        const cloud = await queuedBefore(OF_VOL_5, UNRELATED, { titles: ['Vol 1'], workerUpload });
+        const provider = active.provider!;
+        const { listLibrary, listRoot, uploadFile } = provider;
+        /** The first listing of the next account lands when that of the old one is over. */
+        let land = () => {};
+        let landed: Promise<unknown> = Promise.resolve();
+        const signIn = async () => {
+          cancelBackupsForProvider('webdav');
+          cacheManager.clearAll();
+          cloud.files.clear();
+          cloud.put('T/Vol 8.cbz');
+          const isTime = new Promise<void>((resolve) => (land = resolve));
+          provider.listLibrary = () => isTime.then(() => listLibrary!());
+          landed = webdavCache.fetch();
+        };
+        let sent = false;
+        provider.uploadFile = async (path, ...rest) => {
+          const receipt = await uploadFile(path, ...rest);
+          sent = path.endsWith('.cbz');
+          if (sent && when === 'uploads') await signIn();
+          return receipt;
+        };
+        provider.listRoot = async () => {
+          const root = await listRoot!();
+          if (sent && when === 'lists the series') {
+            sent = false;
+            await signIn();
+          }
+          return root;
+        };
+        // So that the page folder in S/ is known when the archive is there.
+        await unifiedCloudManager.refreshListingFor(['S']);
+        await runTask(pool.tasks[0]);
+        land();
+        await landed;
+        expect(webdavCache.getAllFiles().map(({ path }) => path)).toEqual(['T/Vol 8.cbz']);
+      }
+    );
+
+    it('keeps the receipt of an archive when the series cannot be listed', async () => {
+      const cloud = await queuedBefore(FOLDER, UNRELATED, { titles: ['Vol 2', 'Vol 1'] });
+      const message = await pool.tasks[0].prepareData();
+      expect(message).toMatchObject({ includeSidecars: true, seriesTitle: 's' });
+      cloud.offline = true;
+      await pool.tasks[0].onComplete({ fileId: 's/Vol 2.cbz', size: 7 }, () => {});
+      expect(unifiedCloudManager.existsInCloud('s', 'Vol 2')).toBe(true);
+    });
+
+    it('sends nothing when the root alone cannot be asked', async () => {
+      const cloud = await queuedBefore(FOLDER, UNRELATED);
+      const { listRoot } = active.provider!;
+      let asked = 0;
+      active.provider!.listRoot = async () => {
+        if (++asked === 2) throw new Error('timeout');
+        return listRoot!();
+      };
+      await cloud.keeps(FOLDER, () =>
+        expect(pool.tasks[0].prepareData()).rejects.toThrow('Could not check the folder in WebDAV')
+      );
+      expect(cloud.writes()).toEqual([]);
+    });
+
+    it('sends nothing when it cannot ask which folder there is', async () => {
+      const cloud = await queuedBefore(FOLDER, UNRELATED, { titles: ['Vol 2', 'Vol 1'] });
+      await pool.tasks[0].prepareData();
+      cloud.offline = true;
+      await cloud.keeps(FOLDER, () =>
+        expect(pool.tasks[1].prepareData()).rejects.toThrow('Could not check the folder in WebDAV')
+      );
+      expect(cloud.writes()).toEqual([]);
+    });
+  });
+
+  describe('in a store that respects case', () => {
+    it.each([true, false])(
+      'keeps s/ for every volume where S/ is another folder (worker upload: %s)',
+      async (supportsWorkerUpload) => {
+        const cloud = new MemoryCloud(UNRELATED);
+        await connect(cloud, supportsWorkerUpload);
+        await queueOfOtherCase('Vol 1', 'Vol 5');
+        const other = [...OF_VOL_5, 'S/Vol 5.cbz'];
+        for (const path of other) cloud.put(path);
+        await cloud.keeps(other, async () => {
+          for (const task of pool.tasks) {
+            expect(await runTask(task)).toMatchObject({ includeSidecars: true, seriesTitle: 's' });
+          }
+        });
+        expect(cloud.writes()).toEqual([
+          'upload s/Vol 1.mokuro',
+          'upload s/Vol 1.cbz',
+          'upload s/Vol 5.mokuro',
+          'upload s/Vol 5.cbz'
+        ]);
+        expect(foldersInList()).toEqual(['S', 's']);
+      }
+    );
+
+    it.each([true, false])(
+      'sends nothing where there is only S/, and to S/ at the next press (worker upload: %s)',
+      async (supportsWorkerUpload) => {
+        const cloud = new MemoryCloud(UNRELATED);
+        await connect(cloud, supportsWorkerUpload);
+        await queueOfOtherCase('Vol 1', 'Vol 5');
+        for (const path of FOLDER) cloud.put(path);
+        await cloud.keeps(FOLDER, () => expect(runTask(pool.tasks[0])).rejects.toThrow(NOW_S));
+        expect(cloud.writes()).toEqual([]);
+        const message = await cloud.keeps(FOLDER, async () => runTask((await press('Vol 1'))[0]));
+        expect(message).toMatchObject({ includeSidecars: false, seriesTitle: 'S' });
+        expect(cloud.writes()).toEqual(['upload S/Vol 1.cbz']);
+      }
+    );
+
+    it('sends nothing where there is only S/ with an archive of the volume', async () => {
+      const cloud = new MemoryCloud(UNRELATED);
+      await connect(cloud);
+      await queueOfOtherCase();
+      const paths = [...FOLDER, 'S/Vol 1.cbz'];
+      for (const path of paths) cloud.put(path);
+      await expectBackedUp(cloud, paths);
+    });
+
+    it.each([['S/Vol 1.cbz'], ['S/Vol 1.cbz', 'S/Vol 2/001.jpg']])(
+      'sends that of s/ to s/ beside %s: no page folder shares its names',
+      async (...paths) => {
+        const cloud = new MemoryCloud(UNRELATED);
+        await connect(cloud);
+        await queueOfOtherCase();
+        for (const path of paths) cloud.put(path);
+        expect(await pool.tasks[0].prepareData()).toMatchObject({
+          includeSidecars: true,
+          seriesTitle: 's'
+        });
+      }
+    );
+  });
+
+  it('sends nothing to s/ when the series is back in S/ before it was listed', async () => {
+    const cloud = new MemoryCloud(UNRELATED);
+    await connect(cloud);
+    await queueOfOtherCase();
+    for (const path of FOLDER) cloud.put(path);
+    const { listRoot } = active.provider!;
+    let asked = 0;
+    active.provider!.listRoot = async () => {
+      if (++asked === 2) cloud.move('S', 's');
+      const root = await listRoot!();
+      if (asked === 2) cloud.move('s', 'S');
+      return root;
+    };
+    await expect(pool.tasks[0].prepareData()).rejects.toThrow(NOW_S);
+    expect(asked).toBe(3);
+  });
+
+  describe('when S/ is gone since the last listing', () => {
+    /** `Vol 1` of `s`, under a list that still has the page folder in `S/`. */
+    const listedBefore = async () => {
+      const cloud = new MemoryCloud(UNRELATED);
+      await connect(cloud);
+      await queueOfOtherCase('Vol 2', 'Vol 1');
+      for (const path of FOLDER) cloud.put(path);
+      await pool.tasks[0].prepareData();
+      expect(webdavCache.listing.getPageFolders('S')).toHaveLength(1);
+      return cloud;
+    };
+
+    it('keeps the text and cover of the page folder, which is in s/ now', async () => {
+      const cloud = await listedBefore();
+      cloud.move('S', 's');
+      const kept = FOLDER.map((path) => `s${path.slice(1)}`);
+      const message = await cloud.keeps(kept, () => pool.tasks[1].prepareData());
+      expect(message).toMatchObject({ includeSidecars: false, seriesTitle: 's' });
+      expect(cloud.writes()).toEqual([]);
+    });
+
+    it.each([[[]], [['s/Vol 3.cbz']]])('sends all of it to s/, beside %j', async (paths) => {
+      const cloud = await listedBefore();
+      for (const path of FOLDER) cloud.remove(path);
+      for (const path of paths) cloud.put(path);
+      expect(await pool.tasks[1].prepareData()).toMatchObject({
+        includeSidecars: true,
+        seriesTitle: 's'
+      });
+    });
+  });
+
+  describe('when another library is opened while the root is asked', () => {
+    // The first is the listing before it, the last the one after. A page folder without
+    // cover and text would get them from here, and a library without it from the worker.
+    describe.each([
+      [1, ['s/Vol 1/001.jpg']],
+      [1, UNRELATED],
+      [2, ['s/Vol 1/001.jpg']],
+      [2, UNRELATED],
+      [3, ['s/Vol 1/001.jpg']],
+      [3, UNRELATED]
+    ])('for the time no. %i, and holds %j', (nth, next) => {
+      it.each([
+        ['another account', 'webdav:two', { signedOut: true, listed: false }],
+        ['another account, listed by then', 'webdav:two', { signedOut: true, listed: true }],
+        ['another account, without a sign-out', 'webdav:two', { signedOut: false, listed: true }],
+        ['the same account', 'webdav:one', { signedOut: true, listed: false }],
+        ['the same account, listed by then', 'webdav:one', { signedOut: true, listed: true }]
+      ])('sends nothing to %s', async (_whom, account, { signedOut, listed }) => {
+        const cloud = new MemoryCloud(UNRELATED);
+        cloud.status.accountScope = 'webdav:one';
+        await connect(cloud);
+        await queueOfOtherCase();
+        for (const path of FOLDER) cloud.put(path);
+        const { listRoot } = active.provider!;
+        let asked = 0;
+        active.provider!.listRoot = async () => {
+          const root = await listRoot!();
+          if (++asked === nth) {
+            if (signedOut) cacheManager.clearAll();
+            cloud.status.accountScope = account;
+            cloud.files.clear();
+            for (const path of next) cloud.put(path, 'of the next');
+            if (listed) await webdavCache.fetch();
+          }
+          return root;
+        };
+        await expect(pool.tasks[0].prepareData()).rejects.toThrow(
+          /no longer signed in to WebDAV|Could not check the folder/
+        );
+        expect(asked).toBeGreaterThanOrEqual(nth);
+        expect(cloud.writes()).toEqual([]);
+      });
+    });
   });
 
   it('sends nothing when the folder cannot be listed', async () => {
