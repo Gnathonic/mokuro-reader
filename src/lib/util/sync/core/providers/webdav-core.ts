@@ -2,6 +2,7 @@ import { createClient } from 'webdav';
 import {
   contentDigestOf,
   ensureFoldersExist,
+  isVerifiedPutHeader,
   uploadFileWithClient,
   uploadWithRetry
 } from '#lib/util/sync/providers/webdav/webdav-upload.js';
@@ -25,6 +26,19 @@ import {
 /** Did this failure carry an HTTP 401 (webdav lib errors and `WebdavUploadError` both set `status`)? */
 function isUnauthorized(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 401;
+}
+
+/** Does the server say, asked now, that it stages and verifies its PUTs? No answer is a no. */
+async function advertisesVerifiedPuts(
+  client: ReturnType<typeof createClient>,
+  path: string
+): Promise<boolean> {
+  try {
+    const response = await client.customRequest(path, { method: 'OPTIONS' });
+    return isVerifiedPutHeader(response.headers.get('X-Mokuro-Put'));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -306,6 +320,8 @@ export const webdavCore: CloudProviderCore = {
         webdavAuthOptions(auth.username ?? '', auth.password ?? '', {}, auth.token)
       )
     );
+    // Across both runs below: the second finds no archive to delete.
+    let replacedByDelete = false;
     try {
       return await uploadWithClient(client);
     } catch (error) {
@@ -331,10 +347,19 @@ export const webdavCore: CloudProviderCore = {
       // overwrite on PUT. Never on a server that stages and verifies its PUTs
       // (`X-Mokuro-Put: verified`): there a PUT replaces the file in place only
       // once it verified, and deleting first would leave NO copy if it failed.
-      if (credentials.webdavPutVerified !== true) {
+      // Deleting an archive on mokuro-bunko also takes every file beside it that
+      // belongs to the volume, so an archive about to be deleted asks the server
+      // once more (the probe at login may have failed), and one that was deleted
+      // is reported (`replacedByDelete`): the backup then sends its sidecars again.
+      const isArchive = /\.cbz$/i.test(filename);
+      let putsVerified = credentials.webdavPutVerified === true;
+      if (!putsVerified) {
         try {
           const exists = await client.exists(filePath);
-          if (exists) {
+          if (exists && isArchive) putsVerified = await advertisesVerifiedPuts(client, filePath);
+          if (exists && !putsVerified) {
+            // Set before the request: one that fails may still have been applied.
+            if (isArchive) replacedByDelete = true;
             await client.deleteFile(filePath);
           }
         } catch {
@@ -353,13 +378,11 @@ export const webdavCore: CloudProviderCore = {
       // or progress file gets one attempt — its callers have their own recovery —
       // but for a 503 that named a short wait: the server did not apply it, and
       // the body is a Blob, read afresh by every send.
-      const isArchive = /\.cbz$/i.test(filename);
       // A whole-body digest, computed ONCE (the body does not change between
       // attempts), only for a server that advertised verified PUTs: a cross-origin
       // PUT's preflight must allow every request header, and a plain WebDAV server
       // with a fixed Access-Control-Allow-Headers list would refuse the upload.
-      const contentDigest =
-        credentials.webdavPutVerified === true ? await contentDigestOf(blob) : null;
+      const contentDigest = putsVerified ? await contentDigestOf(blob) : null;
       const putOptions = contentDigest ? { contentDigest } : undefined;
       const attempt = () => uploadFileWithClient(client, filePath, blob, onProgress, putOptions);
       const put = isArchive
@@ -374,6 +397,7 @@ export const webdavCore: CloudProviderCore = {
         ...(put.etag ? { revision: put.etag } : {}),
         ...(put.serverOcr && isArchive ? { serverOcr: put.serverOcr } : {}),
         ...(put.putVerified ? { serverPutVerified: true } : {}),
+        ...(replacedByDelete ? { replacedByDelete: true } : {}),
         ...(put.digestVerified ? { serverDigestVerified: put.digestVerified } : {})
       };
     }
