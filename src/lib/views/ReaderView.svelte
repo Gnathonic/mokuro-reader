@@ -176,12 +176,16 @@
       ? $streamOpening.error
       : undefined
   );
-  // Signed in again: that is what the open was waiting for.
+  // Signed in again: that is what the open was waiting for, also when it said so only then.
   let signInNeeded = $derived(!!$activeProviderStatus?.needsAttention);
   let wasNeeded = false;
   $effect(() => {
-    if (wasNeeded && !signInNeeded && untrack(() => failure)) untrack(() => attempt++);
-    wasNeeded = signInNeeded;
+    if (signInNeeded) wasNeeded = true;
+    else if (volumeId) wasNeeded = false;
+    else if (wasNeeded && failure) {
+      wasNeeded = false;
+      untrack(() => attempt++);
+    }
   });
 
   onMount(() => {

@@ -38,7 +38,11 @@ import {
 import { foldFolderName } from '../../syncable-file';
 import { clearCloudBunkoMarkers, withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
 import { folderTestHandle } from '../../cloud-test-hooks';
-import { setActiveProviderKey, clearActiveProviderKey } from '../../provider-detection';
+import {
+  setActiveProviderKey,
+  clearActiveProviderKey,
+  getActiveProviderKey
+} from '../../provider-detection';
 import { isFilesystemProviderSupported } from './feature-detect';
 import { saveRootHandle, loadRootHandle, clearRootHandle } from './handle-store';
 import { splitPathSegments, isSyncableFile, getBasename, getParentPath } from './filesystem-paths';
@@ -59,6 +63,8 @@ export class FilesystemProvider implements SyncProvider {
 
   private rootHandle: FileSystemDirectoryHandle | null = null;
   private hasStoredHandle = false;
+  /** Until the folder in use is restored nobody knows whether it needs a reconnect. */
+  private restoring = false;
   private initPromise: Promise<void>;
   private controlCache = new ControlNodeCache();
 
@@ -71,7 +77,8 @@ export class FilesystemProvider implements SyncProvider {
 
   constructor() {
     if (browser && isFilesystemProviderSupported()) {
-      this.initPromise = this.restoreHandle();
+      this.restoring = getActiveProviderKey() === this.type;
+      this.initPromise = this.restoreHandle().finally(() => (this.restoring = false));
     } else {
       this.initPromise = Promise.resolve();
     }
@@ -88,8 +95,8 @@ export class FilesystemProvider implements SyncProvider {
   getStatus(): ProviderStatus {
     return withCloudBunkoStatus(this.type, {
       isAuthenticated: this.isAuthenticated(),
-      hasStoredCredentials: this.hasStoredHandle,
-      needsAttention: this.hasStoredHandle && !this.isAuthenticated(),
+      hasStoredCredentials: this.hasStoredHandle || this.restoring,
+      needsAttention: this.hasStoredHandle && !this.restoring && !this.isAuthenticated(),
       // Stated rather than omitted: the `series.json` / `catalog.json` writers
       // gate on both, and an absent flag would pass those gates by accident
       // instead of by decision. A connected folder is writable by construction

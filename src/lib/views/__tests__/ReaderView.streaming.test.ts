@@ -264,4 +264,19 @@ describe('ReaderView', () => {
     await settle();
     expect(h.opens).toHaveLength(2);
   });
+
+  it('opens again, once, when that sign-in was over before it failed', async () => {
+    h.status.set({ needsAttention: true });
+    await open();
+    h.status.set({ needsAttention: false });
+    await settle();
+    await fail('Sign in to WebDAV to open this volume.');
+    await settle();
+    expect(h.opens).toHaveLength(2);
+    h.opens[1].reject(new Error('no'));
+    h.opening.set({ uuid: routed, state: 'failed', error: 'Cannot reach WebDAV.' });
+    await settle();
+    expect(h.opens).toHaveLength(2);
+    expect(screen.getByText('Cannot reach WebDAV.')).toBeTruthy();
+  });
 });
