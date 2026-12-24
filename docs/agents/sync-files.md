@@ -204,6 +204,13 @@ to `forgotAt` is taken over.
   page) since. And where a device that knows the last page only by position opens the
   volume before its full sync: the date moves to that moment, and paging back takes
   the finish along.
+- And where another device pressed "Restart series" without knowing of it: the restart
+  takes back every finish up to then, and its entry in `archivedReads` stays unfinished,
+  so goals and statistics lack that finish. The page turns are kept. Do not rescue it in
+  the merge (tried twice): after a restart the record no longer shows what was un-read
+  before it, so an old copy of an un-read finish looks the same. Telling them apart needs
+  a new synced field and an archive entry that is no pass, which the forget horizon, the
+  conversion to history events and goal counting all misread.
 - A page turned offline in a volume that was un-read elsewhere brings the finish back.
 
 **Mid-session page turns do not upload `volume-data.json`**
