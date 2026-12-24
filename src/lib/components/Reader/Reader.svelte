@@ -528,7 +528,9 @@
         cycleLayer();
         return;
       case 'Escape':
-        navigateBack();
+        // The app-wide handler (`+layout.svelte`) runs first and may have gone back
+        // already, with this listener still attached: one key press is one step.
+        if (!event.defaultPrevented) navigateBack();
         return;
       default:
         break;
