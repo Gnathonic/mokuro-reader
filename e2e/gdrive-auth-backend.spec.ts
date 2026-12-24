@@ -392,8 +392,13 @@ test('one sign-in, a bound HttpOnly cookie, silent renewal, a device sign-out, a
   });
 
   await test.step('the next start renews an expired token silently, with a proof', async () => {
+    // The token expires while no app page is open (a plain image of the same
+    // origin). An open page may be about to call Drive: it would renew at once,
+    // the navigation would cut its request off after Google had answered, and
+    // the next start would then renew a second time (`ya29.e2e-3`).
+    await page.goto(`${origin}/favicon.png`);
     await page.evaluate(() => localStorage.setItem('gdrive_token_expires', String(Date.now() - 1)));
-    await page.reload();
+    await page.goto(`${origin}/#/cloud`);
     await expect.poll(() => storedToken(page), { timeout: 60_000 }).toBe('ya29.e2e-2');
     const refresh = backendCalls.filter((c) => c.path === '/api/gdrive/refresh').at(-1)!;
     expect(refresh.body).toMatchObject({ pop: { jwk: { kty: 'EC' }, sig: expect.any(String) } });
