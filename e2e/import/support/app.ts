@@ -90,6 +90,8 @@ export interface ImportPlatform {
   memory(): MemoryProbe | null;
   /** Make `localhost:<port>` of this machine reachable from the browser under the same name. */
   exposePort(port: number): Promise<void>;
+  /** Quit the browser and start it again on the same profile. Not on a phone: the browser is the user's. */
+  restart?(): Promise<Page>;
   close(): Promise<void>;
 }
 
@@ -340,6 +342,17 @@ export class ImportApp {
     await this.navButtons().first().waitFor({ timeout: 60_000 });
   }
 
+  /**
+   * The browser itself quit and started again, same profile. More than `reload`:
+   * WebKit serves a stored Blob from its source for as long as the source lives,
+   * which can be past a page load.
+   */
+  async restart(): Promise<void> {
+    if (!this.platform.restart) throw new Error('this browser cannot be restarted');
+    this.page = await this.platform.restart();
+    await this.open();
+  }
+
   /** Start sampling the browser's memory. Call before the first measured import. */
   startMemory(): void {
     this.sampler = this.platform.memory();
@@ -417,12 +430,9 @@ export async function launchImportApp(
   // An incognito window, on purpose: storage in memory, and (in Chromium) a stored
   // file-backed Blob kept as a reference to its source. Never for memory numbers.
   const browser = options.incognito ? await browserTypes[engine].launch(executable) : null;
-  const context = browser
-    ? await browser.newContext(contextOptions)
-    : await browserTypes[engine].launchPersistentContext(profileDir, {
-        ...contextOptions,
-        ...executable
-      });
+  const launch = () =>
+    browserTypes[engine].launchPersistentContext(profileDir, { ...contextOptions, ...executable });
+  let context = browser ? await browser.newContext(contextOptions) : await launch();
   const page = context.pages()[0] ?? (await context.newPage());
   const platform: ImportPlatform = {
     kind: 'desktop',
@@ -436,6 +446,11 @@ export async function launchImportApp(
     },
     memory: () => (process.platform === 'linux' ? new TreeMemorySampler(profileDir) : null),
     async exposePort() {},
+    async restart() {
+      await context.close();
+      context = await launch();
+      return context.pages()[0] ?? (await context.newPage());
+    },
     async close() {
       await context.close().catch(() => {});
       await browser?.close().catch(() => {});
