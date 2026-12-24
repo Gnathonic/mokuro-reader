@@ -58,7 +58,14 @@ vi.mock('dexie', () => ({
 vi.mock('#lib/catalog/index.js', () => ({
   currentSeries: h.series,
   currentVolume: h.volume,
-  currentVolumeData: h.data
+  currentVolumeData: h.data,
+  // Read by the stats in the settings panel.
+  volumesWithPlaceholders: {
+    subscribe: (run: (value: object) => void) => {
+      run({});
+      return () => {};
+    }
+  }
 }));
 vi.mock('#lib/catalog/db.js', () => ({ db: { volumes: { get: async () => undefined } } }));
 vi.mock('#lib/catalog/layer-store.js', () => ({ listLayerMetas: vi.fn(async () => []) }));
@@ -371,8 +378,12 @@ describe('Reader on a folder without a .mokuro, whose pages may still be coming'
       series: [scans]
     });
     await vi.waitFor(() => expect(screen.getByText('Start a re-read?')).toBeTruthy());
+    const dialog = screen.getByText('Start a re-read?').closest('dialog')!;
     await grow(source, 40);
     expect(get(volumes)[UUID].completed).toBe(false);
+    // A browser tells that it has opened a task later: it can be closed again by then.
+    dialog.dispatchEvent(Object.assign(new Event('toggle'), { newState: 'open' }));
+    await settle();
     await vi.waitFor(() => expect(screen.queryByText('Start a re-read?')).toBeNull());
   });
 
@@ -726,6 +737,20 @@ describe('when a streamed volume is finished', () => {
     });
   });
 
+  it('nor does the strip turn it back: a tall last page leaves the one before in the middle', async () => {
+    // Opened at the top of the last page, which goes on for two more screens.
+    const top = { page: [0.4, 0.4, 0.4, 0.4, 0.4, 3], past: 2 };
+    await start('vertical', 'no page here', 12, top);
+    const stored = record();
+    await opened('vertical');
+    expect(record()).toEqual(stored);
+    // On through that page, and then back to a page before the last two.
+    await scrollTo({ ...top, past: 0 });
+    expect(record()).toEqual(stored);
+    await scrollTo({ ...top, past: 3.2 });
+    expect(record()).toMatchObject({ progress: 4, completed: false });
+  });
+
   describe('a strip moved sideways by hand to the end of its last page', () => {
     // Of the screen: how long the pages are, and where the reader began.
     const SHAPES: [what: string, pages: number | number[], place: number][] = [
@@ -752,6 +777,16 @@ describe('when a streamed volume is finished', () => {
       await opened('horizontal');
       await scrollTo({ page, past: 0 }, 'touch');
       expect(record()).toMatchObject({ progress: place, completed: true });
+    });
+
+    it('by a touch that began on the button over the strip', async () => {
+      const { container } = await start('horizontal', 'no page here', 2);
+      await opened('horizontal');
+      const button = container.querySelector('.fixed.end-3 button')!;
+      expect(button.closest('.inset-0')).toBeNull();
+      button.dispatchEvent(HANDS.touch());
+      await scrollTo({ page: 0.2, past: 0 }, null);
+      expect(record()).toMatchObject({ progress: 5, completed: true });
     });
 
     it('thrown past it, zoomed in, with no page left on screen', async () => {

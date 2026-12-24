@@ -361,9 +361,13 @@ test.describe('OCR layers in the cloud (stubbed WebDAV)', () => {
     expect(stub.log.filter((l) => l.method === 'PUT').map((l) => l.path)).toContain(
       `${ROOT}/${SERIES}/Vol 9.mokuro`
     );
-    expect(stub.log.filter((l) => l.method === 'DELETE').map((l) => l.path)).toEqual([
-      `${ROOT}/${SERIES}/Vol 1.mokuro`
-    ]);
+    // Only the volume's files count: an overwrite is DELETE + PUT here, and the
+    // series index is rewritten on its own schedule.
+    expect(
+      stub.log
+        .filter((l) => l.method === 'DELETE' && !l.path.endsWith('/series.json'))
+        .map((l) => l.path)
+    ).toEqual([`${ROOT}/${SERIES}/Vol 1.mokuro`]);
     expect(stub.files.has(`${ROOT}/${SERIES}/Vol 9.paddle-manga.mokuro`)).toBe(true);
 
     // DELETE: the layer file goes with the volume, before the archive.

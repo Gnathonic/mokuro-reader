@@ -14,7 +14,7 @@ export function recordPagedPageView(
   volumeUuid: string,
   page: number,
   pages: Page[],
-  /** `mayGrow` as `updateProgress` takes it: more pages may come to this volume. */
+  /** `mayGrow` (`volume-state.ts`): more pages may come to this volume. */
   { mayGrow = false } = {}
 ): void {
   const { charCount } = getCharCount(pages, page);
@@ -23,8 +23,7 @@ export function recordPagedPageView(
     page,
     charCount,
     page === pages.length || page === pages.length - 1,
-    pages.length,
-    ...(mayGrow ? [{ mayGrow }] : [])
+    mayGrow ? { soFar: pages.length } : pages.length
   );
   // Record activity for auto-timer and auto-sync
   activityTracker.recordActivity();

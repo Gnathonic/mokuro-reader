@@ -41,6 +41,6 @@ describe('recordPagedPageView', () => {
 
   it('says when the folder may still be filled', () => {
     recordPagedPageView('vol', 4, PAGES, { mayGrow: true });
-    expect(updateProgress).toHaveBeenLastCalledWith('vol', 4, 8, true, 4, { mayGrow: true });
+    expect(updateProgress).toHaveBeenLastCalledWith('vol', 4, 8, true, { soFar: 4 });
   });
 });

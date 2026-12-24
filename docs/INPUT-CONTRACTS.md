@@ -95,6 +95,16 @@ it had moved (`EditSession.cancelGesture` — a cancel, not an undo, so the
 aborted drag is never left on the redo stack). The press that caused the
 yield never starts a drag or a draw of its own.
 
+### Escape belongs to the view on screen first
+
+`+layout.svelte` turns Escape into "back" for the whole app, and its window
+listener runs before the reader's (it was registered first), so the reader
+cannot stop it from its own handler. While the OCR editor, the layer picker or
+the layer name prompt is open, the reader holds a claim
+(`claimEscape`, `lib/util/escape-claim.ts`) and the layout stands down. A new
+reader surface that closes on Escape joins that claim, or Escape leaves the
+reader along with it.
+
 ### Pinch always wins
 
 Two pointers upgrade to pinch no matter where they pressed (text box

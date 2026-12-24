@@ -6,108 +6,28 @@ import { db } from '#lib/catalog/db.js';
 import { accountCanAddToSeries } from '#lib/util/sync/account-capabilities.js';
 import { PAGE_FOLDER_CODE } from '#lib/util/sync/page-folder-guard.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
-import { isImageExtension } from '#lib/import/index.js';
-import { naturalSort } from '#lib/util/natural-sort.js';
 import { volumesWithTrash, VolumeData } from '#lib/settings/volume-data.js';
+import { clearedAtOf } from '#lib/util/sync/volume-record-merge.js';
 import { recordEvent } from '#lib/reading-history/record.js';
 import { get } from 'svelte/store';
+import {
+  coverPagePaths,
+  isCoverCandidateImage,
+  pageOrderComparator
+} from '#lib/catalog/cover-page.js';
 import { convertToWebP, generateThumbnail } from '#lib/catalog/thumbnails.js';
 import { thumbnailCache } from '#lib/catalog/thumbnail-cache.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { getCharCount } from '#lib/util/count-chars.js';
-import { normalizeFilename } from '#lib/util/misc.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 
 type Volumes = Record<string, VolumeData>;
-
-/**
- * A page that may be a generated missing-page placeholder the row does not
- * list by path. Placeholders keep the missing page's own name (often `.jpg`)
- * and are always PNG blobs, so the type/name mismatch was once a usable hint.
- * It no longer is on its own: every stored page is now typed by its bytes, so
- * a real PNG page named `001.jpg` is `image/png` too. Callers apply this only
- * to a row that reports more missing pages than `missing_page_paths` lists
- * ({@link hasUnlistedPlaceholders}); every other row lists its placeholders.
- */
-function isLikelyGeneratedMissingPlaceholder(path: string, file: File): boolean {
-  if (!file?.type || file.type.toLowerCase() !== 'image/png') {
-    return false;
-  }
-
-  const lowerPath = path.toLowerCase();
-  return (
-    lowerPath.endsWith('.jpg') ||
-    lowerPath.endsWith('.jpeg') ||
-    lowerPath.endsWith('.webp') ||
-    lowerPath.endsWith('.avif') ||
-    lowerPath.endsWith('.gif') ||
-    lowerPath.endsWith('.bmp') ||
-    lowerPath.endsWith('.tif') ||
-    lowerPath.endsWith('.tiff')
-  );
-}
-
-/**
- * Does this row report missing pages it does not name? Every import that
- * generates placeholders records both `missing_pages` and
- * `missing_page_paths`, so only a damaged or partially written row can.
- */
-function hasUnlistedPlaceholders(volume: VolumeMetadata): boolean {
-  return (volume.missing_pages ?? 0) > (volume.missing_page_paths?.length ?? 0);
-}
-
-function isCoverCandidateImage(path: string, file: File): boolean {
-  if (file.type?.toLowerCase().startsWith('image/')) {
-    return true;
-  }
-  const ext = path.split('.').pop()?.toLowerCase() || '';
-  return isImageExtension(ext);
-}
-
-function basename(path: string): string {
-  return path.split('/').pop() || path;
-}
 
 async function getPageOrderComparator(
   volumeUuid: string
 ): Promise<(a: string, b: string) => number> {
   const volumeOcr = await db.volume_ocr.get(volumeUuid);
-  const pages = volumeOcr?.pages || [];
-
-  const pageIndexByPath = new Map<string, number>();
-  const pageIndexByBasename = new Map<string, number>();
-
-  pages.forEach((page, index) => {
-    const normalizedPath = normalizeFilename(page.img_path).toLowerCase();
-    const normalizedBase = basename(normalizedPath);
-
-    if (!pageIndexByPath.has(normalizedPath)) {
-      pageIndexByPath.set(normalizedPath, index);
-    }
-    if (!pageIndexByBasename.has(normalizedBase)) {
-      pageIndexByBasename.set(normalizedBase, index);
-    }
-  });
-
-  return (a: string, b: string) => {
-    const normalizedA = normalizeFilename(a).toLowerCase();
-    const normalizedB = normalizeFilename(b).toLowerCase();
-
-    const aIndex =
-      pageIndexByPath.get(normalizedA) ??
-      pageIndexByBasename.get(basename(normalizedA)) ??
-      Infinity;
-    const bIndex =
-      pageIndexByPath.get(normalizedB) ??
-      pageIndexByBasename.get(basename(normalizedB)) ??
-      Infinity;
-
-    if (aIndex !== bIndex) {
-      return aIndex - bIndex;
-    }
-
-    return naturalSort(a, b);
-  };
+  return pageOrderComparator(volumeOcr?.pages || []);
 }
 
 async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File): Promise<void> {
@@ -120,16 +40,20 @@ async function syncCoverSidecarToCloud(volumeUuid: string, thumbnailFile: File):
   if (!volume) {
     throw new Error(`Volume ${volumeUuid} not found`);
   }
+  const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(volume.series_title);
   // A progress-only account cannot add the cover file, nor can any account
   // in a series another one owns (bunko 0.8): skip, quietly.
-  if (!accountCanAddToSeries(provider.getStatus(), volume.series_title)) return;
+  if (!accountCanAddToSeries(provider.getStatus(), folderTitle)) return;
+
+  // Beside the listed archive, as the listing spells it. The local spelling could
+  // mint a second folder, which every later lookup takes for the series' own and
+  // finds no archive in. None listed: where a backup would put the archive.
+  const archive = unifiedCloudManager.getCloudFile(volume.series_title, volume.volume_title);
+  const stem = archive?.path.replace(/\.cbz$/i, '') ?? `${folderTitle}/${volume.volume_title}`;
 
   const coverWebP = await convertToWebP(thumbnailFile);
   try {
-    await unifiedCloudManager.uploadFile(
-      `${volume.series_title}/${volume.volume_title}.webp`,
-      coverWebP
-    );
+    await unifiedCloudManager.uploadFile(`${stem}.webp`, coverWebP);
   } catch (error) {
     // The page folder's own cover stays in the cloud; this one is saved here.
     if (error instanceof ProviderError && error.code === PAGE_FOLDER_CODE) return;
@@ -228,7 +152,17 @@ export function updateVolumeStats(
   volumeUuid: string,
   updates: {
     progress?: number;
+    /** The characters up to `progress`. */
     chars?: number;
+    /**
+     * The page the editor showed when it opened. When `progress` is still that
+     * page the user did not edit it: page and characters stay as they are,
+     * even if a sync has moved them since. Absent: `progress` is an edit
+     * ("Reset All" is one on page 0 too).
+     */
+    loadedProgress?: number;
+    /** The characters read the stats showed when the editor opened, every pass. */
+    charsRead?: number;
     /**
      * Time read, in minutes: `from` is what the stats showed when the editor
      * opened (history + baseline), `to` what the user entered. The difference
@@ -256,21 +190,35 @@ export function updateVolumeStats(
     if (updates.timeRead) {
       timeDeltaMs = (updates.timeRead.to - updates.timeRead.from) * 60000;
     }
-    // The modal re-sends `chars` as a linear estimate on every save; only a
-    // real progress edit makes its chars a user edit.
-    if (
-      updates.chars !== undefined &&
-      updates.progress !== undefined &&
-      updates.progress !== currentVolume.progress
-    ) {
-      charsDelta = updates.chars - currentVolume.chars;
+    const page = updates.progress === updates.loadedProgress ? undefined : updates.progress;
+    // A mark moved the position without reading: the edit replaces the one
+    // before it.
+    const mark = currentVolume.beforeMark;
+    const from = mark ?? currentVolume;
+    const chars = updates.chars ?? from.chars;
+    if (page !== undefined) {
+      // The same page again is no edit, even if its characters now read otherwise.
+      charsDelta = page === from.progress ? 0 : chars - from.chars;
+      if (mark) {
+        // What the stats count for this pass. An edit adds only what they miss;
+        // those of a finished volume may miss all of it (never read, only marked).
+        const earlier = currentVolume.archivedReads.reduce((sum, read) => sum + read.chars, 0);
+        const counted =
+          updates.charsRead === undefined ? from.chars : Math.max(0, updates.charsRead - earlier);
+        if (mark.unread) charsDelta = chars - Math.min(from.chars, counted);
+        if (charsDelta > 0) charsDelta = Math.min(charsDelta, Math.max(0, chars - counted));
+        // Unread, the volume starts over: that takes back nothing really read.
+        else if (!currentVolume.completed) charsDelta = 0;
+      }
     }
+    // An edit that counted nothing leaves the next one to count from there too.
+    const beforeMark = page === undefined || charsDelta === 0 ? mark : undefined;
     // A stat edit is a user action and must win the next merge like a page
     // turn does; without a fresh stamp the other device's older copy replaced
-    // it. Only a real change counts: the modal re-sends every field on save
-    // (chars as a linear re-estimate), and a rename on a device that missed a
-    // sync must not outrank reading done elsewhere. A time edit is history
-    // (an `adjust` event), not record state, so it needs no stamp.
+    // it. Only a real change counts: the modal re-sends every field on save,
+    // and a rename on a device that missed a sync must not outrank reading done
+    // elsewhere. A time edit is history (an `adjust` event), not record state,
+    // so it needs no stamp.
     const datable = currentVolume.completed || !!currentVolume.completedAt;
     const completedAtEdit =
       updates.completedAt !== undefined &&
@@ -280,17 +228,21 @@ export function updateVolumeStats(
         ? updates.completedAt
         : undefined;
     const statChanged =
-      (updates.progress !== undefined && updates.progress !== currentVolume.progress) ||
+      (page !== undefined &&
+        (page !== currentVolume.progress || beforeMark !== currentVolume.beforeMark)) ||
       (updates.completed !== undefined && updates.completed !== currentVolume.completed) ||
       completedAtEdit !== undefined;
+    const nowIso = new Date().toISOString();
 
     return {
       ...prev,
       [volumeUuid]: new VolumeData({
         ...currentVolume,
-        ...(statChanged && { lastProgressUpdate: new Date().toISOString() }),
-        ...(updates.progress !== undefined && { progress: updates.progress }),
-        ...(updates.chars !== undefined && { chars: updates.chars }),
+        ...(statChanged && {
+          lastProgressUpdate: nowIso,
+          finishClearedAt: clearedAtOf(currentVolume)
+        }),
+        ...(page !== undefined && { progress: page, chars, beforeMark }),
         ...(updates.completed !== undefined && { completed: updates.completed }),
         /*
          * Unlike `updateProgress`, a `false` here is an EXPLICIT user edit in
@@ -299,13 +251,15 @@ export function updateVolumeStats(
          * re-saving the editor never walks an existing completion forward.
          */
         ...(updates.completed === true &&
-          !currentVolume.completedAt && { completedAt: new Date().toISOString() }),
+          !currentVolume.completedAt && { completedAt: nowIso, finishClearedAt: undefined }),
         ...(updates.completed === false && { completedAt: undefined }),
+        ...(updates.completed === false && datable && { finishClearedAt: nowIso }),
         // The user's word, however many pages come later.
         ...(updates.completed === true && !currentVolume.completed && { finishedPages: undefined }),
         ...(completedAtEdit !== undefined &&
           updates.completed !== false && {
-            completedAt: completedAtEdit
+            completedAt: completedAtEdit,
+            finishClearedAt: undefined
           }),
         ...(updates.series_uuid !== undefined && { series_uuid: updates.series_uuid }),
         ...(updates.series_title !== undefined && { series_title: updates.series_title }),
@@ -392,7 +346,8 @@ export function resetVolumeProgress(volumeUuid: string): void {
         // comes back. Left as-is — it is this function's existing sync
         // behaviour for every other field, and clearing the date here at least
         // keeps the LOCAL state self-consistent in the meantime.
-        lastProgressUpdate: new Date(0).toISOString()
+        lastProgressUpdate: new Date(0).toISOString(),
+        finishClearedAt: new Date().toISOString()
       })
     };
   });
@@ -432,19 +387,12 @@ export async function resetVolumeCover(volumeUuid: string): Promise<void> {
     throw new Error(`Volume ${volumeUuid} not found`);
   }
 
-  // Exclude known placeholder pages generated for missing files.
-  const placeholderPaths = new Set(volume.missing_page_paths || []);
-  const guessPlaceholders = hasUnlistedPlaceholders(volume);
-  const compareByPageOrder = await getPageOrderComparator(volumeUuid);
-  const candidatePaths = Object.keys(volumeFiles.files).filter((path) => {
-    if (placeholderPaths.has(path)) return false;
-    const file = volumeFiles.files[path];
-    if (!isCoverCandidateImage(path, file)) return false;
-    return !guessPlaceholders || !isLikelyGeneratedMissingPlaceholder(path, file);
-  });
-
-  // Prefer OCR page order, then natural filename order.
-  const filePaths = candidatePaths.sort(compareByPageOrder);
+  // OCR page order, then natural filename order; placeholder pages excluded.
+  const filePaths = coverPagePaths(
+    volume,
+    volumeFiles.files,
+    await getPageOrderComparator(volumeUuid)
+  );
 
   if (filePaths.length === 0) {
     throw new Error('No non-placeholder image files in volume');

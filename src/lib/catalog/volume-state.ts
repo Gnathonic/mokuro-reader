@@ -56,6 +56,11 @@ export function mayGrow(
 /** A volume's page count, for judging a page by: `soFar` when it {@link mayGrow}. */
 export type PageTotal = number | { soFar: number };
 
+/** The pages there are now. */
+export function pagesNow(total: PageTotal): number {
+  return typeof total === 'object' ? total.soFar : total;
+}
+
 export function pageTotalOf(
   volume: Parameters<typeof mayGrow>[0] & Pick<VolumeMetadata, 'page_count'>
 ): PageTotal {

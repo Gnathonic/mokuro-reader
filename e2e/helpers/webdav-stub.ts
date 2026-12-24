@@ -59,6 +59,8 @@ export class WebDavStub {
   preflights = 0;
   /** Hold a GET of this path (normalized) for this many ms — a slow server. */
   delays = new Map<string, number>();
+  /** The same of a PROPFIND: a file may be asked for by both, and one delay counts once. */
+  listingDelays = new Map<string, number>();
   /**
    * Hold every upload for this many ms. What arrived is kept, also when the
    * server refuses connections by then: only the answer is lost.
@@ -205,6 +207,8 @@ export class WebDavStub {
     const entry = this.files.get(path);
     switch (method) {
       case 'PROPFIND': {
+        const held = this.listingDelays.get(path);
+        if (held) await new Promise((resolve) => setTimeout(resolve, held));
         if (!entry) return reply(404);
         const depth = (request.headers()['depth'] ?? '1').toLowerCase();
         if (depth === 'infinity' && !this.infinity) return reply(403);

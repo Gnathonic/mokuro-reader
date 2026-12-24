@@ -46,9 +46,13 @@
 
   // Reading stats
   let progress = $state(0);
+  /** The page as loaded: a save that leaves it alone changes no position. */
+  let loadedProgress: number | undefined;
   let timeReadInMinutes = $state(0);
   /** Time read as the stats showed it when the editor opened: a save records the difference. */
   let loadedMinutes = 0;
+  /** Characters read, likewise: an edit after Mark as unread takes back no more than these. */
+  let loadedChars = 0;
 
   // Completion date (#304): shown for a finished or dated volume, edited as a local day.
   let datable = $state(false);
@@ -64,10 +68,17 @@
   // Volume stats (read-only, from metadata)
   let characterCount = $state(0);
   let pageCount = $state(0);
+  /** Characters up to each page, as the reader counts them; empty when unknown. */
+  let pageCharCounts = $state<number[]>([]);
   let missingPagePaths = $state<string[]>([]);
 
-  // Derived characters read based on progress
-  let chars = $derived(pageCount > 0 ? Math.round((progress / pageCount) * characterCount) : 0);
+  // Characters up to the page: counted, else in proportion to the page number
+  let chars = $derived.by(() => {
+    if (pageCharCounts.length > 0) {
+      return pageCharCounts[Math.floor(Math.min(progress, pageCharCounts.length)) - 1] ?? 0;
+    }
+    return pageCount > 0 ? Math.round((progress / pageCount) * characterCount) : 0;
+  });
 
   // Sync time fields to/from timeReadInMinutes
   function updateTimeFromMinutes(totalMinutes: number) {
@@ -157,16 +168,18 @@
       pageCount = data.metadata.page_count || 0;
       missingPagePaths = data.metadata.missing_page_paths || [];
 
-      // Calculate character count from volume_ocr (matches VolumeItem display)
-      characterCount = await calculateVolumeCharacterCount(volumeUuid);
+      pageCharCounts = data.metadata.page_char_counts ?? [];
+      characterCount = pageCharCounts.at(-1) ?? (await calculateVolumeCharacterCount(volumeUuid));
 
-      progress = data.stats.progress || 0;
+      progress = loadedProgress = data.stats.progress || 0;
       // A save records the DIFFERENCE from the time shown here, so it must be
       // the counted figure: before the stats' first pass the history half is
       // empty and the baseline alone would make every edit overshoot.
       await readingStatsReady();
-      timeReadInMinutes = figuresFor(get(readingStats), volumeUuid, data.stats).minutes;
+      const figures = figuresFor(get(readingStats), volumeUuid, data.stats);
+      timeReadInMinutes = figures.minutes;
       loadedMinutes = timeReadInMinutes;
+      loadedChars = figures.chars;
       updateTimeFromMinutes(timeReadInMinutes);
 
       loadedCompletedAt = data.stats.completedAt;
@@ -331,8 +344,10 @@
 
       // Update localStorage stats
       updateVolumeStats(volumeUuid, {
-        progress,
+        progress: progress || 0, // an emptied field is page 0
+        loadedProgress,
         chars,
+        charsRead: loadedChars,
         timeRead: { from: loadedMinutes, to: timeReadInMinutes },
         ...(completedAt && { completedAt }),
         series_uuid: finalSeriesUuid,
@@ -358,6 +373,7 @@
 
   function handleResetProgress() {
     progress = 0;
+    loadedProgress = undefined; // an edit even on page 0, where Mark as unread left it
     timeReadInMinutes = 0;
     timeHours = 0;
     timeMinutes = 0;

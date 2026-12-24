@@ -289,8 +289,8 @@
 
   /**
    * An installed volume's page is found as ever: see `detectPageToTheEnd`. A touch tells
-   * of itself (`touchmove`): the browser may scroll the strip without a pan of ours, from
-   * a text box or once the finger has rested.
+   * of itself (`touchmove`, anywhere): the browser may scroll the strip without a pan of
+   * ours, from a text box, from a button over it or once the finger has rested.
    */
   function movedByHand() {
     if (!source.streamed) return;
@@ -820,7 +820,7 @@
       scroller = new ScrollAnimator(scrollContainer);
     }
     outerDiv?.addEventListener('wheel', handleWheel, { passive: false });
-    outerDiv?.addEventListener('touchmove', movedByHand, { passive: true });
+    window.addEventListener('touchmove', movedByHand, { passive: true });
     tracker.attach();
     opening.schedule(() => {
       applyAlignment(1);
@@ -842,7 +842,7 @@
     pageWindow.detach();
     demand.stop();
     outerDiv?.removeEventListener('wheel', handleWheel);
-    outerDiv?.removeEventListener('touchmove', movedByHand);
+    window.removeEventListener('touchmove', movedByHand);
     tracker.detach();
     taps.cancel();
     if (settleTimer) clearTimeout(settleTimer);

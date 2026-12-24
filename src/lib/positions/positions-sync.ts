@@ -17,7 +17,7 @@
 
 import { get } from 'svelte/store';
 import { db } from '#lib/catalog/db.js';
-import { mayGrow } from '#lib/catalog/volume-state.js';
+import { pageTotalOf } from '#lib/catalog/volume-state.js';
 import { devices } from '#lib/reading-history/device-stats.js';
 import { historyDb } from '#lib/reading-history/history-db.js';
 import { offerDeviceName } from '#lib/reading-history/position-offer.js';
@@ -162,8 +162,8 @@ async function applyAdoptions(
     const open = volume === openReader()?.volume;
     const row = open ? await db.volumes.get(volume).catch(() => undefined) : undefined;
     const completed = row?.page_count ? isVolumeComplete(entry.page, row.page_count) : undefined;
-    const soFar = row && mayGrow(row) ? row.page_count : undefined;
-    if (!adoptPosition(volume, entry.page, entry.chars, completed, entry.t, soFar)) continue;
+    const total = row && pageTotalOf(row);
+    if (!adoptPosition(volume, entry.page, entry.chars, completed, entry.t, total)) continue;
     outcome.adopted.push(volume);
     // The other device's page turn: smart sort counts it as reading until
     // that device's own history events arrive and judge it.

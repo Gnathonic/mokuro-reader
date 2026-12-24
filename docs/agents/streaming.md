@@ -209,7 +209,8 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
   there any more (`notThere`). Nobody asks where it went: it is not what was agreed to. A second try goes by the fresh
   list. `deleteFile` (a cloud-only volume) and `deleteFiles` (the duplicates of a series) take those files and nothing
   beside them, by the same rule: the copy that is to stay must still be there too, or nothing goes. One `fileId` listed
-  twice is ONE file. A folder inside a series (`Fate/Zero`, a title from before slashes were taken out) is replaced
+  twice is ONE file. A spare copy of an archive goes whatever its page folder lacks: the copy that stays is as whole.
+  A folder inside a series (`Fate/Zero`, a title from before slashes were taken out) is replaced
   where the series is filed (`replaceFolderInStore`), or each file in it would be listed, and deleted, twice.
 - **What the user named is settled once.** Folder and volume title as the cloud spells them (`spellingOf`) are
   looked up BEFORE the listing that a delete or a rename asks for (a rename without any list yet: after the first).
@@ -239,12 +240,16 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
   stays whole; `pageFoldersKept` says how many stayed. Two archives of one name share their sidecars, which go
   with the first.
 - A volume with a page folder, and a series that holds one, are not renamed. The check is a fresh
-  listing too, and nothing is renamed when none arrived (`listBeforeRename`).
+  listing too, and nothing is renamed when none arrived (`listBeforeRename`), or when the shown list had files of
+  that volume or series and the fresh one has none (`notThere`): another device gave them another name, and a rename
+  on this device alone would lose sight of them. The second try goes by the fresh list, where none means that nothing
+  is backed up.
 - A rename is a copy and a delete on Local Folder. Where its disk takes both names for one file (`vol 1`, `Vol 1` on
   Windows and macOS) the delete would take the only copy: it is refused before the first write (`isSameFile`,
   `SAME_NAME`), by the manager for a volume and by the provider for any file or folder.
 - Before a cover or `.mokuro` goes up, `lookForPageFolders` lists that series, whatever page folders are known
-  already: another device may have made this one since. At most every 30 s; a listing that young is enough.
+  already: another device may have made this one since. At most every 30 s; a listing that young is enough. The sidecar
+  backfill does it before each task for the upload worker, and then asks once more what is missing.
   A look that got no answer is none: nothing goes up, and the next upload asks again.
 - An upload sends a sidecar beside a page folder only when none of its kind is listed. Only the layers of
   an archive are exempt: an edited layer replaces its own older file (`ocr-layers.md`).
@@ -352,22 +357,33 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
 - The row of a volume that is only images has the pages its folder has: every listing of the open volume tells it
   (`saveLocations`, `stream-store.ts`).
 - Saved progress can lie past the last page (an image-only folder still being uploaded, or read further
-  elsewhere). The reader SHOWS the last page there is and never saves that: only a turn moves the place.
+  elsewhere). The reader SHOWS the last page there is and never saves that: only a turn moves the place. In a strip
+  only a page before the last two is one: it can come to rest on either of those by itself (a tall last page leaves
+  the one before it in the middle).
 - **A streamed volume is finished exactly as an installed one: by its place**, on the last page or the one before it
   (`isVolumeComplete`), in every mode, here and on every other surface. Whether those pages are here makes no
   difference. Write no other test for a streamed volume.
 - What comes late finishes nothing and moves no place: a page, or a size that lays a strip out anew.
 - A folder that is only images may still be uploading (`mayGrow`, `volume-state.ts`): finished at the end it has now, it
-  can grow. Whatever finishes one (a turn, a Jump, an adopted position) stores the page count it was judged by,
-  `finishedPages`, and `reopenGrownVolume` takes `completed` back once the open volume has more pages and its place is
-  not at their end. Volumes with text have neither. It belongs to ONE finish: a finish without it was of the whole
-  volume and never gets one, and whatever copies or merges a finish takes it along. Known limit: an app from before it
-  drops the field, so a finish that went through one may stay.
+  can grow. Its page count is passed on as `{ soFar }` (`PageTotal`), a plain number is final. Whatever finishes one (a
+  turn, a Jump, an adopted position) stores the count it was judged by, `finishedPages`. Volumes with text have neither.
+- **One rule judges that count, `judgedByPages`** (`settings/volume-data.ts`). Every write that knows the page count goes
+  through it, and the open reader does (`reopenGrownVolume`). There are more pages now: that finish was one of a part. It
+  goes with its date, also when it was paged back in, and the place stays. A place beyond that part and at the end now
+  was brought from a device that read on: it is a finish of its own, dated by that place.
+- **It takes back that finish alone.** `finishClearedAt` is then the date of it, never now (`sync-files.md`): another device
+  may have read to the real end, and its record may still be to come. For the same reason a finish with a count is only
+  borrowed once a position moved a closed volume (`finishByPosition`): nobody has counted its pages then.
+- The count belongs to ONE finish (`FINISH_FIELDS`): a finish without it was of the whole volume and never gets one, one of
+  more pages keeps its own, and whatever copies or merges a finish takes it along. Of two copies of one finish the lower
+  count holds, and none beats both. Known limits: an app from before it drops the field, so a finish that went through one
+  may stay. A device that still shows only the part, and comes to its end after another one read the whole, has the
+  newer finish: it wins, and is taken back when the folder is listed.
 - A sideways strip that is moved by hand to the end of a streamed volume reports the last page or the one before it,
   whatever their shapes (`detectPageToTheEnd`, `page-detection.ts`). Its middle does not: a last page wider than two
   screens never has its centre on screen, and behind short pages the middle one is further back. Whatever moves it by
-  hand calls `movedByHand`, `touchmove` too: a browser scrolls it without a pan of ours. An installed volume keeps
-  the plain detection.
+  hand calls `movedByHand`, `touchmove` anywhere on the screen too: a browser scrolls it without a pan of ours, also
+  from a button over it. An installed volume keeps the plain detection.
 - A page that is not here is a `PageNotice` of the page's size. Until every page on screen is here,
   `currentView` is null: no view, no time, no pause prompt. A page that arrives does not resume a paused timer;
   only a turn does (`openPages`).

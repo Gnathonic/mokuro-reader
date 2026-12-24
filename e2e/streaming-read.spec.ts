@@ -4,6 +4,7 @@ import { WebDavStub } from './helpers/webdav-stub';
 import {
   ACCOUNT,
   ROOT,
+  SERVER,
   colourOf,
   connected,
   counter,
@@ -14,6 +15,7 @@ import {
   notice,
   openSeries,
   pageGets,
+  pageImage,
   pagePath,
   seenPages,
   settled,
@@ -41,6 +43,12 @@ const FIRST_WINDOW = Array.from({ length: 11 }, (_, i) => i);
 async function pick(page: Page, volume: string) {
   await openSeries(page, SERIES);
   await volumeLink(page, volume).click();
+}
+
+/** What is recorded once the reader is closed. */
+async function left(page: Page, uuid: string) {
+  await openSeries(page, SERIES);
+  return storedRecord(page, uuid);
 }
 
 test.describe('1. a page folder never opened before', () => {
@@ -437,10 +445,6 @@ test.describe('horizontal, raw scans: page 1 is in the middle the first time too
 });
 
 test.describe('a scroll strip and the end of a volume', () => {
-  const left = async (page: Page, uuid: string) => {
-    await openSeries(page, SERIES);
-    return storedRecord(page, uuid);
-  };
   const open = async (context: BrowserContext, mode: Strip, width?: number) => {
     const stub = new WebDavStub();
     exploded(stub, SERIES, 'Vol 1', { pages: 7 });
@@ -500,6 +504,51 @@ test.describe('a scroll strip and the end of a volume', () => {
       expect(await left(page, uuid)).toMatchObject({ progress: 6, completed: true });
     });
   }
+
+  test('vertical: a place past the end of a folder that has grown stays, until its new pages are listed', async ({
+    context
+  }) => {
+    const stub = new WebDavStub();
+    // The last page is so tall that, opened at its top, the one before is nearer the middle.
+    exploded(stub, SERIES, 'Scans', { pages: 6, mokuro: false, last: [600, 4000] });
+    const page = await connected(context, stub);
+    await readInStrip(page, 'vertical', 'zoomOriginal');
+    await pick(page, 'Scans');
+    await expectPage(page, 0);
+    const uuid = new URL(page.url()).hash.split('/').pop()!;
+    await page.keyboard.press('End');
+    await expectPage(page, 5);
+    // The next opening lays the strip out with its size.
+    const height = () =>
+      page.evaluate(async () => {
+        const { db } = await import('/src/lib/catalog/db.ts');
+        return (await db.page_locations.toArray())[0]?.pages[5]?.height;
+      });
+    await expect.poll(height).toBe(4000);
+    await openSeries(page, SERIES);
+
+    // Another device has read on in what was uploaded since.
+    for (let i = 6; i < 14; i++) stub.file(pagePath(SERIES, 'Scans', i), pageImage(i));
+    await page.evaluate(async (id) => {
+      const { VolumeData, volumesWithTrash } = await import('/src/lib/settings/volume-data.ts');
+      const record = new VolumeData({ progress: 11, lastProgressUpdate: new Date().toISOString() });
+      volumesWithTrash.update((all) => ({ ...all, [id]: record }));
+      // A list of the folder this young would not be asked for again.
+      const { db } = await import('/src/lib/catalog/db.ts');
+      await db.page_locations.toCollection().modify({ listed_at: 0 });
+    }, uuid);
+    const elsewhere = await storedRecord(page, uuid);
+    stub.listingDelays.set(folder('Scans'), 4000);
+    await volumeLink(page, 'Scans').click();
+    await expect(page.getByText('/ 6')).toBeVisible();
+    await expectPage(page, 5);
+    await page.waitForTimeout(1000);
+    expect(await storedRecord(page, uuid)).toEqual(elsewhere);
+    await expect(counter(page, 11, 14)).toBeVisible();
+    await expectPage(page, 10);
+    await page.waitForTimeout(500);
+    expect(await storedRecord(page, uuid)).toEqual(elsewhere);
+  });
 
   const UPRIGHT = { width: 390, height: 844 };
   const SIDEWAYS = { width: 844, height: 390 };
@@ -626,6 +675,73 @@ test.describe('a scroll strip and the end of a volume', () => {
       expect(await left(page, uuid)).toMatchObject({ progress: 6, completed: true });
     });
   }
+});
+
+test('a folder that grew: its real end, read on one device, stays read when another opens it', async ({
+  context,
+  browser,
+  browserName
+}) => {
+  test.skip(browserName === 'webkit', 'has one stored profile: no second device');
+  test.setTimeout(120_000);
+  const stub = new WebDavStub();
+  exploded(stub, SERIES, 'Scans', { pages: 10, mokuro: false });
+  const phone = await connected(context, stub);
+  const other = await browser.newContext();
+  const tablet = await connected(other, stub);
+  const sync = (page: Page) =>
+    page.evaluate(async () => {
+      const { unifiedCloudManager } = await import('/src/lib/util/sync/unified-cloud-manager.ts');
+      await unifiedCloudManager.fetchAllCloudVolumes();
+      return (await unifiedCloudManager.syncProgress({ silent: false })).succeeded;
+    });
+
+  await pick(phone, 'Scans');
+  await expect(counter(phone, 1, 10)).toBeVisible();
+  const uuid = new URL(phone.url()).hash.split('/').pop()!;
+  await phone.keyboard.press('End');
+  const part = await left(phone, uuid);
+  expect(part).toMatchObject({ progress: 10, completed: true });
+  expect(await sync(phone)).toBe(1);
+  expect(await sync(tablet)).toBe(1);
+  expect(await storedRecord(tablet, uuid)).toEqual(part);
+
+  // The rest arrives, and the phone reads it. Nothing of that is uploaded yet.
+  for (let i = 10; i < 14; i++) stub.file(pagePath(SERIES, 'Scans', i), pageImage(i));
+  await context.route(`${SERVER}/**`, (route) =>
+    route.request().method() === 'PUT' ? route.abort() : route.fallback()
+  );
+  const anew = (page: Page) =>
+    page.evaluate(async () => {
+      const { db } = await import('/src/lib/catalog/db.ts');
+      await db.page_locations.toCollection().modify({ listed_at: 0 });
+    });
+  await anew(phone);
+  await volumeLink(phone, 'Scans').click();
+  await expect(counter(phone, 10, 14)).toBeVisible();
+  await phone.keyboard.press('End');
+  const whole = await left(phone, uuid);
+  expect(whole).toMatchObject({ progress: 14, completed: true });
+  expect(whole!.completedAt! > part!.completedAt!).toBe(true);
+
+  await pick(tablet, 'Scans');
+  await expect(counter(tablet, 10, 14)).toBeVisible();
+  await tablet.keyboard.press('PageUp');
+  await expect(counter(tablet, 9, 14)).toBeVisible();
+  expect(await left(tablet, uuid)).toMatchObject({ progress: 9, completed: false });
+  expect(await sync(tablet)).toBe(1);
+
+  await context.unroute(`${SERVER}/**`);
+  await context.route(`${SERVER}/**`, stub.handle);
+  for (const page of [phone, tablet, phone, tablet]) expect(await sync(page)).toBe(1);
+  for (const page of [phone, tablet]) {
+    expect(await storedRecord(page, uuid)).toMatchObject({
+      progress: 9,
+      completed: true,
+      completedAt: whole!.completedAt
+    });
+  }
+  await other.close();
 });
 
 test('on a phone, the row of a volume with pages on this device keeps its buttons on screen', async ({

@@ -78,6 +78,20 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
   record stamp). The reader timer is that figure plus the open view counted by
   the same rule (`countedDwell`: up to its cap); clicking it ends the view
   until the next page.
+- The volume editor's page field records `chars_delta` = the characters up to
+  the new page minus `record.chars`, so an edit and its correction cancel. The
+  characters up to a page come from `page_char_counts`, in proportion to the
+  page number only for a volume without counts. Mark as read / unread move the
+  position with no reading behind it, so the record keeps where it stood before
+  them (`beforeMark`) and the next page edit counts from there; every other move
+  of the position clears it, except an edit that counts nothing. Such an edit
+  adds only what the stats miss up to its page, and once the volume is unread it
+  takes nothing back: Mark as unread starts no pass, so reading those pages again
+  would not count. A finished volume's characters may themselves come from a mark
+  the record does not know of (made before the field existed, or adopted from
+  another device; `beforeMark.unread`), so then the stats decide. The editor also
+  sends the page it loaded: a save that leaves it alone changes neither page nor
+  characters, even if a sync moved them meanwhile (#224).
 - Recent speed = the newest 8 h of counted reading, by time (no per-volume
   window); under 30 min, completed volumes' BASELINES fill in. A series' own
   speed (≥ 60 min of its reading) drives its time left (`series-speeds.ts`,
@@ -85,6 +99,15 @@ freeze) + history after` (`figuresFor`, via the engine's per-volume
 - The idle cutoff is NOT a profile setting: `tracking.idle` in
   `volume-data.json` (`tracking-data.ts`), per key newest-wins with the
   series section's clamp + forfeit-on-bogus and raw upload comparison.
+
+**Completed volumes in the stats.** The reading-speed page (card, table,
+volume-count achievements) and Settings → Stats count `completionsByVolume`
+(`goals/goal-counting.ts`), never `record.completed`: finished as it stands, or
+any finish the record still holds (a `completedAt` under a dropped flag, an
+archived pass), so they cover everything the progress tracker counts. It only
+reads records. The table lists all of them; one without a usable speed shows a
+dash and why (`listCompletedVolumes`) and enters no average, badge, chart,
+series speed, trend or orphan bucket — those stay on `processVolumeSpeedData`.
 
 **Long pauses (phase 3b).** A view that reaches its cap stops the timer and
 counts the cap unless the user says otherwise. `pause-watch.ts` arms one timer
@@ -157,7 +180,8 @@ offered instead of silently losing to it. Rules that must hold:
   on any device, whatever stale copy arrives. Marking a volume read/unread
   records a `stay` (`settlePositionOffers`). A `forget` hides earlier events;
   converted `legacy:` events never drive offers.
-- Jump (`jumpToPosition`) is not a page view and fires no completion notice.
+- Jump (`jumpToPosition`) is not a page view and fires no completion notice. It
+  takes a finish back only where paging back would (`docs/agents/sync-files.md`).
 - Cadence (`position-store.ts`, localStorage `position-offer:shown`): the reader
   banner shows an offer at most once a session, in at most 2 sessions; then the
   volume card shows a chip (`PositionOfferChip.svelte`) until answered.

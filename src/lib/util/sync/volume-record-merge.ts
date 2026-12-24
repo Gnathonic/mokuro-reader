@@ -20,6 +20,8 @@
  * come back from a stale copy.
  */
 
+import { stampMs } from '#lib/util/volume-helpers.js';
+
 type Turn = number[];
 
 export interface VolumeRecordLike {
@@ -86,6 +88,139 @@ export function mergeLiveVolumeRecords<T extends VolumeRecordLike>(winner: T, lo
     );
   }
   return record;
+}
+
+export interface FinishLike {
+  completed?: boolean;
+  completedAt?: string;
+  finishClearedAt?: string;
+  finishedPages?: number;
+  lastProgressUpdate?: string;
+}
+
+/** What makes up a finish: carried over together, or dropped together. */
+const FINISH_FIELDS = ['completed', 'completedAt', 'finishedPages'] as const;
+type Finish = Pick<FinishLike, (typeof FINISH_FIELDS)[number]>;
+
+/** The finish of `record`, a field it lacks named too: it must not stay behind. */
+const finishOf = (record: FinishLike): Finish =>
+  Object.fromEntries(FINISH_FIELDS.map((field) => [field, record[field]]));
+
+/**
+ * `finishClearedAt` for a record whose finish is left alone: undefined while it
+ * is finished on its own account. An unfinished record without the field is an
+ * older client's, which may have taken a finish back up to its last move; one
+ * that still has its date (a re-read under way) took back no other.
+ */
+export function clearedAtOf(record: FinishLike): string | undefined {
+  if (record.finishClearedAt || record.completed) return record.finishClearedAt;
+  return record.completedAt ? new Date(0).toISOString() : record.lastProgressUpdate;
+}
+
+/** A finish dated by a position alone (`finishByPosition`): nobody's word on it. */
+const isGuessed = (record: FinishLike) =>
+  !!record.completed && stampMs(record.completedAt) <= stampMs(record.finishClearedAt);
+
+/** A finish of the record's own, or an older client's. */
+export const ownsFinish = (record: FinishLike) => !!record.completed && !record.finishClearedAt;
+
+/** When the last thing happened to a finish: made, or taken back. */
+const lastChange = (record: FinishLike) =>
+  Math.max(stampMs(record.completedAt), record.completed ? 0 : stampMs(record.finishClearedAt));
+
+/**
+ * The finish of two copies on one page, both with `finishClearedAt`: the last
+ * thing that happened, a finish or its taking back. One order for every pair,
+ * whichever record wins the tie, or three devices could overwrite each other
+ * for ever.
+ */
+function lastWord(a: FinishLike, b: FinishLike): FinishLike {
+  const [atA, atB] = [lastChange(a), lastChange(b)];
+  if (!a.completed && !b.completed) {
+    if (a.completedAt === b.completedAt && a.finishClearedAt === b.finishClearedAt) return a;
+    // Both unfinished: the earlier of the dates they kept, any before none, as
+    // an older client picks.
+    const dateOf = (record: FinishLike) => stampMs(record.completedAt) || Infinity;
+    const finishClearedAt = new Date(Math.max(atA, atB)).toISOString();
+    return { ...finishOf(dateOf(b) < dateOf(a) ? b : a), finishClearedAt };
+  }
+  const rank = (record: FinishLike) => [
+    lastChange(record),
+    record.completed ? (isGuessed(record) ? 0 : 1) : 2,
+    stampMs(record.finishClearedAt)
+  ];
+  const [ranksA, ranksB] = [rank(a), rank(b)];
+  const at = ranksA.findIndex((value, i) => value !== ranksB[i]);
+  return at >= 0 && ranksB[at] > ranksA[at] ? b : a;
+}
+
+/**
+ * The finish of two live copies. It goes with the newest page, as everything
+ * does, with one rescue (#304): a winner that knows of no finish, and says up
+ * to when one may have been taken back (`finishClearedAt`), takes over a later
+ * one from the loser. It keeps the field with it, so that finish is only
+ * borrowed: it goes again when a copy turns up that took it back since.
+ */
+export function mergeFinish(
+  winner: FinishLike,
+  loser: FinishLike,
+  forgotAt: string | undefined,
+  /** Both copies are on the same page, set at the same time. */
+  tied = false
+): Finish & Pick<FinishLike, 'finishClearedAt'> {
+  const forgotten = stampMs(forgotAt);
+  if (tied && winner.completedAt === loser.completedAt) {
+    // One finish. The copy without a page count says that it was of the whole volume.
+    const finishedPages =
+      Math.min(winner.finishedPages ?? 0, loser.finishedPages ?? 0) || undefined;
+    [winner, loser] = [winner, loser].map((record) => ({ ...record, finishedPages }));
+  }
+  if (tied && winner.finishClearedAt && loser.finishClearedAt) {
+    const last = lastWord(winner, loser);
+    if (last.completed && !isGuessed(last) && stampMs(last.completedAt) <= forgotten) {
+      return { ...finishOf({}), completed: false, finishClearedAt: forgotAt };
+    }
+    return { ...finishOf(last), finishClearedAt: last.finishClearedAt };
+  }
+
+  const { completed, completedAt, finishClearedAt } = winner;
+  if (!finishClearedAt || (completed && !completedAt)) {
+    // An older client's word, or a finish of the winner's own. One without a
+    // stamp (written by a client that predates `completedAt`, or that has not
+    // backfilled yet) inherits the other side's: dropping it would re-date the
+    // completion on every device.
+    const inherited = completed ? loser.completedAt : undefined;
+    return {
+      ...finishOf(winner),
+      completedAt: completedAt ?? inherited,
+      // An older client dropped the field from a copy of this very page.
+      finishClearedAt:
+        finishClearedAt ??
+        (tied && !completed && !loser.completed ? loser.finishClearedAt : undefined)
+    };
+  }
+
+  const held = stampMs(completedAt);
+  const cleared = stampMs(finishClearedAt);
+  const says = isGuessed(loser) ? {} : loser;
+  const offered = stampMs(says.completedAt);
+  const clearedThere = Math.max(stampMs(clearedAtOf(says)), forgotten);
+
+  if (isGuessed(winner)) {
+    // The finish stays; its date gives way to a copy that knows of one.
+    const known = says.completed && offered >= held && offered > clearedThere;
+    return known
+      ? { ...finishOf(loser), finishClearedAt: undefined }
+      : { ...finishOf(winner), finishClearedAt };
+  }
+  const later = says.completed && offered > Math.max(held, cleared, clearedThere);
+  const takenBack = completed && held <= clearedThere;
+  // Taken back as it was there: paging back from the end keeps the date.
+  const finish = later || (takenBack && offered > forgotten) ? loser : takenBack ? {} : winner;
+  return {
+    ...finishOf(finish),
+    finishClearedAt: new Date(Math.max(cleared, clearedThere)).toISOString()
+  };
 }
 
 /** A live record that won over a "forget stats" tombstone keeps nothing older. */

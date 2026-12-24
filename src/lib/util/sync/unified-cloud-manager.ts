@@ -1146,8 +1146,12 @@ class UnifiedCloudManager implements LibraryManager {
     const listing = await this.checkBeforeDelete(library, folderTitle, held);
     const pageFolders = this.knownPageFolders(folderTitle, listing);
     const listed = files.map((file) => this.getCloudVolume(file.fileId) ?? file);
+    const going = new Set(files.map(({ fileId }) => fileId));
+    const staying = this.getCloudVolumesBySeries(folderTitle).filter((f) => !going.has(f.fileId));
     for (const file of listed.filter(({ path }) => isCbzFile(path))) {
       this.assertServerLeavesPageFolders(provider, file.path, pageFolders);
+      // A spare copy is not the only whole one, whatever the page folder lacks.
+      if (staying.some(({ path }) => path === file.path)) continue;
       const folder = pageFolderOfVolume(pageFolders, volumeTitleOfPath(file.path));
       if (folder && isDirectlyInFolder(file.path, folderTitle)) {
         await this.assertHoldsEveryPage(provider, folder, [file], undefined, pageFolders);
@@ -1581,11 +1585,12 @@ class UnifiedCloudManager implements LibraryManager {
 
     const library = this.openLibrary(provider);
     // Every step below reads and writes the folder and the files of exactly these names.
-    const { checked, named } = await this.listBeforeRename(
-      library,
-      [oldSeriesTitle, newSeriesTitle],
-      () => this.spellingOf(oldSeriesTitle, oldVolumeTitle)
-    );
+    const { named, files, refusal } = await this.listBeforeRename(library, {
+      seriesTitles: [oldSeriesTitle, newSeriesTitle],
+      title: oldVolumeTitle,
+      meaning: () => this.spellingOf(oldSeriesTitle, oldVolumeTitle),
+      filesOf: (volume) => this.managedFilesOf(volume)
+    });
     const { folderTitle: oldFolderTitle } = named;
 
     // Nothing backed up → nothing remote to keep in sync. This must be
@@ -1599,8 +1604,8 @@ class UnifiedCloudManager implements LibraryManager {
     if (!keepsItsName && this.pageFolderNamed(named)) {
       throw pageFolderRefusal.renameVolume(provider);
     }
-    if (this.managedFilesOf(named).length === 0) return 0;
-    if (!checked) throw pageFolderRefusal.notChecked(provider, 'renamed');
+    if (refusal) throw refusal;
+    if (files.length === 0) return 0;
 
     // The remote rename GATES the local commit (caller updates the DB only if
     // this resolves). A read-only provider cannot perform it, so fail loudly
@@ -1636,27 +1641,49 @@ class UnifiedCloudManager implements LibraryManager {
 
   /**
    * The listing a rename decides by, without an index refresh (see
-   * `fetchAllCloudVolumes`). Not `checked` = it did not arrive, and a page folder may
-   * be there that this device does not know of, or it is another account's: nothing in
-   * the cloud may be renamed.
+   * `fetchAllCloudVolumes`).
    *
    * `named`: what `meaning` answers of the titles, settled ONCE as for a delete, by the
-   * list the user saw. Without one yet, by the first that lands.
+   * list the user saw. Without one yet, by the first that lands. `files`: those of it in
+   * the listing; none = nothing is backed up, so the rename is this device's alone.
+   *
+   * `refusal`: why nothing may be renamed, in the cloud or here. The listing did not
+   * arrive, so a page folder may be there that this device does not know of, or it is
+   * another account's. Or the list the user saw had files of it and this one has none: they
+   * have another name now, which a rename here alone would never find again.
    */
   private async listBeforeRename<T>(
     { provider, isOpen }: OpenLibrary,
-    seriesTitles: string[],
-    meaning: () => T
-  ): Promise<{ checked: boolean; named: T }> {
+    {
+      seriesTitles,
+      title,
+      meaning,
+      filesOf
+    }: {
+      seriesTitles: string[];
+      /** What is renamed, as the user knows it. */
+      title: string;
+      meaning: () => T;
+      filesOf: (named: T) => CloudFileMetadata[];
+    }
+  ): Promise<{ named: T; files: CloudFileMetadata[]; refusal: ProviderError | null }> {
     const listing = cacheManager.getCache(provider.type)?.listing;
     const shown = listing?.hasListing() ? meaning() : undefined;
+    const wasThere = shown !== undefined && filesOf(shown).length > 0;
     // While no page folder is known, a rename lists the library as it always did.
     const known = this.pageFoldersIn().length > 0;
     const listed =
       known && this.refreshesSeriesAlone()
         ? await this.refreshListingFor(seriesTitles)
         : await this.listLibraryAnew(provider, known);
-    return { checked: listed && isOpen(), named: shown ?? meaning() };
+    const named = shown ?? meaning();
+    const files = filesOf(named);
+    let refusal: ProviderError | null = null;
+    if (wasThere || files.length > 0) {
+      if (!listed || !isOpen()) refusal = pageFolderRefusal.notChecked(provider, 'renamed');
+      else if (files.length === 0) refusal = pageFolderRefusal.notThere(provider, title, 'renamed');
+    }
+    return { named, files, refusal };
   }
 
   /**
@@ -2112,21 +2139,25 @@ class UnifiedCloudManager implements LibraryManager {
     // the sidecar carry-over and the empty-directory prune — so it is settled
     // once, here, and never re-derived from the caller's (local) spelling: with the
     // folder emptied, that would mean another one that only folds alike.
-    const { checked, named: oldFolderTitle } = await this.listBeforeRename(
-      library,
-      [oldSeriesTitle, newSeriesTitle],
-      () => this.resolveCloudFolderTitle(oldSeriesTitle)
-    );
+    const {
+      named: oldFolderTitle,
+      files: existingFiles,
+      refusal
+    } = await this.listBeforeRename(library, {
+      seriesTitles: [oldSeriesTitle, newSeriesTitle],
+      title: oldSeriesTitle,
+      meaning: () => this.resolveCloudFolderTitle(oldSeriesTitle),
+      filesOf: (folder) => this.getCloudVolumesBySeries(folder)
+    });
     if (this.pageFoldersIn(oldFolderTitle).length > 0) {
       throw pageFolderRefusal.renameSeries(provider);
     }
-    const existingFiles = this.getCloudVolumesBySeries(oldFolderTitle);
+    if (refusal) throw refusal;
     if (existingFiles.length === 0) {
       // Nothing backed up under the old title — decided BEFORE the read-only
       // gate so a read-only provider never blocks a purely-local rename.
       return allRenamed();
     }
-    if (!checked) throw pageFolderRefusal.notChecked(provider, 'renamed');
 
     // Remote gates the local commit; a read-only provider can't rename.
     this.assertWritable(provider);

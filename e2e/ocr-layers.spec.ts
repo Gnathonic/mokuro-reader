@@ -193,6 +193,61 @@ test.describe('OCR layers', () => {
     expect(json.pages[0].blocks[0].lines).toEqual(['かきく']);
   });
 
+  test('Escape closes the layer picker and the name prompt, not the reader', async ({ page }) => {
+    await seedVolume(page);
+    await page.evaluate(async (uuid) => {
+      const { db } = await import('/src/lib/catalog/db.ts');
+      const ocr = await db.volume_ocr.get(uuid);
+      const now = new Date().toISOString();
+      const { putLayerWithPages } = await import('/src/lib/catalog/layer-store.ts');
+      await putLayerWithPages(db, {
+        volume_uuid: uuid,
+        layer_id: 'fix',
+        name: 'Fix',
+        kind: 'edit',
+        created_at: now,
+        updated_at: now,
+        pages: ocr!.pages
+      });
+    }, VOLUME_UUID);
+    await openReader(page);
+    const hash = new URL(page.url()).hash;
+    const picker = page.getByRole('dialog', { name: 'OCR layers' });
+    const openPicker = async () => {
+      await page.getByLabel('Quick actions menu').click();
+      await page.getByLabel('OCR layers', { exact: true }).click();
+      await expect(picker).toBeVisible();
+    };
+
+    await openPicker();
+    await page.keyboard.press('Escape');
+    await expect(picker).toHaveCount(0);
+    // A navigation is a hash change: give it time to happen.
+    await page.waitForTimeout(300);
+    expect(new URL(page.url()).hash).toBe(hash);
+
+    await openPicker();
+    // The dialog component takes the browser's late "opened" report (`toggle`)
+    // as an order to open: a close that lands before it is undone.
+    await page.evaluate(() => {
+      const reported = new Promise((resolve) =>
+        document.addEventListener('toggle', resolve, { capture: true, once: true })
+      );
+      Object.assign(window, { __dialogReported: () => reported.then(() => true) });
+    });
+    await picker.getByLabel('New layer').click();
+    const name = page.getByLabel('Layer name', { exact: true });
+    await expect(name).toBeVisible();
+    await page.evaluate(() =>
+      (window as unknown as { __dialogReported(): Promise<true> }).__dialogReported()
+    );
+    await page.getByRole('radio', { name: 'Empty' }).focus();
+    await page.keyboard.press('Escape');
+    await expect(name).toHaveCount(0);
+    await page.waitForTimeout(300);
+    expect(new URL(page.url()).hash).toBe(hash);
+  });
+
   test('the L key cycles Primary → each layer → Primary', async ({ page }) => {
     await seedVolume(page);
     await page.evaluate(async (uuid) => {

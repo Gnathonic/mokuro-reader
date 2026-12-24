@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { test, expect, type Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
 import { WebDavStub, type StubRequest } from './helpers/webdav-stub';
 import {
   ROOT,
@@ -17,6 +17,7 @@ import {
   pageName,
   settled,
   snapshot,
+  test,
   volumeLink
 } from './helpers/streaming';
 import {

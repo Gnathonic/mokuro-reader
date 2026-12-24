@@ -9,9 +9,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/env', () => ({ browser: true }));
 
-const { provider, uploadFile, volumes } = vi.hoisted(() => {
+const { provider, uploadFile, volumes, listing } = vi.hoisted(() => {
   const state = { status: {} as Record<string, unknown> };
   return {
+    /** What the cloud listing answers for the volume: its archive, and its folder's spelling. */
+    listing: { archive: null as { path: string } | null, folder: null as string | null },
     provider: {
       type: 'webdav',
       state,
@@ -41,7 +43,12 @@ vi.mock('#lib/catalog/thumbnails.js', () => ({
 }));
 vi.mock('#lib/catalog/thumbnail-cache.js', () => ({ thumbnailCache: { invalidate: vi.fn() } }));
 vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
-  unifiedCloudManager: { getActiveProvider: () => provider, uploadFile }
+  unifiedCloudManager: {
+    getActiveProvider: () => provider,
+    getCloudFile: () => listing.archive,
+    resolveCloudFolderTitle: (title: string) => listing.folder ?? title,
+    uploadFile
+  }
 }));
 
 import { updateVolumeCover } from './volume-editor';
@@ -52,6 +59,26 @@ const image = () => new File(['png'], 'cover.png', { type: 'image/png' });
 beforeEach(() => {
   vi.clearAllMocks();
   provider.state.status = { canAddFiles: true };
+  listing.archive = null;
+  listing.folder = null;
+});
+
+// On a case-sensitive server `Admin Series/` beside the listed `admin series/`
+// is a second folder: the exact spelling then wins every lookup, holds no
+// archive, and the volume reads as not backed up.
+describe('where a volume cover goes', () => {
+  it('beside the listed archive, as the listing spells both', async () => {
+    listing.archive = { path: 'admin series/VOLUME 1.CBZ' };
+    listing.folder = 'admin series';
+    await updateVolumeCover('v1', image());
+    expect(uploadFile).toHaveBeenCalledWith('admin series/VOLUME 1.webp', expect.any(Blob));
+  });
+
+  it('with no archive listed, into the folder a backup would use', async () => {
+    listing.folder = 'admin series';
+    await updateVolumeCover('v1', image());
+    expect(uploadFile).toHaveBeenCalledWith('admin series/Volume 1.webp', expect.any(Blob));
+  });
 });
 
 describe('a volume cover on a server that records series owners', () => {

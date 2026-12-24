@@ -30,6 +30,21 @@ vi.mock('#lib/metadata/series-backfill.js', () => ({
   backfillSeriesEntries: vi.fn(async () => {}),
   backfillNewlyLinkedSeries: vi.fn(async () => {})
 }));
+const sent = vi.hoisted(() => [] as { sidecarStem: string }[]);
+vi.mock('../file-processing-pool', () => ({
+  getFileProcessingPool: async () => ({
+    addTask: (task: {
+      data: { sidecarStem: string };
+      onComplete: (result: object, done: () => void) => void;
+    }) => {
+      sent.push(task.data);
+      task.onComplete({}, () => {});
+    }
+  }),
+  incrementPoolUsers: () => {},
+  decrementPoolUsers: () => {}
+}));
+vi.mock('../upload-worker-credentials', () => ({ getUploadWorkerCredentials: async () => ({}) }));
 vi.mock('#lib/util/download-queue.js', async () => {
   const { writable } = await import('svelte/store');
   return { downloadQueue: writable([]) };
@@ -115,4 +130,21 @@ it.each([
     'upload S/Vol 1.webp',
     'upload S/Vol 3.mokuro'
   ]);
+});
+
+it('sends no worker over the files of a page folder that came after the listing', async () => {
+  const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 2.cbz']));
+  Object.assign(active.provider!, { supportsWorkerUpload: true, uploadConcurrencyLimit: 4 });
+  for (const volume of ['Vol 1', 'Vol 2']) await install(volume);
+  for (const path of ['S/Vol 1/001.jpg', 'S/Vol 1.mokuro', 'S/Vol 1.webp']) cloud.put(path);
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3_600_000 });
+  try {
+    ['Vol 1', 'Vol 2'].forEach(queueSidecarBackfillForVolume);
+    await _drainForTests();
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(sent.map(({ sidecarStem }) => sidecarStem)).toEqual(['Vol 2']);
+  // One look at the series is enough for both.
+  expect(cloud.listings()).toEqual(['listSeriesFolder S']);
 });

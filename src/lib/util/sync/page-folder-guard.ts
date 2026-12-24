@@ -233,12 +233,12 @@ export const pageFolderRefusal = {
       `This device is no longer signed in to that account in ${provider.name}. The rest was left as it was.`,
       LISTING_FAILED_CODE
     ),
-  /** `title`: of a volume that the user was shown and that is not listed at its place now. */
-  notThere: (provider: Named, title: string) =>
+  /** `title`: of a volume or series that the user was shown and that is not listed at its place now. */
+  notThere: (provider: Named, title: string, nothing: 'deleted' | 'renamed' = 'deleted') =>
     refuse(
       provider,
       `'${title}' is not there any more in ${provider.name}. It was renamed, moved or deleted ` +
-        'since the list was made. Nothing was deleted. Look again.',
+        `since the list was made. Nothing was ${nothing}. Look again.`,
       LISTING_FAILED_CODE
     )
 };

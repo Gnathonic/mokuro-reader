@@ -1,3 +1,4 @@
+import { blankCoverBytes } from '#lib/catalog/__fixtures__/blank-covers.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import { readable } from 'svelte/store';
@@ -1255,6 +1256,32 @@ describe('promotion: a cached cover is installed onto a row the user has read, w
     );
     expect(outcome).toBe('row');
     expect(fetchCloudThumbnailMock).not.toHaveBeenCalled();
+  });
+
+  it('a BLANK stampless cached cover is fetched fresh, never put back on the row (#422)', async () => {
+    await db.volumes.put(row('v-1'));
+    await putCloudCovers([
+      {
+        account_scope: 'mega:a@b.com',
+        path,
+        thumbnail: new File([blankCoverBytes()], 'cached.webp', { type: 'image/webp' }),
+        width: 246,
+        height: 350,
+        cached_at: Date.now()
+      }
+    ]);
+    const outcome = await requestCover(
+      row('v-1', {
+        cloudProvider: 'webdav',
+        cloudThumbnailFileId: 'c-1',
+        cloudPath: path,
+        cloudThumbnailSize: 9000,
+        cloudThumbnailModifiedTime: '2026-01-01T00:00:00.000Z'
+      })
+    );
+    expect(outcome).toBe('row');
+    expect(fetchCloudThumbnailMock).toHaveBeenCalledTimes(1);
+    await waitForCover('v-1');
   });
 
   it('settled as cache while browsed, then promoted the first time it is rendered as read', async () => {

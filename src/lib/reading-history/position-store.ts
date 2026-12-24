@@ -1,7 +1,7 @@
 import { derived, get, writable, type Readable } from 'svelte/store';
 import { applyMissedRestart, jumpToPosition, volumesWithTrash } from '#lib/settings/volume-data.js';
 import { isVolumeComplete } from '#lib/util/volume-helpers.js';
-import type { PageTotal } from '#lib/catalog/volume-state.js';
+import { pagesNow, type PageTotal } from '#lib/catalog/volume-state.js';
 import type { HistoryDexie } from './history-db';
 import { planPosition, type PositionOffer, type PositionPlan } from './position-offer';
 import type { ReadingEvent } from './types';
@@ -112,14 +112,13 @@ export async function answerPosition(
   db?: HistoryDexie
 ): Promise<void> {
   if (answer === 'jump') {
-    const pages = typeof pageCount === 'number' ? pageCount : pageCount.soFar;
     jumpToPosition(
       volume,
       offer.page,
       offer.chars,
-      isVolumeComplete(offer.page, pages),
+      isVolumeComplete(offer.page, pagesNow(pageCount)),
       offer.at,
-      typeof pageCount === 'number' ? undefined : pages
+      pageCount
     );
   }
   await recordEvent(

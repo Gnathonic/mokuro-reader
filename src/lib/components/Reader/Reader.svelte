@@ -115,6 +115,7 @@
   import { coverFromFirstPage } from '#lib/catalog/cover-service.js';
   import { streamOf } from '#lib/catalog/stream-scope.js';
   import { openPageSource } from '#lib/reader/pages/index.js';
+  import { claimEscape } from '#lib/util/escape-claim.js';
   import { onMount, onDestroy, untrack } from 'svelte';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
@@ -847,10 +848,11 @@
   let index = $derived(page - 1);
   /** Without a `.mokuro` nobody can say how many pages a page folder will have. */
   let growing = $derived(!!volume && mayGrow(volume));
+  let pageTotal = $derived(growing ? { soFar: pages.length } : pages.length);
   $effect(() => {
     if (!volumeUuid || volumeData?.volume_uuid !== volumeUuid) return;
     // "You've finished it", the re-read prompt says: not when it has grown.
-    if (reopenGrownVolume(volumeUuid, pages.length)) rereadPromptOpen = false;
+    if (reopenGrownVolume(volumeUuid, pageTotal)) rereadPromptOpen = false;
   });
   let visiblePageIndices = $derived.by(() => {
     if (!pages.length) return [];
@@ -1231,6 +1233,12 @@
   // The settings panel runs the same layer actions without being a child of
   // the reader; it reaches the session through this registration.
   onMount(() => registerBeforeLayerMutation(settleEditsBeforeLayerMutation));
+
+  // The OCR editor and the layer UI answer Escape themselves (`handleShortcuts`,
+  // the line editor, the name prompt's dialog); it must not leave the reader too.
+  onMount(() =>
+    claimEscape(() => editSession !== null || layerPickerOpen || $layerNamePrompt !== null)
+  );
 
   function runLayerActionFromReader(action: LayerAction, layerId: string | null) {
     if (!volume) return;
@@ -1969,12 +1977,17 @@
   // The scroll readers count from the pages they show; progress counts from the primary.
   function handleContinuousPageChange(newPage: number, _shownChars: number, isComplete: boolean) {
     if (!volume) return;
-    // Left past the end of a folder that was read further: no turn, so the place stays.
-    if (newPage === page && place > pages.length) return;
+    // The end of a folder that was read further elsewhere: the place stays past it. A strip
+    // can come to rest on the last page or the one before with no page turned.
+    if (isComplete && place > pages.length) return;
     const { charCount } = getCharCount(statPages, newPage);
-    updateProgress(volume.volume_uuid, newPage, charCount, isComplete, pages.length || undefined, {
-      mayGrow: growing
-    });
+    updateProgress(
+      volume.volume_uuid,
+      newPage,
+      charCount,
+      isComplete,
+      pages.length ? pageTotal : undefined
+    );
     activityTracker.recordActivity();
   }
 
@@ -2086,8 +2099,9 @@
     />
   {/if}
   <LayerNameModal />
+  <!-- A dialog reports late that it has opened: it may close this one, never open it again. -->
   <RereadPromptModal
-    bind:open={rereadPromptOpen}
+    bind:open={() => rereadPromptOpen, (open) => (rereadPromptOpen &&= open)}
     seriesTitle={volume.series_title}
     seriesKey={normalizeSeriesKey(volume.series_title)}
     seriesVolumes={localSeriesVolumes}
@@ -2145,11 +2159,7 @@
     </button>
   {/if}
   {#if volume && pages?.length}
-    <PositionOfferBanner
-      volumeId={volume.volume_uuid}
-      pageCount={growing ? { soFar: pages.length } : pages.length}
-      currentPage={page}
-    />
+    <PositionOfferBanner volumeId={volume.volume_uuid} pageCount={pageTotal} currentPage={page} />
     <BrowserOcrOfferModal
       {volume}
       {hasPrimaryOcr}

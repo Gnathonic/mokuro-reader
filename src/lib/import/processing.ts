@@ -19,6 +19,7 @@ import type {
   PairedSource,
   ArchiveSource
 } from './types';
+import { isBlankCover } from '#lib/catalog/blank-cover.js';
 import { generateThumbnail, type ThumbnailResult } from '#lib/catalog/thumbnails.js';
 import { sha256Hex } from '#lib/catalog/mokuro-hash.js';
 import { provenanceOfFile, type OcrProvenance } from '#lib/catalog/ocr-provenance.js';
@@ -643,6 +644,12 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
         'Thumbnail sidecar is not a supported raster image; the cover is built from the pages:',
         input.thumbnailSidecar.name
       );
+    } else if (await isBlankCover(thumbnailSidecar)) {
+      console.warn(
+        'Thumbnail sidecar is blank; the cover is built from the pages:',
+        input.thumbnailSidecar.name
+      );
+      thumbnailSidecar = null;
     }
   }
 
