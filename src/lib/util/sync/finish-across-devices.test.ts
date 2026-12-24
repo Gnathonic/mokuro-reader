@@ -127,32 +127,6 @@ describe('a finish outlives a device that never heard of it', () => {
     expect(merge(adopt(finished, elsewhere, false), elsewhere)).toMatchObject(FINISH);
   });
 
-  it('that turned a page in an older client, adopted with the volume closed', () => {
-    const elsewhere = older(turn(synced, 50, 41));
-    expect(merge(adopt(finished, elsewhere), elsewhere)).toMatchObject({ ...FINISH, progress: 41 });
-    // It read on, and only pushed that.
-    const later = older(turn(elsewhere, 55, 45));
-    expect(merge(adopt(finished, later), elsewhere)).toMatchObject({ ...FINISH, progress: 45 });
-  });
-
-  it('that turned a page before it heard the volume was finished again, under the old date', () => {
-    const back = turn(finished, 12, 150);
-    const unreadHere = unread(finished, 20);
-    const dated = on(unreadHere, 90, () => {
-      updateVolumeStats('v', { completed: true });
-      updateVolumeStats('v', { completed: true, completedAt: iso(10) });
-    });
-    for (const [before, again] of [
-      [back, turn(back, 90, PAGES)],
-      [back, on(back, 90, () => markVolumeAsComplete('v', PAGES))],
-      [unreadHere, dated]
-    ]) {
-      expect(again).toMatchObject(FINISH);
-      const elsewhere = turn(before, 100, 151);
-      expect(merge(adopt(again, elsewhere), elsewhere)).toMatchObject({ ...FINISH, progress: 151 });
-    }
-  });
-
   it('nor is it lost to a "Jump" to the end, which only guesses its date', () => {
     const jumped = on(synced, 60, () => jumpToPosition('v', PAGES, 2000, true, at(10), PAGES));
     expect(jumped).toMatchObject(FINISH);
@@ -188,7 +162,7 @@ describe('a finish outlives a device that never heard of it', () => {
 
   it('but not an older client that turned the last page: its word stands', () => {
     const stale = older(turn(synced, 60, 41));
-    expect(merge(stale, finished)).toMatchObject({ ...NONE, progress: 41 });
+    expect(merge(adopt(finished, stale), stale)).toMatchObject({ ...NONE, progress: 41 });
     // Also where the page it went on to was adopted in the open reader.
     const adopted = adopt(finished, turn(stale, 65, 42), false);
     expect(merge(adopted, stale)).toMatchObject({ ...NONE, progress: 42 });
@@ -223,12 +197,15 @@ describe('what was taken back stays so', () => {
     expect(merge(merge(stale, readAgain), finished)).toMatchObject({ ...NONE, progress: 41 });
     expect(merge(merge(stale, finished), readAgain)).toMatchObject({ ...NONE, progress: 41 });
 
-    // Its page adopted before the record: new here, or finished here and open.
+    // Its page adopted before the record: new here, or finished here, open or closed.
     for (const adopted of [
       adopt(undefined, readAgain),
       adopt(undefined, readAgain, false),
-      adopt(finished, readAgain, false)
+      adopt(finished, readAgain, false),
+      adopt(finished, readAgain),
+      adopt(adopt(finished, readAgain), turn(readAgain, 35, 21))
     ]) {
+      expect(merge(adopted, readAgain)).toMatchObject(NONE);
       expect(merge(merge(adopted, finished), readAgain)).toMatchObject(NONE);
     }
   });
@@ -304,6 +281,48 @@ describe('what was taken back stays so', () => {
     const readAgain = merge(turn(forgotten, 30, 20), jumped);
     expect(readAgain).toMatchObject({ ...NONE, progress: 20 });
     expect(merge(adopt(jumped, readAgain), readAgain)).toMatchObject(NONE);
+  });
+
+  it('by a forget, where another device knew of the finish from a position alone', () => {
+    const forgotten = on(finished, 20, () => {
+      deleteVolume('v');
+      initializeVolume('v');
+    });
+    const readAgain = turn(forgotten, 30, 20);
+    for (const guessed of [adopt(synced, finished, true), jumpToEnd(synced, 15, 10)]) {
+      expect(guessed).toMatchObject(FINISH);
+      expect(merge(adopt(guessed, readAgain), readAgain)).toMatchObject({ ...NONE, progress: 20 });
+    }
+  });
+
+  it('also from a volume finished again under the old date, where another device missed that', () => {
+    const back = turn(finished, 12, 150);
+    const again = turn(back, 90, PAGES);
+    expect(again).toMatchObject(FINISH);
+    const elsewhere = turn(back, 100, 151);
+    expect(merge(adopt(again, elsewhere), elsewhere)).toMatchObject({ completed: false });
+  });
+
+  it('by a second reading under way, which also dates the finish anew at its end', () => {
+    _setHistoryTurnsForTest(
+      new Map([
+        [
+          'v',
+          Array.from({ length: 60 }, (_, i): [number, number, number] => [
+            at(100 + i),
+            i + 1,
+            (i + 1) * 10
+          ])
+        ]
+      ])
+    );
+    const reading = turn(finished, 160, 61);
+    const underWay = { completed: false, progress: 61 };
+    expect(reading).toMatchObject(underWay);
+    expect(merge(adopt(finished, reading), reading)).toMatchObject(underWay);
+    const again = turn(reading, 300, PAGES);
+    const dated = { completed: true, completedAt: iso(300) };
+    expect(merge(adopt(finished, again), again)).toMatchObject(dated);
   });
 
   it('and a finish made after it counts', () => {
@@ -485,6 +504,21 @@ describe('two or three devices settle on one record', () => {
     }
   });
 
+  it('un-read on one, whoever syncs first, where the others saw the page read since', () => {
+    const readAgain = turn(unread(finished, 20), 30, 20);
+    const adopted = adopt(finished, readAgain);
+    // It looked at the end and paged back, before the un-read.
+    const peeked = adopt(turn(turn(synced, 15, PAGES), 16, 41), readAgain);
+    for (const other of [finished, adopted, adopt(synced, readAgain), peeked]) {
+      inAnyOrder([adopted, readAgain, other], { completed: false });
+    }
+    // Finished on a third one since, which had not heard of it: on that date.
+    inAnyOrder([adopted, readAgain, turn(synced, 25, PAGES)], {
+      completed: true,
+      completedAt: iso(25)
+    });
+  });
+
   const marks: [string, () => void][] = [
     ['read', () => markVolumeAsComplete('v', PAGES, 2000)],
     ['unread', () => markVolumeAsUnread('v')]
@@ -512,7 +546,8 @@ describe('two or three devices settle on one record', () => {
 
   it('after Mark as read of a volume that an older client finished before', () => {
     const marked = on(synced, 32, () => markVolumeAsComplete('v', PAGES, 2000));
-    const elsewhere = older(adopt(finished, marked));
+    // It adopts the page of a volume it finished, closed too.
+    const elsewhere = older(adopt(finished, marked, true));
     expect(elsewhere.lastProgressUpdate).toBe(marked.lastProgressUpdate);
     fleet([marked, elsewhere], [1]).settle();
   });

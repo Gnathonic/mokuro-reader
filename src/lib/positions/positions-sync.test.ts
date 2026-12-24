@@ -289,6 +289,29 @@ describe('syncPositions', () => {
     expect(rehomeVisit.mock.calls).toEqual([['v']]);
   });
 
+  it("a closed volume finished here waits for the other device's record; opened, it moves", async () => {
+    stubCache([listed('a')]);
+    pageCounts.set('v', 200);
+    updateProgress('v', 200, 20000, true);
+    await syncPositions(makeProvider(async () => fileBlob({})));
+    vi.advanceTimersByTime(60_000);
+    blindUploadFile.mockClear();
+    const remoteAt = Date.now() - 1000;
+    const provider = makeProvider(async () => fileBlob({ v: [remoteAt, 2, 200, 'phone'] }));
+    // It is left out of every check, and nothing goes up for it.
+    for (let check = 0; check < 2; check++) {
+      expect(await syncPositions(provider)).toMatchObject({ adopted: [], uploaded: false });
+    }
+    expect(blindUploadFile).not.toHaveBeenCalled();
+    expect(changedVolumes()).toEqual([]);
+    expect(get(volumesWithTrash).v).toMatchObject({ progress: 200, completed: true });
+
+    noteReaderOpened('v', Date.now());
+    expect(await syncPositions(provider)).toMatchObject({ adopted: ['v'] });
+    expect(get(volumesWithTrash).v.progress).toBe(2);
+    expect(showSnackbar).toHaveBeenCalledWith('Continued from Pixel, p.2');
+  });
+
   it('an unnamed device toasts "another device"', async () => {
     stubCache([listed('a')]);
     noteReaderOpened('v', Date.now());

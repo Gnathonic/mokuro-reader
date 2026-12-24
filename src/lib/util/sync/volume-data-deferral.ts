@@ -6,7 +6,8 @@
  * every progress sync during reading (at most one per 3 min, from the activity
  * tracker) re-uploaded the whole file. While the reader is open, the other
  * devices already get that position from `positions.json`, which costs one
- * small write per turn. Here the volume-data upload waits for the END of the
+ * small write per turn. (One where the volume is closed and finished gets it
+ * when the volume is opened there, or with this file.) Here the volume-data upload waits for the END of the
  * session instead. Leaving the reader or hiding the tab flushes a sync that is
  * not in a session, and that sync uploads. So does every sync outside a
  * session. The merge and the file format do not change.
