@@ -17,9 +17,9 @@ const cancellers = new Map<UploadCanceller, { atEverySignOut: boolean }>();
 
 /**
  * Register `canceller`; returns the function that unregisters it.
- * `atEverySignOut`: its uploads go on for minutes, file by file, and must not
- * outlive the sign-in they were asked for. Without it only a provider that calls
- * {@link cancelProviderUploads} itself (MEGA) ends them.
+ * `atEverySignOut`: its uploads must not outlive the sign-in they were asked for.
+ * Without it only a provider that calls {@link cancelProviderUploads} itself (MEGA)
+ * ends them.
  */
 export function registerUploadCanceller(
   canceller: UploadCanceller,

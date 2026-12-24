@@ -392,6 +392,7 @@ async function workerSendsSidecars(
   if (listing.hasListing() && pageFoldersOf(provider).length === 0) {
     // The cache takes nothing of a server that answers for `s` with what lies in `S`.
     const seen = await unifiedCloudManager.lookForPageFolders(provider, series);
+    if (listing.session() !== session) throw pageFolderRefusal.notChecked(provider, 'uploaded');
     if (pageFoldersOf(provider).length === 0 && !seen?.pageFolders.length) return true;
   }
   const own = `${normalizeVolumeTitleKey(stem)}.`;
@@ -857,8 +858,8 @@ async function checkAndTerminatePool(): Promise<void> {
  * did not lose an upload, they ended the session it belonged to. Exports and
  * other providers' uploads keep running.
  *
- * Called on an explicit logout (through `upload-cancellation.ts`), before the
- * provider ends its session.
+ * Called on an explicit logout of any provider (through `upload-cancellation.ts`),
+ * before it ends its session: the rest would go into the next account.
  */
 export function cancelBackupsForProvider(
   provider: BackupProviderType,
@@ -889,7 +890,9 @@ export function cancelBackupsForProvider(
   void checkAndTerminatePool();
 }
 
-registerUploadCanceller((provider, reason) => cancelBackupsForProvider(provider, reason));
+registerUploadCanceller((provider, reason) => cancelBackupsForProvider(provider, reason), {
+  atEverySignOut: true
+});
 
 /**
  * Resolves once nothing is queued or uploading AND the last run has ended —
@@ -920,6 +923,18 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
   // already left the queue, so it just stops.
   const generation = cancelGenerations.get(item.provider) ?? 0;
   const cancelledSinceStart = () => (cancelGenerations.get(item.provider) ?? 0) !== generation;
+  const dropCancelled = () => {
+    // By then the volume may be in the queue again, for the next account.
+    if (!cancelledSinceStart()) {
+      queueStore.update((q) =>
+        q.filter((i) => !(i.volumeUuid === item.volumeUuid && i.provider === item.provider))
+      );
+    }
+    getBackupUiBridge().removeProgress(processId);
+  };
+  const stopIfCancelled = () => {
+    if (cancelledSinceStart()) throw new Error('Upload cancelled');
+  };
 
   // For real providers, get the active provider and validate authentication
   const provider = isExport ? null : unifiedCloudManager.getActiveProvider();
@@ -1045,8 +1060,9 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         }
         // The pool has already rejected a cancelled task; this only keeps its
         // late `prepareData` from asking a logged-out provider for credentials.
-        if (cancelledSinceStart()) throw new Error('Upload cancelled');
+        stopIfCancelled();
         const includeSidecars = await sendsSidecars();
+        stopIfCancelled();
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);
 
         return {
@@ -1112,7 +1128,9 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
           // Main-thread upload path (e.g. filesystem provider). Worker returned
           // the compressed archive + sidecars; we perform the actual writes now.
           // Memory remains reserved by the pool until this handler returns.
+          // The pool lets a task go once its worker is done: each file asks for itself.
           if (needsMainThreadUpload && data?.data) {
+            stopIfCancelled();
             if (provider!.prepareUploadTarget) {
               await prepareSeriesUploadTarget(provider!, item.seriesTitle);
             }
@@ -1129,9 +1147,15 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
             const { archive: uploaded, layers: sentLayers } = await uploadVolumeFiles(
               sidecars,
               {
-                sidecar: (sidecar) =>
-                  provider!.uploadFile(`${item.seriesTitle}/${sidecar.filename}`, sidecar.blob),
-                archive: () => {
+                sidecar: async (sidecar) => {
+                  stopIfCancelled();
+                  return provider!.uploadFile(
+                    `${item.seriesTitle}/${sidecar.filename}`,
+                    sidecar.blob
+                  );
+                },
+                archive: async () => {
+                  stopIfCancelled();
                   getBackupUiBridge().updateProgress(processId, 'Uploading archive...', 0);
                   return provider!.uploadFile(
                     archivePath,
@@ -1302,6 +1326,10 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
 
           setTimeout(() => getBackupUiBridge().removeProgress(processId), 3000);
         } catch (error) {
+          if (cancelledSinceStart()) {
+            dropCancelled();
+            return;
+          }
           console.error(
             `Failed to finalize ${isExport ? 'export' : 'backup'} for ${item.volumeTitle}:`,
             error
@@ -1320,10 +1348,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         // Cancelled (a logout): the item already left the queue and nothing
         // failed, so no failure record and no error notice.
         if (data?.kind === 'cancelled' || cancelledSinceStart()) {
-          queueStore.update((q) =>
-            q.filter((i) => !(i.volumeUuid === item.volumeUuid && i.provider === item.provider))
-          );
-          getBackupUiBridge().removeProgress(processId);
+          dropCancelled();
           await checkAndTerminatePool();
           return;
         }

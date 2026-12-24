@@ -419,7 +419,7 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - `isBackedUpAsPages` is the one test of "whole in the cloud as pages". A listing does not show that pages
   are missing, so an unfinished upload is noted in localStorage (`unfinished-uploads.ts`), with its account,
   until it is done. Another device cannot know it.
-- Every sign-out cancels these uploads and waits for the requests under way (`cancelUploadsAtSignOut`, at most
+- Every sign-out cancels these uploads (and the archive backups) and waits for the requests under way (`cancelUploadsAtSignOut`, at most
   10 s), before the provider's own logout: the rest would go into the next account. Whatever sends a file for a
   page folder asks before EACH one whether the account is still the one it began in (`stopIfUnwanted`,
   `assertSignedInAs`), and `uploadFile` of WebDAV and OneDrive takes its credentials once, before its first request.

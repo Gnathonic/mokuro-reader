@@ -652,6 +652,20 @@ describe('"Backup to cloud" beside a page folder', () => {
       vi.spyOn(Date, 'now').mockImplementation(() => now + ms);
     };
 
+    it('sends nothing when the session changed while it asked', async () => {
+      const cloud = new MemoryCloud(['S/Vol 2.cbz']);
+      await connect(cloud);
+      later(31_000);
+      const { listSeriesFolder } = active.provider!;
+      active.provider!.listSeriesFolder = async (series) => {
+        const listing = await listSeriesFolder!(series);
+        cacheManager.clearAll();
+        return listing;
+      };
+      await expect(workerMessage('Vol 1')).rejects.toThrow('Could not check the folder');
+      expect(cloud.writes()).toEqual([]);
+    });
+
     it('asks nothing while that listing is new', async () => {
       const cloud = new MemoryCloud(['S/Vol 1.mokuro', 'S/Vol 2.cbz']);
       await connect(cloud);
