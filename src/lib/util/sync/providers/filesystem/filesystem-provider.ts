@@ -35,7 +35,6 @@ import {
   isPathSafeFolderName,
   readControlNodes
 } from '../../control-file-read';
-import { pageFolderRefusal } from '../../page-folder-guard';
 import { foldFolderName } from '../../syncable-file';
 import { clearCloudBunkoMarkers, withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
 import { folderTestHandle } from '../../cloud-test-hooks';
@@ -581,6 +580,7 @@ export class FilesystemProvider implements SyncProvider {
     _description?: string,
     onProgress?: (loaded: number, total: number) => void
   ): Promise<UploadFileResult> {
+    const root = this.rootHandle;
     try {
       this.requireRoot();
       const fileHandle = await this.resolveFileHandle(path, { create: true });
@@ -613,8 +613,19 @@ export class FilesystemProvider implements SyncProvider {
       }
       return { fileId: path, modifiedTime, size };
     } catch (error) {
+      if (root) await this.removeIfEmpty(root, path).catch(() => {});
       throw this.toProviderError(error, 'Upload', path);
     }
+  }
+
+  /**
+   * A write that failed (a full disk) leaves the file that was made for it, empty.
+   * In the next listing that would be the volume's backup.
+   */
+  private async removeIfEmpty(root: FileSystemDirectoryHandle, path: string): Promise<void> {
+    const parent = await this.resolveDirectoryHandle(getParentPath(path), { create: false, root });
+    const file = await (await parent.getFileHandle(getBasename(path))).getFile();
+    if (file.size === 0) await parent.removeEntry(getBasename(path));
   }
 
   async downloadFile(
@@ -769,49 +780,6 @@ export class FilesystemProvider implements SyncProvider {
     }
   }
 
-  /**
-   * By the names the folders list: a name that is found, and that none of them is
-   * spelled like, is another spelling of one that is. `isSameEntry` cannot tell, it
-   * compares the paths the handles were asked for.
-   */
-  async isSameFile(
-    path: string,
-    other: string,
-    root?: FileSystemDirectoryHandle
-  ): Promise<boolean> {
-    if (foldFolderName(path) !== foldFolderName(other)) return false;
-    const held = splitPathSegments(path);
-    const asked = splitPathSegments(other);
-    for (const [i, name] of asked.entries()) {
-      if (name === held[i]) continue;
-      const parent = await this.resolveDirectoryHandle(held.slice(0, i).join('/'), {
-        create: false,
-        root
-      });
-      for await (const entry of parent.values()) if (entry.name === name) return false;
-      try {
-        await parent.getDirectoryHandle(name, { create: false });
-      } catch (error) {
-        // A file of that name: found all the same.
-        if (error instanceof Error && error.name === 'TypeMismatchError') continue;
-        if (isAbsentEntry(error)) return false;
-        throw error;
-      }
-    }
-    return true;
-  }
-
-  /** The last line of every rename here: it ends with deleting the file it copied. */
-  private async assertOtherName(
-    path: string,
-    newPath: string,
-    root: FileSystemDirectoryHandle
-  ): Promise<void> {
-    if (await this.isSameFile(path, newPath, root)) {
-      throw pageFolderRefusal.sameName(this, path, newPath);
-    }
-  }
-
   /** Every step in one folder, `within` or the one picked now: the last deletes the old file. */
   async renameFile(
     file: CloudFileMetadata,
@@ -824,7 +792,6 @@ export class FilesystemProvider implements SyncProvider {
       if (file.path === normalizedNewPath) {
         return file;
       }
-      await this.assertOtherName(file.fileId, normalizedNewPath, root);
 
       // Read source
       let sourceFile: File;
@@ -856,6 +823,21 @@ export class FilesystemProvider implements SyncProvider {
       } catch (error) {
         if (!(error instanceof Error && error.name === 'NotFoundError')) {
           throw error;
+        }
+      }
+      // The occupant may be the source itself under another spelling (a
+      // case-insensitive disk): copy-then-delete would delete the one file.
+      if (existingDestFile && foldFolderName(file.path) === foldFolderName(normalizedNewPath)) {
+        // Both spelled exactly so are two files (a case-sensitive disk).
+        if (!(await this.isListedExactly(root, normalizedNewPath))) return file;
+        if (!(await this.isListedExactly(root, file.path))) {
+          return {
+            provider: 'filesystem',
+            fileId: normalizedNewPath,
+            path: normalizedNewPath,
+            modifiedTime: new Date(existingDestFile.lastModified).toISOString(),
+            size: existingDestFile.size
+          };
         }
       }
       if (existingDestFile && existingDestFile.size !== sourceFile.size) {
@@ -894,6 +876,29 @@ export class FilesystemProvider implements SyncProvider {
     } catch (error) {
       throw this.toProviderError(error, 'Rename', file.path);
     }
+  }
+
+  /**
+   * Is every segment of `path` listed with exactly this spelling? A lookup by
+   * name cannot tell: a case-insensitive disk answers it for any spelling.
+   */
+  private async isListedExactly(root: FileSystemDirectoryHandle, path: string): Promise<boolean> {
+    let dir = root;
+    const segments = splitPathSegments(path);
+    for (const [i, segment] of segments.entries()) {
+      let listed = false;
+      for await (const entry of dir.values()) {
+        if (entry.name === segment) {
+          listed = true;
+          break;
+        }
+      }
+      if (!listed) return false;
+      if (i < segments.length - 1) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+    }
+    return true;
   }
 
   /**
@@ -941,8 +946,6 @@ export class FilesystemProvider implements SyncProvider {
       const all = await this.listDirectoryTree(root, '');
       return all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
     }
-
-    await this.assertOtherName(normalizedOld, normalizedNew, root);
 
     // List all files currently under the old folder and rename each one
     const all = await this.listDirectoryTree(root, '');

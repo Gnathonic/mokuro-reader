@@ -128,8 +128,8 @@ describe('pageFolderRefusal', () => {
       message: 'This volume is a page folder. Delete it in WebDAV itself.',
       code: 'PAGE_FOLDER'
     });
-    expect(pageFolderRefusal.notChecked(provider, 'deleted')).toMatchObject({
-      message: 'Could not check the folder in WebDAV. Nothing was deleted.',
+    expect(pageFolderRefusal.notChecked(provider, 'deleted there')).toMatchObject({
+      message: 'Could not check the folder in WebDAV. Nothing was deleted there.',
       code: 'LISTING_FAILED'
     });
   });

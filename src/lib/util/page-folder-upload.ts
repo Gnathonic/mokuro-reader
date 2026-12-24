@@ -52,6 +52,7 @@ import {
   type CloudFileMetadata,
   type PageFile,
   type PageFolder,
+  type ProviderType,
   type SyncProvider
 } from './sync/provider-interface';
 import { foldStem, isCbzFile, isDirectlyInFolder } from './sync/syncable-file';
@@ -212,8 +213,14 @@ export function isBackedUpAsPages(
 const basename = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const processId = (volume: VolumeMetadata) => `page-folder-${volume.volume_uuid}`;
 
+/** A write to a disk that was cut off leaves the file it had made, empty: as good as none. */
+const isCutOff = (type: ProviderType, { size }: { size: number }) =>
+  type === 'filesystem' && size === 0;
+
 function hasMokuroBeside(name: string, series: string, files: CloudFileMetadata[]): boolean {
-  const beside = files.filter((file) => isDirectlyInFolder(file.path, series));
+  const beside = files.filter(
+    (file) => isDirectlyInFolder(file.path, series) && !isCutOff(file.provider, file)
+  );
   return evidenceBeside(name, volumeNamesOf(beside.map((file) => basename(file.path))))
     .mokuroBeside;
 }
@@ -575,8 +582,7 @@ function missingPages(
     const page = held.get(foldStem(name));
     if (!page) return [name];
     if (page.size === file.size) return [];
-    // A write to the disk that was cut off leaves the file it had made, empty.
-    if (provider.type === 'filesystem' && page.size === 0) return [name];
+    if (isCutOff(provider.type, page)) return [name];
     throw new PageFolderRefused(
       `'${path}/${page.name}' in ${provider.name} is not the page this device has. ` +
         'Nothing was replaced. Delete it there to send it again.'
@@ -672,12 +678,16 @@ export async function uploadMissingSidecars(
   stopIfUnwanted: () => void
 ): Promise<{ hasText: boolean }> {
   const { volumeUuid, series, stem } = volume;
+  const there = {
+    files: listing.files.filter((file) => !isCutOff(provider.type, file)),
+    pageFolders: listing.pageFolders
+  };
   await migrateLegacyBrowserOcr();
   const { thumbnail, mokuro } = await generateVolumeSidecarsFromDb(volumeUuid, undefined, {
     cloud: true
   });
   const send = async (path: string, blob: Blob) => {
-    if (wouldReplace(path, listing)) return null;
+    if (wouldReplace(path, there)) return null;
     stopIfUnwanted();
     const sent = await provider.uploadFile(path, blob);
     // The cache may be the next account's by now.

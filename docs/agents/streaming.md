@@ -197,62 +197,61 @@ ways out of `provider-manager.ts` (`logout`, and the switch in `setCurrentProvid
 taken before the provider's own logout. `relist(path)`: Drive's change feed saw a page change.
 
 **Deletes, renames and uploads beside page folders** (`UnifiedCloudManager`, `page-folder-guard.ts`).
+Whose an archive, main, cover or layer is, and every collision, overwrite and retry, is ruled by `ocr-layers.md`
+(from "A volume rename (`renameVolumeFiles`) writes in a fixed order" to "Whose files a lookup found"). This adds:
 
 - Whose a sidecar is has one answer, `pageFolderUsing`; what an upload may replace,
   `pageFolderHarmedByUpload`. Never compare names yourself. Code that calls a provider past the
   manager (the upload worker, layer sync) asks them itself.
+- What a delete or rename looks through for a volume's files is `volumeFilesIn`: the series folder without the files
+  a page folder uses. So no rule there can pick one, move it or delete it.
 - A refusal (`isRefusal`) is a `ProviderError` with code `PAGE_FOLDER` or `LISTING_FAILED` and a message for the user:
   show it as it is, never as a count of failures. One in the middle of a delete is thrown once the rest was tried.
 - **A delete takes what the screen showed, or nothing.** Every delete lists the series afresh first
   (`checkBeforeDelete`). When that fails, or lacks an archive that was shown for that volume or series (the same file
-  under the same path), nothing is deleted; the fresh list replaces the shown one, and the user reads that it is not
-  there any more (`notThere`). Nobody asks where it went: it is not what was agreed to. A second try goes by the fresh
-  list. `deleteFile` (a cloud-only volume) and `deleteFiles` (the duplicates of a series) take those files and nothing
-  beside them, by the same rule: the copy that is to stay must still be there too, or nothing goes. One `fileId` listed
-  twice is ONE file. A spare copy of an archive goes whatever its page folder lacks: the copy that stays is as whole.
+  under the same path), nothing is deleted; the fresh list replaces the shown one, and the user reads that it has
+  changed (`listChanged`). Nobody asks where it went: it is not what was agreed to. A volume's files are then
+  picked again from the fresh list (`getSweepableCloudFilesForVolume`), and its archives must be the shown ones: one that
+  came since, perhaps under the same name, stops the delete like one that is gone. A second try goes by the fresh
+  list. One limit, as before streaming: the delete of a whole series takes archives that came since with it.
+  `deleteFile` (a cloud-only volume) and `deleteFiles` (the duplicates of a series) take those files and nothing
+  beside them, by the same rule: the copy that is to stay must still be there too, or nothing goes. One `fileId`
+  listed twice is ONE file. A spare copy of an archive goes whatever its page folder lacks: the copy that stays is
+  as whole.
   A folder inside a series (`Fate/Zero`, a title from before slashes were taken out) is replaced
   where the series is filed (`replaceFolderInStore`), or each file in it would be listed, and deleted, twice.
-- **What the user named is settled once.** Folder and volume title as the cloud spells them (`spellingOf`) are
-  looked up BEFORE the listing that a delete or a rename asks for (a rename without any list yet: after the first).
-  A title means the ARCHIVE that its card shows (`getCloudFile`): how a sidecar is spelled says nothing while there
-  is one, or what is shown could never be deleted. After it only the volume of exactly that title is touched, and
-  none left means that nothing is. A second look-up by fold would take the neighbour (`vol 1` beside `Vol 1`, a
-  double space, another unicode form) once the named one is gone.
-- **So is whose each sidecar is**, before the first change: a run that moves or deletes an archive before a sidecar hands
-  down the archives there were (`archivesBefore`). `Vol 1.5.mokuro` is a layer of the page folder `Vol 1` as soon as no
-  archive `Vol 1.5` is listed. An archive goes after its sidecars, so that a run that stopped can be repeated.
-- An archive without a `.mokuro` or a cover of its exact name has the one that folds alike and is no other archive's
-  (`sidecarsSpelledOtherwise`), as in the catalog: a delete and a rename take it along. It may have the new name of a
-  rename already, and then it is no other volume's backup.
 - **Every delete, move and rename belongs to one sign-in.** `openLibrary(provider)` is taken before the first
   listing and handed down; `assertOpen` stands before each file and folder. Another provider, account or
   listing session (`ListingStore.session`, new with every sign-out) since then: the rest is left. Never ask
   `getActiveProvider()` again half-way. Drive names its account only once a listing has landed: the first name
-  after null is still this library's. What was done is written into the cache only while the library is open
-  (`cacheOf`), or it would change the list of the next account. Nor is a `series.json` put together from its listing
-  written then. On Local Folder every step of one rename is in the folder it began in.
+  after null is still this library's. What was done, an upload too, is written into the cache only while the library
+  is open (`cacheOf`), or it would change the list of the next account. Nor is a `series.json` put together from its
+  listing written then. On Local Folder every step of one rename is in the folder it began in.
 - A volume with both copies loses only its `.cbz`, and only once `holdsEveryPage` (`page-folder-complete.ts`)
   has counted the folder's pages against the `.mokuro`, the installed copy or `series.json`: an upload may have
   stopped half-way on any device. An empty page, or pages that together are under 0.9 of the archive's listed
-  size, are a cut-off copy whatever the count says. `unknown` is refused like `no`. On Bunko over WebDAV it is
-  always refused, because the server deletes the sidecars with it. A series with a page folder, or with a folder the listing cannot
-  account for (`otherFolders`), loses its archives one by one, never the folder, and a volume with both copies
-  stays whole; `pageFoldersKept` says how many stayed. Two archives of one name share their sidecars, which go
-  with the first.
-- A volume with a page folder, and a series that holds one, are not renamed. The check is a fresh
-  listing too, and nothing is renamed when none arrived (`listBeforeRename`), or when the shown list had files of
-  that volume or series and the fresh one has none (`notThere`): another device gave them another name, and a rename
-  on this device alone would lose sight of them. The second try goes by the fresh list, where none means that nothing
-  is backed up.
-- A rename is a copy and a delete on Local Folder. Where its disk takes both names for one file (`vol 1`, `Vol 1` on
-  Windows and macOS) the delete would take the only copy: it is refused before the first write (`isSameFile`,
-  `SAME_NAME`), by the manager for a volume and by the provider for any file or folder.
+  size, are a cut-off copy whatever the count says. `unknown` is refused like `no`, and so is a `.mokuro` that arrives
+  and cannot be read: the message names it. On Bunko over WebDAV it is always refused, because the server deletes the
+  sidecars with it (`assertArchiveMayGo` has both checks). A series
+  with a page folder, or with a folder the listing cannot account for (`otherFolders`), loses its archives one by
+  one, never the folder, and a volume with both copies stays whole; `pageFoldersKept` says how many stayed. Two
+  archives of one name share their sidecars, which go with the first.
+- A volume with a page folder, and a series that holds one, are not renamed. The check is a fresh listing, and no
+  file is renamed when none arrived (`listBeforeRename`). No volume gets a name, for itself or a layer, that a page
+  folder has or uses, whatever `overwrite` says: that answer was about a backup (`assertNoPageFolderAt`, asked with the
+  other checks before the first write of a volume or a series).
 - Before a cover or `.mokuro` goes up, `lookForPageFolders` lists that series, whatever page folders are known
   already: another device may have made this one since. At most every 30 s; a listing that young is enough. The sidecar
   backfill does it before each task for the upload worker, and then asks once more what is missing.
   A look that got no answer is none: nothing goes up, and the next upload asks again.
 - An upload sends a sidecar beside a page folder only when none of its kind is listed. Only the layers of
   an archive are exempt: an edited layer replaces its own older file (`ocr-layers.md`).
+- **Layer sync:** an installed volume without an archive pulls its layers with the folder's name as stem; a streamed
+  one pulls none. Only a volume with an archive pushes or publishes, and never to a name that is a page folder's main
+  text (layer `5` of `Vol 1`, folder `Vol 1.5`). A layer file a page folder uses is never deleted (`deleteOneCopy`): a
+  delete here answers `'kept-shared'` and the tombstone hides it on this device. It goes by the list this device has:
+  a page folder made since then is not seen, and the layer goes. That tombstone lasts, so a second folder
+  of the series that does not list the file never spends it (`listedInTwin`).
 - `cloudCopyOf(volume)` is for display and for "can I get this back"; `getCloudFile` and `existsInCloud`
   still mean the archive.
 - `refreshListingFor(series)` lists the root, those series and folders the cache does not know; on Drive
@@ -403,7 +402,8 @@ taken before the provider's own logout. `relist(path)`: Drive's change feed saw 
   itself, or a slow listing would get them twice.
 - Nothing there is replaced. A page of the same name with another size, a page this volume does not have, an
   archive inside, two folders of one path: the upload stops with a message and changes nothing. Only on Local
-  Folder an EMPTY page file is written again: a cut-off write leaves one.
+  Folder an EMPTY file (page, cover or `.mokuro`) counts as none and is written again (`isCutOff`): a write that
+  was cut off leaves one. One that failed takes it away itself (`removeIfEmpty`).
 - Sidecars go through `uploadMissingSidecars`, which asks `pageFolderHarmedByUpload`. No OCR layers: they are
   layer sync's.
 - Pages go to the provider, never through the cloud manager or into the file cache. On Drive they go to the

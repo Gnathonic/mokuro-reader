@@ -334,7 +334,7 @@ describe('duplicates in the cloud', () => {
     localStorage.removeItem('series-view-mode');
   });
 
-  const refused = "'2' is not there any more in Google Drive. Nothing was deleted. Look again.";
+  const refused = "'2' has changed in Google Drive. Nothing was deleted there. Look again.";
   it.each([
     ['how many went', async () => ({ succeeded: 1, failed: 0 }), 'Cleaned up 1 duplicate(s)'],
     ['how many did not', async () => ({ succeeded: 1, failed: 2 }), 'Cleaned up 1, 2 failed'],

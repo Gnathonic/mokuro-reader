@@ -64,6 +64,13 @@ import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { webdavCache } from '#lib/util/sync/providers/webdav/webdav-cache.js';
 import { PageAccessError, ProviderError } from '#lib/util/sync/provider-interface.js';
 import {
+  FakeDirHandle,
+  FakeFileHandle,
+  readTree,
+  seedFile
+} from '#lib/util/sync/providers/filesystem/__tests__/fake-directory.js';
+import { FilesystemProvider } from '#lib/util/sync/providers/filesystem/filesystem-provider.js';
+import {
   cancelProviderUploads,
   cancelUploadsAtSignOut
 } from '#lib/util/sync/upload-cancellation.js';
@@ -458,6 +465,40 @@ describe('failures', () => {
       await new Promise((resolve) => setImmediate(resolve));
     }
   }
+
+  it.each(['Vol 1.mokuro', 'Vol 1.webp'])(
+    'Local Folder: %s is sent again after a write that failed or was cut off',
+    async (name) => {
+      const root = new FakeDirHandle('Manga');
+      const provider = new FilesystemProvider();
+      Object.assign(provider, { rootHandle: root });
+      const volume = await install(THREE);
+      const { createWritable } = FakeFileHandle.prototype;
+      let failures = 1;
+      vi.spyOn(FakeFileHandle.prototype, 'createWritable').mockImplementation(async function (
+        this: FakeFileHandle
+      ) {
+        if (this.name === name && failures-- > 0) throw new Error('disk full');
+        return createWritable.call(this);
+      });
+      const whole = {
+        'S/Vol 1.mokuro': '{"text":1}',
+        'S/Vol 1.webp': 'cover'
+      };
+      await connect(new MemoryCloud([], 'filesystem'), provider);
+      await backUpWithTime(volume);
+      expect(await readTree(root)).toMatchObject(whole);
+      expect(ui.notify).toHaveBeenLastCalledWith('Backed up Vol 1 as a page folder');
+
+      // The app was closed in the middle of the write, and knows nothing of it any more.
+      await seedFile(root, `S/${name}`, '');
+      await cacheManager.fetchAll();
+      expect(isBackedUpAsPages(volume)).toBe(name !== 'Vol 1.mokuro');
+      await backUpWithTime(volume);
+      expect(await readTree(root)).toMatchObject(whole);
+      expect(isBackedUpAsPages(volume)).toBe(true);
+    }
+  );
 
   it('lists again before a retry, so a page whose answer was lost is not sent twice', async () => {
     const cloud = new MemoryCloud([]);

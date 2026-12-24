@@ -27,7 +27,7 @@ export function streamScopeOf(provider: SyncProvider): string | null {
   if (provider.type === 'google-drive') {
     return driveStreamScope(cacheManager.getCache('google-drive')?.listedAccountId?.());
   }
-  return provider.getStatus().accountScope ?? null;
+  return provider.getStatus?.().accountScope ?? null;
 }
 
 /**

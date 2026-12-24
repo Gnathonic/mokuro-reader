@@ -847,6 +847,19 @@ describe('MegaProvider ghost-node handling', () => {
     expect(old.delete).not.toHaveBeenCalled();
   });
 
+  it('an upload whose requests fail too often ends, though its callback never comes', async () => {
+    const folder = makeMokuroFolder();
+    folder.upload = vi.fn(() => ({
+      on: (event: string, listener: (error: Error) => void) => {
+        if (event === 'error') queueMicrotask(() => listener(new Error('Failed to fetch')));
+      }
+    }));
+    const provider = await loginWithTree({ root: folder });
+    await expect(provider.uploadFile('volume-data.json', new Uint8Array([1]))).rejects.toThrow(
+      /Failed to fetch/
+    );
+  });
+
   it('reinitialize rebuilds storage.files so server-deleted ghosts are evicted', async () => {
     const folder = makeMokuroFolder();
     const ghost = makeFile('volume-data.json', folder);

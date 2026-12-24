@@ -310,6 +310,7 @@ describe('VolumeItem hover + Delete', () => {
     const order: string[] = [];
     vi.mocked(unifiedCloudManager.deleteManagedVolume).mockImplementation(async () => {
       order.push('cloud');
+      return 4;
     });
     vi.mocked(removeVolumeFiles).mockImplementation(async () => {
       order.push('local');
@@ -331,6 +332,34 @@ describe('VolumeItem hover + Delete', () => {
         v.volume_title,
         v.volume_uuid
       );
+    } finally {
+      cloudState.authenticated = false;
+      cloudState.files = new Map();
+      vi.mocked(unifiedCloudManager.deleteManagedVolume).mockReset();
+      vi.mocked(removeVolumeFiles).mockReset();
+    }
+  });
+
+  it('says so when the backup there is another volume’s, and still removes this one', async () => {
+    const v = volume();
+    cloudState.authenticated = true;
+    cloudState.files = new Map([
+      [v.series_title, [{ path: `${v.series_title}/${v.volume_title}.cbz`, provider: 'webdav' }]]
+    ]);
+    vi.mocked(unifiedCloudManager.deleteManagedVolume).mockResolvedValue(0);
+    try {
+      await hover();
+      await fireEvent.keyDown(window, { key: 'Delete' });
+      const confirm = vi.mocked(promptConfirmation).mock.calls[0][1] as (
+        forget?: boolean,
+        deleteCloud?: boolean
+      ) => Promise<void>;
+      // As above: the stub db cannot answer what comes after both deletes.
+      await confirm(false, true).catch(() => undefined);
+
+      expect(showSnackbar).toHaveBeenCalledWith('Vol 1 has no backup of its own on cloud');
+      expect(showSnackbar).not.toHaveBeenCalledWith('Deleted from cloud');
+      expect(removeVolumeFiles).toHaveBeenCalled();
     } finally {
       cloudState.authenticated = false;
       cloudState.files = new Map();
@@ -444,6 +473,16 @@ describe('VolumeItem menu "Delete from cloud"', () => {
     );
     expect(unifiedCloudManager.deleteFile).not.toHaveBeenCalled();
     expect(showSnackbar).toHaveBeenCalledWith('Deleted from cloud');
+  });
+
+  it('says so when the backup there is another volume’s, and nothing was deleted', async () => {
+    vi.mocked(unifiedCloudManager.deleteManagedVolume).mockResolvedValue(0);
+    const { item } = await openMenu();
+    await fireEvent.click(item);
+    await (vi.mocked(promptConfirmation).mock.calls[0][1] as () => Promise<void>)();
+
+    expect(showSnackbar).toHaveBeenCalledWith('Vol 1 has no backup of its own on cloud');
+    expect(showSnackbar).not.toHaveBeenCalledWith('Deleted from cloud');
   });
 
   it('wraps menu items in a <ul> so bare <li> elements do not render list bullets outside the popover', async () => {

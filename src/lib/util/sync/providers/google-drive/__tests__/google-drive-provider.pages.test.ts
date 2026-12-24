@@ -60,8 +60,7 @@ const writes = {
   create: vi.fn(async () => ({ result: { id: 'made' } }))
 };
 /** The refusal of a delete of what was shown and is not at its place now. */
-const NOT_THERE =
-  /^'Vol 1' is not there any more in Google Drive\. .* Nothing was deleted\. Look again\.$/;
+const CHANGED = /^'Vol 1' has changed in Google Drive .* Nothing was deleted there\. Look again\.$/;
 const wrote = () =>
   [writes.update, writes.delete, writes.create].flatMap((write) => write.mock.calls);
 
@@ -285,13 +284,24 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
     }
   };
 
+  it.each([['Vol 1.cbz'], ['Vol 1.mokuro', 'Vol 1.cbz']])(
+    'a volume: another device sent %s too: neither copy goes',
+    async (...names) => {
+      for (const name of names) drive.file(`${path}/${name}`);
+      const run = () => unifiedCloudManager.deleteManagedVolume('Old', 'Vol 1');
+      await expect(run()).rejects.toThrow(CHANGED);
+      expect(wrote()).toEqual([]);
+      expect(driveFilesCache.getBySeries('Old')).toHaveLength(2 + names.length);
+    }
+  );
+
   for (const [what, run] of deletes) {
     for (const [change, make] of Object.entries(changes)) {
       it(`${what}: ${change}: nothing goes, and the user hears why`, async () => {
         make();
         await expect(run()).rejects.toMatchObject({
           code: LISTING_FAILED_CODE,
-          message: expect.stringMatching(NOT_THERE)
+          message: expect.stringMatching(CHANGED)
         });
         expect(wrote()).toEqual([]);
       });
@@ -301,7 +311,7 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
       drive.file('old/Vol 1.cbz');
       await driveFilesCache.fetch();
       drive.trash(old());
-      await expect(run()).rejects.toThrow(NOT_THERE);
+      await expect(run()).rejects.toThrow(CHANGED);
       expect(wrote()).toEqual([]);
       expect(driveFilesCache.getBySeries('Old')).toEqual([]);
     });
@@ -347,7 +357,7 @@ describe.each(['Old', 'Group/Old'])('deleting the series at %s from a stale list
       release.now();
       await expect(deleted).rejects.toMatchObject({
         code: LISTING_FAILED_CODE,
-        message: 'Could not check the folder in Google Drive. Nothing was deleted.'
+        message: 'Could not check the folder in Google Drive. Nothing was deleted there.'
       });
       expect(wrote()).toEqual([]);
       expect(driveFilesCache.getBySeries('Old')).toHaveLength(2);
@@ -371,7 +381,7 @@ describe('after an archive was found to have left its place', () => {
   ])('the library is listed in full, %s', async (_what, prepare) => {
     prepare();
     drive.folder('Old').name = 'New';
-    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(NOT_THERE);
+    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(CHANGED);
     expect(paths()).not.toContain('Old/Vol 1.cbz');
     await vi.waitFor(() => expect(paths()).toContain('New/Vol 1.cbz'));
     expect(wrote()).toEqual([]);
@@ -392,7 +402,7 @@ describe('after an archive was found to have left its place', () => {
     drive.beforeList = () => {};
     drive.beforeGet = () => {};
     drive.folder('Old').name = 'New';
-    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(NOT_THERE);
+    await expect(unifiedCloudManager.deleteSeriesFolder('Old')).rejects.toThrow(CHANGED);
     release.now();
     await listing;
     await vi.waitFor(() => expect(paths()).toContain('New/Vol 1.cbz'));
@@ -816,7 +826,7 @@ describe('a volume that is not where its card had it', () => {
     const before = drive.nodes.size;
     await expect(remove()).rejects.toMatchObject({
       code: LISTING_FAILED_CODE,
-      message: expect.stringMatching(NOT_THERE)
+      message: expect.stringMatching(CHANGED)
     });
     expect(drive.nodes.size).toBe(before);
     expect(wrote()).toEqual([]);
@@ -825,7 +835,7 @@ describe('a volume that is not where its card had it', () => {
   it('a second try goes by the list as it is by then', async () => {
     drive.trash(archive());
     drive.file('Old/Vol 1.cbz');
-    await expect(remove()).rejects.toThrow(NOT_THERE);
+    await expect(remove()).rejects.toThrow(CHANGED);
     await remove();
     expect(names('Old')).toEqual(['Vol 2.cbz']);
   });
@@ -939,13 +949,13 @@ describe('duplicates: files of one path, of which one stays', () => {
     const shown = duplicates();
     drive.trash(copies[index]);
     await expect(unifiedCloudManager.deleteFiles(shown)).rejects.toThrow(
-      /^'Vol [12]' is not there any more .* Nothing was deleted/
+      /^'Vol [12]' has changed in Google Drive .* Nothing was deleted there/
     );
     if (index === 0) {
       await driveFilesCache.fetch();
       drive.trash(copies[2]);
       const [, second] = shown;
-      await expect(unifiedCloudManager.deleteFile(second)).rejects.toThrow(/^'Vol 2' is not/);
+      await expect(unifiedCloudManager.deleteFile(second)).rejects.toThrow(/^'Vol 2' has changed/);
     }
     expect(wrote()).toEqual([]);
   });

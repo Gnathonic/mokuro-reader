@@ -172,9 +172,9 @@ test.describe('7. deleting and renaming', () => {
         }
 
         for (const { series, name, run, archiveAfter, ...operation } of cases) {
-          // This device lists nothing of that name: whatever was shown is gone.
+          // This device lists nothing of that name: there is no backup to delete.
           const unknown = when !== 'listed' && !withArchive && name === 'delete the volume';
-          const answer = unknown ? /^'Vol 1' is not there any more in WebDAV\./ : operation.answer;
+          const answer = unknown ? null : operation.answer;
           const before = pageFoldersOf(stub, series);
           expect(Object.keys(before)).toHaveLength(FILES_OF_FOLDER);
           const from = stub.log.length;
@@ -280,7 +280,7 @@ test.describe('7. deleting and renaming', () => {
       ];
     });
     expect(answers).toEqual(
-      Array(3).fill('Could not check the folder in WebDAV. Nothing was deleted.')
+      Array(3).fill('Could not check the folder in WebDAV. Nothing was deleted there.')
     );
     expect(snapshot(stub, `${ROOT}/S`)).toEqual(before);
   });

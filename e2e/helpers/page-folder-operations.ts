@@ -32,7 +32,7 @@ export function operationsOn(provider: 'WebDAV' | 'Local Folder'): Kind[] {
     `has a page folder in ${provider}, which the reader cannot rename yet`
   );
   const noSeriesRename = new RegExp(`has page folders in ${provider}\\. Rename the folder there`);
-  const taken = new RegExp(`'Vol 1' is already a page folder in ${provider}`);
+  const taken = new RegExp(`A page folder in ${provider} already uses the name 'Vol 1'`);
 
   const onBoth: Operation[] = [
     {
@@ -131,7 +131,7 @@ export function operationsOn(provider: 'WebDAV' | 'Local Folder'): Kind[] {
         { overwrite: true }
       ],
       archiveAfter: false,
-      answer: new RegExp(`'Vol 1\\.hayai' is already a page folder in ${provider}`)
+      answer: new RegExp(`A page folder in ${provider} already uses the name 'Vol 1\\.hayai'`)
     },
     {
       name: 'rename another series onto this one',

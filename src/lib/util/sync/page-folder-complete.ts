@@ -9,7 +9,7 @@ import { matchPages } from '#lib/reader/pages/match-pages.js';
 import { withStallTimer } from '#lib/reader/pages/page-fetch.js';
 import type { Page } from '#lib/types/index.js';
 import { libraryOf } from './library-access';
-import { pageFolderTitle } from './page-folder-guard';
+import { pageFolderRefusal, pageFolderTitle } from './page-folder-guard';
 import type { CloudFileMetadata, PageFolder, SyncProvider } from './provider-interface';
 import { isUploadUnfinished } from './unfinished-uploads';
 
@@ -27,7 +27,8 @@ const LEAST_SHARE = 0.9;
 /**
  * Does the page folder hold every page of the volume its archive holds, so that
  * the archive may go? `unknown`: nothing says how many pages there are. Rejects
- * when the folder or the text beside it cannot be read.
+ * when the folder or the text beside it did not arrive, and with a refusal for the user
+ * when that text is damaged: trying again does not help.
  *
  * Another device, or a sign-in ago this one, may have stopped in the middle of
  * the upload, and no listing shows that. What the archive holds is only told by
@@ -79,10 +80,13 @@ async function readText(
   const blob = await withStallTimer(provider.type, undefined, SIDECAR_MS, (_, onBytes) =>
     provider.downloadFile(mokuro, onBytes)
   );
-  const file = await decodeMokuroSidecar(mokuro.path, blob);
-  const { pages } = file ? await parseMokuroFile(file) : { pages: [] };
-  if (!pages?.length) throw new Error(`No pages in ${mokuro.path}`);
-  return pages;
+  const pages = await decodeMokuroSidecar(mokuro.path, blob)
+    .then((file) => file && parseMokuroFile(file))
+    .then((text) => text?.pages)
+    .catch(() => null);
+  if (pages?.length) return pages;
+  const name = mokuro.path.slice(mokuro.path.lastIndexOf('/') + 1);
+  throw pageFolderRefusal.deleteArchiveWithTextBroken(provider, name);
 }
 
 async function installedPages(volumeUuid: string | undefined): Promise<NamedPage[] | null> {

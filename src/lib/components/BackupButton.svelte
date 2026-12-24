@@ -184,8 +184,16 @@
     const question = `Delete ${volume_title} from ${providerName}?${folderStaysNote(pageFolder)}`;
     promptConfirmation(question, async () => {
       try {
-        await unifiedCloudManager.deleteManagedVolume(series_title, volume_title, volume_uuid);
-        showSnackbar(`Deleted from ${providerName}`);
+        const deleted = await unifiedCloudManager.deleteManagedVolume(
+          series_title,
+          volume_title,
+          volume_uuid
+        );
+        showSnackbar(
+          deleted === 0
+            ? `${volume_title} has no backup of its own on ${providerName}`
+            : `Deleted from ${providerName}`
+        );
       } catch (error) {
         console.error('Delete failed:', error);
         const reason = error instanceof Error ? error.message : 'Unknown error';

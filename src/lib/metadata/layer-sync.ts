@@ -68,6 +68,7 @@ import {
   isCbzFile,
   layerOwnerArchive,
   layerSidecarName,
+  nearestNameFirst,
   volumeStemsOf
 } from '#lib/util/sync/syncable-file.js';
 import {
@@ -76,7 +77,6 @@ import {
   pageFolderUsing
 } from '#lib/util/sync/page-folder-guard.js';
 import { streamOf } from '#lib/catalog/stream-scope.js';
-import { naturalSort } from '#lib/util/natural-sort.js';
 import { gunzip } from '#lib/util/bounded-inflate.js';
 import { isoToEpochSeconds } from './cloud-sidecar-stamps';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
@@ -115,7 +115,7 @@ import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
  * - A volume the cloud holds as a PAGE FOLDER alone has its layers beside the
  *   folder: they are pulled once the volume is installed, and nothing is ever
  *   pushed for it. No layer file a page folder uses is deleted from here, with
- *   an archive beside it or not (`docs/agents/ocr-layers.md`).
+ *   an archive beside it or not (`docs/agents/streaming.md`).
  */
 
 export const MAX_CONCURRENT_LAYER_TRANSFERS = 4;
@@ -743,19 +743,20 @@ function rowKey(volumeTitle: string): string {
 
 /**
  * The archive a local row is the volume OF, among a folder's archive stems as
- * listed: spelled exactly like the row's title, else the naturalSort-first of
- * those whose title folds alike — the pick `getManagedCloudFilesForVolume`
+ * listed: spelled exactly like the row's title, else the nearest of those whose
+ * title folds alike (`nearestNameFirst`) — the pick `getManagedCloudFilesForVolume`
  * makes. Two archives that fold alike (`Vol 1.cbz` and `vol 1.cbz`, on
  * case-sensitive storage) are two volumes that `rowsInFolder` folds onto ONE
  * row; the row owns the layers of exactly one of them.
  */
 function ownArchiveOfRow(volumeTitle: string, archiveStems: Iterable<string>): string | undefined {
   const key = rowKey(volumeTitle);
+  const nearest = nearestNameFirst(volumeTitle);
   let best: string | undefined;
   for (const stem of archiveStems) {
     if (stem === volumeTitle) return stem;
     if (rowKey(stem) !== key) continue;
-    if (best === undefined || naturalSort(stem, best) < 0) best = stem;
+    if (best === undefined || nearest(stem, best) < 0) best = stem;
   }
   return best;
 }

@@ -10,95 +10,7 @@ import {
   resetCloudBunkoMarkersForTest
 } from '#lib/catalog/cloud-bunko-marker.js';
 import { servedMarker } from '#lib/catalog/__fixtures__/bunko-marker.js';
-
-// ---------------------------------------------------------------------------
-// Minimal in-memory File System Access API fake (just enough for the provider:
-// getDirectoryHandle / getFileHandle / removeEntry / values / createWritable).
-// ---------------------------------------------------------------------------
-let clock = 1000;
-
-function notFound(name: string): Error {
-  const e = new Error(`A requested entry was not found: ${name}`);
-  e.name = 'NotFoundError';
-  return e;
-}
-
-function typeMismatch(message: string): Error {
-  const e = new Error(`TypeMismatch: ${message}`);
-  e.name = 'TypeMismatchError';
-  return e;
-}
-
-class FakeWritable {
-  private parts: BlobPart[] = [];
-  constructor(private handle: FakeFileHandle) {}
-  async write(data: BlobPart) {
-    this.parts.push(data);
-  }
-  async close() {
-    this.handle._blob = new Blob(this.parts);
-    this.handle._lastModified = clock++;
-  }
-}
-
-class FakeFileHandle {
-  readonly kind = 'file' as const;
-  _blob: Blob = new Blob([]);
-  _lastModified = clock++;
-  constructor(public name: string) {}
-  async getFile(): Promise<File> {
-    return new File([this._blob], this.name, { lastModified: this._lastModified });
-  }
-  async createWritable() {
-    // Real createWritable truncates existing content by default.
-    this._blob = new Blob([]);
-    return new FakeWritable(this);
-  }
-}
-
-class FakeDirHandle {
-  readonly kind = 'directory' as const;
-  children = new Map<string, FakeDirHandle | FakeFileHandle>();
-  constructor(public name: string) {}
-  async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
-    let h = this.children.get(name);
-    if (!h) {
-      if (!opts?.create) throw notFound(name);
-      h = new FakeDirHandle(name);
-      this.children.set(name, h);
-    }
-    if (h.kind !== 'directory') throw typeMismatch(`${name} is a file`);
-    return h;
-  }
-  async getFileHandle(name: string, opts?: { create?: boolean }) {
-    let h = this.children.get(name);
-    if (!h) {
-      if (!opts?.create) throw notFound(name);
-      h = new FakeFileHandle(name);
-      this.children.set(name, h);
-    }
-    if (h.kind !== 'file') throw typeMismatch(`${name} is a directory`);
-    return h;
-  }
-  async removeEntry(name: string, _opts?: { recursive?: boolean }) {
-    if (!this.children.has(name)) throw notFound(name);
-    this.children.delete(name);
-  }
-  async *values() {
-    yield* this.children.values();
-  }
-}
-
-async function seedFile(root: FakeDirHandle, path: string, content: string) {
-  const segments = path.split('/');
-  const filename = segments.pop() as string;
-  let dir = root;
-  for (const s of segments) dir = await dir.getDirectoryHandle(s, { create: true });
-  const fh = await dir.getFileHandle(filename, { create: true });
-  const w = await fh.createWritable();
-  await w.write(new Blob([content]));
-  await w.close();
-}
+import { FakeDirHandle, FakeFileHandle, readTree, seedFile } from './fake-directory';
 
 function makeProvider(root: FakeDirHandle): FilesystemProvider {
   const provider = new FilesystemProvider();
@@ -152,80 +64,22 @@ function notAllowed(): Error {
   return e;
 }
 
-/** Windows, macOS: a name is found in any case, and keeps the one it was made in. */
-class FoldingDirHandle extends FakeDirHandle {
-  constructor(name: string) {
-    super(name);
-    this.children = new (class extends Map<string, FakeDirHandle | FakeFileHandle> {
-      private spelled(name: string) {
-        return [...this.keys()].find((k) => k.toLowerCase() === name.toLowerCase()) ?? name;
-      }
-      get = (name: string) => super.get(this.spelled(name));
-      has = (name: string) => super.has(this.spelled(name));
-      delete = (name: string) => super.delete(this.spelled(name));
-    })();
-  }
-  async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
-    if (opts?.create && !this.children.has(name)) {
-      this.children.set(name, new FoldingDirHandle(name));
-    }
-    return super.getDirectoryHandle(name, opts);
-  }
-}
-
-describe('a rename that changes only upper and lower case', () => {
-  const refused = {
-    code: 'SAME_NAME',
-    message: expect.stringMatching(/one name.*Nothing was renamed/)
-  };
-  const contents = async (provider: FilesystemProvider) =>
-    Object.fromEntries(
-      await Promise.all(
-        (await provider.listCloudVolumes()).map(
-          async (file) => [file.path, await (await provider.downloadFile(file)).text()] as const
-        )
-      )
-    );
-
-  it('is refused where the disk takes both names for one, and every file stays', async () => {
-    const root = new FoldingDirHandle('');
-    await seedFile(root, 'old/vol 1.cbz', 'CBZ');
-    await seedFile(root, 'old/vol 1.mokuro', 'TEXT');
-    const provider = makeProvider(root);
-    const before = await contents(provider);
-    const file = (await provider.listCloudVolumes()).find((f) => f.path === 'old/vol 1.cbz')!;
-
-    await expect(provider.renameFile(file, 'old/Vol 1.cbz')).rejects.toMatchObject(refused);
-    await expect(provider.renameFile(file, 'Old/vol 1.cbz')).rejects.toMatchObject(refused);
-    await expect(provider.renameFolder('old', 'Old')).rejects.toMatchObject(refused);
-    expect(await contents(provider)).toEqual(before);
-
-    expect(await provider.isSameFile('old/vol 1.cbz', 'old/Vol 1.cbz')).toBe(true);
-    expect(await provider.isSameFile('old', 'Old')).toBe(true);
-    expect(await provider.isSameFile('old/vol 1.cbz', 'old/Vol 2.cbz')).toBe(false);
-
-    await provider.renameFile(file, 'Old/Vol 2.cbz');
-    expect(Object.keys(await contents(provider)).sort()).toEqual([
-      'old/Vol 2.cbz',
-      'old/vol 1.mokuro'
-    ]);
-  });
-
-  it('is a rename like any other where it tells them apart', async () => {
+describe('a write that fails', () => {
+  it.each([
+    ['of a new file: no empty one is listed as the backup', {}],
+    ['of one that was there: it stays', { 'S/Vol 1.cbz': 'OLD' }]
+  ])('%s', async (_what, before: Record<string, string>) => {
     const root = new FakeDirHandle('');
-    await seedFile(root, 'old/vol 1.cbz', 'CBZ');
-    await seedFile(root, 'old/vol 2.cbz', 'ONE');
-    await seedFile(root, 'old/Vol 2.cbz', 'ANOTHER');
-    const provider = makeProvider(root);
-    expect(await provider.isSameFile('old/vol 2.cbz', 'old/Vol 2.cbz')).toBe(false);
-    const file = (await provider.listCloudVolumes()).find((f) => f.path === 'old/vol 1.cbz')!;
-    await provider.renameFile(file, 'old/Vol 1.cbz');
-    await provider.renameFolder('old', 'Old');
-    expect(await contents(provider)).toEqual({
-      'Old/Vol 1.cbz': 'CBZ',
-      'Old/vol 2.cbz': 'ONE',
-      'Old/Vol 2.cbz': 'ANOTHER'
-    });
+    await seedFile(root, 'S/Vol 2.cbz', 'V2');
+    for (const [path, body] of Object.entries(before)) await seedFile(root, path, body);
+    const open = vi.spyOn(FakeFileHandle.prototype, 'createWritable');
+    open.mockRejectedValueOnce(
+      Object.assign(new Error('disk full'), { name: 'QuotaExceededError' })
+    );
+    const upload = makeProvider(root).uploadFile('S/Vol 1.cbz', new Blob(['NEW']));
+    await expect(upload).rejects.toThrow(/disk full/);
+    expect(await readTree(root)).toEqual({ 'S/Vol 2.cbz': 'V2', ...before });
+    open.mockRestore();
   });
 });
 
@@ -399,6 +253,73 @@ describe('renameFile idempotency', () => {
 
     expect(err).toBeInstanceOf(ProviderError);
     expect(err.code).toBe('NOT_FOUND');
+  });
+});
+
+describe('renameFile to another spelling of the same name', () => {
+  const listed = async (provider: FilesystemProvider, path: string) =>
+    (await provider.listCloudVolumes()).find((f) => f.path === path)!;
+
+  it.each([
+    ['another case of the file name', 'S/Vol 1.cbz', 'S/vol 1.cbz'],
+    ['another case of the folder', 'S/Vol 1.cbz', 's/Vol 1.cbz']
+  ])('a case-insensitive disk keeps the one file there is: %s', async (_, from, to) => {
+    const root = new FakeDirHandle('', true);
+    await seedFile(root, from, 'ARCHIVE');
+    const provider = makeProvider(root);
+    const file = await listed(provider, from);
+
+    const renamed = await provider.renameFile(file, to).catch((error) => error);
+    expect(await readTree(root)).toEqual({ [from]: 'ARCHIVE' });
+    expect(renamed).toBe(file);
+  });
+
+  it('a case-insensitive disk whose file took the new spelling since the listing keeps it too', async () => {
+    const root = new FakeDirHandle('', true);
+    await seedFile(root, 'S/vol 1.cbz', 'ARCHIVE');
+    const provider = makeProvider(root);
+    const file = { ...(await listed(provider, 'S/vol 1.cbz')) };
+    file.path = file.fileId = 'S/Vol 1.cbz';
+
+    const renamed = await provider.renameFile(file, 'S/vol 1.cbz').catch((error) => error);
+    expect(await readTree(root)).toEqual({ 'S/vol 1.cbz': 'ARCHIVE' });
+    expect(renamed).toMatchObject({ fileId: 'S/vol 1.cbz', path: 'S/vol 1.cbz', size: 7 });
+  });
+
+  it('a case-sensitive disk really renames it', async () => {
+    const root = new FakeDirHandle('');
+    await seedFile(root, 'S/Vol 1.cbz', 'ARCHIVE');
+    const provider = makeProvider(root);
+
+    const renamed = await provider.renameFile(await listed(provider, 'S/Vol 1.cbz'), 'S/vol 1.cbz');
+    expect(renamed.path).toBe('S/vol 1.cbz');
+    expect(await readTree(root)).toEqual({ 'S/vol 1.cbz': 'ARCHIVE' });
+  });
+
+  it('a case-sensitive disk holding both spellings refuses, both files kept', async () => {
+    const root = new FakeDirHandle('');
+    await seedFile(root, 'S/Vol 1.cbz', 'ARCHIVE');
+    await seedFile(root, 'S/vol 1.cbz', 'ANOTHER ARCHIVE');
+    const provider = makeProvider(root);
+
+    await expect(
+      provider.renameFile(await listed(provider, 'S/Vol 1.cbz'), 'S/vol 1.cbz')
+    ).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+    expect(await readTree(root)).toEqual({
+      'S/Vol 1.cbz': 'ARCHIVE',
+      'S/vol 1.cbz': 'ANOTHER ARCHIVE'
+    });
+  });
+
+  it('renameFolder to another case keeps every file on a case-insensitive disk', async () => {
+    const root = new FakeDirHandle('', true);
+    await seedFile(root, 'Series/v1.cbz', 'ONE');
+    await seedFile(root, 'Series/v2.cbz', 'TWO!');
+    const provider = makeProvider(root);
+
+    const files = await provider.renameFolder('Series', 'series').catch(() => []);
+    expect(await readTree(root)).toEqual({ 'Series/v1.cbz': 'ONE', 'Series/v2.cbz': 'TWO!' });
+    expect(files.map((f) => f.path)).toEqual(['Series/v1.cbz', 'Series/v2.cbz']);
   });
 });
 

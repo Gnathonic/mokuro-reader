@@ -34,7 +34,8 @@ vi.mock('#lib/reading-history/stats-store.js', async () => {
 
 const editor = vi.hoisted(() => ({
   updateVolumeStats: vi.fn(),
-  getVolumeData: vi.fn()
+  getVolumeData: vi.fn(),
+  renameVolumeInCloud: vi.fn(async (..._args: unknown[]) => {})
 }));
 vi.mock('#lib/util/volume-editor.js', async (importOriginal) => ({
   completionDateInputValue: (await importOriginal<typeof import('#lib/util/volume-editor.js')>())
@@ -44,7 +45,7 @@ vi.mock('#lib/util/volume-editor.js', async (importOriginal) => ({
   getAllSeriesOptions: vi.fn(async () => [{ uuid: 's1', title: 'Series' }]),
   generateNewSeriesUuid: vi.fn(() => 'new'),
   updateVolumeInDb: vi.fn(async () => {}),
-  renameVolumeInCloud: vi.fn(async () => {}),
+  renameVolumeInCloud: editor.renameVolumeInCloud,
   updateVolumeStats: editor.updateVolumeStats,
   updateVolumeCover: vi.fn(async () => {}),
   resetVolumeCover: vi.fn(async () => {}),
@@ -99,6 +100,50 @@ describe('VolumeEditorModal time read', () => {
     expect(editor.updateVolumeStats.mock.calls[0][1].timeRead).toEqual({ from: 60, to: 60 });
     expect(shownHours).toBe('1');
     expect(stats.readingStatsReady).toHaveBeenCalled();
+  });
+});
+
+describe('VolumeEditorModal rename on to a backup', () => {
+  afterEach(() => {
+    closeVolumeEditor();
+    cleanup();
+    vi.unstubAllGlobals();
+    editor.renameVolumeInCloud.mockReset();
+  });
+
+  it('asks about the backup by the name the cloud has, not the one typed', async () => {
+    editor.getVolumeData.mockResolvedValue({
+      metadata: {
+        volume_uuid: 'vol-1',
+        series_uuid: 's1',
+        series_title: 'series',
+        volume_title: 'Vol 1',
+        page_count: 100
+      },
+      stats: new VolumeData({ progress: 10, chars: 500 })
+    });
+    readingStats.store.set({ ready: true });
+    stats.release();
+    const { ProviderError } = await import('#lib/util/sync/provider-interface.js');
+    editor.renameVolumeInCloud.mockRejectedValue(
+      Object.assign(
+        new ProviderError("A backup already exists at 'Series/Vol 2' in the cloud", 'webdav'),
+        {
+          code: 'TARGET_EXISTS'
+        }
+      )
+    );
+    const confirm = vi.fn((_question: string) => false);
+    vi.stubGlobal('confirm', confirm);
+
+    const { getByText } = render(VolumeEditorModal);
+    promptVolumeEditor('vol-1');
+    await waitFor(() => expect(document.querySelector('#volume-title')).not.toBeNull());
+    await fireEvent.input(document.querySelector('#volume-title')!, { target: { value: 'Vol 2' } });
+    await fireEvent.click(getByText('Save'));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
+    expect(confirm.mock.calls[0][0]).toContain("'Series/Vol 2'");
+    expect(editor.renameVolumeInCloud).toHaveBeenCalledTimes(1);
   });
 });
 

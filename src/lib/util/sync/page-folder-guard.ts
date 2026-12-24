@@ -6,12 +6,12 @@
  * them disagree about whose a sidecar is.
  */
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
-import { naturalSort } from '#lib/util/natural-sort.js';
 import { ProviderError } from './provider-interface';
 import type { CloudFileMetadata, PageFolder, SyncProvider } from './provider-interface';
 import {
   classifyMokuroSidecar,
   isCbzFile,
+  nearestNameFirst,
   splitLayerSidecarName,
   stripMokuroExtension,
   volumeStemsOf
@@ -24,8 +24,6 @@ export const PAGE_FOLDER_CODE = 'PAGE_FOLDER';
  * had it, or is not in the account that is signed in now. Nothing (more) was changed.
  */
 export const LISTING_FAILED_CODE = 'LISTING_FAILED';
-/** A rename to a name the provider holds for the one the file has (`SyncProvider.isSameFile`). */
-export const SAME_NAME_CODE = 'SAME_NAME';
 
 /** Refused with a message for the user: show it as it is, never as a count or a failure. */
 export function isRefusal(error: unknown): error is ProviderError {
@@ -36,15 +34,15 @@ export function isRefusal(error: unknown): error is ProviderError {
 }
 
 /**
- * Those of `shown` that `listed` does not have at their place: the same file by its id,
+ * Those of `files` that `listed` does not have at their place: the same file by its id,
  * under the same path. An id outlives a rename and a path outlives a replacement.
  */
 export function filesNotIn<T extends Pick<CloudFileMetadata, 'fileId' | 'path'>>(
-  shown: readonly T[],
+  files: readonly T[],
   listed: readonly Pick<CloudFileMetadata, 'fileId' | 'path'>[]
 ): T[] {
   const pathOf = new Map(listed.map(({ fileId, path }) => [fileId, path]));
-  return shown.filter(({ fileId, path }) => pathOf.get(fileId) !== path);
+  return files.filter(({ fileId, path }) => pathOf.get(fileId) !== path);
 }
 
 type Listed = Pick<CloudFileMetadata, 'path'>;
@@ -63,22 +61,19 @@ export function pageFolderTitle(folder: Pick<PageFolder, 'path'>): string {
   return splitPath(folder.path).name;
 }
 
-/**
- * The page folder of ONE volume among those of its series: the one spelled
- * exactly so, else the `naturalSort`-first that folds alike — the same pick
- * `getCloudFile` makes among archives.
- */
+/** The page folder of ONE volume among those of its series, picked as `getCloudFile` picks an archive. */
 export function pageFolderOfVolume(
   pageFolders: readonly PageFolder[],
   volumeTitle: string
 ): PageFolder | null {
-  const exact = pageFolders.find((folder) => pageFolderTitle(folder) === volumeTitle);
-  if (exact) return exact;
   const key = normalizeVolumeTitleKey(volumeTitle);
+  const nearest = nearestNameFirst(volumeTitle);
   const alike = pageFolders.filter(
-    (folder) => normalizeVolumeTitleKey(pageFolderTitle(folder)) === key
+    (folder) =>
+      pageFolderTitle(folder) === volumeTitle ||
+      normalizeVolumeTitleKey(pageFolderTitle(folder)) === key
   );
-  return alike.sort((a, b) => naturalSort(a.path, b.path))[0] ?? null;
+  return alike.sort((a, b) => nearest(pageFolderTitle(a), pageFolderTitle(b)))[0] ?? null;
 }
 
 /**
@@ -197,6 +192,13 @@ export const pageFolderRefusal = {
         ? `The page folder in ${provider.name} does not hold every page of this volume, so the archive was not deleted.`
         : `Nothing says whether the page folder in ${provider.name} holds every page of this volume, so the archive was not deleted.`
     ),
+  /** The text would say what the folder has to hold. `name`: its file's. */
+  deleteArchiveWithTextBroken: (provider: Named, name: string) =>
+    refuse(
+      provider,
+      `The text file '${name}' in ${provider.name} cannot be read, so the archive was not deleted. ` +
+        `Repair or remove that file there.`
+    ),
   deleteSidecar: (provider: Named) =>
     refuse(provider, `A page folder in ${provider.name} uses this file, so it was not deleted.`),
   upload: (provider: Named) =>
@@ -211,16 +213,10 @@ export const pageFolderRefusal = {
   renameOnto: (provider: Named, title: string) =>
     refuse(
       provider,
-      `'${title}' is already a page folder in ${provider.name}. Choose another name.`
+      `A page folder in ${provider.name} already uses the name '${title}'. Choose another name.`
     ),
-  sameName: (provider: Named, from: string, to: string) =>
-    refuse(
-      provider,
-      `The disk of the ${provider.name} takes '${from}' and '${to}' for one name. ` +
-        'Rename it there. Nothing was renamed.',
-      SAME_NAME_CODE
-    ),
-  notChecked: (provider: Named, nothing: 'deleted' | 'renamed' | 'uploaded') =>
+  /** The copy on this device may go all the same: a delete speaks of the cloud alone. */
+  notChecked: (provider: Named, nothing: 'deleted there' | 'renamed' | 'uploaded') =>
     refuse(
       provider,
       `Could not check the folder in ${provider.name}. Nothing was ${nothing}.`,
@@ -233,12 +229,12 @@ export const pageFolderRefusal = {
       `This device is no longer signed in to that account in ${provider.name}. The rest was left as it was.`,
       LISTING_FAILED_CODE
     ),
-  /** `title`: of a volume or series that the user was shown and that is not listed at its place now. */
-  notThere: (provider: Named, title: string, nothing: 'deleted' | 'renamed' = 'deleted') =>
+  /** `title`: of a volume whose files in the list are not those that are there now. */
+  listChanged: (provider: Named, title: string) =>
     refuse(
       provider,
-      `'${title}' is not there any more in ${provider.name}. It was renamed, moved or deleted ` +
-        `since the list was made. Nothing was ${nothing}. Look again.`,
+      `'${title}' has changed in ${provider.name} since the list was made: it was renamed, moved ` +
+        `or deleted, or another file has its name. Nothing was deleted there. Look again.`,
       LISTING_FAILED_CODE
     )
 };

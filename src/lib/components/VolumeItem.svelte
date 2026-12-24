@@ -597,12 +597,16 @@
         // device's layer rows vouch for, and the local removal drops those rows.
         if (deleteCloud && hasCloudBackup && cloudFile) {
           try {
-            await unifiedCloudManager.deleteManagedVolume(
+            const deleted = await unifiedCloudManager.deleteManagedVolume(
               volume.series_title,
               volume.volume_title,
               volume.volume_uuid
             );
-            showSnackbar(`Deleted from ${providerDisplayName}`);
+            showSnackbar(
+              deleted === 0
+                ? `${volName} has no backup of its own on ${providerDisplayName}`
+                : `Deleted from ${providerDisplayName}`
+            );
           } catch (error) {
             console.error('Failed to delete from cloud:', error);
             showSnackbar(deleteErrorMessage(error, `Failed to delete from ${providerDisplayName}`));
@@ -743,8 +747,9 @@
     const question = `Delete ${volName} from ${providerName}?${folderStaysNote(pageFolder)}`;
     promptConfirmation(question, async () => {
       try {
+        let deleted = 1;
         if (managed) {
-          await unifiedCloudManager.deleteManagedVolume(
+          deleted = await unifiedCloudManager.deleteManagedVolume(
             volume.series_title,
             volume.volume_title,
             volume.volume_uuid
@@ -752,7 +757,11 @@
         } else {
           await unifiedCloudManager.deleteFile(target);
         }
-        showSnackbar(`Deleted from ${providerName}`);
+        showSnackbar(
+          deleted === 0
+            ? `${volName} has no backup of its own on ${providerName}`
+            : `Deleted from ${providerName}`
+        );
       } catch (error) {
         console.error('Failed to delete from cloud:', error);
         showSnackbar(deleteErrorMessage(error, `Failed to delete from ${providerName}`));

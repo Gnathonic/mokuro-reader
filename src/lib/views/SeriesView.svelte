@@ -572,8 +572,9 @@
     if (!manga || manga.length === 0) return [];
 
     // Get all cloud files for this series from unified cache
-    const seriesTitle = manga[0].series_title;
-    const cloudFilesForSeries = unifiedCloudManager.getCloudVolumesBySeries(seriesTitle);
+    // (its folder may be spelled unlike the local title)
+    const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(manga[0].series_title);
+    const cloudFilesForSeries = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
 
     // Group cloud files by path
     const pathGroups = new Map<string, typeof cloudFilesForSeries>();

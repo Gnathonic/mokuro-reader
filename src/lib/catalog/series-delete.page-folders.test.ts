@@ -135,7 +135,7 @@ describe('removing a series that has page folders in the cloud', () => {
     await cloud.keeps(LIBRARY, () => deleteSeriesFromCloudByTitle('S', [volume(1)]));
     expect(cloud.writes()).toEqual([]);
     expect(showSnackbar.mock.calls).toEqual([
-      ['Could not check the folder in WebDAV. Nothing was deleted.']
+      ['Could not check the folder in WebDAV. Nothing was deleted there.']
     ]);
   });
 
@@ -144,7 +144,7 @@ describe('removing a series that has page folders in the cloud', () => {
     cloud.remove('S/Vol 5.cbz');
     await cloud.keeps(cloud.paths(), () => deleteSeriesFromCloudByTitle('S', [volume(1)]));
     expect(showSnackbar.mock.calls).toEqual([
-      [expect.stringMatching(/^'Vol 5' is not there any more in WebDAV\. .* Nothing was deleted\./)]
+      [expect.stringMatching(/^'Vol 5' has changed in WebDAV .* Nothing was deleted there\./)]
     ]);
     await deleteSeriesFromCloudByTitle('S', [volume(1)]);
     expect(cloud.paths().filter((path) => path.endsWith('.cbz'))).toEqual([]);

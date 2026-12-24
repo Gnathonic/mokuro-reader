@@ -832,14 +832,6 @@ export interface SyncProvider extends Partial<LibraryProvider> {
   renameFolder(oldPath: string, newPath: string): Promise<CloudFileMetadata[]>;
 
   /**
-   * Do these two paths name one file or folder, that at `path`? For a provider
-   * whose rename is a copy and a delete, and whose disk may take `vol 1` and
-   * `Vol 1` for one name (Local Folder on Windows and macOS): there the delete
-   * takes the only copy. Asked before the first write of a rename.
-   */
-  isSameFile?(path: string, other: string): Promise<boolean>;
-
-  /**
    * Optional provider-optimized deletion of an entire series folder.
    * Implementations may fall back to deleting files individually.
    */

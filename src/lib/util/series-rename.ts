@@ -8,7 +8,7 @@ import {
   unifiedCloudManager,
   type SeriesRenameResult
 } from '#lib/util/sync/unified-cloud-manager.js';
-import { isRefusal, SAME_NAME_CODE } from '#lib/util/sync/page-folder-guard.js';
+import { isRefusal } from '#lib/util/sync/page-folder-guard.js';
 import { ProviderError } from '#lib/util/sync/provider-interface.js';
 import { sanitizeTitleSegment } from '#lib/util/sanitize-title.js';
 import { get } from 'svelte/store';
@@ -207,12 +207,13 @@ export async function executeRenameSeries(
   } catch (error) {
     console.error('Error renaming series in cloud:', error);
     if (
-      isRefusal(error) ||
-      (error instanceof ProviderError &&
-        (error.code === 'CLOUD_ONLY_VOLUMES' ||
-          error.code === 'READ_ONLY' ||
-          error.code === 'NOT_PERMITTED' ||
-          error.code === SAME_NAME_CODE))
+      error instanceof ProviderError &&
+      (error.code === 'CLOUD_ONLY_VOLUMES' ||
+        error.code === 'UNCLEAR_OWNER' ||
+        error.code === 'DUPLICATE_FILES' ||
+        error.code === 'READ_ONLY' ||
+        error.code === 'NOT_PERMITTED' ||
+        isRefusal(error))
     ) {
       // Pre-flight gates carry a user-facing explanation already.
       throw new Error(error.message);

@@ -241,6 +241,17 @@ export function foldStem(stem: string): string {
   return stem.normalize('NFC').toLowerCase();
 }
 
+/**
+ * Sorts names that fold alike by how near they are to `title`: the name itself,
+ * one that differs only in case or unicode form (a store may keep the old case of
+ * a volume that was renamed), one that differs in spaces too.
+ */
+export function nearestNameFirst(title: string): (a: string, b: string) => number {
+  const distance = (name: string) =>
+    name === title ? 0 : foldStem(name) === foldStem(title) ? 1 : 2;
+  return (a, b) => distance(a) - distance(b) || naturalSort(a, b);
+}
+
 /** Folded archive stems (`Vol 1.cbz` → `vol 1`) of a folder's basenames. */
 export function cbzStemsOf(basenames: Iterable<string>): Set<string> {
   const stems = new Set<string>();
