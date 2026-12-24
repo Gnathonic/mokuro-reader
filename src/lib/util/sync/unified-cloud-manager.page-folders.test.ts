@@ -230,8 +230,8 @@ describe('deleting a volume from the cloud', () => {
       manager.deleteManagedVolume('S', 'Vol 1')
     );
     expect(cloud.writes()).toEqual([
-      'delete S/Vol 1.mokuro',
       'delete S/Vol 1.webp',
+      'delete S/Vol 1.mokuro',
       'delete S/Vol 1.cbz'
     ]);
     expect(cloud.listings()).toEqual(['listSeriesFolder S']);
@@ -710,9 +710,7 @@ describe('a delete beside a name that only folds alike', () => {
       cloud.remove(`S/${named}.gcv.mokuro`);
       await cloud.keeps(theirs, () => manager.deleteManagedVolume('S', named, UUID));
       expect(cloud.writes()).toEqual(
-        EXTENSIONS.filter((extension) => extension !== '.gcv.mokuro')
-          .map((extension) => `delete S/${named}${extension}`)
-          .sort((a, b) => Number(a.endsWith('.cbz')) - Number(b.endsWith('.cbz')))
+        ['.webp', '.mokuro', '.cbz'].map((extension) => `delete S/${named}${extension}`)
       );
     });
 

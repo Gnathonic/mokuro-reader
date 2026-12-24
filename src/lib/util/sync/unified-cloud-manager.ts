@@ -110,6 +110,36 @@ import {
   splitLayerSidecarName
 } from './syncable-file';
 
+/**
+ * The order the files of a volume are deleted in: layers, cover, main, archive. By the
+ * archive the next delete finds the rest, and the main may be all that tells whose they
+ * are (`ownsFilesAt`). Of a file and its `.gz` the plain one, which everybody reads,
+ * goes last.
+ */
+function inDeleteOrder(files: CloudFileMetadata[]): CloudFileMetadata[] {
+  const keyOf = ({ path }: CloudFileMetadata) => [
+    Number(isCbzFile(path)),
+    -foldStem(stripManagedFileExtension(path)).length, // a layer's has its id too
+    Number(isMokuroSidecarPath(path)),
+    -path.length
+  ];
+  return files
+    .map((file) => ({ file, key: keyOf(file) }))
+    .sort((a, b) => a.key.map((n, i) => n - b.key[i]).find(Boolean) ?? 0)
+    .map(({ file }) => file);
+}
+
+/**
+ * Does this server delete an archive's sidecars with it? mokuro-bunko does, over WebDAV,
+ * and only there is `editLayerSync` reported: the marker of a Bunko that works on a plain
+ * store turns `serverCompilesMetadata` on too, and that store deletes one file at a time.
+ */
+function deletesSidecarsWithArchive(provider: SyncProvider): boolean {
+  if (provider.type !== 'webdav') return false;
+  const { serverCompilesMetadata, editLayerSync } = provider.getStatus();
+  return serverCompilesMetadata === true && editLayerSync !== undefined;
+}
+
 /** A managed sidecar whose CONTENT embeds the volume's title/series. */
 function isMokuroSidecarPath(path: string): boolean {
   const lower = normalizeCloudPath(path).toLowerCase();
@@ -292,6 +322,14 @@ export interface SeriesDeleteResult {
   pageFoldersKept?: number;
   /** The folder stays for a subfolder that may hold other files (`SeriesListing.otherFolders`). */
   otherFoldersKept?: true;
+}
+
+/** The file that ended the delete of a volume ({@link UnifiedCloudManager.deleteVolumeFiles}). */
+interface FileLeft {
+  file: CloudFileMetadata;
+  error: unknown;
+  /** What became of the archive it belongs to. Null: it is one, or there is none. */
+  archive: 'stayed' | 'went' | null;
 }
 
 /** The library something was decided about, and whether the app still has it. */
@@ -1186,12 +1224,53 @@ class UnifiedCloudManager implements LibraryManager {
   }
 
   /**
-   * Delete a backed-up volume and ALL its managed cloud files (archive + sidecars).
+   * Delete the files of ONE volume, `inDeleteOrder`. The first that will not go ends it and
+   * is answered: the archive goes only when every sidecar in `files` is gone, or no later
+   * delete would find that one. A file that is gone already is no failure. `gone` takes in
+   * what went, for two archives of one name share their sidecars.
+   *
+   * A mokuro-bunko may refuse this account a sidecar and not the archive
+   * ({@link deletesSidecarsWithArchive}). Such a refusal lasts, so it doesn't hold the
+   * archive, which takes the sidecar along. One the server left is answered too.
+   */
+  private async deleteVolumeFiles(
+    library: OpenLibrary,
+    folderTitle: string,
+    files: CloudFileMetadata[],
+    gone = new Set<CloudFileMetadata>()
+  ): Promise<FileLeft | null> {
+    const { provider } = library;
+    const hasArchive = files.some(({ path }) => isCbzFile(path));
+    const refused: FileLeft[] = [];
+    for (const file of inDeleteOrder(files)) {
+      try {
+        await this.deleteFileIdempotent(library, file);
+        gone.add(file);
+      } catch (error) {
+        console.error(`Failed to delete ${file.path}:`, error);
+        const isSidecar = hasArchive && !isCbzFile(file.path);
+        const isDenied = error instanceof ProviderError && error.code === 'PERMISSION_DENIED';
+        if (!isSidecar || !isDenied || !deletesSidecarsWithArchive(provider)) {
+          return { file, error, archive: isSidecar ? 'stayed' : null };
+        }
+        refused.push({ file, error, archive: 'went' });
+      }
+    }
+    if (refused.length === 0) return null;
+    const listing = await listSeriesNow(provider, folderTitle).catch(() => null);
+    if (!listing || !library.isOpen()) return null;
+    const left = new Set((listing.filed ?? listing.files).map(({ fileId }) => fileId));
+    return refused.find(({ file }) => left.has(file.fileId)) ?? null;
+  }
+
+  /**
+   * Delete a backed-up volume and its managed cloud files (archive + sidecars).
    * deleteFile() removes only a single node, which leaves the .mokuro and thumbnail
-   * sidecars orphaned. Sidecars are deleted first and the .cbz archive last, so a
-   * sidecar failure leaves the volume still marked backed-up (and retryable) rather
-   * than half-deleted. Returns how many files it deleted: none when the backup the
-   * folded lookup finds is another volume's.
+   * sidecars orphaned. The archive goes last, and stays when a sidecar will not go
+   * ({@link deleteVolumeFiles}): the volume still counts as backed up, and the same delete
+   * can be tried again. That throws, and the message says what is still there. A layer
+   * that no row of this device vouches for is left, and holds nothing. Returns how many
+   * files went: none when the backup the folded lookup finds is another volume's.
    *
    * What it deletes is looked up twice, in the list the user saw and in a fresh one
    * ({@link checkBeforeDelete}). Unless both find the same archives (without one, every file
@@ -1232,32 +1311,19 @@ class UnifiedCloudManager implements LibraryManager {
       await this.assertArchiveMayGo(provider, archive, { volumeUuid });
     }
 
-    const ordered = [...files].sort(
-      (a, b) => Number(isCbzFile(a.path)) - Number(isCbzFile(b.path))
-    );
-
-    const failures: string[] = [];
-    let refusal: ProviderError | null = null;
-    for (const file of ordered) {
-      try {
-        await this.deleteListed(library, file);
-      } catch (error) {
-        if (isRefusal(error)) refusal ??= error;
-        failures.push(`${file.path}: ${error instanceof Error ? error.message : 'error'}`);
-      }
-    }
-
-    if (refusal) throw refusal;
-    if (failures.length > 0) {
-      throw new Error(
-        `Failed to delete ${failures.length} of ${files.length} file(s): ${failures.join('; ')}`
-      );
-    }
+    const left = await this.deleteVolumeFiles(library, folderTitle, files);
+    const refusal =
+      left &&
+      (isRefusal(left.error)
+        ? left.error
+        : pageFolderRefusal.fileLeft(provider, basenameOfPath(left.file.path), left.archive));
+    if (refusal && left?.archive !== 'went') throw refusal;
 
     await this.cleanupSeriesFileIfFolderEmptied(library, folderTitle);
     // When the folder still holds volumes, its series.json now lists one too
     // many; either way the catalog's counts and freshness moved.
     await this.scheduleMetadataMaintenance([seriesTitle]);
+    if (refusal) throw refusal;
     return files.length;
   }
 
@@ -3703,7 +3769,7 @@ class UnifiedCloudManager implements LibraryManager {
 
   /**
    * A series delete that may not take the folder: its archives, each with its
-   * own sidecars and last, one file at a time. A volume with a page folder stays
+   * own sidecars and last ({@link deleteVolumeFiles}). A volume with a page folder stays
    * whole, archive included, and so does every file no archive claims. `shared`:
    * see `SeriesListing`; what lies deeper is another series'.
    */
@@ -3728,7 +3794,9 @@ class UnifiedCloudManager implements LibraryManager {
       const isDirect = direct.includes(archive);
       // This volume has both copies.
       if (isDirect && pageFolderOfVolume(pageFolders, basenameOfPath(base))) continue;
-      const layers = isDirect ? layerFilesOfVolume(direct, basenameOfPath(base)) : [];
+      const folder = base.slice(0, base.lastIndexOf('/'));
+      const beside = files.filter((file) => isDirectlyInFolder(file.path, folder));
+      const layers = layerFilesOfVolume(beside, basenameOfPath(base));
       const key = normalizeVolumeTitleKey(base);
       const sidecars = files.filter(
         (file) =>
@@ -3739,10 +3807,13 @@ class UnifiedCloudManager implements LibraryManager {
       );
       try {
         await this.assertArchiveMayGo(provider, archive);
-        for (const file of [...sidecars, archive]) {
-          await this.deleteFileIdempotent(library, file);
-          gone.add(file);
-        }
+        const left = await this.deleteVolumeFiles(
+          library,
+          folderTitle,
+          [...sidecars, archive],
+          gone
+        );
+        if (left) throw left.error;
         succeeded += 1;
       } catch (error) {
         console.error(`Failed to delete ${archive.path}:`, error);
@@ -3773,70 +3844,47 @@ class UnifiedCloudManager implements LibraryManager {
       return { succeeded: 0, failed: 0 };
     }
 
-    const archives: CloudFileMetadata[] = [];
-    const nonArchivesByBase = new Map<string, CloudFileMetadata[]>();
-    for (const file of seriesVolumes) {
-      if (file.path.toLowerCase().endsWith('.cbz')) {
-        archives.push(file);
-        continue;
-      }
-      const base = stripManagedFileExtension(file.path);
-      const existing = nonArchivesByBase.get(base);
-      if (existing) {
-        existing.push(file);
-      } else {
-        nonArchivesByBase.set(base, [file]);
-      }
-    }
-
-    const orderedSeriesVolumes: CloudFileMetadata[] = [];
-    for (const archive of archives) {
-      orderedSeriesVolumes.push(archive);
-      const base = stripManagedFileExtension(archive.path);
-      const related = nonArchivesByBase.get(base);
-      if (related && related.length > 0) {
-        orderedSeriesVolumes.push(...related);
-        nonArchivesByBase.delete(base);
-      }
-    }
-    for (const leftovers of nonArchivesByBase.values()) {
-      orderedSeriesVolumes.push(...leftovers);
-    }
-
     // The counts are VOLUMES, not files: a volume is its archive, and its
     // `.mokuro`, layer files (`<stem>.<layer>.mokuro`) and thumbnail belong to
     // it. Files no archive claims (`series.json`) are not volumes.
-    const archiveBases = archives.map((archive) => stripManagedFileExtension(archive.path));
-    const volumeOf = (file: CloudFileMetadata): string | null => {
-      const base = stripManagedFileExtension(file.path);
+    const archives = seriesVolumes.filter((file) => isCbzFile(file.path));
+    const keyOf = ({ path }: CloudFileMetadata) =>
+      normalizeVolumeTitleKey(stripManagedFileExtension(path));
+    const archiveKeys = archives.map(keyOf);
+    /** Of the archives it may belong to the one with the longest name. */
+    const ownerOf = (file: CloudFileMetadata): string | null => {
+      const key = keyOf(file);
       let owner: string | null = null;
-      for (const archiveBase of archiveBases) {
-        if (base === archiveBase) return archiveBase;
-        if (base.startsWith(`${archiveBase}.`) && archiveBase.length > (owner?.length ?? -1)) {
-          owner = archiveBase;
-        }
+      for (const archiveKey of archiveKeys) {
+        if (key !== archiveKey && !key.startsWith(`${archiveKey}.`)) continue;
+        if (archiveKey.length > (owner?.length ?? -1)) owner = archiveKey;
       }
       return owner;
     };
 
     // Helper to delete files individually
     const deleteFilesIndividually = async (): Promise<{ succeeded: number; failed: number }> => {
-      const failedVolumes = new Set<string>();
+      let failed = 0;
       let refusal: ProviderError | null = null;
+      const others = seriesVolumes.filter((file) => !isCbzFile(file.path));
+      const owners = new Map(others.map((file) => [file, ownerOf(file)]));
+      // Two archives of one name share their sidecars, which went with the first.
+      const gone = new Set<CloudFileMetadata>();
+      const remove = async (files: CloudFileMetadata[]) => {
+        const left = await this.deleteVolumeFiles(library, seriesTitle, files, gone);
+        if (left && isRefusal(left.error)) refusal ??= left.error;
+        return !left;
+      };
 
-      for (const volume of orderedSeriesVolumes) {
-        try {
-          await this.deleteListed(library, volume);
-        } catch (error) {
-          console.error(`Failed to delete ${volume.path}:`, error);
-          if (isRefusal(error)) refusal ??= error;
-          const owner = volumeOf(volume);
-          if (owner !== null) failedVolumes.add(owner);
-        }
+      for (const archive of archives) {
+        const key = keyOf(archive);
+        const sidecars = others.filter((file) => owners.get(file) === key && !gone.has(file));
+        if (!(await remove([...sidecars, archive]))) failed += 1;
       }
+      for (const file of others) if (owners.get(file) === null) await remove([file]);
 
       if (refusal) throw refusal;
-      return { succeeded: archiveBases.length - failedVolumes.size, failed: failedVolumes.size };
+      return { succeeded: archives.length - failed, failed };
     };
 
     // Check if provider has a deleteSeriesFolder method
@@ -3847,12 +3895,12 @@ class UnifiedCloudManager implements LibraryManager {
         // Remove all volumes from cache
         const cache = this.cacheOf(library);
         if (cache && cache.removeById) {
-          for (const volume of orderedSeriesVolumes) {
+          for (const volume of seriesVolumes) {
             cache.removeById(volume.fileId);
           }
         }
 
-        return { succeeded: archiveBases.length, failed: 0 };
+        return { succeeded: archives.length, failed: 0 };
       } catch (error: unknown) {
         // No one folder is this series: its files go, and no folder does.
         if (error instanceof ProviderError && error.code === 'FOLDER_NOT_FOUND') {
@@ -3873,7 +3921,7 @@ class UnifiedCloudManager implements LibraryManager {
 
         console.error(`Failed to delete series folder:`, error);
         if (isRefusal(error)) throw error;
-        return { succeeded: 0, failed: archiveBases.length };
+        return { succeeded: 0, failed: archives.length };
       }
     } else {
       // Provider doesn't support folder deletion - delete files individually

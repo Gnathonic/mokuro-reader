@@ -511,13 +511,15 @@ describe('a page folder is never changed', () => {
     expect(changes()).toEqual([]);
   });
 
-  it('by a series delete that has to go file by file', async () => {
+  it('by a series delete that has to go file by file: the cloud manager lists it first', async () => {
     await connect(new DavServer(['S/Vol 2.cbz']));
     await provider.listLibrary();
     server.file('S/Vol 1/001.jpg');
     server.intercept = ({ method, path }) =>
       method === 'DELETE' && path.endsWith('/S') ? new Response('', { status: 405 }) : undefined;
-    await expect(provider.deleteSeriesFolder('S')).rejects.toMatchObject({ code: 'PAGE_FOLDER' });
+    await expect(provider.deleteSeriesFolder('S')).rejects.toMatchObject({
+      code: 'FOLDER_DELETE_REFUSED'
+    });
     expect(changes().map(({ path }) => path)).toEqual(['/mokuro-reader/S']);
     expect(server.nodes.has('/mokuro-reader/S/Vol 2.cbz')).toBe(true);
   });

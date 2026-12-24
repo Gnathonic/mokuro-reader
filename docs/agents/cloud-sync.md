@@ -208,6 +208,20 @@ that series' volumes, and same-named subfolders of two series pair with each oth
 so one delete or rename takes the files of both. Only what lies IN a page folder is
 filed by its whole ancestry instead (`filedUnder`): it is no series' file.
 
+**A delete takes a volume's archive last, and only when the rest is gone** (`deleteVolumeFiles`,
+the one way for a volume and for a series that goes file by file). By the archive the next delete
+finds the rest: a layer without one can never be deleted from the app. Order: layers, cover, main
+(it may be all that tells whose the files are, `ownsFilesAt`), archive. The first file that will not
+go ends the delete of that volume; `NOT_FOUND` is no failure. A volume says which file it was
+(`FILE_LEFT`), a series counts the volume as failed. A series folder that a provider cannot delete
+whole is `FOLDER_DELETE_REFUSED`, never a loop of its own.
+One exception: a mokuro-bunko over WebDAV deletes the sidecars with the archive, and may refuse an
+account a sidecar whose archive it may delete (every layer to an uploader, before 0.5.2). There a
+`PERMISSION_DENIED` on a sidecar does not hold the archive, and a listing afterwards says whether the
+file went. A cloud-direct marker is no such server (`editLayerSync` is absent).
+A layer that no row here vouches for is not the delete's, so it holds nothing and stays: after a
+failed cloud delete with "Also forget …", the local rows are gone and the next delete leaves the layers.
+
 **A rename to another spelling of one name** (`Vol 1.cbz` to `vol 1.cbz`) must never
 copy and then delete: on a case-insensitive store both are one file. The Local Folder
 provider asks the folder's own listing (`isListedExactly`), since a lookup by name

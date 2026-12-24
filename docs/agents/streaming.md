@@ -205,8 +205,9 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   manager (the upload worker, layer sync) asks them itself.
 - What a delete or rename looks through for a volume's files is `volumeFilesIn`: the series folder without the files
   a page folder uses. So no rule there can pick one, move it or delete it.
-- A refusal (`isRefusal`) is a `ProviderError` with code `PAGE_FOLDER` or `LISTING_FAILED` and a message for the user:
-  show it as it is, never as a count of failures. One in the middle of a delete is thrown once the rest was tried.
+- A refusal (`isRefusal`) is a `ProviderError` with code `PAGE_FOLDER`, `LISTING_FAILED` or `FILE_LEFT` and a message
+  for the user: show it as it is, never as a count of failures. One in the middle of the delete of a series is thrown
+  once its other volumes were tried.
 - **A delete takes what the screen showed, or nothing.** Every delete lists the series afresh first
   (`checkBeforeDelete`). When that fails, or lacks an archive that was shown for that volume or series (the same file
   under the same path), nothing is deleted; the fresh list replaces the shown one, and the user reads that it has

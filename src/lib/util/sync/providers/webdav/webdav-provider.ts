@@ -2247,17 +2247,6 @@ export class WebDAVProvider implements SyncProvider {
     }
   }
 
-  /**
-   * An operation of several requests keeps to the client it began with: the user may
-   * sign in to another account between two of them. What it does through other methods
-   * asks here first.
-   */
-  private assertStill(client: WebDAVClient): void {
-    if (this.client !== client) {
-      throw new ProviderError('Signed out meanwhile', 'webdav', 'NOT_AUTHENTICATED', true);
-    }
-  }
-
   async deleteFile(file: import('../../provider-interface').CloudFileMetadata): Promise<void> {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
@@ -2501,8 +2490,7 @@ export class WebDAVProvider implements SyncProvider {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
-      // 401 goes through the central write-failure policy; 405/409 fall
-      // through to the per-file deletion fallback below (unchanged behavior).
+      // 401 goes through the central write-failure policy.
       const kind = classifyWriteError(errorMessage);
       if (kind === 'auth') {
         this.handleWriteFailure(kind, 'Delete permission denied - server is read-only');
@@ -2510,99 +2498,30 @@ export class WebDAVProvider implements SyncProvider {
       // A 403 on the COLLECTION says nothing about the files in it:
       // mokuro-bunko refuses a top-level folder DELETE for ownership-based
       // (uploader) accounts while allowing them to delete each file they own.
+      // Nor does a 405 or 409, from a server that deletes no collection.
       // So no demotion here — the caller deletes file by file (each file's
       // own 403, if any, goes through the policy as usual) and counts the
       // volumes that went (`unifiedCloudManager.deleteSeriesFolder`).
-      if (kind === 'permission') {
+      if (kind === 'permission' || kind === 'readonly' || /\b409\b|Conflict/.test(errorMessage)) {
         throw new ProviderError(
           `Series folder delete refused, delete its files one by one: ${errorMessage}`,
           'webdav',
           'FOLDER_DELETE_REFUSED',
           false,
           false,
-          'permission'
+          kind === 'permission' ? 'permission' : 'unknown'
         );
       }
 
-      const needsPerFileFallback =
-        errorMessage.includes('405') ||
-        errorMessage.includes('409') ||
-        errorMessage.includes('Method Not Allowed') ||
-        errorMessage.includes('Conflict');
-
-      if (!needsPerFileFallback) {
-        throw new ProviderError(
-          `Failed to delete series folder: ${errorMessage}`,
-          'webdav',
-          'DELETE_FAILED',
-          false,
-          true,
-          'unknown'
-        );
-      }
+      throw new ProviderError(
+        `Failed to delete series folder: ${errorMessage}`,
+        'webdav',
+        'DELETE_FAILED',
+        false,
+        true,
+        'unknown'
+      );
     }
-
-    // Fallback path for servers that reject collection DELETE:
-    // delete each archive first, then its sidecars.
-    const seriesFiles = await this.filesBelow(normalizedSeriesTitle);
-    this.assertStill(client);
-
-    const getBasePath = (path: string): string => {
-      const lower = path.toLowerCase();
-      if (lower.endsWith('.cbz')) return path.slice(0, -4);
-      if (lower.endsWith('.mokuro.gz')) return path.slice(0, -10);
-      if (lower.endsWith('.mokuro')) return path.slice(0, -7);
-      if (lower.endsWith('.jpeg')) return path.slice(0, -5);
-      if (lower.endsWith('.webp')) return path.slice(0, -5);
-      if (lower.endsWith('.jpg')) return path.slice(0, -4);
-      return path;
-    };
-
-    const archives: CloudFileMetadata[] = [];
-    const nonArchivesByBase = new Map<string, CloudFileMetadata[]>();
-    for (const file of seriesFiles) {
-      if (file.path.toLowerCase().endsWith('.cbz')) {
-        archives.push(file);
-        continue;
-      }
-      const base = getBasePath(file.path);
-      const existing = nonArchivesByBase.get(base);
-      if (existing) {
-        existing.push(file);
-      } else {
-        nonArchivesByBase.set(base, [file]);
-      }
-    }
-
-    const orderedSeriesFiles: CloudFileMetadata[] = [];
-    for (const archive of archives) {
-      orderedSeriesFiles.push(archive);
-      const base = getBasePath(archive.path);
-      const related = nonArchivesByBase.get(base);
-      if (related && related.length > 0) {
-        orderedSeriesFiles.push(...related);
-        nonArchivesByBase.delete(base);
-      }
-    }
-    for (const leftovers of nonArchivesByBase.values()) {
-      orderedSeriesFiles.push(...leftovers);
-    }
-
-    for (const file of orderedSeriesFiles) {
-      this.assertStill(client);
-      await this.deleteFile(file);
-    }
-
-    // Best-effort cleanup of now-empty series directory.
-    try {
-      await client.deleteFile(folderPath);
-    } catch {
-      // Some servers auto-remove empty collections, others keep them.
-    }
-
-    console.log(
-      `✅ Deleted series '${seriesTitle}' from WebDAV (${orderedSeriesFiles.length} files via fallback)`
-    );
   }
 
   /**

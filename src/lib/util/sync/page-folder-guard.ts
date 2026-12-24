@@ -24,12 +24,16 @@ export const PAGE_FOLDER_CODE = 'PAGE_FOLDER';
  * had it, or is not in the account that is signed in now. Nothing (more) was changed.
  */
 export const LISTING_FAILED_CODE = 'LISTING_FAILED';
+/** `ProviderError.code`: a volume was deleted but for the file that the message names. */
+export const FILE_LEFT_CODE = 'FILE_LEFT';
 
 /** Refused with a message for the user: show it as it is, never as a count or a failure. */
 export function isRefusal(error: unknown): error is ProviderError {
   return (
     error instanceof ProviderError &&
-    (error.code === PAGE_FOLDER_CODE || error.code === LISTING_FAILED_CODE)
+    (error.code === PAGE_FOLDER_CODE ||
+      error.code === LISTING_FAILED_CODE ||
+      error.code === FILE_LEFT_CODE)
   );
 }
 
@@ -240,6 +244,20 @@ export const pageFolderRefusal = {
       `This device is no longer signed in to that account in ${provider.name}. The rest was left as it was.`,
       LISTING_FAILED_CODE
     ),
+  /** `archive`: what became of the one the file `name` belongs to; null: it is one, or there is none. */
+  fileLeft: (provider: Named, name: string, archive: 'stayed' | 'went' | null) => {
+    const there = `in ${provider.name} itself`;
+    return refuse(
+      provider,
+      archive === 'went'
+        ? `The archive was deleted in ${provider.name}, but '${name}' is still there. Delete it ${there}.`
+        : archive === 'stayed'
+          ? `'${name}' could not be deleted in ${provider.name}, so the archive stays there too. ` +
+            `Try again, or delete the volume ${there}.`
+          : `'${name}' could not be deleted in ${provider.name}. Try again, or delete it ${there}.`,
+      FILE_LEFT_CODE
+    );
+  },
   /** `title`: of a volume whose files in the list are not those that are there now. */
   listChanged: (provider: Named, title: string) =>
     refuse(
