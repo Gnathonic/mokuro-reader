@@ -421,9 +421,26 @@ destination, for every lookup folds. They are no occupants: the collision gate
 leaves them out by file id, so an overwrite never clears them. The main is then
 written over where it is listed and moved LAST instead of deleted, since a
 case-insensitive store has one file for both names; only a store that lists
-another file at the new name gets the PUT there and the delete. A store that
-refuses the move because it finds the file itself (`moveFile`) keeps the listed
-spelling, and the rename is done.
+another file at the new name gets the PUT there and the delete. A WebDAV server
+that refuses the move because it finds the file itself (`moveFile`) keeps the
+listed spelling, and the rename is done.
+
+Another volume's files at the new name are occupants, before the first write, as
+the STORE compares names: where it ignores case, `Vol 2.cbz` is the file a rename
+to `vol 2` lands on, and an overwrite clears that volume's files however each is
+spelled; elsewhere it stays beside it, and no overwrite may touch it. Two unicode
+forms of one name count as one name on every store. The store says which (`ignoresCase`: by provider type, and a WebDAV server or a disk is
+asked for a listed file by another spelling, only when one is in question). Never
+decide it from the listing: an overwrite that stops half way, or a series half
+moved, removes the second spelling that showed it. An overwrite clears only files
+at the new name; the sweep it starts from folds spaces too. An archive there is
+another volume's even when only a cover or a layer of this one has yet to move
+(its own moves last). Two files of the volume that would take one name (two of one
+name on Drive or MEGA) are refused before the first write too (`DUPLICATE_FILES`).
+
+A delete or rename that knows its volume (`volumeUuid`) never takes a file spelled
+exactly like another volume of this device, though the lookup folds: with `Vol 1`
+renamed in the cloud already, `vol 1.cbz` is not its archive.
 
 `.mokuro` files themselves stay upstream format regardless of which layer
 produced them, plus the provenance blocks above. A layer that carries an

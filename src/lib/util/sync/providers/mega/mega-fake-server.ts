@@ -454,7 +454,15 @@ export class FakeMegaServer {
           if (!this.nodes.has(body.n)) return -9;
           return { f: this.descendants(body.n).map((h) => this.nodes.get(h)), ok: [] };
         }
-        return { f: [...this.nodes.values()], ok: [], s: [], u: [], sn: `sn${this.seq}` };
+        // Parents first: megajs links a node only to a parent it has read already.
+        const tree = this.descendants('').slice(1);
+        return {
+          f: tree.map((h) => this.nodes.get(h)),
+          ok: [],
+          s: [],
+          u: [],
+          sn: `sn${this.seq}`
+        };
       }
       case 'u': {
         const id = `ul${this.nextId++}`;

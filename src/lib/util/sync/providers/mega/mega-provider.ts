@@ -1293,9 +1293,10 @@ export class MegaProvider implements SyncProvider {
     );
   }
 
+  /** By `nodeId`: a megajs node has no `id`, which an entry without one would match. */
   private getNodeById(fileId: string): any | null {
-    const files = Object.values(this.storage.files || {});
-    return files.find((f: any) => (f.nodeId === fileId || f.id === fileId) && !f.directory) || null;
+    const files = Object.values(this.storage?.files || {});
+    return files.find((f: any) => f.nodeId === fileId && !f.directory) || null;
   }
 
   private async findFolderByPath(folderPath: string, rootFolder: any): Promise<any | null> {
@@ -1778,9 +1779,7 @@ export class MegaProvider implements SyncProvider {
         'STALE_TREE'
       );
     }
-    const node = (Object.values(this.storage?.files || {}) as any[]).find(
-      (f) => (f.nodeId === file.fileId || f.id === file.fileId) && !f.directory
-    );
+    const node = this.getNodeById(file.fileId);
     if (!node || !this.isLiveNode(node)) return null;
     const ts = node.timestamp;
     return {
@@ -1834,10 +1833,7 @@ export class MegaProvider implements SyncProvider {
 
     try {
       // Find the file by ID
-      const files = Object.values(this.storage.files || {});
-      const megaFile = files.find(
-        (f: any) => (f.nodeId === fileId || f.id === fileId) && !f.directory
-      );
+      const megaFile = this.getNodeById(fileId);
 
       if (!megaFile) {
         throw new Error('File not found');
@@ -1921,10 +1917,7 @@ export class MegaProvider implements SyncProvider {
       await retryWithCacheRefresh(
         async () => {
           // Find the file by ID
-          const files = Object.values(this.storage.files || {});
-          const megaFile = files.find(
-            (f: any) => (f.nodeId === fileId || f.id === fileId) && !f.directory
-          );
+          const megaFile = this.getNodeById(fileId);
 
           if (!megaFile) {
             // Typed: the shared layer treats an already-gone DELETE target as
@@ -1932,7 +1925,7 @@ export class MegaProvider implements SyncProvider {
             throw new ProviderError(`File not found: ${file.path}`, 'mega', 'NOT_FOUND');
           }
 
-          return this.raceLogout(
+          await this.raceLogout(
             new Promise<void>((resolve, reject) => {
               (megaFile as any).delete(true, (error: Error | null) => {
                 if (error) {
@@ -1940,15 +1933,21 @@ export class MegaProvider implements SyncProvider {
                 } else {
                   console.log(`✅ Deleted file from MEGA (${fileId})`);
                   resolve();
-                  // No manual storage.files cleanup: the sc stream applies the
-                  // delete (and a manual removal would crash its handler). megajs
-                  // only unlinks the node, so the listing skips it via
-                  // isLiveNode. The caller's cache update + the change listeners
-                  // keep the UI current.
                 }
               });
             })
           );
+          // megajs unlinks the node only when the sc packet arrives. Do it now,
+          // as renameFile mirrors a move: a rename onto this name would find the
+          // deleted file there. applyServerChanges then skips the packet, so its
+          // event is sent here. The node stays in storage.files, as megajs
+          // leaves it: the listing skips it via isLiveNode.
+          const node = this.current(megaFile);
+          const siblings = node.parent?.children;
+          if (siblings?.includes(node)) {
+            siblings.splice(siblings.indexOf(node), 1);
+            this.storage.emit('delete', node);
+          }
         },
         `Delete file ${fileId} from MEGA`,
         () => this.reinitialize()
@@ -2000,11 +1999,7 @@ export class MegaProvider implements SyncProvider {
           const targetChildren = await this.childrenOfNode(targetFolder);
           const existingTarget = targetChildren.find(
             (child: any) =>
-              !child.directory &&
-              child.name === newFileName &&
-              child !== megaFile &&
-              child.nodeId !== megaFile.nodeId &&
-              child.id !== megaFile.id
+              !child.directory && child.name === newFileName && !sameNode(child, megaFile)
           );
           if (existingTarget) {
             throw new ProviderError(
@@ -2112,11 +2107,7 @@ export class MegaProvider implements SyncProvider {
           const targetChildren = await this.childrenOfNode(targetParent);
           const conflictingFolder = targetChildren.find(
             (child: any) =>
-              child.directory &&
-              child.name === newFolderName &&
-              child !== sourceFolder &&
-              child.nodeId !== sourceFolder.nodeId &&
-              child.id !== sourceFolder.id
+              child.directory && child.name === newFolderName && !sameNode(child, sourceFolder)
           );
           if (conflictingFolder) {
             throw new ProviderError(
