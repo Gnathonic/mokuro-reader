@@ -1,15 +1,17 @@
 {
-  "about": "Prebuilt from mokuro-bunko's crates/bunko-web (see its README: cargo build --profile web, wasm-bindgen --target web; assets/ctc-steps.onnx). Never edit by hand: rebuild in bunko and copy, then update this file.",
-  "bunko_commit": "7a53edd124bc3e830c11f33ad4a57ad5d82ae65e",
-  "wasm_bindgen": "0.2.130",
-  "sha256": {
-    "bunko_web.d.ts": "071372031b77cc804bcf6167a5fbed56f7aac336be3f614e3f099d577edf2f32",
-    "bunko_web.js": "325713d68a7e08d37ccc9bd69f3fe3f0c109da490100e6d11ba3292adc3a6f7d",
-    "bunko_web_bg.wasm": "6859aa9b991d1ed7e875f4ac101ddce0319c6efe316ff45da25af264b05dcf2a",
-    "bunko_web_bg.wasm.d.ts": "7296acef2e2d18f316ccc8ab02f7438c5614cb9ae8276495b30e9a97849b6cce",
-    "ctc-steps.onnx": "8b46908d002a1a12064f4b31f94432fd5c04b486962c18a10404fae6d05a39a3"
-  },
-  "build": "RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Ctarget-feature=-reference-types,-multivalue\" cargo build -Zbuild-std=std,panic_abort --locked -p bunko-web --profile web --target wasm32-unknown-unknown",
+  "about": "mokuro-bunko's browser OCR (crates/bunko-web): its PP-OCR page reader and line layout compiled to wasm32, with the models run by onnxruntime-web. Built by `cargo xtask web-pack` and published as bunko-web-0.8.0-beta.2.tar.gz with every bunko release; Mokuro Reader vendors these files from there. Never edit by hand.",
+  "layout": 1,
+  "bunko_version": "0.8.0-beta.2",
+  "bunko_commit": "95e062e5693e3f9c1b45de618d6b261fa44f6e7c",
   "rustc": "1.99.1",
-  "target_note": "Build std and the crate without reference types to avoid WebKit crashes in externref table writes on iOS."
+  "wasm_bindgen": "0.2.130",
+  "build": "RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Ctarget-feature=-reference-types,-multivalue --remap-path-prefix=$WORKSPACE=/bunko --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$SYSROOT=/rust --remap-path-prefix=$TARGET_DIR=/target --remap-path-prefix=$BUILD_DIR=/build\" cargo build -Zbuild-std=std,panic_abort --locked -p bunko-web --profile web --target wasm32-unknown-unknown",
+  "target_note": "Build std and the crate without reference types to avoid WebKit crashes in externref table writes on iOS. The --remap-path-prefix flags make the bytes independent of where it is built (the wasm keeps source paths for panic locations): $WORKSPACE is the checkout, $CARGO_HOME cargo's home, $SYSROOT `rustc --print sysroot` (std is compiled from its rust-src), $TARGET_DIR and $BUILD_DIR cargo's target and build directories (`cargo metadata`: target_directory, build_directory; the same folder unless build-dir is set). Later flags win where prefixes nest.",
+  "sha256": {
+    "bunko_web.d.ts": "08549f63a73dcd6f55eebd2986137418c026afd0e6eca034927e5607d36930af",
+    "bunko_web.js": "633fd22bf65894bab8175b2b1c4344e828e473b7d80fd3d0643f41eaa632a97c",
+    "bunko_web_bg.wasm": "ed2e5c0ec483f1af19d7afba5a86a000f7543610ed36a7043771234848ffcdac",
+    "bunko_web_bg.wasm.d.ts": "41e33eb60383aee08142df095e2f438e090dc9b2025b9f3e24bf0988fe2a3b05",
+    "ctc-steps.onnx": "8b46908d002a1a12064f4b31f94432fd5c04b486962c18a10404fae6d05a39a3"
+  }
 }

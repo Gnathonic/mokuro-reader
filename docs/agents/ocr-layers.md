@@ -523,3 +523,59 @@ experimental client-side OCR/translation engines still lists, displays and
 deletes like any other layer — `KNOWN_ENGINE_IDS` (`reader/edit/layers.ts`)
 and `isTranslationLayerId` (`layer-kind.ts`) keep classifying those ids
 correctly on purpose, for devices that still have them in IndexedDB.
+
+### The in-browser OCR package (`src/lib/browser-ocr/bunko-web/`)
+
+The `ppocr-web` layer is made by bunko's own page reader compiled to WebAssembly
+(`workers/browser-ocr-worker.ts`). That code is mokuro-bunko's `bunko-web`
+package, which bunko builds and publishes with its releases: the asset
+`bunko-web-<version>.tar.gz` on the GitHub release `v<version>` of
+Gnathonic/mokuro-bunko, listed in that release's `SHA256SUMS`. Layout 1 is one
+directory `bunko-web/` holding exactly `bunko_web.js`, `bunko_web.d.ts`,
+`bunko_web_bg.wasm`, `bunko_web_bg.wasm.d.ts`, `ctc-steps.onnx` and `SOURCE.json`
+(`layout`, `bunko_version`, `bunko_commit`, the toolchain, and the sha256 of the
+five other files).
+
+- **The directory is never edited, rebuilt or copied into by hand.** A fix
+  belongs in bunko; the reader takes it with the next release.
+  `scripts/vendor-bunko-web.mjs` is the only writer: it replaces the directory
+  whole, byte-for-byte as published, `SOURCE.json` included (Prettier and
+  ESLint ignore the directory; svelte-check skips its `.js`).
+- What the copy came from is recorded BESIDE it, in
+  `src/lib/browser-ocr/bunko-web.provenance.json` (written by the script):
+  `origin` (`release` or `local`), the release tag and asset, the
+  tarball's sha256 and the sha256 of `SOURCE.json`.
+- **Offline check, in `npm test`** (`browser-ocr/models.test.ts` runs
+  `node scripts/vendor-bunko-web.mjs --check`): the directory holds exactly the
+  six files, `SOURCE.json` is the one the provenance pins, every file has the
+  digest `SOURCE.json` records. A hand edit, a partial copy, an extra file or a
+  re-recorded `SOURCE.json` fails it.
+- **Release check, in CI** (`ci.yml`, job `bunko-web`:
+  `--verify-release`): re-downloads the release named in the provenance and
+  compares the tarball's digest and every file. It needs no token, so fork PRs
+  run it; it is not part of `npm test`, so offline runs never need the network.
+  A copy no release carries exits 3 (`UNVERIFIED`) and fails the job.
+- The script treats the tarball as untrusted: only the six names under
+  `bunko-web/` (and that directory), regular files only, no traversal, absolute
+  or duplicate names, no links, size limits on the download and on what it
+  unpacks to, and nothing is replaced until every check passed. A layout number
+  other than 1 is refused: a new layout means updating the script first.
+- `--file <tarball>` vendors a local build (a bunko CI artifact, a test) with
+  `origin: local`. Such a copy fails the release check (exit 3), so CI flags
+  it: it is for trying a bunko change before its release, not for merging.
+- The copy before the first release (`origin: hand-built`, built on a
+  developer's machine from bunko `7a53edd` before bunko published the package)
+  was replaced by bunko v0.8.0-beta.2, the first release to carry the package.
+  The script no longer accepts a `hand-built` origin.
+
+**Moving to a newer bunko release**:
+
+1. `node scripts/vendor-bunko-web.mjs v<version>`. It downloads `SHA256SUMS`
+   and the asset, checks the tarball against it, `SOURCE.json`'s layout and
+   version against the tag, every file against `SOURCE.json`, then swaps the
+   directory and writes the provenance.
+2. `node scripts/vendor-bunko-web.mjs --verify-release` (should say
+   `identical to bunko release v<version>`), then the gates: the in-browser OCR
+   tests, `npm run build`, and the OCR on a real page if the engine changed
+   (Chrome and iOS Safari: the WebKit build flags live in `SOURCE.json`).
+3. Commit the directory and the provenance file together.
