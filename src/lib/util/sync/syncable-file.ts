@@ -239,6 +239,16 @@ export function foldStem(stem: string): string {
 }
 
 /**
+ * Is `volume`, the title inside a `.mokuro` file, the file's own name? A main has the
+ * title of its file. A layer has the title of its volume (`Vol 1` in `Vol 1.5.mokuro`),
+ * so this tells the two apart where no archive does.
+ */
+export function namesItself(basename: string, volume: unknown): boolean {
+  const base = stripMokuroExtension(basename)?.base;
+  return base !== undefined && typeof volume === 'string' && foldStem(volume) === foldStem(base);
+}
+
+/**
  * Sorts names that fold alike by how near they are to `title`: the name itself,
  * one that differs only in case or unicode form (a store may keep the old case of
  * a volume that was renamed), one that differs in spaces too.
