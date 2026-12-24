@@ -43,6 +43,69 @@ describe('uploadVolumeFiles', () => {
     expect(result.layers.map((l) => l.layerId)).toEqual(['gcv', 'edit']);
   });
 
+  describe('when the older archive had to be deleted first', () => {
+    // As mokuro-bunko does it: deleting an archive deletes the volume's sidecars.
+    const server = (fail?: (name: string, afterArchive: boolean) => Error | undefined) => {
+      const files = new Set(['Vol 1.cbz', 'Vol 1.mokuro']);
+      let afterArchive = false;
+      return {
+        files,
+        sidecar: async (f: { filename: string }) => {
+          const error = fail?.(f.filename, afterArchive);
+          if (error) throw error;
+          files.add(f.filename);
+          return {};
+        },
+        archive: async () => {
+          files.clear();
+          files.add('Vol 1.cbz');
+          afterArchive = true;
+          return { fileId: 'x', replacedByDelete: true };
+        }
+      };
+    };
+    const volume = () => ({
+      mokuro: file('Vol 1.mokuro'),
+      layers: [layer('gcv'), layer('edit')],
+      thumbnail: file('Vol 1.webp')
+    });
+
+    it('everything is there afterwards, each layer counted once', async () => {
+      const there = server();
+      const result = await uploadVolumeFiles(volume(), there);
+      expect([...there.files].sort()).toEqual([
+        'Vol 1.cbz',
+        'Vol 1.edit.mokuro',
+        'Vol 1.gcv.mokuro',
+        'Vol 1.mokuro',
+        'Vol 1.webp'
+      ]);
+      expect(result.layers.map((l) => l.layerId)).toEqual(['gcv', 'edit']);
+    });
+
+    it('a primary or cover that does not go up again fails the backup', async () => {
+      for (const name of ['Vol 1.mokuro', 'Vol 1.webp']) {
+        const there = server((f, after) => (after && f === name ? new Error('500') : undefined));
+        await expect(uploadVolumeFiles(volume(), there)).rejects.toThrow('500');
+      }
+    });
+
+    it('a layer that does not go up again is not counted as sent', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const there = server((f, after) =>
+        after && f.includes('.gcv.') ? new Error('500') : undefined
+      );
+      const result = await uploadVolumeFiles(volume(), there);
+      expect(result.layers.map((l) => l.layerId)).toEqual(['edit']);
+    });
+
+    it('nothing goes up twice when no archive was deleted', async () => {
+      const sidecar = vi.fn(async () => ({}));
+      await uploadVolumeFiles(volume(), { sidecar, archive: async () => ({ fileId: 'x' }) });
+      expect(sidecar).toHaveBeenCalledTimes(4);
+    });
+  });
+
   it('a refused edit layer leaves the backup standing and the layer unstamped', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const result = await uploadVolumeFiles(
