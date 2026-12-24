@@ -152,13 +152,30 @@ to `forgotAt` is taken over.
 
 - A winner WITHOUT the field keeps its word, finished or not: it is an older
   client's record, or a finish of the device's own.
-- On a finished record the field means one of two things. Before `completedAt`,
-  the finish is borrowed: a merge took it over, or it was kept where older
-  clients drop it (a Jump, or a page adopted in the open reader, before the end).
-  It goes again when a copy arrives that took finishes back since; an unfinished
-  copy without the field counts as one. Equal to `completedAt`, only the date is
-  a guess (a position at the volume's end): such a finish stays, is never taken
-  over, and its date gives way to a copy that knows of a finish no older.
+- On a finished record the field means that the finish is borrowed: a merge took
+  it over, or it was kept where older clients drop it (a Jump, or a page adopted
+  in the open reader, before the end). It goes again when a copy arrives that
+  took finishes back since; an unfinished copy without the field counts as one.
+- `finishGuessedAt` marks a volume finished by a position alone: another device
+  was at its end at that time. `completedAt` is that time too. The guess goes
+  with the page and is never taken over by a record on another page. The merge
+  sets it aside (`withoutGuess`), merges what the copies say otherwise, and lays
+  it on top: an earlier finish gives its date and is borrowed, and where that one
+  is taken back the guess remains, on its own date. A finish no older than the
+  guess replaces it. `finishClearedAt` beside a guess counts only up to just
+  before it. On one page the later of two guesses stands, and it goes where the
+  other copy took finishes back since. Only a finished record with
+  `finishClearedAt` holds the field.
+- In the FILE a guess stands as 1.12.4 writes one, `completedAt` and
+  `finishClearedAt` both at its time, and the two real dates go in `besideGuess`
+  (`guessFromFile`, `toJSON`). Never write it in another form: 1.12.4 reads any other
+  finished record with `finishClearedAt` as a borrowed finish, and takes the volume's
+  finish back with it. That version drops `besideGuess`; its copy says nothing beside
+  the guess, and the next merge with a copy that knows more puts the date back.
+  `mergeVolumePair` leaves `besideGuess` out of a tie, so both versions pick one record.
+  Known limits: beside 1.12.4, three devices with a forget, a finish and a "Jump" can
+  end unfinished (1 in about 460,000 random histories); and a date corrected in the
+  volume editor can lose to the first one if another device turned a page and syncs first.
 - A tie (one page, one stamp) picks its record without the field, since an older
   client does not see it and must pick the same one. Its finish has an order of
   its own where both copies carry the field (`lastWord`): the last thing that
@@ -218,7 +235,9 @@ visit (even while the reader was closed between two opens of it). After a
 restore a newer position elsewhere is an offer, never a silent move. A
 completion is held only while the visit could still be a look-up, and a
 restore drops it, but keeps a finish or an un-read that a sync merged in during
-the visit; offers, characters read and speed samples ignore look-up
+the visit. It takes finishes back (`finishClearedAt`) only up to the newest of the
+visit's own that was uploaded, so another device's from before that one goes too.
+Offers, characters read and speed samples ignore look-up
 views. "Last read" (smart sort, progress tracker) comes from history
 (`reading-history/last-read.ts`): the newest reading view, else a
 `lastProgressUpdate` from before the volume's first event (reading history

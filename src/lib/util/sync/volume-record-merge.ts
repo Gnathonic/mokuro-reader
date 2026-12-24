@@ -94,12 +94,14 @@ export interface FinishLike {
   completed?: boolean;
   completedAt?: string;
   finishClearedAt?: string;
+  finishGuessedAt?: string;
   lastProgressUpdate?: string;
 }
 
 /** What makes up a finish: carried over together, or dropped together. */
 const FINISH_FIELDS = ['completed', 'completedAt'] as const;
 type Finish = Pick<FinishLike, (typeof FINISH_FIELDS)[number]>;
+type FinishFields = Finish & Pick<FinishLike, 'finishClearedAt' | 'finishGuessedAt'>;
 
 /** The finish of `record`, a field it lacks named too: it must not stay behind. */
 const finishOf = (record: FinishLike): Finish =>
@@ -116,9 +118,17 @@ export function clearedAtOf(record: FinishLike): string | undefined {
   return record.completedAt ? new Date(0).toISOString() : record.lastProgressUpdate;
 }
 
-/** A finish dated by a position alone (`finishByPosition`): nobody's word on it. */
-const isGuessed = (record: FinishLike) =>
-  !!record.completed && stampMs(record.completedAt) <= stampMs(record.finishClearedAt);
+/**
+ * What `record` says of its finish apart from the guess, a position at the
+ * volume's end (`finishByPosition`): unfinished, unless the date is not the guess's.
+ */
+export function withoutGuess(record: FinishLike): FinishLike {
+  const { finishGuessedAt: guess, ...known } = record;
+  if (!guess) return record;
+  return stampMs(known.completedAt) === stampMs(guess)
+    ? { ...known, completed: false, completedAt: undefined }
+    : known;
+}
 
 /** A finish of the record's own, or an older client's. */
 export const ownsFinish = (record: FinishLike) => !!record.completed && !record.finishClearedAt;
@@ -145,7 +155,7 @@ function lastWord(a: FinishLike, b: FinishLike): FinishLike {
   }
   const rank = (record: FinishLike) => [
     lastChange(record),
-    record.completed ? (isGuessed(record) ? 0 : 1) : 2,
+    record.completed ? 1 : 2,
     stampMs(record.finishClearedAt)
   ];
   const [ranksA, ranksB] = [rank(a), rank(b)];
@@ -166,11 +176,44 @@ export function mergeFinish(
   forgotAt: string | undefined,
   /** Both copies are on the same page, set at the same time. */
   tied = false
-): Finish & Pick<FinishLike, 'finishClearedAt'> {
+): FinishFields {
+  const mine = withoutGuess(winner);
+  // Beside a winner without the field the loser counts as it stands.
+  const theirs = winner.finishClearedAt ? withoutGuess(loser) : loser;
+  const finish = mergeKnownFinish(mine, theirs, forgotAt, tied);
+  // A guess goes with the page. On one page either copy may have it: the later one
+  // stands, if it is later than all that the copies know of besides.
+  const bothSay = tied && !!winner.finishClearedAt && !!loser.finishClearedAt;
+  const fromLoser = bothSay && stampMs(loser.finishGuessedAt) > stampMs(winner.finishGuessedAt);
+  const guess = (fromLoser ? loser : winner).finishGuessedAt;
+  if (!guess) return finish;
+
+  const guessed = stampMs(guess);
+  if (bothSay) {
+    if (Math.max(lastChange(mine), lastChange(theirs)) >= guessed) return finish;
+  } else if (finish.completed && stampMs(finish.completedAt) >= guessed) {
+    return { ...finish, finishClearedAt: undefined };
+  }
+  // Finished all the same, on the date of a finish from before the guess if one is known.
+  return {
+    completed: true,
+    completedAt: finish.completed ? finish.completedAt : guess,
+    finishClearedAt: finish.finishClearedAt,
+    finishGuessedAt: guess
+  };
+}
+
+/** `mergeFinish` for what the two copies say apart from a guess. */
+function mergeKnownFinish(
+  winner: FinishLike,
+  loser: FinishLike,
+  forgotAt: string | undefined,
+  tied: boolean
+): FinishFields {
   const forgotten = stampMs(forgotAt);
   if (tied && winner.finishClearedAt && loser.finishClearedAt) {
     const last = lastWord(winner, loser);
-    if (last.completed && !isGuessed(last) && stampMs(last.completedAt) <= forgotten) {
+    if (last.completed && stampMs(last.completedAt) <= forgotten) {
       return { ...finishOf({}), completed: false, finishClearedAt: forgotAt };
     }
     return { ...finishOf(last), finishClearedAt: last.finishClearedAt };
@@ -195,18 +238,9 @@ export function mergeFinish(
 
   const held = stampMs(completedAt);
   const cleared = stampMs(finishClearedAt);
-  const says = isGuessed(loser) ? {} : loser;
-  const offered = stampMs(says.completedAt);
-  const clearedThere = Math.max(stampMs(clearedAtOf(says)), forgotten);
-
-  if (isGuessed(winner)) {
-    // The finish stays; its date gives way to a copy that knows of one.
-    const known = says.completed && offered >= held && offered > clearedThere;
-    return known
-      ? { ...finishOf(loser), finishClearedAt: undefined }
-      : { ...finishOf(winner), finishClearedAt };
-  }
-  const later = says.completed && offered > Math.max(held, cleared, clearedThere);
+  const offered = stampMs(loser.completedAt);
+  const clearedThere = Math.max(stampMs(clearedAtOf(loser)), forgotten);
+  const later = loser.completed && offered > Math.max(held, cleared, clearedThere);
   const takenBack = completed && held <= clearedThere;
   // Taken back as it was there: paging back from the end keeps the date.
   const finish = later || (takenBack && offered > forgotten) ? loser : takenBack ? {} : winner;

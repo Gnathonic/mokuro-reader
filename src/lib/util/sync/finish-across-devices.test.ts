@@ -42,6 +42,9 @@ function on(record: Copy, minute: number, act: () => void): VolumeData {
   act();
   return get(volumesWithTrash).v;
 }
+/** "Jump" to the volume's end, where another device was at `readAt`. */
+const jumpToEnd = (record: Copy, minute: number, readAt: number) =>
+  on(record, minute, () => jumpToPosition('v', PAGES, 2000, true, at(readAt), PAGES));
 const turn = (record: Copy, minute: number, page: number) =>
   on(record, minute, () => updateProgress('v', page, page * 10, page >= PAGES - 1, PAGES));
 const adopt = (record: Copy, from: VolumeData, completed?: boolean) =>
@@ -157,6 +160,29 @@ describe('a finish outlives a device that never heard of it', () => {
     expect(merge(turn(synced, 70, 41), merged)).toMatchObject({ ...FINISH, progress: 41 });
     // Nor to an older client's copy from before the "Jump".
     expect(merge(merged, older(turn(synced, 50, 41)))).toMatchObject(FINISH);
+    // Nor to a page turn of an older version on the device that jumps.
+    const jumpedFrom = jumpToEnd(older(turn(synced, 30, 41)), 60, 10);
+    expect(merge(jumpedFrom, adopt(synced, jumpedFrom))).toMatchObject(FINISH);
+    expect(merge(turn(synced, 70, 41), merge(jumpedFrom, finished))).toMatchObject(FINISH);
+  });
+
+  it('nor to a "Jump" to a later look at the end: the date is the one of the finish', () => {
+    const lookedAgain = turn(turn(finished, 40, 150), 45, PAGES);
+    expect(lookedAgain).toMatchObject({ ...FINISH, lastProgressUpdate: iso(45) });
+    const jumped = jumpToEnd(synced, 60, 45);
+    expect(jumped).toMatchObject({ completed: true, completedAt: iso(45) });
+    const merged = merge(jumped, lookedAgain);
+    expect(merged).toMatchObject({ ...FINISH, lastProgressUpdate: iso(60) });
+    // A device that missed all of it.
+    expect(merge(turn(synced, 70, 41), merged)).toMatchObject({ ...FINISH, progress: 41 });
+    // It is borrowed: where it was taken back since, the later look at the end remains.
+    const unreadThere = unread(finished, 30);
+    const guessed = { completed: true, completedAt: iso(45) };
+    expect(merge(merged, unreadThere)).toMatchObject(guessed);
+    // Also where the device that jumps knows of that.
+    const jumpedSince = jumpToEnd(unreadThere, 60, 45);
+    expect(merge(jumpedSince, lookedAgain)).toMatchObject(guessed);
+    expect(merge(turn(synced, 70, 41), merge(jumpedSince, finished))).toMatchObject(NONE);
   });
 
   it('but not an older client that turned the last page: its word stands', () => {
@@ -266,6 +292,19 @@ describe('what was taken back stays so', () => {
     expect(merge(reading, turn(synced, 14, PAGES))).toMatchObject({ completed: false });
   });
 
+  it('by "Mark as unread" after a "Jump" to the end', () => {
+    const taken = unread(jumpToEnd(synced, 60, 45), 70);
+    expect(merge(taken, turn(turn(finished, 40, 150), 45, PAGES))).toMatchObject(NONE);
+  });
+
+  it('by a forget, where another device had gone to the end by "Jump"', () => {
+    const jumped = jumpToEnd(synced, 15, 10);
+    const forgotten = on(finished, 20, () => deleteVolume('v'));
+    const readAgain = merge(turn(forgotten, 30, 20), jumped);
+    expect(readAgain).toMatchObject({ ...NONE, progress: 20 });
+    expect(merge(adopt(jumped, readAgain), readAgain)).toMatchObject(NONE);
+  });
+
   it('and a finish made after it counts', () => {
     const again = turn(turn(unread(finished, 20), 25, 1), 90, PAGES);
     expect(merge(turn(unread(finished, 20), 95, 3), again)).toMatchObject({
@@ -306,6 +345,20 @@ describe('two or three devices settle on one record', () => {
     return { sync, settle };
   }
 
+  /** Three devices settle on `expected` whoever syncs first. */
+  function inAnyOrder(three: VolumeData[], expected: object) {
+    for (const order of [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0]
+    ]) {
+      expect(fleet(order.map((i) => three[i])).settle(), `${order}`).toMatchObject(expected);
+    }
+  }
+
   it('on the same page, whatever each knows of its finish', () => {
     const other = turn(synced, 14, PAGES);
     const kept = adopt(merge(turn(synced, 12, 41), finished), other);
@@ -314,6 +367,87 @@ describe('two or three devices settle on one record', () => {
       completed: true,
       completedAt: iso(14)
     });
+  });
+
+  it('on the date of the finish, not the one a "Jump" guessed, whoever syncs first', () => {
+    const lookedAgain = turn(turn(finished, 40, 150), 45, PAGES);
+    const jumped = jumpToEnd(synced, 60, 45);
+    const nothing = adopt(synced, jumped);
+    expect(nothing).toMatchObject({ completed: false, finishClearedAt: new Date(0).toISOString() });
+    inAnyOrder([jumped, lookedAgain, nothing], FINISH);
+    // Beside a copy that knows of nothing, the guess is all there is.
+    expect(merge(jumped, nothing)).toMatchObject({ completed: true, completedAt: iso(45) });
+  });
+
+  it('that stays finished where a "Jump" guessed so after the finish was taken back', () => {
+    const guessed = { completed: true, completedAt: iso(45) };
+    const lookedAgain = turn(turn(finished, 40, 150), 45, PAGES);
+    const jumped = jumpToEnd(synced, 60, 45);
+    // An older client's page turn may have taken the finish of minute 10 back.
+    const olderTurn = older(turn(synced, 30, 41));
+    inAnyOrder([lookedAgain, jumped, olderTurn], { completed: true });
+    inAnyOrder([lookedAgain, jumped, adopt(olderTurn, jumped)], guessed);
+
+    const unreadThere = unread(finished, 20);
+    const jumpedSince = jumpToEnd(unreadThere, 60, 45);
+    inAnyOrder([finished, unreadThere, jumpedSince], guessed);
+
+    // In progress since before `finishClearedAt`: the page was adopted elsewhere.
+    const inProgress = older(synced);
+    const jumpedFrom = jumpToEnd(inProgress, 60, 45);
+    expect(merge(jumpedFrom, adopt(inProgress, jumpedFrom))).toMatchObject(guessed);
+  });
+
+  it('that stays finished on a guess as 1.12.4 writes it: no field, both dates the same', () => {
+    const guessed = { completed: true, completedAt: iso(45) };
+    const { finishGuessedAt, ...rest } = jumpToEnd(synced, 60, 45);
+    expect(finishGuessedAt).toBe(iso(45));
+    const jumped = new VolumeData({ ...rest, finishClearedAt: iso(45) } as object);
+    expect(jumped.finishGuessedAt).toBe(iso(45));
+    inAnyOrder([jumped, turn(synced, 30, 41), adopt(synced, jumped)], guessed);
+    inAnyOrder([jumped, unread(finished, 20), finished], guessed);
+    // Un-read since: that goes with it, too.
+    inAnyOrder([jumped, unread(jumped, 70), synced], NONE);
+  });
+
+  it('beside 1.12.4, which reads a guess as its own and drops what stands beside it', () => {
+    const guessed = { completed: true, completedAt: iso(45) };
+    const file = (record: VolumeData) => JSON.parse(bytes(record));
+    const through1124 = (record: VolumeData) =>
+      new VolumeData({ ...file(record), besideGuess: undefined });
+    const lookedAgain = turn(turn(finished, 40, 150), 45, PAGES);
+    const jumped = jumpToEnd(synced, 60, 45);
+    const dated = merge(jumped, lookedAgain);
+    expect(dated).toMatchObject(FINISH);
+    for (const record of [jumped, dated]) {
+      expect(file(record)).toMatchObject({ ...guessed, finishClearedAt: iso(45) });
+      expect(file(record)).not.toHaveProperty('finishGuessedAt');
+      expect(new VolumeData(file(record))).toEqual(record);
+      expect(through1124(record)).toMatchObject({ ...guessed, finishGuessedAt: iso(45) });
+    }
+    // Nothing is taken back by it: the finish from before the guess gives its date.
+    inAnyOrder([through1124(dated), dated, synced], FINISH);
+    inAnyOrder([through1124(jumped), lookedAgain, turn(synced, 30, 41)], FINISH);
+    expect(merge(turn(through1124(jumped), 46, 150), finished)).toMatchObject({ completed: false });
+    // Of two copies of one page both versions pick the same one.
+    for (const [mine, theirs] of [
+      [3, 7],
+      [7, 3]
+    ]) {
+      const a = new VolumeData({ ...dated, timeReadInMinutes: mine } as object);
+      const b = new VolumeData({ ...jumped, timeReadInMinutes: theirs } as object);
+      const picked = merge(through1124(a), through1124(b)).timeReadInMinutes;
+      expect(merge(a, b)).toMatchObject({ ...FINISH, timeReadInMinutes: picked });
+    }
+    // Any other pair of dates stays as that version wrote it, or both would upload for ever.
+    const other = { completed: true, completedAt: iso(10), finishClearedAt: iso(12) };
+    expect(file(new VolumeData({ ...file(synced), ...other }))).toMatchObject(other);
+  });
+
+  it('on one page, where a finish, a guess and an un-read bear the same time', () => {
+    const jumped = jumpToEnd(synced, 60, 45);
+    const borrowed = merge(turn(synced, 50, 41), turn(synced, 45, PAGES));
+    inAnyOrder([jumped, adopt(borrowed, jumped), adopt(unread(synced, 45), jumped)], NONE);
   });
 
   it('after a forget, on the last page a "Jump" went to since', () => {

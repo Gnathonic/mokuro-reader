@@ -1275,8 +1275,12 @@ class UnifiedSyncService {
    */
   private mergeVolumePair(volumeId: string, a: any, b: any): any {
     const parse = (vol: any) => parseVolumesFromJson(JSON.stringify({ [volumeId]: vol }))[volumeId];
-    // The synced shape of a record (a VolumeData instance's `toJSON`).
-    const plain = (vol: any) => JSON.parse(JSON.stringify(vol));
+    // The synced shape of a record (a VolumeData instance's `toJSON`), without what
+    // stands beside a guessed finish: an older client does not see it in a tie.
+    const plain = (vol: any) => ({
+      ...JSON.parse(JSON.stringify(vol)),
+      besideGuess: undefined
+    });
     const bothLive = !a.deletedOn && !b.deletedOn;
 
     // Treat undefined timestamps as epoch (0) for legacy volumes. Between two
