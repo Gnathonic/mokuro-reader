@@ -14,10 +14,12 @@
  * Among several listed spellings of one fold (a fold group, which only a
  * case-sensitive store can hold) the exact spelling wins, else the
  * code-point-smallest (R6), never UTF-16 order, so every device and Bunko pick
- * the same one.
+ * the same one. Where two ARCHIVES are such a group, a file of either keeps its
+ * archive's spelling: the listed one is the other volume's.
  */
 import { HISTORY_FOLDER, isHistoryFilePath } from '#lib/reading-history/paths.js';
 import { compareCodePoints, foldName } from '#lib/util/names/fold.js';
+import { FolderNames } from '#lib/util/sync/syncable-file.js';
 
 /**
  * Is the listed folder `listed` the one a lookup of `wanted` means (R1)? They fold
@@ -124,7 +126,9 @@ export function listedEntry<T extends { path: string }>(
  * first segment, as every provider cache keeps it) (R9): each segment resolved
  * onto the listed name of that fold under the segments before it, so the
  * folder and the file keep the listing's spelling. A segment nothing lists
- * keeps the caller's spelling, and so does everything after it.
+ * keeps the caller's spelling, and so does everything after it. So does a file
+ * of one of two archives that fold alike ({@link FolderNames.isOfFoldGroup}):
+ * `Vol 1.webp` beside `Vol 1.cbz`, `vol 1.cbz` and the latter's `vol 1.webp`.
  *
  * A reading-history path is a fixed name: written as given. Any other path never
  * goes to the `history` folder history is kept in, unless it names that folder.
@@ -163,6 +167,9 @@ export function resolveListedPath<T extends { path: string }>(
     if (spelled === parts[i] && !names.has(spelled)) {
       // Nothing listed here: the rest is new, spelled as the caller spells it.
       return prefix + parts.slice(i).join('/');
+    }
+    if (last && spelled !== parts[i] && new FolderNames(names).isOfFoldGroup(parts[i])) {
+      return prefix + parts[i]; // The listed one is the other archive's.
     }
     prefix += last ? spelled : `${spelled}/`;
     if (!last) candidates = candidates.filter((listed) => listed.startsWith(prefix));

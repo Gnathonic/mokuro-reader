@@ -258,6 +258,12 @@ function cloudLibrary(kind: Kind, files: [string, string][]): Library {
     async downloadFile(file: CloudFileMetadata): Promise<Blob> {
       return new Blob([byId(file.fileId).content]);
     },
+    async statFile({ fileId, modifiedTime }: CloudFileMetadata) {
+      const node = byPath
+        ? at(fileId.replace('/mokuro-reader/', ''))
+        : nodes.find((n) => n.id === fileId);
+      return node ? { size: node.content.length, modifiedTime } : null;
+    },
     async renameFile(file: CloudFileMetadata, path: string): Promise<CloudFileMetadata> {
       if (file.path === path) return file;
       writes.next();
@@ -1123,6 +1129,26 @@ describe('renaming a volume to the name of a .zip, .cbr or .rar', () => {
     }
   );
 
+  // Its main and cover are listed, its archive never is.
+  it.each([false, true])(
+    'nor from `s` to `S`, where the .zip has the very name (overwrite: %s)',
+    async (overwrite) => {
+      const files = {
+        ...volume('s/Vol 1'),
+        'S/Vol 1.mokuro': 'main of the zip',
+        'S/Vol 1.webp': 'cover of the zip'
+      };
+      const lib = await library('webdav', files);
+      noteSkippedListedFile('webdav', 'S/Vol 1.zip');
+      rows.volumes = [{ volume_uuid: 'v', series_title: 's', volume_title: 'Vol 1' }];
+      rows.layers = [{ uuid: 'v', layerId: 'gcv' }];
+      await expect(
+        (await manager()).renameVolume('s', 'Vol 1', 'S', 'Vol 1', 'v', { overwrite })
+      ).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+      expect(await lib.contents()).toEqual(files);
+    }
+  );
+
   it('a volume beside a .zip of its own name can still be respelled', async () => {
     const lib = await library('webdav', volume('S/Vol 1'));
     noteSkippedListedFile('webdav', 'S/Vol 1.zip');
@@ -1518,6 +1544,75 @@ describe('a delete that failed half-way beside a backup of almost the same name'
       expect(await lib.contents()).toEqual(files);
     }
   );
+});
+
+// Spelled like no volume here, a backup is known by the uuid in its main alone.
+describe('a delete of a volume only its main tells from another', () => {
+  const own = () => {
+    const { 'S/VOL 1.gcv.mokuro': _layer, ...files } = volumeOf('v', 'S/VOL 1');
+    return files;
+  };
+  const theirs = { 'S/vol 1.cbz': 'archive of another', 'S/vol 1.webp': 'cover of another' };
+  const del = async (title: string) => (await manager()).deleteManagedVolume('S', title, 'v');
+
+  const CASES = KINDS.flatMap((kind) =>
+    FAILURES.flatMap(([how, fail]) => [0, 1, 2].map((n) => ({ kind, how, fail, n })))
+  );
+  /** Deletes the volume, again if that failed, as the user would. */
+  async function delTwice(lib: Library, title: string) {
+    const failed = await del(title).then(
+      () => false,
+      () => true
+    );
+    lib.failWrite(-1);
+    await active.list();
+    if (failed) await del(title);
+  }
+
+  // The cover, the archive, the main.
+  it.each(CASES)(
+    'from one here: write $n fails ($how), all of it goes ($kind)',
+    async ({ kind, fail, n }) => {
+      const lib = await library(kind, own());
+      installed({ v: 'Vol  1', w: 'vol 1' });
+      fail(lib, n);
+      await delTwice(lib, 'Vol  1');
+      expect(await lib.contents()).toEqual({});
+    }
+  );
+
+  // The cover, the main, the archive: a main left alone would vouch for `vol 1.cbz`.
+  it.each(CASES.filter(({ kind }) => CASE_SENSITIVE.includes(kind)))(
+    'from one in the cloud: write $n fails ($how), that one stays whole ($kind)',
+    async ({ kind, how, fail, n }) => {
+      const lib = await library(kind, { ...own(), ...theirs });
+      installed({ v: 'Vol 1' });
+      fail(lib, n);
+      await delTwice(lib, 'Vol 1');
+      // Without the main nothing tells which of two archives is the volume's.
+      const isUnclear = n === 2 && how === 'not done';
+      const left = isUnclear ? { 'S/VOL 1.cbz': own()['S/VOL 1.cbz'] } : {};
+      expect(await lib.contents()).toEqual({ ...left, ...theirs });
+    }
+  );
+
+  it.each(KINDS)('an archive the server refuses to delete keeps its main (%s)', async (kind) => {
+    const lib = await library(kind, own());
+    installed({ v: 'Vol  1', w: 'vol 1' });
+    const provider = active.provider as { deleteFile(file: CloudFileMetadata): Promise<void> };
+    active.provider = new Proxy(provider, {
+      get: (target, key) => {
+        const value = Reflect.get(target, key, target);
+        if (key !== 'deleteFile') return typeof value === 'function' ? value.bind(target) : value;
+        return async (file: CloudFileMetadata) => {
+          if (file.path.endsWith('.cbz')) throw Object.assign(new Error('403'), { status: 403 });
+          return target.deleteFile(file);
+        };
+      }
+    });
+    await expect(del('Vol  1')).rejects.toThrow('S/VOL 1.cbz: 403');
+    expect(Object.keys(await lib.contents()).sort()).toEqual(['S/VOL 1.cbz', 'S/VOL 1.mokuro']);
+  });
 });
 
 describe('a retry whose old main names no volume here, spelled unlike the title', () => {

@@ -1750,18 +1750,16 @@ describe('a Local Folder that copied a file but could not remove the old one', (
   );
 
   it.each(['.gcv.mokuro', '.webp', '.cbz'])(
-    'a change of case keeps what had moved when told to overwrite (%s)',
+    'a move from `s` to `S` goes on, for the main went first (%s)',
     async (f) => {
       const another = { 'S/Vol 2.cbz': 'another volume' };
       const lib = await library('filesystem', { ...inFolder('s', volume('Vol 1')), ...another });
       device.row.series_title = 's';
       const { unifiedCloudManager } = await import('./unified-cloud-manager');
-      const toS = (options?: { overwrite?: boolean }) =>
-        unifiedCloudManager.renameVolume('s', 'Vol 1', 'S', 'Vol 1', 'v', options);
+      const toS = () => unifiedCloudManager.renameVolume('s', 'Vol 1', 'S', 'Vol 1', 'v');
       lockOnce(f);
       await expect(toS()).rejects.toThrow('locked');
-      await expect(toS()).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
-      await toS({ overwrite: true });
+      await toS();
       expect(await lib.contents()).toEqual({ ...volume('Vol 1', fresh('Vol 1')), ...another });
     }
   );
@@ -2042,3 +2040,226 @@ it.each(['google-drive', 'mega'] as Kind[])(
     expect(await lib.contents()).toEqual(files);
   }
 );
+
+/** Do the `n`th write from now (0 = the next), but lose its answer; `restore` ends that. */
+function loseAnswerOf(n: number): { restore(): void } {
+  const { provider } = active;
+  let left = n;
+  active.provider = new Proxy(provider as object, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return async (...args: unknown[]) => {
+        const result = await value.apply(target, args);
+        const isWrite = ['uploadFile', 'renameFile', 'deleteFile'].includes(String(key));
+        if (isWrite && left-- === 0) throw new Error('504 Gateway Timeout');
+        return result;
+      };
+    }
+  });
+  return { restore: () => void (active.provider = provider) };
+}
+
+// `v` is the last volume of the folder `s`. All its files have moved, but the answer to the
+// last delete is lost: the row still says `s`, which is empty now, and folds on to `S`.
+describe.each(CASE_SENSITIVE)(
+  'a move out of `s` beside a folder `S`, not confirmed (%s)',
+  (kind) => {
+    const manager = async () => (await import('./unified-cloud-manager')).unifiedCloudManager;
+    const theirs = (title = 'Vol 1') => {
+      const files = volume(title, cloudMain(title, 'elsewhere'));
+      files[`S/${title}.cbz`] = 'an archive of another device';
+      return files;
+    };
+    beforeEach(() => {
+      device.row.series_title = 's';
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    it.each([
+      ['S', 'Vol 2'],
+      ['T', 'Vol 1']
+    ])('to %s/%s: the retry is done, and asks nothing', async (series, title) => {
+      const lib = await library(kind, { ...inFolder('s', volume('Vol 1')), ...theirs() });
+      const move = async () => (await manager()).renameVolume('s', 'Vol 1', series, title, 'v');
+      // The PUT, three moves, the delete of the old main.
+      const answers = loseAnswerOf(4);
+      await expect(move()).rejects.toThrow('504');
+      answers.restore();
+      const files = { ...inFolder(series, volume(title, fresh(title))), ...theirs() };
+      expect(await lib.contents()).toEqual(files);
+      await expect(move()).resolves.toBe(0);
+      expect(await lib.contents()).toEqual(files);
+    });
+
+    it('a backup in `S` without a main is not taken for its own either', async () => {
+      const { 'S/Vol 1.mokuro': _, ...rest } = theirs();
+      const lib = await library(kind, { ...inFolder('s', volume('Vol 1')), ...rest });
+      const move = async () => (await manager()).renameVolume('s', 'Vol 1', 'S', 'Vol 2', 'v');
+      const answers = loseAnswerOf(4);
+      await expect(move()).rejects.toThrow('504');
+      answers.restore();
+      await expect(move()).resolves.toBe(0);
+      expect(await lib.contents()).toEqual({ ...volume('Vol 2', fresh('Vol 2')), ...rest });
+    });
+
+    it.each([1, 2])('a series of %i: the volume counts as renamed', async (count) => {
+      const last = `Vol ${count}`;
+      const uuid = count === 1 ? 'v' : 'v2';
+      if (count === 2) {
+        device.others = [{ volume_uuid: 'v2', series_title: 's', volume_title: 'Vol 2' }];
+      }
+      const own = { ...volume('Vol 1'), ...(count === 2 ? twin('Vol 2') : {}) };
+      const lib = await library(kind, { ...inFolder('s', own), ...theirs(last) });
+      const move = async (volumes: { volumeUuid: string; volumeTitle: string }[]) =>
+        (await manager()).renameSeries('s', 'T', volumes);
+      const volumes = [
+        { volumeUuid: 'v', volumeTitle: 'Vol 1' },
+        { volumeUuid: 'v2', volumeTitle: 'Vol 2' }
+      ].slice(0, count);
+      const answers = loseAnswerOf(5 * count - 1);
+      const first = await move(volumes);
+      answers.restore();
+      expect(first.failures).toMatchObject([{ volumeUuid: uuid }]);
+      if (count === 2) device.row.series_title = 'T';
+      await expect(move(first.failures)).resolves.toMatchObject({ failures: [] });
+      expect(await lib.contents()).toEqual({
+        ...inFolder('T', volume('Vol 1', fresh('Vol 1'))),
+        ...(count === 2 ? inFolder('T', volume('Vol 2', fresh('Vol 2', 'v2'))) : {}),
+        ...theirs(last)
+      });
+    });
+  }
+);
+
+// The row says `one piece`, the one folder there `One Piece`: that is the volume's own.
+describe.each(KINDS)('a move out of a folder spelled in another case (%s)', (kind) => {
+  it.each([0, 1, 2, 3, 4])('its main of a server, goes on when write %i failed', async (n) => {
+    device.row.series_title = 'one piece';
+    const { unifiedCloudManager } = await import('./unified-cloud-manager');
+    const move = () => unifiedCloudManager.renameVolume('one piece', 'Vol 1', 'New', 'Vol 1', 'v');
+    const lib = await library(kind, inFolder('One Piece', volume('Vol 1')));
+    lib.failWrite(n);
+    await expect(move()).rejects.toThrow('502');
+    await move();
+    expect(await lib.contents()).toEqual(inFolder('New', volume('Vol 1', fresh('Vol 1'))));
+  });
+});
+
+// Two folders of one fold are two places: a move between them is no change of case.
+describe.each(CASE_SENSITIVE)('a move from `s` to `S`, both there (%s)', (kind) => {
+  const move = async (to: string, options?: { overwrite?: boolean }) =>
+    (await import('./unified-cloud-manager')).unifiedCloudManager.renameVolume(
+      's',
+      'Vol 1',
+      'S',
+      to,
+      'v',
+      options
+    );
+  const stays = { 'S/Vol 9.cbz': 'another volume of S' };
+  const { 'S/Vol 1.mokuro': _, ...mainless } = volume('Vol 1');
+  beforeEach(() => void (device.row.series_title = 's'));
+
+  it.each(['vol 1', 'Vol 1'])(
+    'to %s leaves the main of the volume beside it, spelled `vol 1`',
+    async (to) => {
+      device.others = [{ volume_uuid: 'v2', series_title: 's', volume_title: 'vol 1' }];
+      const beside = inFolder('s', twin('vol 1'));
+      const lib = await library(kind, { ...inFolder('s', mainless), ...beside, ...stays });
+      await move(to);
+      expect(await lib.contents()).toEqual({ ...volume(to, fresh(to)), ...beside, ...stays });
+    }
+  );
+
+  // With a main: the PUT, three moves, the delete of the old main.
+  it.each(['a main', 'no main'].flatMap((main) => [0, 1, 2, 3, 4].map((n) => ({ main, n }))))(
+    'with $main, cut short at write $n, goes on unasked',
+    async ({ main, n }) => {
+      const own = main === 'a main' ? volume('Vol 1') : mainless;
+      const lib = await library(kind, { ...inFolder('s', own), ...stays });
+      lib.failWrite(n);
+      await move('vol 1').catch((error) => expect(error.message).toContain('502'));
+      lib.failWrite(-1);
+      await move('vol 1');
+      expect(await lib.contents()).toEqual({ ...volume('vol 1', fresh('vol 1')), ...stays });
+    }
+  );
+
+  it.each([0, 1, 2, 3, 4])(
+    'an edited volume keeps the newer main of the cloud, write %i failing',
+    async (n) => {
+      Object.assign(device.row, { ocr_edited_at: 'then', updated_ocr_sha256: 'x' });
+      const newer = '{"title":"s","volume":"Vol 1","volume_uuid":"of the server"}';
+      const lib = await library(kind, { ...inFolder('s', volume('Vol 1', newer)), ...stays });
+      lib.failWrite(n);
+      await expect(move('vol 1')).rejects.toThrow('502');
+      await move('vol 1');
+      const retitled = '{"title":"S","volume":"vol 1","volume_uuid":"of the server"}';
+      expect(await lib.contents()).toEqual({ ...volume('vol 1', retitled), ...stays });
+    }
+  );
+
+  it('is not done while a file that came since the listing has the name', async () => {
+    const lib = await library(kind, { ...inFolder('s', volume('Vol 1')), ...stays });
+    const { list, provider } = active;
+    active.list = async () => {
+      await list();
+      const came = new Blob(['an archive of another device']);
+      await (provider as { uploadFile(path: string, blob: Blob): Promise<unknown> }).uploadFile(
+        'S/Vol 1.cbz',
+        came
+      );
+    };
+    await expect(move('Vol 1')).rejects.toThrow();
+    expect(await lib.contents()).toMatchObject({
+      's/Vol 1.cbz': 'the archive',
+      'S/Vol 1.cbz': 'an archive of another device'
+    });
+  });
+});
+
+// `v` replaced the only volume of `s`. That one's main was written over, so on a store that
+// ignores case it keeps the old spelling, the title `v2` still has here.
+describe.each(KINDS)('an edited volume that replaced one in another case (%s)', (kind) => {
+  const newer = (series: string, title: string) =>
+    `{"title":"${series}","volume":"${title}","volume_uuid":"of the server"}`;
+  const manager = async () => (await import('./unified-cloud-manager')).unifiedCloudManager;
+  async function replaced() {
+    Object.assign(device.row, {
+      series_title: 'T',
+      volume_title: 'vol 1',
+      ocr_edited_at: 'then',
+      updated_ocr_sha256: 'x'
+    });
+    device.others = [{ volume_uuid: 'v2', series_title: 's', volume_title: 'Vol 1' }];
+    const lib = await library(kind, {
+      ...inFolder('s', twin('Vol 1')),
+      ...inFolder('T', volume('vol 1', newer('T', 'vol 1')))
+    });
+    await (await manager()).renameVolume('T', 'vol 1', 's', 'vol 1', 'v', { overwrite: true });
+    device.row.series_title = 's';
+    await active.list();
+    expect(Object.values(await lib.contents()).sort()).toEqual(
+      Object.values(volume('vol 1', newer('s', 'vol 1'))).sort()
+    );
+    return lib;
+  }
+
+  it('keeps its main when the volume it replaced is renamed or deleted', async () => {
+    const lib = await replaced();
+    const files = await lib.contents();
+    await expect((await manager()).renameVolume('s', 'Vol 1', 'T', 'New', 'v2')).resolves.toBe(0);
+    await expect((await manager()).deleteManagedVolume('s', 'Vol 1', 'v2')).resolves.toBe(0);
+    expect(await lib.contents()).toEqual(files);
+  });
+
+  it('and takes it along when it is renamed or deleted itself', async () => {
+    const lib = await replaced();
+    await (await manager()).renameVolume('s', 'vol 1', 's', 'Vol 7', 'v');
+    expect(await lib.contents()).toEqual(inFolder('s', volume('Vol 7', newer('s', 'Vol 7'))));
+    const again = await replaced();
+    await (await manager()).deleteManagedVolume('s', 'vol 1', 'v');
+    expect(await again.contents()).toEqual({});
+  });
+});

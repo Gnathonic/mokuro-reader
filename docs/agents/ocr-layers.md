@@ -430,6 +430,11 @@ volume (`volumeUuid`):
 4. Else they are this volume's when no other one here folds alike, in spaces too. When
    one does, a delete takes nothing and a rename is refused.
 
+Before rule 2, for a main that NO archive is spelled like: the volume whose row has its hash
+filed (`mokuro_sha256`, `updated_ocr_sha256`) owns it. On a store that ignores case, an
+overwrite leaves the new main under the replaced volume's spelling. Beside an archive of its
+spelling a hash proves nothing: the OCR upgrade pass files it for every row that folds alike.
+
 An archive nothing tells about (rule 4) is never joined to files of the volume that have
 none: a delete leaves it, and a rename is refused when it has no main of its own. A layer
 file is nobody's while none of its volume's archive, main and cover is there: every move and
@@ -437,7 +442,15 @@ delete takes the layers first, so it is a leftover, whatever layer rows this dev
 
 **A delete** (`deleteManagedVolume`) takes the layers, then the cover, the main and the
 archive LAST, and stops at the first failure, so the volume still reads as backed up and the
-next try knows its files. Only a layer the server refuses to delete is passed over.
+next try knows its files.
+
+- While another volume here folds alike, the main goes AFTER the archive: it may be all that
+  tells whose that is. Not for a look-alike in the cloud only: a main left alone would pair
+  with that one's archive, and the next try would take it.
+- A file whose delete failed is asked for (`statFile`). Gone, only the answer was lost, and
+  the delete goes on.
+- A sidecar the server REFUSES to delete (`isLayerFileRefusal`) is passed over and reported.
+  A refused archive stops the delete.
 
 The main is not downloaded for a volume with exactly the title when no other one here
 folds alike. A failed download stops the call. A volume with its archive in another folder
@@ -482,6 +495,10 @@ is asked, and nothing is cleared but the names its files move to. A file there a
 the one to move is its copy (a Local Folder that could not remove the original); one of
 another size asks. With no main there, whatever a file would land on asks.
 
+The old name is the volume's own unasked only while the folder found is spelled like the
+row's series. Else the last file may have left `s`, and this is the look-alike `S`: its main
+is read like any other.
+
 What the old title still finds in another spelling is the volume's by its main (the uuid of
 the main at the new name, or, unless it is a second archive, that one's seal or bytes), or
 without a main while the archive has yet to come. Else it is left when the archive has come,
@@ -493,7 +510,8 @@ files at the new name, which are no occupants. The new main is written onto the 
 or beside the other files when there is none, and takes the new spelling LAST. The newer
 cloud main of an edited volume is moved as it is, never uploaded over itself. A WebDAV
 server that finds the file itself there answers `TARGET_EXISTS` (`moveFile`): the listed
-spelling stays, and the rename is done.
+spelling stays, and the rename is done. All that is for ONE folder as the cloud spells it
+(`isSamePlace`): from `s` to `S`, both listed, is a move like any other.
 
 **A series rename** looks its source folder up ONCE (`resolveCloudFolderTitle`): empty, `s`
 would fold on to `S`, another series. Its gates ask for each volume's files as the volume's

@@ -190,6 +190,14 @@ the same tables, so both sides see the same entries.
   one wins, else the smallest by code points (`compareCodePoints`, not natural or UTF-16
   order): every device and Bunko pick the same. A delete or rename takes exact spellings only
   there.
+- Beside two archives of one fold (`Vol 1.cbz`, `vol 1.cbz`) a cover, main or layer is
+  written under its archive's exact spelling, though another one is listed: that is the
+  other volume's file (`FolderNames.isOfFoldGroup`, in `resolveListedPath`).
+- The backup queue refuses a volume whose name folds like that of another one queued for the
+  same provider and folder: the second archive would go over the first. It says so, in the
+  one notice of a series backup too. An upload to a Local Folder also stops when an archive
+  of another spelling was listed since: a Worker writes the exact name, that provider the
+  listed one.
 - Of two listed folders of one fold (`STRASSE` and `Straße`) a row takes OCR and layers from
   the one its backups go to only (`resolveCloudFolderTitle`): the OCR upgrade pass and layer
   sync ask `isFolderOf`, never the fold alone. Nor does `getCloudFile` take an archive from

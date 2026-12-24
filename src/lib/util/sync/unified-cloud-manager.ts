@@ -149,9 +149,27 @@ function basenameOfPath(path: string): string {
   return normalizeCloudPath(path).split('/').pop() ?? '';
 }
 
-/** Are these two paths one entry of the library, in whatever spelling (R1)? */
+/** `<folder>` of a `<folder>/<name>`. */
+function folderOfPath(path: string): string {
+  const normalized = normalizeCloudPath(path);
+  return normalized.slice(0, Math.max(0, normalized.lastIndexOf('/')));
+}
+
+/**
+ * Are these two paths one entry of the library, in whatever spelling (R1)? For two paths
+ * of one folder. Of two listed folders whose names fold alike each has entries of its own:
+ * {@link isSamePlace}.
+ */
 function isSameEntry(a: string, b: string): boolean {
   return foldName(normalizeCloudPath(a)) === foldName(normalizeCloudPath(b));
+}
+
+/**
+ * Are these one entry of ONE folder? Each path has its folder as the cloud spells it
+ * (`resolveCloudFolderTitle`), so `s/Vol 1` and `S/Vol 1` are in two that are both listed.
+ */
+function isSamePlace(a: string, b: string): boolean {
+  return folderOfPath(a) === folderOfPath(b) && isSameEntry(a, b);
 }
 
 /**
@@ -760,10 +778,12 @@ class UnifiedCloudManager {
   /**
    * Delete a backed-up volume and ALL its managed cloud files (archive + sidecars).
    * deleteFile() removes only a single node, which leaves the .mokuro and thumbnail
-   * sidecars orphaned. Layers and cover go first, then the main, which tells whose
-   * files they are, and the .cbz archive last. The first failure stops it, so the
-   * volume is still marked backed-up (and retryable) rather than half-deleted; only a
-   * layer the server refuses to delete, perhaps somebody else's, is passed over.
+   * sidecars orphaned. Layers and cover go first, then the main, and the .cbz archive
+   * last. The first failure stops it, so the volume is still marked backed-up (and
+   * retryable) rather than half-deleted; only a file beside the archive that the server
+   * refuses to delete, perhaps somebody else's, is passed over. One that is gone when
+   * asked again had its answer lost, and is no failure. While another volume here folds
+   * alike, the main goes after the archive: it may be all that tells whose that is.
    * Returns how many files it deleted: none when the backup the folded lookup finds is
    * another volume's.
    */
@@ -784,21 +804,35 @@ class UnifiedCloudManager {
     const files = [...layers, ...(own?.files ?? [])];
     if (files.length === 0) return 0;
 
-    const step = (file: CloudFileMetadata) =>
-      layers.includes(file) ? 0 : isCbzFile(file.path) ? 3 : isMokuroSidecarPath(file.path) ? 2 : 1;
+    const hasLookAlike =
+      volumeUuid !== undefined &&
+      (await this.othersLike(seriesTitle, volumeTitle, volumeUuid)).length > 0;
+    const step = (file: CloudFileMetadata) => {
+      if (layers.includes(file)) return 0;
+      if (isCbzFile(file.path)) return 3;
+      return isMokuroSidecarPath(file.path) ? (hasLookAlike ? 4 : 2) : 1;
+    };
     const failures: string[] = [];
+    let untried = files.length;
     for (const file of files.sort((a, b) => step(a) - step(b))) {
+      untried--;
       try {
         await this.deleteFileIdempotent(file);
       } catch (error) {
+        const isRefused = isLayerFileRefusal(error);
+        if (!isRefused && (await this.isGone(file))) {
+          cacheManager.getCache(provider.type)?.removeById?.(file.fileId);
+          continue;
+        }
         failures.push(`${file.path}: ${error instanceof Error ? error.message : 'error'}`);
-        if (!layers.includes(file) || !isLayerFileRefusal(error)) break;
+        if (isCbzFile(file.path) || !isRefused) break;
       }
     }
 
     if (failures.length > 0) {
       throw new Error(
-        `Failed to delete ${failures.length} of ${files.length} file(s): ${failures.join('; ')}`
+        `Failed to delete ${failures.length} of ${files.length} file(s)` +
+          `${untried > 0 ? `, ${untried} not tried` : ''}: ${failures.join('; ')}`
       );
     }
 
@@ -1063,7 +1097,7 @@ class UnifiedCloudManager {
     const hasArchive = ({ files }: ListedName) => files.some((file) => isCbzFile(file.path));
     const isNewName = ({ stem }: ListedName) =>
       newStem !== undefined &&
-      (stem === newStem || (isSameEntry(stem, newStem) && !isSameEntry(exactStem, newStem)));
+      (stem === newStem || (isSamePlace(stem, newStem) && !isSamePlace(exactStem, newStem)));
     /** One entry of the library in two spellings, not two archives (R6). */
     const areOne = (a: ListedName, b: ListedName) =>
       isSameEntry(a.stem, b.stem) && folder.isAlone(a.name);
@@ -1219,6 +1253,11 @@ class UnifiedCloudManager {
    * read, the volume here that is spelled so owns them: folder and title, else the
    * title alone. When that is none, or two, nothing tells: `undefined`. The main is not
    * downloaded for a volume with exactly the title when no other one here folds alike.
+   *
+   * A main no archive is spelled like may have the spelling of a volume that was replaced,
+   * on a store that ignores case: it is written over, and keeps its name. There the hash
+   * filed here comes before the title. Beside an archive of its spelling it does not: the
+   * upgrade pass files a main for every volume here that folds like it.
    */
   private async ownsFilesAt(
     stem: string,
@@ -1249,9 +1288,18 @@ class UnifiedCloudManager {
     // A failed download stops the call: the main may name any volume here, for a
     // rename cut short leaves its files under a name its row does not have.
     const main = this.mainAt(stem);
-    const uuid = main && (await this.uuidOfMain(main));
+    const { uuid, sha256 } = main ? await this.readMain(main) : {};
     if (uuid === volumeUuid) return true;
     if (uuid && (await db.volumes.get(uuid))) return false;
+    const hasArchive = this.getCloudVolumesBySeries(folderTitle).some(
+      ({ path }) => isCbzFile(path) && stripManagedFileExtension(normalizeCloudPath(path)) === stem
+    );
+    if (sha256 !== undefined && !hasArchive) {
+      const isFiledBy = (r: Partial<VolumeMetadata>) =>
+        [r.mokuro_sha256, r.updated_ocr_sha256].includes(sha256);
+      const filedByOther = others.some(isFiledBy);
+      if (isFiledBy(row) !== filedByOther) return !filedByOther;
+    }
     const other = Math.max(0, ...others.map(spelledSo));
     // Two rows with one series and title: either may take the backup of both.
     const sameTitles = others.every(
@@ -1615,7 +1663,7 @@ class UnifiedCloudManager {
     const layerDestinations = new Map<CloudFileMetadata, string>();
     for (const { file, layer } of own.layers) {
       const { layerId, gz } = layer!;
-      if (isSameEntry(file.path, newMainPath) && (await isUploadedMain(file))) continue;
+      if (isSamePlace(file.path, newMainPath) && (await isUploadedMain(file))) continue;
       layerDestinations.set(file, `${newBasePath}.${layerId}.mokuro${gz ? '.gz' : ''}`);
     }
     const isLayerFile = (file: CloudFileMetadata) => layerDestinations.has(file);
@@ -1723,7 +1771,13 @@ class UnifiedCloudManager {
           if (!newerOcr) return false;
           return sha256 === newerOcr || (await retitled(main)) === there.text;
         };
-        const answers = new Map<string, boolean>([[oldBasePath, true]]);
+        // The exact title needs no such look, in the folder this device calls the series.
+        // In one spelled otherwise it does: the volume's own folder may be the one this
+        // rename has emptied, whose name then folded on to another (`s` to `S`).
+        const answers = new Map<string, boolean>();
+        if (normalizeCloudPath(volumeRow?.series_title ?? oldSeriesTitle) === oldSeriesTitle) {
+          answers.set(oldBasePath, true);
+        }
         const kept: CloudFileMetadata[] = [];
         for (const file of managedFiles) {
           const stem =
@@ -1755,7 +1809,8 @@ class UnifiedCloudManager {
     // the new names (overrides — the DB still holds the old ones until this
     // gate clears). Only the .mokuro embeds the title, so it's the one file we
     // regenerate rather than move.
-    const isRespelling = isSameEntry(own.stem, newBasePath);
+    // Only within one folder: from `s` to `S`, both listed, it is a move like any other.
+    const isRespelling = isSamePlace(own.stem, newBasePath);
     const hasCloudMokuro = managedFiles.some(isPrimaryMokuro);
     let freshMokuroBlob: Blob | null = null;
     const cloudMain = newerMain();
@@ -1821,8 +1876,8 @@ class UnifiedCloudManager {
     const targets = [...(freshMokuroBlob ? [newMainPath] : []), ...moves.map(destinationOf)];
     const leavesLater = managedFiles.find(
       (file) =>
-        !isSameEntry(destinationOf(file), file.path) &&
-        targets.some((path) => isSameEntry(path, file.path))
+        !isSamePlace(destinationOf(file), file.path) &&
+        targets.some((path) => isSamePlace(path, file.path))
     );
     if (leavesLater) throw targetExists(pathOf(leavesLater));
 
@@ -1956,7 +2011,7 @@ class UnifiedCloudManager {
       const writtenOver =
         mainThere ??
         managedFiles
-          .filter((f) => isPrimaryMokuro(f) && isSameEntry(f.path, newMainPath))
+          .filter((f) => isPrimaryMokuro(f) && isSamePlace(f.path, newMainPath))
           .sort((a, b) => nearestFirst(pathOf(a), pathOf(b)))[0];
       const cache = cacheManager.getCache(provider.type);
       const mainPath = writtenOver
@@ -2136,7 +2191,7 @@ class UnifiedCloudManager {
         error instanceof ProviderError &&
         error.code === 'TARGET_EXISTS' &&
         provider.type === 'webdav' &&
-        isSameEntry(file.path, newPath) &&
+        isSamePlace(file.path, newPath) &&
         !this.getAllCloudVolumes().some((other) => normalizeCloudPath(other.path) === newPath);
       if (foundItself) return;
       throw error;
@@ -2164,6 +2219,15 @@ class UnifiedCloudManager {
         return false;
       }
       throw error;
+    }
+  }
+
+  /** Does the provider say that a listed file is no longer there? No answer is a no. */
+  private async isGone(file: CloudFileMetadata): Promise<boolean> {
+    try {
+      return (await this.getActiveProvider()?.statFile?.(file)) === null;
+    } catch {
+      return false;
     }
   }
 

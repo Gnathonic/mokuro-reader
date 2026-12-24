@@ -568,6 +568,15 @@ export class FolderNames {
     return this.cbz.find(({ stem, fold }) => this.fileOf({ raw: stem, fold }, name) !== null)?.name;
   }
 
+  /**
+   * Is `name` a file of one archive of a fold group, spelled as that archive is? Then a
+   * file of another spelling is another archive's, never this one's (R6).
+   */
+  isOfFoldGroup(name: string): boolean {
+    const stem = cbzStemOf(this.sweepArchive(name) ?? '');
+    return stem !== null && !this.isAlone(stem);
+  }
+
   private ownerStem(name: string): { stem: string; fold: string } | null {
     const read = readSidecar(name, this.stems);
     if (read) return { stem: read.stem, fold: read.fold };

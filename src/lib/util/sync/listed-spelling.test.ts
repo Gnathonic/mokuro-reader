@@ -127,6 +127,38 @@ describe('resolveListedPath: every segment onto the listing', () => {
     expect(resolveListedPath(groups, 'profiles.json')).toBe('profiles.json');
   });
 
+  describe('beside another archive of one fold (R6)', () => {
+    const two = grouped([
+      'S/Vol 1.cbz',
+      'S/vol 1.cbz',
+      'S/vol 1.mokuro',
+      'S/vol 1.webp',
+      'S/vol 1.gcv.mokuro',
+      'S/VOL 1.nocover'
+    ]);
+
+    it.each(['mokuro', 'webp', 'gcv.mokuro', 'nocover'])(
+      'an archive’s `.%s` keeps the archive’s spelling',
+      (ext) => {
+        expect(resolveListedPath(two, `s/Vol 1.${ext}`)).toBe(`S/Vol 1.${ext}`);
+        expect(resolveListedPath(two, `s/vol 1.${ext}`)).toBe(`S/vol 1.${ext}`);
+      }
+    );
+
+    it('a name no archive is spelled like goes onto the listing, as ever', () => {
+      expect(resolveListedPath(two, 'S/VOL 1.webp')).toBe('S/vol 1.webp');
+      expect(resolveListedPath(two, 'S/VOL 1.cbz')).toBe('S/Vol 1.cbz');
+    });
+
+    it('a volume whose name ends like a layer id', () => {
+      const dotted = grouped(['S/Vol 1.gcv.cbz', 'S/vol 1.gcv.cbz', 'S/vol 1.gcv.mokuro']);
+      expect(resolveListedPath(dotted, 'S/Vol 1.gcv.mokuro')).toBe('S/Vol 1.gcv.mokuro');
+      // `Vol 1` is alone here: its files go onto the listed spelling.
+      const alone = grouped(['S/Vol 1.cbz', 'S/Vol 2.cbz', 'S/vol 2.cbz', 'S/vol 1.webp']);
+      expect(resolveListedPath(alone, 'S/Vol 1.webp')).toBe('S/vol 1.webp');
+    });
+  });
+
   describe('reading history and a series called History', () => {
     const EVENTS = 'history/dev-1/2026-12.events';
 

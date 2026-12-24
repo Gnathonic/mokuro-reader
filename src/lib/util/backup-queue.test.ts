@@ -339,7 +339,7 @@ describe('queueing a volume that is not installed', () => {
   });
 
   it('does back up an installed volume (the guard is about state, not the provider)', () => {
-    queueVolumeForBackup(volume({ volume_uuid: 'installed-uuid' }), provider);
+    queueVolumeForBackup(volume({ volume_uuid: 'installed-uuid', volume_title: 'Left' }), provider);
 
     expect(backupQueue.isVolumeInBackupQueue('installed-uuid')).toBe(true);
   });
@@ -685,9 +685,10 @@ describe('export-for-download sidecars', () => {
       return capturedTasks[0].prepareData();
     }
 
+    // Never finished, so it stays queued: a title of its own, or the next is refused.
     async function backupMessage(uuid: string, provider: Record<string, unknown>) {
       getActiveProvider.mockReturnValue(provider as never);
-      queueVolumeForBackup(volume({ volume_uuid: uuid }), provider as never, {
+      queueVolumeForBackup(volume({ volume_uuid: uuid, volume_title: uuid }), provider as never, {
         includeSidecars: true,
         embedSidecarsInArchive: true
       });
@@ -1237,7 +1238,7 @@ describe('a failed upload is never silent (Addendum B)', () => {
       notePutVerified
     } as never;
     getActiveProvider.mockReturnValue(staged);
-    queueVolumeForBackup(volume({ volume_uuid: 'staged-uuid' }), staged, {
+    queueVolumeForBackup(volume({ volume_uuid: 'staged-uuid', volume_title: 'Volume 8' }), staged, {
       includeSidecars: false,
       embedSidecarsInArchive: false
     });
@@ -1412,6 +1413,83 @@ describe('a series another account owns on the server', () => {
     expect(bridge.notify).toHaveBeenCalledWith(
       'Added 2 volumes to backup queue (1 already backed up)'
     );
+  });
+
+  // One name in the cloud (`foldName`): the second archive would go over the first.
+  describe('two volumes of one name', () => {
+    const NAME_NOTICE =
+      'Not backed up: another volume in the backup queue has the same or almost the same name. ' +
+      'Rename one of them first';
+
+    it.each([
+      ['VOL 1', 'Look-alikes A'],
+      ['Vol 1', 'Look-alikes B'],
+      // Rows that spell the series differently share the folder of the first.
+      ['vol 1', 'LOOK-ALIKES C']
+    ])('`%s` in `%s` is not queued beside a queued `Vol 1`', (volume_title, series_title) => {
+      const { provider } = serverProvider([]);
+      const series = series_title.replace('LOOK-ALIKES', 'Look-alikes');
+      const first = volume({ volume_uuid: `${series} 1`, series_title: series });
+      expect(queueVolumeForBackup({ ...first, volume_title: 'Vol 1' }, provider as never)).toBe(
+        'added'
+      );
+      const second = volume({ volume_uuid: `${series} 2`, series_title, volume_title });
+      expect(queueVolumeForBackup(second, provider as never)).toBe('refused');
+      expect(backupQueue.isVolumeInBackupQueue(second.volume_uuid)).toBe(false);
+      expect(bridge.notify).toHaveBeenCalledTimes(1);
+      expect(bridge.notify).toHaveBeenCalledWith(NAME_NOTICE);
+    });
+
+    it('another provider, another series and another spacing are no clash', () => {
+      const { provider } = serverProvider([]);
+      const add = (
+        volume_uuid: string,
+        series_title: string,
+        volume_title: string,
+        to = provider
+      ) => queueVolumeForBackup(volume({ volume_uuid, series_title, volume_title }), to as never);
+      expect(add('clash-1', 'Look-alikes D', 'Vol 1')).toBe('added');
+      expect(add('clash-2', 'Look-alikes E', 'VOL 1')).toBe('added');
+      expect(add('clash-3', 'Look-alikes D', 'Vol  1')).toBe('added');
+      expect(add('clash-4', 'Look-alikes D', 'VOL 1', { ...provider, type: 'mega' })).toBe('added');
+    });
+
+    it('a series backup skips the second one and says so in its ONE notice', () => {
+      const { provider } = serverProvider(['Admin Series']);
+      const result = backupQueue.queueSeriesVolumesForBackup(
+        [
+          volume({ volume_uuid: 'same-1', series_title: 'Look-alikes F', volume_title: 'Vol 1' }),
+          volume({ volume_uuid: 'same-2', series_title: 'Look-alikes F', volume_title: 'VOL 1' }),
+          volume({ volume_uuid: 'same-3', series_title: 'Look-alikes F', volume_title: 'Vol 2' }),
+          volume({ volume_uuid: 'same-4' })
+        ],
+        provider as never
+      );
+      expect(result).toEqual({ queued: 2, alreadyQueued: 0, closed: 1 });
+      expect(bridge.notify).toHaveBeenCalledTimes(1);
+      expect(bridge.notify).toHaveBeenCalledWith(
+        'Added 2 volumes to backup queue. ' +
+          'Skipped 1 volume: its series belongs to another account on this server. ' +
+          'Skipped 1 volume: another one has the same or almost the same name. Rename one of them first'
+      );
+    });
+
+    it('more than one skipped', () => {
+      const { provider } = serverProvider([]);
+      const titles = ['Vol 1', 'VOL 1', 'vol 1'];
+      backupQueue.queueSeriesVolumesForBackup(
+        titles.map((volume_title, i) =>
+          volume({ volume_uuid: `more-${i}`, series_title: 'Look-alikes G', volume_title })
+        ),
+        provider as never
+      );
+      expect(bridge.notify.mock.calls).toEqual([
+        [
+          'Added 1 volume to backup queue. ' +
+            'Skipped 2 volumes: others have the same or almost the same name. Rename them first'
+        ]
+      ]);
+    });
   });
 
   it('a series that closed before its queued volume reached the pool is dropped there', async () => {

@@ -39,6 +39,7 @@ import {
 } from '#lib/metadata/series-file-sync.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
+import { foldName } from '#lib/util/names/fold.js';
 import { recordArchiveSize } from '#lib/catalog/archive-size.js';
 import {
   recordUploadedPrimarySidecar,
@@ -46,6 +47,7 @@ import {
 } from '#lib/catalog/mokuro-upload-record.js';
 import { clearUploadFailure, recordUploadFailure } from './upload-failures';
 import { isStorageFullFailure, storageFullMessage } from './sync/core/storage-full';
+import { listedPathOn } from './sync/listed-spelling';
 import { getUploadWorkerCredentials, prepareSeriesUploadTarget } from './upload-worker-credentials';
 
 export interface SidecarOptions {
@@ -225,6 +227,21 @@ export function queueVolumeForBackup(
   providerInstance?: SyncProvider,
   sidecarOptions: SidecarOptions = { includeSidecars: true, embedSidecarsInArchive: false }
 ): QueueBackupResult {
+  const result = addToBackupQueue(volume, providerInstance, sidecarOptions);
+  if (result !== 'name-taken') return result;
+  getBackupUiBridge().notify(
+    'Not backed up: another volume in the backup queue has the same or almost the same name. ' +
+      'Rename one of them first'
+  );
+  return 'refused';
+}
+
+/** {@link queueVolumeForBackup}, but `name-taken` is for the caller to tell the user. */
+function addToBackupQueue(
+  volume: VolumeMetadata,
+  providerInstance: SyncProvider | undefined,
+  sidecarOptions: SidecarOptions
+): QueueBackupResult | 'name-taken' {
   // Nothing to upload for a volume whose pages are not on this device (a
   // metadata-only row, or a cloud placeholder that never was).
   if (!isVolumeInstalled(volume)) {
@@ -285,11 +302,27 @@ export function queueVolumeForBackup(
     return 'already-queued';
   }
 
+  // The listing's spelling of the volume's files, when it holds any (R9).
+  const volumeTitle = unifiedCloudManager.resolveCloudVolumeTitle(seriesTitle, volume.volume_title);
+
+  // One name in one folder is one file: this volume's archive would go over that of the
+  // volume queued under it. The folder is compared as spelled: a listed `s` beside a
+  // listed `S` is another place.
+  const isNameTaken = queue.some(
+    (item) =>
+      item.provider === targetProvider.type &&
+      item.seriesTitle === seriesTitle &&
+      foldName(item.volumeTitle) === foldName(volumeTitle)
+  );
+  if (isNameTaken) {
+    console.info(`Skipping backup: another queued volume is named like '${volumeTitle}'`);
+    return 'name-taken';
+  }
+
   const queueItem: BackupQueueItem = {
     volumeUuid: volume.volume_uuid,
     seriesTitle,
-    // The listing's spelling of the volume's files, when it holds any (R9).
-    volumeTitle: unifiedCloudManager.resolveCloudVolumeTitle(seriesTitle, volume.volume_title),
+    volumeTitle,
     provider: targetProvider.type,
     uploadConcurrencyLimit: targetProvider.uploadConcurrencyLimit,
     volumeMetadata: volume,
@@ -431,15 +464,17 @@ export function queueSeriesVolumesForBackup(
     });
   });
 
-  // Add each volume individually (duplicate check happens in queueVolumeForBackup).
+  // Add each volume individually (duplicate check happens in addToBackupQueue).
   // Only what THIS call added counts as added: a second Backup press finds
   // the first press's volumes still queued.
   let queued = 0;
   let alreadyQueued = 0;
+  let nameTaken = 0;
   for (const volume of sorted) {
-    const result = queueVolumeForBackup(volume, targetProvider, sidecarOptions);
+    const result = addToBackupQueue(volume, targetProvider, sidecarOptions);
     if (result === 'added') queued++;
     else if (result === 'already-queued') alreadyQueued++;
+    else if (result === 'name-taken') nameTaken++;
   }
 
   let notice = '';
@@ -454,11 +489,15 @@ export function queueSeriesVolumesForBackup(
   } else if (alreadyQueued > 0) {
     notice = `${volumeCount(alreadyQueued)} already in backup queue`;
   }
-  if (notice || closedNotice) {
-    getBackupUiBridge().notify(
-      notice && closedNotice ? `${notice}. ${closedNotice}` : notice || closedNotice
-    );
-  }
+  const nameNotice =
+    nameTaken === 0
+      ? ''
+      : `Skipped ${volumeCount(nameTaken)}: ` +
+        (nameTaken === 1
+          ? 'another one has the same or almost the same name. Rename one of them first'
+          : 'others have the same or almost the same name. Rename them first');
+  const notices = [notice, closedNotice, nameNotice].filter(Boolean);
+  if (notices.length > 0) getBackupUiBridge().notify(notices.join('. '));
   return { queued, alreadyQueued, closed: closed.length };
 }
 
@@ -958,6 +997,16 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
             }
 
             const archivePath = `${item.seriesTitle}/${item.volumeTitle}.cbz`;
+            const { cacheManager } = await import('./sync/cache-manager');
+            const cache = cacheManager.getCache(provider!.type);
+            // `volumeTitle` was the listed spelling when the item was queued. Another one
+            // listed since is another volume's, and the provider would write over it.
+            const target = listedPathOn(cache, archivePath);
+            if (!target.endsWith(`/${item.volumeTitle}.cbz`)) {
+              throw new Error(
+                `'${target}' is there now, under almost the same name. Rename one of them first`
+              );
+            }
             const archiveBytes = new Uint8Array(data.data);
             const archiveBlob = new Blob([archiveBytes], { type: 'application/x-cbz' });
 
@@ -1000,8 +1049,6 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
               }
             );
 
-            const { cacheManager } = await import('./sync/cache-manager');
-            const cache = cacheManager.getCache(provider!.type);
             if (cache?.add) {
               // Server mtime when the upload response carried one; otherwise a
               // client-clock fallback explicitly marked provisional so no stamp

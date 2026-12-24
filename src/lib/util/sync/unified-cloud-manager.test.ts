@@ -2600,7 +2600,14 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
 
   describe('a file that cannot be deleted', () => {
     /** Deletes `Vol 1`, whose files ending in `suffix` fail with `error`. */
-    async function deleteWith(suffix: string, error: unknown) {
+    async function deleteWith(
+      suffix: string,
+      error: unknown,
+      {
+        lookAlike,
+        statFile
+      }: { lookAlike?: string; statFile?: (file: CloudFileMetadata) => Promise<unknown> } = {}
+    ) {
       const cache = { removeById: vi.fn() };
       const asked: string[] = [];
       const provider = {
@@ -2608,7 +2615,8 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
         deleteFile: vi.fn(async (file: CloudFileMetadata) => {
           asked.push(file.path);
           if (file.path.endsWith(suffix)) throw error;
-        })
+        }),
+        ...(statFile ? { statFile } : {})
       };
       const layer = {
         provider: 'mega',
@@ -2619,7 +2627,8 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
       } as CloudFileMetadata;
       const files = [...baseFiles(), layer];
       localVolumes.mockResolvedValue([
-        { volume_uuid: 'v1', series_title: 'S', volume_title: 'Vol 1' }
+        { volume_uuid: 'v1', series_title: 'S', volume_title: 'Vol 1' },
+        ...(lookAlike ? [{ volume_uuid: 'v2', series_title: 'S', volume_title: lookAlike }] : [])
       ]);
       layerRows.mockResolvedValue([stampedLayer('v1', 'gcv', layer)]);
       getActiveProvider.mockReturnValue(provider);
@@ -2629,11 +2638,12 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
       getCache.mockReturnValue(cache);
       const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
       const result = await unifiedCloudManager
-        .deleteManagedVolume('S', 'Vol 1')
+        .deleteManagedVolume('S', 'Vol 1', 'v1')
         .catch((e: Error) => e.message);
       return { result, asked, forgotten: cache.removeById.mock.calls.map(([id]) => id) };
     }
     const all = ['S/Vol 1.gcv.mokuro', 'S/Vol 1.webp', 'S/Vol 1.mokuro', 'S/Vol 1.cbz'];
+    const ids = ['layer-1', 'thumb-1', 'mokuro-1', 'cbz-1'];
 
     it.each([
       ['Vol 1.gcv.mokuro', 1],
@@ -2642,17 +2652,59 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
       ['.cbz', 4]
     ])('%s stops the delete, with the archive still there to try again', async (suffix, n) => {
       const { result, asked, forgotten } = await deleteWith(suffix, new Error('boom'));
-      expect(result).toBe(`Failed to delete 1 of 4 file(s): ${all[n - 1]}: boom`);
+      const untried = n < 4 ? `, ${4 - n} not tried` : '';
+      expect(result).toBe(`Failed to delete 1 of 4 file(s)${untried}: ${all[n - 1]}: boom`);
       expect(asked).toEqual(all.slice(0, n));
-      expect(forgotten).toEqual(['layer-1', 'thumb-1', 'mokuro-1', 'cbz-1'].slice(0, n - 1));
+      expect(forgotten).toEqual(ids.slice(0, n - 1));
     });
 
-    it('a layer the server refuses to delete is passed over, and reported', async () => {
-      const refused = Object.assign(new Error('403'), { status: 403 });
-      const { result, asked, forgotten } = await deleteWith('.gcv.mokuro', refused);
-      expect(result).toBe('Failed to delete 1 of 4 file(s): S/Vol 1.gcv.mokuro: 403');
-      expect(asked).toEqual(all);
-      expect(forgotten).toEqual(['thumb-1', 'mokuro-1', 'cbz-1']);
+    it.each([
+      ['Vol 1.gcv.mokuro', 1],
+      ['.webp', 2],
+      ['Vol 1.mokuro', 3],
+      ['.cbz', 4]
+    ])(
+      '%s is passed over when the server refuses to delete it, and reported',
+      async (suffix, n) => {
+        const refused = Object.assign(new Error('403'), { status: 403 });
+        const { result, asked, forgotten } = await deleteWith(suffix, refused);
+        expect(result).toBe(`Failed to delete 1 of 4 file(s): ${all[n - 1]}: 403`);
+        expect(asked).toEqual(all);
+        expect(forgotten).toEqual(ids.filter((_, i) => i !== n - 1));
+      }
+    );
+
+    it('beside a volume here that folds alike, the main goes last: it tells whose they are', async () => {
+      const { result, asked } = await deleteWith('.cbz', new Error('boom'), {
+        lookAlike: 'VOL 1'
+      });
+      expect(result).toBe('Failed to delete 1 of 4 file(s), 1 not tried: S/Vol 1.cbz: boom');
+      expect(asked).toEqual(['S/Vol 1.gcv.mokuro', 'S/Vol 1.webp', 'S/Vol 1.cbz']);
+    });
+
+    describe('asked for again after a failure', () => {
+      const stat = { size: 1, modifiedTime: '' };
+
+      it.each(['Vol 1.gcv.mokuro', '.webp', 'Vol 1.mokuro', '.cbz'])(
+        '%s is gone, for only the answer was lost: the delete goes on',
+        async (suffix) => {
+          const { result, asked, forgotten } = await deleteWith(suffix, new Error('504'), {
+            statFile: async (file) => (file.path.endsWith(suffix) ? null : stat)
+          });
+          expect(result).toBe(4);
+          expect(asked).toEqual(all);
+          expect(forgotten).toEqual(ids);
+        }
+      );
+
+      it.each([
+        ['it is there', async () => stat],
+        ['no answer to that either', async () => Promise.reject(new Error('offline'))]
+      ])('%s: the delete stops', async (_, statFile) => {
+        const { result, asked } = await deleteWith('Vol 1.mokuro', new Error('504'), { statFile });
+        expect(result).toBe('Failed to delete 1 of 4 file(s), 1 not tried: S/Vol 1.mokuro: 504');
+        expect(asked).toEqual(all.slice(0, 3));
+      });
     });
 
     it('one that is gone already is no failure', async () => {

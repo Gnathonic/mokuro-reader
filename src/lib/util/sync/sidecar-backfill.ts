@@ -996,8 +996,8 @@ function deriveSidecarGap(volume: VolumeMetadata): SidecarGap | null {
   if (!archive) return null;
 
   const archiveStem = stripFoldedSuffix(archive.path, ['.cbz'])?.raw ?? archive.path;
-  // A sidecar is missing only when NO spelling of it is listed: an upload goes
-  // onto the listed spelling (`listedPathOn`), which may be another archive's file.
+  // A sidecar is missing only when NO spelling of it is listed, be it another
+  // archive's: beside a volume of the same key, none is added from here.
   const entry = groupSeriesSidecarFiles(folderListing, folderTitle).get(volumeKey);
   const wantsMokuro = wantsMokuroUpload(entry, volume);
   const wantsCover = !entry?.cover && !!volume.thumbnail;
