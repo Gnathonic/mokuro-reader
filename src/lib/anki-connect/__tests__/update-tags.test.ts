@@ -31,7 +31,7 @@ const TAGS_NOT_ADDED = 'Card updated, but the tags could not be added';
 
 type Reply = { result?: unknown; error?: string | null };
 let requests: Array<{ action: string; params: any }>;
-let addTagsReply: () => Reply;
+let addTagsReply: () => Reply | Promise<Reply>;
 let updateReply: Reply;
 
 beforeEach(() => {
@@ -44,7 +44,7 @@ beforeEach(() => {
     vi.fn(async (_url: string, init: RequestInit) => {
       const { action, params } = JSON.parse(String(init.body));
       requests.push({ action, params });
-      const reply = action === 'addTags' ? addTagsReply() : updateReply;
+      const reply = action === 'addTags' ? await addTagsReply() : updateReply;
       return { json: async () => reply };
     })
   );
@@ -74,7 +74,7 @@ describe('updateLastCard: tags, on a phone', () => {
     // AnkiConnect Android sends every action it does not know to its version text.
     ['answers with its version text', () => ({ result: 'AnkiConnect v.6', error: null })],
     [
-      'stops answering',
+      'cannot be reached any more',
       () => {
         throw new TypeError('Failed to fetch');
       }
@@ -87,6 +87,21 @@ describe('updateLastCard: tags, on a phone', () => {
     expect(actions().slice(0, 2)).toEqual(['updateNoteFields', 'addTags']);
     expect(lastMessage()).toBe(TAGS_NOT_ADDED);
     expect(h.showSnackbar).not.toHaveBeenCalledWith(UPDATED);
+  });
+
+  it('reports the update when Anki never answers about the tags', async () => {
+    vi.useFakeTimers();
+    try {
+      addTagsReply = () => new Promise(() => {});
+      const done = update('mokuro');
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(lastMessage()).not.toMatch(/^Card updated/);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await done;
+      expect(lastMessage()).toBe('Card updated, but Anki did not confirm the tags');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each<[string, string, string[] | undefined]>([
