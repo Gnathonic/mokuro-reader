@@ -68,6 +68,7 @@ import {
   isCbzFile,
   layerOwnerArchive,
   layerSidecarName,
+  namesItself,
   nearestNameFirst
 } from '#lib/util/sync/syncable-file.js';
 import { gunzip } from '#lib/util/bounded-inflate.js';
@@ -329,8 +330,9 @@ async function dropPendingDeletesOfMissingVolumes(): Promise<void> {
 
 /**
  * A listed file that was downloaded and turned out NOT to be a layer of the
- * volume its name points at: its pages are not the volume's (`fitToVolume`). Layer files
- * are recognised by filename shape alone (`classifyMokuroSidecar`), so
+ * volume its name points at: its pages are not the volume's (`fitToVolume`), or
+ * it is a main (`isMain`). Layer files are recognised by filename shape alone
+ * (`classifyMokuroSidecar`), so
  * `Vol 1.5.mokuro` with no `Vol 1.5.cbz` beside it reads as layer "5" of
  * `Vol 1` while really being the leftover primary sidecar of a removed volume,
  * or a manual copy. Making a row of it would be worse than showing garbage:
@@ -806,6 +808,9 @@ interface PulledLayerFile {
   engine?: string;
   /** The file's `ocr_engine.parts` and `version` (none for an edited file): name the row (`ocr-label.ts`). */
   made?: LayerFileMaker;
+  /** The title and uuid of the volume in the file: they tell a main (`isMain`). */
+  volume?: unknown;
+  volumeUuid?: unknown;
 }
 
 /** Decode one layer file's bytes into DB-shaped pages; null when unusable (a warning only when it throws). */
@@ -828,7 +833,13 @@ async function decodeLayerBlob(
     });
     const engine = servedEngineOf(json);
     const made = layerFileMaker(json);
-    return { pages, ...(engine ? { engine } : {}), ...(made ? { made } : {}) };
+    return {
+      pages,
+      ...(engine ? { engine } : {}),
+      ...(made ? { made } : {}),
+      volume: json.volume,
+      volumeUuid: json.volume_uuid
+    };
   } catch (error) {
     console.warn(`[layer-sync] could not read '${label}':`, error);
     return null;
@@ -874,6 +885,16 @@ async function fitToVolume(row: VolumeMetadata, pages: Page[]): Promise<Page[] |
   return alignLayerPages(pages, primary.pages);
 }
 
+/**
+ * Is a file that reads as a layer really a main whose archive is not listed? A rename
+ * writes the new main first and moves the archive last. A main has a uuid and the title
+ * of its own file. Whose uuid it is does not matter: a server, another device or a volume
+ * that is not here can have given it.
+ */
+function isMain(path: string, { volume, volumeUuid }: PulledLayerFile): boolean {
+  return namesItself(basename(path), volume) && typeof volumeUuid === 'string';
+}
+
 async function pullOne(
   provider: SyncProvider,
   listed: ListedLayerFile,
@@ -885,6 +906,7 @@ async function pullOne(
   // must plausibly be a layer OF THIS VOLUME, i.e. have the volume's page
   // count — or fewer pages that each name one of the volume's images, see
   // `fitToVolume`. (Not its `volume_uuid` — an engine's sidecar may carry another.)
+  // And it must not be a main (`isMain`).
   // A row that does not know its page count yet (a 0/0 index entry) cannot
   // vouch for anything; its layers arrive with the volume
   // (`pullLayersForVolume` after the download), when the count is real.
@@ -898,6 +920,15 @@ async function pullOne(
   if (isKnownMismatch(rejection)) return false;
   const pulled = await readLayerFile(provider, listed, report);
   if (!pulled) return false;
+  if (isMain(listed.file.path, pulled)) {
+    // Once per file version, like the refusal in `storePulledLayer`.
+    console.warn(
+      `[layer-sync] '${listed.file.path}' is not a layer of '${row.volume_title}': ` +
+        `it has its own file name as its title, as a main has`
+    );
+    noteRejectedFile(rejection);
+    return false;
+  }
   const status = provider.getStatus();
   const stored = await storePulledLayer(row, listed.layerId, pulled, existing, {
     provider: provider.type,

@@ -91,6 +91,7 @@ import {
   isCbzFile,
   isDirectlyInFolder,
   layerOwnerArchive,
+  namesItself,
   nearestNameFirst,
   splitLayerSidecarName
 } from './syncable-file';
@@ -1252,17 +1253,22 @@ class UnifiedCloudManager {
 
   /** The volume uuid in a listed main sidecar; undefined when it cannot be read as one. */
   private async uuidOfMain(main: CloudFileMetadata): Promise<string | undefined> {
-    return this.uuidInMain(main.path, await this.downloadFile(main));
+    return (await this.volumeInSidecar(main.path, await this.downloadFile(main))).uuid;
   }
 
-  private async uuidInMain(path: string, blob: Blob): Promise<string | undefined> {
+  /** The volume a `.mokuro` file names; nothing when it cannot be read as one. */
+  private async volumeInSidecar(
+    path: string,
+    blob: Blob
+  ): Promise<{ uuid?: string; title?: string }> {
     // Lazily: the OCR-upgrade module sits on top of the sync stack.
     const { decodeMokuroSidecar } = await import('#lib/catalog/cloud-ocr-upgrade.js');
     try {
       const json = JSON.parse((await (await decodeMokuroSidecar(path, blob))?.text()) ?? '');
-      return typeof json?.volume_uuid === 'string' ? json.volume_uuid : undefined;
+      const asString = (value: unknown) => (typeof value === 'string' ? value : undefined);
+      return { uuid: asString(json?.volume_uuid), title: asString(json?.volume) };
     } catch {
-      return undefined;
+      return {};
     }
   }
 
@@ -1516,6 +1522,70 @@ class UnifiedCloudManager {
       );
     }
 
+    const newMainPath = `${newBasePath}.mokuro`;
+    const isOwnUuid = async (uuid: string | undefined): Promise<boolean> => {
+      if (!volumeUuid || uuid === undefined) return false;
+      if (uuid === volumeUuid) return true;
+      // An edited volume's newer cloud main keeps the uuid a server gave it.
+      return (
+        !!freshMokuroBlob &&
+        uuid === (await this.volumeInSidecar(newMainPath, freshMokuroBlob)).uuid
+      );
+    };
+
+    // GATE (before any remote write): `Vol 1.5` is a title, and what layer `5` of `Vol 1`
+    // is called. So `Vol 1.5.mokuro` reads as that layer while no `Vol 1.5.cbz` is listed,
+    // as after a rename to `Vol 1.5` that was cut short. The title in it tells: a main is
+    // no layer to move, whatever row here vouches for it, and the gate below decides about
+    // it. A layer there would be lost under the new main.
+    for (const file of [...layerDestinations.keys(), ...unvouchedLayers]) {
+      if (!isSameNameFolded(stripManagedFileExtension(file.path), newBasePath)) continue;
+      const name = basenameOfPath(file.path);
+      const { uuid, title } = await this.volumeInSidecar(file.path, await this.downloadFile(file));
+      const isMain = namesItself(name, title);
+      if (unvouchedLayers.has(file)) {
+        if (isMain) continue;
+        throw new ProviderError(
+          `Couldn't rename: '${name}' in the cloud has the name this volume's text would get, ` +
+            `and it may be an OCR layer from another device. ` +
+            `Choose another title, or remove that file first.`,
+          provider.type,
+          'DUPLICATE_FILES'
+        );
+      }
+      // With the uuid of no volume here it may be a layer some tool made: refused below.
+      if (isMain && uuid && ((await isOwnUuid(uuid)) || (await db.volumes.get(uuid)))) {
+        layerDestinations.delete(file);
+        managedFiles.splice(managedFiles.indexOf(file), 1);
+      }
+    }
+    // A layer whose id ends the old or the new title would take the name of a main, now or
+    // at a later rename, when the title in it reads as a main's too. The `original` snapshot
+    // of an edited volume cannot be deleted, so it is refused only where the names meet now.
+    if (normalizeVolumeTitleKey(listedName) !== normalizeVolumeTitleKey(newVolumeTitle)) {
+      for (const [file, path] of layerDestinations) {
+        const name = basenameOfPath(file.path);
+        const { layerId } = splitLayerSidecarName(name)!;
+        const ending = `.${layerId}`;
+        const endsOldTitle = foldStem(listedName).endsWith(ending);
+        if (!endsOldTitle && !foldStem(newVolumeTitle).endsWith(ending)) continue;
+        const isOriginal = layerId === 'original';
+        const namesMeet =
+          isSameNameFolded(stripManagedFileExtension(file.path), newBasePath) ||
+          isSameNameFolded(stripManagedFileExtension(path), listedBase);
+        if (isOriginal && !namesMeet) continue;
+        const wayOut = isOriginal
+          ? 'Choose another title.'
+          : `${endsOldTitle ? 'Delete' : 'Choose another title, or delete'} that layer first.`;
+        throw new ProviderError(
+          `Couldn't rename: the OCR layer '${name}' in the cloud can't be told apart from ` +
+            `the text of a volume whose title ends in '${ending}'. ${wayOut}`,
+          provider.type,
+          'DUPLICATE_FILES'
+        );
+      }
+    }
+
     let changed = 0;
 
     // GATE (before any remote write): Drive and MEGA can hold two files of one
@@ -1590,18 +1660,10 @@ class UnifiedCloudManager {
     // tells: this volume's, and a rename that was cut short goes on. What stands
     // there is its own then, perhaps the only copy. Any other main, or one that
     // cannot be read, is another volume's.
-    const newMainPath = `${newBasePath}.mokuro`;
     const mainsThere = [newMainPath, `${newMainPath}.gz`].flatMap(occupantsOf);
     let continues = false;
-    if (volumeUuid && mainsThere.length > 0) {
-      const ownUuids = [volumeUuid];
-      // An edited volume's newer cloud main keeps the uuid a server gave it.
-      const written = freshMokuroBlob && (await this.uuidInMain(newMainPath, freshMokuroBlob));
-      if (written) ownUuids.push(written);
-      for (const main of mainsThere) {
-        const uuid = await this.uuidOfMain(main);
-        if (uuid !== undefined && ownUuids.includes(uuid)) continues = true;
-      }
+    for (const main of volumeUuid ? mainsThere : []) {
+      if (await isOwnUuid(await this.uuidOfMain(main))) continues = true;
     }
 
     // With no main there, a file as large as the one to move may be its copy.

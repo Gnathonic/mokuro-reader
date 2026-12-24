@@ -394,6 +394,13 @@ second look. A refusal is remembered per file stamp in localStorage
 (`REJECTION_RULE`) — bump it whenever the acceptance rule widens, or browsers
 keep refusing files the new rule would take.
 
+A main is never pulled as a layer (`isMain`). `Vol 1.5.mokuro` reads as layer `5` of
+`Vol 1` while no `Vol 1.5.cbz` is listed, as after a rename that was cut short. The title
+in the file tells (`namesItself`): a main has its file's own name, a layer the name of its
+volume. The uuid in it is not compared with the volumes here: another device or a server
+can have given it. So a layer some tool made with its own file name as title is not
+pulled. The reader and mokuro-bunko write the volume's title into every layer.
+
 A layer can be listed as BOTH `.mokuro` and `.mokuro.gz` (an engine wrote the
 `.gz`, a client pushed the plain name over it). The plain file wins every read;
 everything that removes or moves a layer works from all listed copies
@@ -414,6 +421,19 @@ archive beside it is inert — mokuro-bunko has no sweep for one — whereas an
 archive without its main may be treated as owing OCR by a server that acts on
 what it finds (a cloud library waits 120 s before acting on arrivals; a local
 DAV library is not known to wait). The stale main is deleted last either way.
+
+One title can be another and a layer id (`Vol 1` and `Vol 1.5`). So a file at the new
+main's name that reads as a layer of the volume is downloaded before the first write. A
+main (`namesItself`) is no layer to move, whatever row here vouches for it: the volume's
+own lets the rename go on, another volume's is a lone main (below). The rename is refused,
+overwrite or not (`DUPLICATE_FILES`), when that file is a layer or cannot be read, or when
+a row here vouches for it and its uuid is of no volume here. It is also refused when a
+layer it would move has an id that ends the old or the new title (`5` and `Vol 1.5`): the
+layer would take the name of a main, now or at a later rename, when the title in it reads
+as a main's too. The `original` snapshot cannot be deleted, so it is refused only where it
+stands at the new main's name or would take the old main's: another title always works. A
+rename that keeps the volume's title is not refused for any of this. Never move such a
+layer aside or write it anew instead.
 
 A rename to another spelling of the volume's own name (`Vol 1` to `vol 1`, or to
 the spelling the cloud already has) finds the volume's own files at the
