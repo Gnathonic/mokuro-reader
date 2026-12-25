@@ -131,11 +131,21 @@ const readsOf = (slowness = 0) => `(() => {
   };
 })();`;
 
-/** The picker, and a count of what the app does on the disk. `slowness`: ms per page, across reloads. */
+/**
+ * The picker, and a count of what the app does on the disk. Across reloads: `slowness`, ms per page, and
+ * `forgetful`, a browser that asks for the permission again after each of them.
+ */
 const DISK = `(() => {
   window.showDirectoryPicker = async () =>
     (await navigator.storage.getDirectory()).getDirectoryHandle('library', { create: true });
   const disk = (window.disk = { folders: [], opened: [], written: [], read: [] });
+  let allowed = false;
+  FileSystemHandle.prototype.queryPermission = async () =>
+    localStorage.getItem('forgetful') && !allowed ? 'prompt' : 'granted';
+  FileSystemHandle.prototype.requestPermission = async () => {
+    allowed = true;
+    return 'granted';
+  };
   const file = FileSystemFileHandle.prototype;
   const folder = FileSystemDirectoryHandle.prototype;
   const { getFile, createWritable } = file;
@@ -415,6 +425,34 @@ test('another program changes the folder while its volume is read', async ({ con
   await deleteOnDisk(page, `${SERIES}/Vol 1`);
   await page.keyboard.press('End');
   await expect(notice(page, PAGES - 1)).toHaveAttribute('data-page-state', 'missing');
+});
+
+test('a reload that takes the permission away: one tap gives it back, and the library is listed', async ({
+  context
+}) => {
+  const library = new WebDavStub();
+  exploded(library, SERIES, 'Vol 1', { pages: PAGES, cover: true });
+  exploded(library, SERIES, 'Vol 2', { pages: PAGES, number: 1 });
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  await openSeries(page, SERIES);
+  await volumeLink(page, 'Vol 1').click();
+  await expectPage(page, 0);
+  await page.evaluate(() => localStorage.setItem('forgetful', 'yes'));
+  await page.reload();
+  await expect(
+    page.getByText('Chrome needs your permission again to read the folder “library”.')
+  ).toBeVisible();
+  // Nothing may touch the folder before the user allowed it.
+  expect((await diskOf(page)).folders).toEqual([]);
+
+  await page.getByRole('button', { name: 'Allow access' }).click();
+  await expectPage(page, 0, 0, 15_000);
+  await atRest(page);
+  expect(countOf((await diskOf(page)).folders, 'library')).toBe(1);
+  await openSeries(page, SERIES);
+  await expect(volumeLink(page, 'Vol 2')).toContainText('Streams from Local Folder');
 });
 
 test('6. download for offline, and back to the folder', async ({ context }) => {

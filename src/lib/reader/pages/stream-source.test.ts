@@ -664,6 +664,117 @@ describe('Local Folder, whose listing gives names alone', () => {
     expect(server.reads).toEqual([0, 1, 2, 3].map((i) => nameOf(i + 1)));
   });
 
+  it('takes the sizes an earlier version of the app stored beside a date', async () => {
+    const { source } = await openLocal(
+      named(12, { size: 5000, modifiedTime: '2026-01-01T00:00:00Z', ...PAGE }),
+      { listedAgo: HOUR }
+    );
+    server.files = named(12);
+    view(source, 0);
+    await idle();
+    expect(measured(source)).toBe(12);
+    expect(server.reads).toHaveLength(4);
+    await after(3000);
+    const { pages } = (await db.page_locations.get([local, path]))!;
+    expect(pages.every(({ width, modifiedTime }) => width === PAGE.width && !modifiedTime)).toBe(
+      true
+    );
+  });
+
+  describe.each([true, false])(
+    'a page that another program writes (raw scans: %s)',
+    (imageOnly) => {
+      const broken = new Blob(['no image']);
+
+      it('is here once it is whole, without a word to the user', async () => {
+        server.answers.set(nameOf(1), new Blob([]));
+        const { source, changes } = await openLocal(named(3), { imageOnly });
+        view(source, 0);
+        await idle();
+        expect(source.state(0).kind).toBe('loading');
+        server.answers.delete(nameOf(1));
+        await after(500);
+        expect(source.state(0).kind).toBe('ready');
+        expect(changes).toContain(0);
+      });
+
+      it('is read again when the user comes back to it, or asks', async () => {
+        server.answers.set(nameOf(1), broken);
+        const { source } = await openLocal(named(40), { imageOnly });
+        view(source, 0);
+        await idle();
+        await after(500);
+        expect(source.state(0)).toEqual({ kind: 'failed', reason: 'not-an-image' });
+        view(source, 20);
+        await idle();
+        server.answers.delete(nameOf(1));
+        view(source, 0);
+        await idle();
+        expect(source.state(0).kind).toBe('ready');
+
+        server.answers.set(nameOf(31), broken);
+        view(source, 30);
+        await idle();
+        await after(500);
+        expect(source.state(30).kind).toBe('failed');
+        server.answers.delete(nameOf(31));
+        source.retry(30);
+        await idle();
+        expect(source.state(30).kind).toBe('ready');
+      });
+
+      it('while it was only loaded ahead, is read again on screen, and not on every turn', async () => {
+        server.answers.set(nameOf(3), broken);
+        const { source } = await openLocal(named(40), { imageOnly });
+        view(source, 0);
+        await idle();
+        await after(500);
+        const reads = () => server.reads.filter((name) => name === nameOf(3)).length;
+        const before = reads();
+        view(source, 1);
+        await idle();
+        await after(5000);
+        expect(reads()).toBe(before);
+        server.answers.delete(nameOf(3));
+        view(source, 2);
+        await idle();
+        expect(source.state(2).kind).toBe('ready');
+      });
+    }
+  );
+
+  it('a read that never ends holds up no other page', async () => {
+    server.answers.set(nameOf(11), 'silent');
+    const { source } = await openLocal(named(40), { imageOnly: false });
+    view(source, 10, 11);
+    await idle();
+    await after(1000);
+    expect(source.state(10).kind).toBe('loading');
+    expect(source.state(11).kind).toBe('ready');
+    expect([12, 13, 14].map((i) => source.state(i).kind)).toEqual(['ready', 'ready', 'ready']);
+  });
+
+  it('a page that was gone for a moment is read once more before it counts as missing', async () => {
+    const { source } = await openLocal(named(3), { listedAgo: HOUR, imageOnly: false });
+    await idle();
+    await after(60_000);
+    const pages = (h.provider as ReturnType<typeof providerOf>).pages;
+    const gone = new Set([nameOf(1), nameOf(2)]);
+    vi.spyOn(pages, 'readPage').mockImplementation(async (_folder, page) => {
+      server.reads.push(page.name);
+      if (gone.has(page.name)) throw refusal('gone');
+      return jpeg();
+    });
+    vi.spyOn(pages, 'listPages').mockImplementation(async () => {
+      gone.delete(nameOf(1));
+      return server.files;
+    });
+    view(source, 0);
+    await idle();
+    expect(kinds(source)).toEqual(['ready', 'missing', 'ready']);
+    expect(server.reads.filter((name) => name === nameOf(2))).toHaveLength(2);
+  });
+
   it('believes the page itself, when it was replaced by one of another shape', async () => {
     const { source, changes } = await openLocal(named(3, { width: 10, height: 20 }));
     await idle();

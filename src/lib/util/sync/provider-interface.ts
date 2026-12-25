@@ -198,6 +198,8 @@ export interface ProviderStatus {
    * account, and the cache is skipped entirely for it.
    */
   accountScope?: string;
+  /** Local Folder: the picked folder's name, also while its permission is missing. */
+  folderName?: string;
   /**
    * What this library's cloud-direct mokuro-bunko marker
    * (`mokuro-reader/.mokuro-bunko.json`) says, when one has been read for this
@@ -770,6 +772,13 @@ export interface SyncProvider extends Partial<LibraryProvider> {
    * absent = the probe waits for the listing, as before.
    */
   readRootFileCopies?(name: string): Promise<Blob[]>;
+
+  /**
+   * Resolves once the user waits for nothing that comes from this provider, or after a
+   * few seconds. Whoever reads through a library in the background asks before each file.
+   * Only Local Folder has it, whose calls stand in each other's way (`folder-calls.ts`).
+   */
+  whenIdle?(): Promise<void>;
 
   /**
    * Every syncable file under ONE folder of the reader root (e.g. `history`),

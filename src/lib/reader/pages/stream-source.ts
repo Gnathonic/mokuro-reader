@@ -131,6 +131,8 @@ export class StreamPageSource implements PageSource, OpenSource {
   private readonly gone = new Set<number>();
   /** Not found; the folder is being asked. */
   private readonly checking = new Set<number>();
+  /** Local Folder: not found, but listed. Its names do not tell a page that was written again since. */
+  private readonly askedTwice = new Set<number>();
   /** No answer for these: is it them, or the server? The server's next answer tells. */
   private readonly doubted = new Set<number>();
   /** Those, and the page that was asked for because of them: the folder tells. */
@@ -371,8 +373,9 @@ export class StreamPageSource implements PageSource, OpenSource {
       job.fetch?.moved();
     }
     for (const [index, reason] of [...this.failed]) {
-      // Coming back to a page tries it again; its bytes will not have become an image.
-      if (this.isVisible(index) || reason === 'not-an-image') continue;
+      // Coming back to a page tries it again. Its bytes will not have become an image,
+      // but Local Folder's listing does not tell when others are there.
+      if (this.isVisible(index) || (reason === 'not-an-image' && !this.local)) continue;
       this.failed.delete(index);
       this.changed(index);
     }
@@ -513,6 +516,7 @@ export class StreamPageSource implements PageSource, OpenSource {
     const replaced = this.outdated.delete(index);
     this.failed.delete(index);
     this.tired.delete(index);
+    this.askedTwice.delete(index);
     if (size) this.learnSize(index, { width: size.width, height: size.height }, replaced);
     this.waiters.get(index)?.resolve(file);
     this.waiters.delete(index);
@@ -533,8 +537,9 @@ export class StreamPageSource implements PageSource, OpenSource {
     if (reason === 'sign-in') return this.enterWait('sign-in');
     this.answered();
     if (reason === 'gone' || reason === 'nested') return void this.lookFor(index, job.page);
-    if (reason === 'refused' || reason === 'not-an-image') return this.failPage(index, reason);
-    this.serverFailed(index);
+    const forGood = reason === 'refused' || (reason === 'not-an-image' && !this.local);
+    if (forGood) this.failPage(index, reason);
+    else this.failedNow(index, reason === 'not-an-image' ? reason : 'server');
   }
 
   /**
@@ -580,10 +585,11 @@ export class StreamPageSource implements PageSource, OpenSource {
     for (const index of this.untold.splice(0)) this.changed(index);
   }
 
-  private serverFailed(index: number): void {
-    if (this.isVisible(index)) return this.failPage(index, 'server');
+  /** It may work the next time: a page nobody sees is asked for again once it is on screen. */
+  private failedNow(index: number, reason: 'server' | 'not-an-image' = 'server'): void {
+    if (this.isVisible(index)) return this.failPage(index, reason);
     this.tired.add(index);
-    this.refuse(index, 'server');
+    this.refuse(index, reason);
   }
 
   /**
@@ -617,7 +623,7 @@ export class StreamPageSource implements PageSource, OpenSource {
     if (this.wait) this.resume();
     const broken = [...this.doubted];
     this.doubted.clear();
-    for (const index of broken) this.serverFailed(index);
+    for (const index of broken) this.failedNow(index);
   }
 
   private failPage(index: number, reason: PageFailedReason): void {
@@ -641,6 +647,11 @@ export class StreamPageSource implements PageSource, OpenSource {
     if (!listed) {
       if (!this.wait && !this.isMissing(index)) this.failPage(index, 'server');
     } else if (now && now.id === page.id && sameVersion(now, page)) {
+      if (this.local && !this.askedTwice.has(index)) {
+        this.askedTwice.add(index);
+        return this.pump();
+      }
+      this.askedTwice.delete(index);
       this.gone.add(index);
       this.refuse(index, 'missing');
       this.changed(index);

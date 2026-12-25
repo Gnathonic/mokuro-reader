@@ -222,7 +222,9 @@
     <div class="flex gap-4">
       {#if signInNeeded && $activeProviderType}
         {@const type = $activeProviderType}
-        <button class={BUTTON} onclick={() => signInAgain(type)}>Sign in</button>
+        <button class={BUTTON} onclick={() => signInAgain(type)}>
+          {type === 'filesystem' ? 'Allow access' : 'Sign in'}
+        </button>
       {/if}
       <button class={BUTTON} onclick={() => attempt++}>Try again</button>
       <button class={BUTTON} onclick={() => navigateBack()}>Go back</button>

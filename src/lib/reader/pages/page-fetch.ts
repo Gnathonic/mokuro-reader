@@ -237,7 +237,12 @@ class SharedFetch {
 
   /** How long to wait before the next try; null = there is none. */
   private waitAfter(error: unknown, tries: number): number | null {
-    const reason = error instanceof NotAnImageError ? 'refused' : failureOf(error);
+    if (error instanceof NotAnImageError) {
+      // Nobody told its size, so it may be half written. Then it is whole a moment later.
+      const maybeCut = this.spec.page.size === 0;
+      return this.retry && maybeCut && tries === 0 ? RETRY_WAITS_MS[0] : null;
+    }
+    const reason = failureOf(error);
     if (!['no-answer', 'server', 'rate-limit'].includes(reason)) return null;
     // A Retry-After of 0 is no advice.
     const named = error instanceof PageAccessError ? error.retryAfterMs || undefined : undefined;
