@@ -103,7 +103,7 @@ export type AnkiConnectSettings = {
   // Quick capture - send directly without showing modal
   quickCapture: boolean;
 
-  // Tags (desktop only, not supported on Android)
+  // Tags
   tags: string;
 };
 

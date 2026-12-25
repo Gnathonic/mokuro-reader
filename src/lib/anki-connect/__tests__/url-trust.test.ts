@@ -25,7 +25,6 @@ const h = vi.hoisted(() => {
 });
 vi.mock('#lib/settings/index.js', () => ({ settings: h.settings, DEFAULT_MODEL_CONFIGS: {} }));
 vi.mock('#lib/util/index.js', () => ({ showSnackbar: h.showSnackbar }));
-vi.mock('#lib/util/platform.js', () => ({ isMobilePlatform: () => false }));
 
 import {
   CONFIRMED_ANKI_URLS_KEY,

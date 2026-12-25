@@ -15,7 +15,6 @@ import type {
 } from '#lib/settings/settings.js';
 import { settings, DEFAULT_MODEL_CONFIGS } from '#lib/settings/index.js';
 import { showSnackbar } from '#lib/util/index.js';
-import { isMobilePlatform } from '#lib/util/platform.js';
 import { displayableCoverBlob } from '#lib/util/raster-image.js';
 import { canvasDataUrlNow } from '#lib/util/canvas-encode.js';
 import { get } from 'svelte/store';
@@ -938,6 +937,9 @@ export type UpdateCardOptions = {
   selectedText?: string;
 };
 
+/** How long an updated card waits for Anki to confirm its tags before the user is told. */
+const TAGS_TIMEOUT_MS = 10_000;
+
 export async function updateLastCard(
   imageData: string | null | undefined,
   sentence?: string,
@@ -1104,9 +1106,33 @@ export async function updateLastCard(
       return;
     }
 
-    // Add tags if provided (AnkiConnect Android doesn't support addTags, so skip on mobile)
-    if (resolvedTags && resolvedTags.length > 0 && !isMobilePlatform()) {
-      await ankiConnect('addTags', { notes: [id], tags: resolvedTags }, { silent: true });
+    // Tags the note already has need no request: with an Anki that cannot add
+    // tags, the default `{existing}` would report a failure on every update.
+    const previousTags = options?.previousTags ?? [];
+    const hasNewTags = resolvedTags.split(' ').some((tag) => tag && !previousTags.includes(tag));
+
+    // Ask the connected Anki rather than guess from the device: a phone may be
+    // using a desktop Anki. Only `null` is success; AnkiConnect Android has no
+    // addTags and answers with an error or its version text.
+    if (hasNewTags) {
+      const NO_ANSWER = Symbol('no answer');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const tagsResult = await Promise.race([
+        ankiConnect('addTags', { notes: [id], tags: resolvedTags }, { silent: true }),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(NO_ANSWER), TAGS_TIMEOUT_MS);
+        })
+      ]);
+      clearTimeout(timer);
+      if (tagsResult === NO_ANSWER) {
+        // Anki may still add them once it answers again.
+        showSnackbar('Card updated, but Anki did not confirm the tags');
+        return;
+      }
+      if (tagsResult !== null) {
+        showSnackbar('Card updated, but the tags could not be added');
+        return;
+      }
     }
 
     showSnackbar('Card updated!');
