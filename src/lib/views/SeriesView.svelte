@@ -40,7 +40,11 @@
   import { sortVolumes } from '#lib/catalog/sort-volumes.js';
   import { isVolumeFinished } from '#lib/util/volume-helpers.js';
   import { isIndexedPlaceholder } from '#lib/catalog/placeholders.js';
-  import { deleteSeriesFromCloudByTitle, promptSeriesRemoval } from '#lib/catalog/series-delete.js';
+  import {
+    deleteSeriesFromCloudByTitle,
+    promptSeriesRemoval,
+    volumesWithMissingPages
+  } from '#lib/catalog/series-delete.js';
   import { getCloudFileId } from '#lib/util/cloud-fields.js';
   import type { VolumeMetadata } from '#lib/types/index.js';
   import { downloadQueue } from '#lib/util/download-queue.js';
@@ -436,7 +440,11 @@
       return;
     }
 
-    promptConfirmation(`Delete ${seriesTitle} from ${providerDisplayName}?`, async () => {
+    const holes = volumesWithMissingPages(allVolumes ?? []).map((vol) => vol.volume_title);
+    const warning = holes.length
+      ? ` Pages are missing on this device in ${holes.join(', ')}: the copy there may be the only whole one.`
+      : '';
+    promptConfirmation(`Delete ${seriesTitle} from ${providerDisplayName}?${warning}`, async () => {
       await deleteSeriesFromCloudByTitle(seriesTitle, allVolumes ?? []);
     });
   }

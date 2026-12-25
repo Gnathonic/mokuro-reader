@@ -370,6 +370,48 @@ describe('VolumeItem hover + Delete', () => {
     expect(showSnackbar).toHaveBeenCalledWith('Volume is not backed up to cloud');
   });
 
+  it('keeps the cloud copy of a volume with missing pages', async () => {
+    cloudState.authenticated = true;
+    cloudState.lookup = () => ({ path: 'One Piece/Vol 1.cbz', provider: 'webdav' });
+    try {
+      await hover('list', { missing_pages: 3 });
+      await fireEvent.keyDown(window, { key: 'Delete', shiftKey: true });
+      expect(promptConfirmation).not.toHaveBeenCalled();
+      expect(showSnackbar).toHaveBeenCalledWith(
+        'Vol 1 has missing pages here, so its cloud copy is kept'
+      );
+    } finally {
+      cloudState.authenticated = false;
+      cloudState.lookup = null;
+    }
+  });
+
+  it('does not offer to take the cloud copy along when it removes a volume with missing pages', async () => {
+    cloudState.authenticated = true;
+    cloudState.lookup = () => ({ path: 'One Piece/Vol 1.cbz', provider: 'webdav' });
+    try {
+      const options = async (props: Partial<VolumeMetadata>) => {
+        vi.mocked(promptConfirmation).mockClear();
+        await hover('list', props);
+        await fireEvent.keyDown(window, { key: 'Delete' });
+        cleanup();
+        return vi.mocked(promptConfirmation).mock.calls[0];
+      };
+      expect((await options({}))[4]).toMatchObject({ storageKey: 'deleteCloudPreference' });
+      const [, confirm, , , cloudOption] = await options({ missing_pages: 3 });
+      expect(cloudOption).toBeUndefined();
+      // A remembered "yes" from another volume must not reach it either.
+      await (confirm as (forget: boolean, cloud: boolean) => Promise<void>)(false, true).catch(
+        () => undefined
+      );
+      expect(unifiedCloudManager.deleteManagedVolume).not.toHaveBeenCalled();
+    } finally {
+      cloudState.authenticated = false;
+      cloudState.lookup = null;
+      vi.mocked(removeVolumeFiles).mockReset();
+    }
+  });
+
   it('finds the cloud copy through the manager’s selector, not the exact path', async () => {
     // The cloud spells the folder `One Piece`; this device still says `one piece`,
     // so `cloudFiles` (keyed by the exact folder) has nothing under the local
@@ -426,8 +468,8 @@ describe('VolumeItem menu "Delete from cloud"', () => {
     cloudState.files = new Map();
   });
 
-  async function openMenu() {
-    const v = volume();
+  async function openMenu(props: Partial<VolumeMetadata> = {}, entry = 'Delete from cloud') {
+    const v = volume(props);
     cloudState.authenticated = true;
     cloudState.files = new Map([
       [
@@ -442,7 +484,7 @@ describe('VolumeItem menu "Delete from cloud"', () => {
     );
     // The menu opens through Flowbite's popper a few ticks later. Under a full
     // parallel suite that took longer than findBy's default 1 s (2 of 4 runs).
-    return { v, item: await findByText('Delete from cloud', {}, { timeout: 5000 }) };
+    return { v, item: await findByText(entry, {}, { timeout: 5000 }) };
   }
 
   it('asks first, and deletes nothing on the click', async () => {
@@ -453,6 +495,11 @@ describe('VolumeItem menu "Delete from cloud"', () => {
     expect(vi.mocked(promptConfirmation).mock.calls[0][0]).toBe('Delete Vol 1 from cloud?');
     expect(unifiedCloudManager.deleteManagedVolume).not.toHaveBeenCalled();
     expect(unifiedCloudManager.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('is left out for a volume with missing pages', async () => {
+    const { item } = await openMenu({ missing_pages: 3 }, 'Extract');
+    expect(item.ownerDocument.body.textContent).not.toContain('Delete from cloud');
   });
 
   it('deletes the volume with its sidecars only once the user says yes', async () => {

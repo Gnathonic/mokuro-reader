@@ -70,7 +70,8 @@ import {
 import { generateUUID } from '#lib/util/uuid.js';
 import { requestPersistentStorage } from '#lib/util/upload.js';
 import { planVolumeEntries, type VolumeExtractDef } from './archive-extraction';
-import { readArchive, storableFiles } from './archive-reader';
+import { ArchiveUnreadableError } from './archive-limits';
+import { assertReadable, readArchive, storableFiles } from './archive-reader';
 
 // ============================================
 // QUEUE STORE
@@ -464,7 +465,12 @@ async function withArchiveFiles<T>(
   try {
     return await use(extracted.files);
   } catch (error) {
-    if (!extracted.retryable || !isStorageFailure(error)) throw error;
+    if (!extracted.retryable || !isStorageFailure(error)) {
+      // A File that points into the archive fails wherever it is used, the save
+      // included. Say so when the archive is what is gone.
+      if (!(error instanceof ArchiveUnreadableError)) await assertReadable([archiveFile]);
+      throw error;
+    }
     console.warn('[Archive Import] Storing pages from disk failed; copying them instead:', error);
   } finally {
     await extracted.release();
@@ -701,6 +707,10 @@ async function processArchiveContents(
           }
         );
       } catch (err) {
+        // The file itself is gone or changed: neither this volume nor the next
+        // can be read, and the import must not end as a finished one because
+        // earlier volumes made it.
+        if (err instanceof ArchiveUnreadableError) throw err;
         lastError = err instanceof Error ? err.message : 'Unknown error';
         console.error(`[Archive Import] Error processing volume ${i + 1}:`, err);
       }
@@ -714,7 +724,14 @@ async function processArchiveContents(
     onProgress?.('Extracting nested archives...', 95);
     const sizes = new Map(reader.entries.map((entry) => [entry.filename, entry.size]));
     for (const path of nestedArchivePaths) {
-      const extracted = await reader.files([path], { readOnly: true });
+      let extracted: Awaited<ReturnType<typeof reader.files>>;
+      try {
+        extracted = await reader.files([path], { readOnly: true });
+      } catch (error) {
+        // The ones before it will not be queued: let go of what is behind them.
+        for (const nested of allNestedSources) await nested.dispose?.();
+        throw error;
+      }
       const inner = extracted.files.get(path);
       if (!inner) {
         await extracted.release();
@@ -973,7 +990,13 @@ async function processSingleVolume(
     onProgress?.('Saving...', 80);
 
     // Save to database
-    await saveLinkVolume(processed, source.seriesGuard);
+    try {
+      await saveLinkVolume(processed, source.seriesGuard);
+    } catch (error) {
+      // Say so when it is the picked files that are gone, not the browser's storage.
+      await assertReadable(decompressed.imageFiles.values());
+      throw error;
+    }
     noteImportedVolume(processed, source.batch);
 
     onProgress?.('Complete', 100);

@@ -110,6 +110,15 @@ describe('BackupButton', () => {
     expect(queueVolumeForBackup).toHaveBeenCalledWith(volume);
   });
 
+  it('offers to delete a backup, but not while this device’s copy has missing pages', () => {
+    getCloudFile.mockImplementation(() => ({ provider: 'webdav', path: 'One Piece/Volume 9.cbz' }));
+    const whole = render(BackupButton, { props: { volume } });
+    expect(whole.getByRole('button', { name: /Delete from WebDAV/ })).toBeTruthy();
+    cleanup();
+    const holes = render(BackupButton, { props: { volume: { ...volume, missing_pages: 3 } } });
+    expect(holes.queryByRole('button')).toBeNull();
+  });
+
   it('announces a queued volume as added', async () => {
     queueVolumeForBackup.mockReturnValue('added');
     const { getByRole } = render(BackupButton, { props: { volume } });
