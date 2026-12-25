@@ -30,6 +30,7 @@ import {
 } from '#lib/util/series-extraction.js';
 import { generateUUID } from '#lib/util/uuid.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
+import { ArchiveUnreadableError, readSource } from './archive-limits';
 import { readImageSize } from './image-size';
 import {
   RASTER_FORMAT_NAMES,
@@ -578,7 +579,9 @@ function startCoverThumbnail(
  * implied; neither is trusted. A non-empty file that is not a supported raster
  * format (SVG, HTML, anything else) is left out with a warning, so a volume's
  * OCR treats it as a missing page. An empty file carries no bytes to sniff and
- * none to run: it keeps its place, labelled by its name's raster type.
+ * none to run: it keeps its place, labelled by its name's raster type. A file
+ * that cannot be READ is no verdict on its format: the import fails
+ * (`ArchiveUnreadableError`) instead of saving a volume without that page.
  */
 export async function keepRasterImages(
   imageFiles: Map<string, File>
@@ -595,10 +598,13 @@ export async function keepRasterImages(
         ];
       }
       try {
-        return [path, await toRasterImageFile(file, file.name)];
+        const image = await toRasterImageFile(file, file.name);
+        // Not an image, or a file cut short meanwhile: then its end is gone too.
+        if (!image) await readSource(file, file.size - 1, file.size);
+        return [path, image];
       } catch (error) {
         console.warn(`Could not read image ${path}:`, error);
-        return [path, null];
+        throw error instanceof ArchiveUnreadableError ? error : new ArchiveUnreadableError(error);
       }
     })
   );
@@ -631,8 +637,9 @@ export async function processVolume(input: DecompressedVolume): Promise<Processe
 
   // Raster images only, typed by their bytes (see `keepRasterImages`). Started
   // now and awaited below: a read per page, which the OCR's own reading and
-  // hashing need not wait behind. (It never rejects: a bad page is left out.)
+  // hashing need not wait behind. (A failure is thrown where it is awaited.)
   const rasterImages = keepRasterImages(input.imageFiles);
+  rasterImages.catch(() => {});
   let thumbnailSidecar: File | null = null;
   if (input.thumbnailSidecar) {
     thumbnailSidecar = await toRasterImageFile(

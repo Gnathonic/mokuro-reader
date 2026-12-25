@@ -14,9 +14,11 @@
 import { ZipReader, type FileEntry } from '@zip.js/zip.js';
 import {
   ArchiveBlobReader,
+  ArchiveUnreadableError,
   EntryBytes,
   isSizePossible,
-  readEntryWithZipJs
+  readEntryWithZipJs,
+  readSource
 } from './archive-limits';
 import { createScratchWriter, type ScratchWriter } from './archive-scratch';
 import { inflaterInput } from '#lib/util/bounded-inflate.js';
@@ -50,7 +52,8 @@ export type InflateMessage =
       /** Entries that could not be read (corrupt, or not in the archive). */
       failed: string[];
     }
-  | { type: 'error'; fileId?: string; error: string };
+  /** `unreadable`: the archive file itself could not be read (`ArchiveUnreadableError`). */
+  | { type: 'error'; fileId?: string; error: string; unreadable?: true };
 
 /** The one file of a scratch directory. */
 export const SCRATCH_FILE = 'data';
@@ -213,8 +216,7 @@ export async function entryDataOffset(
   ) {
     return null;
   }
-  const buf = await archive.slice(entry.offset, entry.offset + LOCAL_HEADER_SIZE).arrayBuffer();
-  if (buf.byteLength < LOCAL_HEADER_SIZE) return null;
+  const buf = await readSource(archive, entry.offset, entry.offset + LOCAL_HEADER_SIZE);
   const header = new DataView(buf);
   if (header.getUint32(0, true) !== LOCAL_HEADER_SIGNATURE) return null;
   const start =
@@ -274,9 +276,13 @@ export async function inflateNatively(
   let feedFailed = false;
   void (async () => {
     try {
+      let fed = 0;
       for (;;) {
-        const { done, value } = await source.read();
+        const { done, value } = await source.read().catch((error) => {
+          throw new ArchiveUnreadableError(error);
+        });
         if (done) break;
+        fed += value.byteLength;
         try {
           // Resolved once the inflater has taken the piece in, and room was made
           // for what came out of the one before: after the last, the chunk is ours to free.
@@ -284,6 +290,9 @@ export async function inflateNatively(
         } finally {
           discard(value);
         }
+      }
+      if (fed < entry.compressedSize) {
+        throw new ArchiveUnreadableError(new Error('the file ended early'));
       }
       // A stream that ends too early fails here and errors the output with it.
       void sink.close().catch(() => {});
@@ -337,6 +346,7 @@ async function toScratch(
   });
   const out = await scratch.create(SCRATCH_FILE, cursor);
   let broken: unknown = null;
+  let unreadable: ArchiveUnreadableError | null = null;
 
   const stages = Array.from(
     { length: Math.min(SCRATCH_CONCURRENCY, plan.length) },
@@ -344,7 +354,7 @@ async function toScratch(
   );
 
   await mapLimit(plan, SCRATCH_CONCURRENCY, async ({ entry, start, end }, lane) => {
-    if (broken) return;
+    if (broken || unreadable) return;
     let at = start;
     const stage = stages[lane];
     let staged = 0;
@@ -395,6 +405,10 @@ async function toScratch(
     } catch (error) {
       staged = 0;
       if (broken) return;
+      if (error instanceof ArchiveUnreadableError) {
+        unreadable = error;
+        return;
+      }
       console.error(`Worker: Error extracting ${entry.filename}:`, error);
       failed.push(entry.filename);
     }
@@ -402,6 +416,7 @@ async function toScratch(
   });
 
   for (const stage of stages) discard(stage);
+  if (unreadable) throw unreadable;
   if (broken) throw new ScratchFailure(String(broken));
   out.close();
   return placed;
@@ -421,12 +436,7 @@ export async function inflateToBuffer(archive: Blob, entry: FileEntry): Promise<
     if (entry.uncompressedSize === 0) return new ArrayBuffer(0);
     const start = await entryDataOffset(archive, entry);
     if (start !== null) {
-      const data = await archive.slice(start, start + entry.uncompressedSize).arrayBuffer();
-      if (data.byteLength !== entry.uncompressedSize) {
-        releaseBuffer(data);
-        throw new Error('entry is smaller than its header says');
-      }
-      return data;
+      return readSource(archive, start, start + entry.uncompressedSize);
     }
   }
 
@@ -487,9 +497,10 @@ export async function inflateEntries(
         post({ type: 'inflate-complete', fileId, scratch: request.scratch, placed, failed });
         return;
       } catch (error) {
+        await scratch?.discard();
+        if (error instanceof ArchiveUnreadableError) throw error;
         // No scratch space, or it gave out part-way: start over, in memory.
         console.warn('Worker: scratch files unavailable, extracting to memory:', error);
-        await scratch?.discard();
         done = 0;
       }
     }
@@ -515,6 +526,7 @@ export async function inflateEntries(
         posted = true;
       } catch (error) {
         if (!posted) gate.acknowledged(held);
+        if (error instanceof ArchiveUnreadableError) throw error;
         console.error(`Worker: Error extracting ${entry.filename}:`, error);
         failed.push(entry.filename);
       }

@@ -12,6 +12,7 @@ through the real upload dialog in a real on-disk browser profile:
 | Are header-read page sizes what the browser decodes? | `image-size.spec.ts`                             | every engine; needs ImageMagick        |
 | Does memory stay flat as archives grow?              | `memory.spec.ts`                                 | every engine (Linux); Android          |
 | Is a hostile or broken archive refused, cleanly?     | `limits.spec.ts`                                 | every engine                           |
+| Is a file that changes meanwhile refused whole?      | `unreadable.spec.ts`                             | every engine, desktop only             |
 | How long does it take, against other builds?         | `speed.spec.ts`                                  | any engine; opt-in                     |
 | All of it, on a device nothing can drive (iPad)?     | `device.spec.ts` + `device/runner.js`            | any browser on the LAN; hands-on       |
 

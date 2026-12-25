@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deflatedZeros, zipBytes, type RawEntry } from '#lib/import/__tests__/helpers/raw-zip.js';
+import { failingAfter } from '#lib/import/__tests__/helpers/failing-file.js';
 
 const uploadFile = vi.fn();
 const downloadFile = vi.fn();
@@ -218,6 +219,29 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
       declared: 'packed page'.length
     }
   ];
+
+  it.each([
+    ['fails', 'NotReadableError'],
+    ['ends early', undefined]
+  ])(
+    'decompress-only: an archive whose reading %s part-way is refused, not handed over in part',
+    async (_, error) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const pages = Array.from({ length: 12 }, (_, i) => ({
+        name: `a/${String(i).padStart(3, '0')}.png`,
+        data: new Uint8Array(5000).fill(i)
+      }));
+      const bytes = zipBytes(pages);
+      const blob = failingAfter(bytes, bytes.length / 2, error);
+      const done = await send({ mode: 'decompress-only', fileId: 'f', fileName: 'x.cbz', blob });
+      expect(done).toMatchObject({
+        type: 'error',
+        unreadable: true,
+        error: expect.stringMatching(/^Could not read all pages/)
+      });
+      vi.mocked(console.error).mockRestore();
+    }
+  );
 
   it.each(LANES)('%s: hands over what the archive holds', async (_, unpack) => {
     const bytes = zipBytes([...good, { name: '__MACOSX/a/._001.png', data: text('x') }]);

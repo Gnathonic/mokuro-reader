@@ -27,7 +27,6 @@ import {
   isImageExtension,
   processVolume,
   saveVolume,
-  deleteVolumeCompletely,
   isSystemFile
 } from '#lib/import/index.js';
 import type { DecompressedVolume } from '#lib/import/index.js';
@@ -359,9 +358,10 @@ async function entriesOfArchiveOnDisk(
     // opens those, and they are no small files to hold in memory.
     else if (/\.mokuro(\.gz)?$/i.test(filename)) small.push(filename);
   }
-  const extracted = await reader.files(pages);
   const entries: DecompressedEntry[] = [];
+  // Before the pages: nothing is held in scratch space yet if this fails.
   for (const [filename, data] of await reader.read(small)) entries.push({ filename, data });
+  const extracted = await reader.files(pages);
   for (const [filename, data] of extracted.files) entries.push({ filename, data });
   return { entries, release: extracted.release };
 }
@@ -547,17 +547,15 @@ export async function processVolumeData(
   ) {
     // A metadata-only row is this volume's history: leave it for `saveVolume`
     // to fill in place (same uuid, same cover). Any other stale row is replaced
-    // wholesale by the save below, so it can go.
-    if (existingVolume && !isMetadataOnly(existingVolume)) {
-      await deleteVolumeCompletely(processedVolume.metadata.volumeUuid);
-    }
+    // wholesale, by the save itself: one that fails leaves the old volume whole.
+    const replaceInstalled = existingVolume !== undefined && !isMetadataOnly(existingVolume);
 
     // Save using unified database function. preserveTitles: the titles here
     // come from the cloud path / legacy .mokuro — sanitizing them would break
     // the stored-title === cloud-path identity for legacy backups (volume
     // reads as un-backed-up, renames miss its files). Legacy titles are
     // sanitized at rename time instead, when the cloud files move with them.
-    saved = await saveVolume(processedVolume, { preserveTitles: true });
+    saved = await saveVolume(processedVolume, { preserveTitles: true, replaceInstalled });
     await dropStrandedMetadataOnlyRow(processedVolume.metadata.volumeUuid);
 
     // How big the archive we just installed was — inside this branch on
