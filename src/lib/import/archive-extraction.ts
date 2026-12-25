@@ -282,7 +282,7 @@ export interface RawEntry {
 /**
  * Decompress an archive with optional filtering.
  *
- * This mirrors the worker's decompress-only mode but runs directly.
+ * This mirrors what the worker unpacks in memory but runs directly.
  * Used in tests where Workers aren't available.
  *
  * @param archiveBlob - The archive file as a Blob

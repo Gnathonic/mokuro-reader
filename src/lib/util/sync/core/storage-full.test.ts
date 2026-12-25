@@ -50,6 +50,12 @@ describe('workerFailureKind', () => {
     expect(workerFailureKind('nope')).toBeUndefined();
     expect(workerFailureKind(undefined)).toBeUndefined();
   });
+
+  it('tells a full device from a full account', () => {
+    const full = new DOMException('No space available', 'QuotaExceededError');
+    expect(workerFailureKind(full)).toBe('no-room');
+    expect(isStorageFullFailure({ kind: 'no-room', error: full.message })).toBe(false);
+  });
 });
 
 describe('isStorageFullFailure', () => {

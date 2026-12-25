@@ -12,7 +12,8 @@ import {
   NotAnImageError,
   dropStreamedPages,
   fetchPageForInstall,
-  matchPages
+  matchPages,
+  readWhole
 } from '#lib/reader/pages/index.js';
 import { STALL_MS, failureOf, withStallTimer } from '#lib/reader/pages/page-fetch.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
@@ -42,6 +43,8 @@ const LISTING_MS = 60_000;
 /** Pages that fail one after the other: the server has a problem, not the page. */
 const GIVE_UP_AFTER = 5;
 const SPARE_BYTES = 64 * 2 ** 20;
+/** Of a Local Folder's pages: the browser keeps copies in memory and beside its database until the save. */
+const COPIED_BYTES = 512 * 2 ** 20;
 
 /** Its message is what the user reads. */
 export class PageFolderDownloadError extends Error {
@@ -67,7 +70,8 @@ export interface DownloadedPageFolder {
 export async function downloadPageFolder(
   provider: SyncProvider,
   volume: VolumeMetadata,
-  onProgress: (done: number, total: number) => void
+  onProgress: (done: number, total: number) => void,
+  copiedBytes = COPIED_BYTES
 ): Promise<DownloadedPageFolder> {
   const label = PROVIDER_SHORT_LABELS[provider.type];
   const path = volume.cloudPageFolder?.path ?? cloudBasePath(volume);
@@ -83,7 +87,7 @@ export async function downloadPageFolder(
   const names = namesOf(pages, text?.parsedMokuro?.pages, label);
   const cover = await readCover(provider, folder);
   await checkSpace(pages, folder, scope);
-  const files = await fetchPages(provider, folder, scope, pages, onProgress);
+  const files = await fetchPages(provider, folder, scope, pages, onProgress, copiedBytes);
 
   return {
     folder,
@@ -126,7 +130,8 @@ async function listFolder(
 ): Promise<PageFile[]> {
   try {
     return await withStallTimer(provider.type, undefined, LISTING_MS, (signal, onBytes) =>
-      libraryOf(provider).pages.listPages(folder, { signal, onBytes })
+      // Sizes are for `checkSpace`; where each costs a call, the save finds out as well.
+      libraryOf(provider).pages.listPages(folder, { signal, onBytes, namesOnly: true })
     );
   } catch (error) {
     const reason = failureOf(error);
@@ -142,9 +147,10 @@ function sidecarsOf(folder: PageFolder) {
 }
 
 const readFile = (provider: SyncProvider, file: CloudFileMetadata): Promise<Blob> =>
-  withStallTimer(provider.type, undefined, STALL_MS, (_, onBytes) =>
-    provider.downloadFile(file, onBytes)
-  );
+  withStallTimer(provider.type, undefined, STALL_MS, async (_, onBytes) => {
+    const blob = await provider.downloadFile(file, onBytes);
+    return provider.type === 'filesystem' ? readWhole(blob) : blob;
+  });
 
 type Text = Pick<DecompressedVolume, 'mokuroFile' | 'parsedMokuro' | 'mokuroCloud'>;
 
@@ -268,12 +274,15 @@ async function fetchPages(
   folder: PageFolder,
   scope: string | null,
   pages: readonly PageFile[],
-  onProgress: (done: number, total: number) => void
+  onProgress: (done: number, total: number) => void,
+  copiedBytes: number
 ): Promise<File[]> {
   const files = new Map<number, File>();
   const stop = new AbortController();
+  const local = provider.type === 'filesystem';
   // A file of the picked folder dies with its source where the browser stores a reference.
-  const copies = provider.type === 'filesystem' && !(await storesBlobsFaithfully());
+  const copies = local && !(await storesBlobsFaithfully());
+  let copied = 0;
   let next = 0;
   let inARow = 0;
   let noImages = 0;
@@ -291,7 +300,9 @@ async function fetchPages(
         if (providerManager.getActiveProvider() !== provider || streamScopeOf(provider) !== scope) {
           return end(failed(provider.type, 'sign-in', undefined));
         }
-        const file = await fetchPageForInstall(folder, pages[index], stop.signal);
+        const whole = local && copied < copiedBytes;
+        const file = await fetchPageForInstall(folder, pages[index], stop.signal, { whole });
+        if (whole) copied += file.size;
         // Good enough to show while reading, but nobody would load it again once installed.
         if (file.size < pages[index].size) throw new Error('The page arrived cut short');
         files.set(

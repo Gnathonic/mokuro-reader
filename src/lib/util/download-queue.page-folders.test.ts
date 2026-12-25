@@ -66,6 +66,7 @@ import { pageCache } from '#lib/reader/pages/page-cache.js';
 import { RETRY_WAITS_MS } from '#lib/reader/pages/page-fetch.js';
 import { _resetLimitersForTests } from '#lib/reader/pages/page-limiter.js';
 import { downloadProcessId, downloadQueue, processVolumeData } from './download-queue';
+import { downloadPageFolder } from './page-folder-download';
 import { progressTrackerStore } from './progress-tracker';
 import { generateDeterministicUUID } from './series-extraction';
 import { cacheManager } from './sync/cache-manager';
@@ -245,6 +246,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+/** The row shows some of the pages only: not those that come right after one another. */
+function everyPageShows() {
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => (now += 1000));
+}
+
 describe('installing a page folder', () => {
   it('saves every page with the text beside the folder, under the titles of the folder', async () => {
     await download(volume());
@@ -284,6 +291,7 @@ describe('installing a page folder', () => {
   });
 
   it('counts pages in the row of the progress tracker', async () => {
+    everyPageShows();
     const seen: string[] = [];
     const stop = progressTrackerStore.subscribe(({ processes }) => {
       const mine = processes.find(({ id }) => id === downloadProcessId(volume()));
@@ -297,7 +305,7 @@ describe('installing a page folder', () => {
       'Downloading... 1 of 3 pages',
       'Downloading... 2 of 3 pages',
       'Downloading... 3 of 3 pages',
-      'Processing files...',
+      'Saving...',
       'Download complete'
     ]);
   });
@@ -617,27 +625,73 @@ describe('Local Folder', () => {
   const local = () =>
     volume({ cloudProvider: 'filesystem', cloudPageFolder: folder(PATH, 'filesystem') });
 
-  it('uses the files themselves and keeps no copy on the way', async () => {
+  /** A file of the folder that notes how it is read: each time costs Android an open. */
+  const reads: string[] = [];
+  function picked(name: string, content: Blob): File {
+    const from = new File([content], name);
+    for (const how of ['arrayBuffer', 'text', 'stream', 'slice'] as const) {
+      const real = from[how].bind(from) as (...args: unknown[]) => unknown;
+      Object.assign(from, {
+        [how]: (...args: unknown[]) => (reads.push(`${name} ${how}`), real(...args))
+      });
+    }
+    return from;
+  }
+  beforeEach(() => {
+    reads.length = 0;
+    readPage.mockImplementation(async (_, { id }) => picked(id, answer(id)));
+    downloadFile.mockImplementation(async ({ path }) => picked(path, answer(path)));
+  });
+
+  it('reads every file once, whole, and asks for nothing but names before', async () => {
+    library([file('Series/Vol 1.mokuro'), file('Series/Vol 1.webp')], [folder(PATH, 'filesystem')]);
+    bytes['Series/Vol 1.webp'] = png(7, 9);
     const kept = vi.spyOn(storage.pages(), 'put');
     await download(local());
     expect(messages()).toEqual([]);
-    expect(await installed()).toEqual([local().volume_uuid]);
+    expect(await installed()).toEqual(['from-mokuro']);
+    expect(reads.sort()).toEqual([
+      '1.jpg arrayBuffer',
+      '2.jpg arrayBuffer',
+      '3.jpg arrayBuffer',
+      'Series/Vol 1.mokuro arrayBuffer',
+      'Series/Vol 1.webp arrayBuffer'
+    ]);
+    expect(listPages).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ namesOnly: true })
+    );
     expect(kept).not.toHaveBeenCalled();
   });
 
-  it('copies them where the browser would store a reference to the file', async () => {
+  it('holds no more copies than a small device has room for', async () => {
+    // Two at a time here, so two have begun before the first one is counted.
+    const { volume: got } = await downloadPageFolder(filesystem, local(), () => {}, 100);
+    expect(reads.filter((read) => read.endsWith('arrayBuffer')).length).toBe(2);
+    expect([...got.imageFiles.values()].map(({ size }) => size)).toEqual([100, 100, 100]);
+  });
+
+  it('copies the rest as well where the browser would store a reference to the file', async () => {
     const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
     // Not the reads of a header, which are slices.
-    const pagesCopied = () => whole.mock.contexts.filter((blob) => blob instanceof File);
-    await download(local());
-    expect(pagesCopied()).toHaveLength(0);
-
-    await db.volumes.clear();
-    await db.volume_files.clear();
+    const copied = () => whole.mock.contexts.filter((blob) => blob instanceof File);
+    readPage.mockImplementation(async (_, { id }) => answer(id));
+    await downloadPageFolder(filesystem, local(), () => {}, 0);
+    expect(copied()).toHaveLength(0);
     h.faithful = false;
+    await downloadPageFolder(filesystem, local(), () => {}, 0);
+    expect(copied()).toHaveLength(3);
+  });
+
+  it('says that it reads, not that it downloads', async () => {
+    everyPageShows();
+    const seen = new Set<string | undefined>();
+    const stop = progressTrackerStore.subscribe(({ processes }) => {
+      seen.add(processes.find(({ id }) => id === downloadProcessId(local()))?.status);
+    });
     await download(local());
-    expect(await installed()).toEqual([local().volume_uuid]);
-    expect(pagesCopied()).toHaveLength(3);
+    stop();
+    expect(seen).toContain('Reading... 2 of 3 pages');
   });
 });
 

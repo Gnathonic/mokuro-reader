@@ -41,6 +41,34 @@ export class ArchiveRefusedError extends Error {
   override name = 'ArchiveRefusedError';
 }
 
+/**
+ * The archive FILE (or a picked page's) could not be read: changed, moved or locked since it was
+ * picked, or its disk went away. Not a damaged entry, which is left out while
+ * the rest imports: here whatever comes next cannot be read either, so the
+ * whole import fails instead of saving a volume with most of its pages missing.
+ */
+export class ArchiveUnreadableError extends Error {
+  override name = 'ArchiveUnreadableError';
+
+  constructor(cause: unknown) {
+    super('Could not read all pages, so the volume was not added. Try again.', { cause });
+  }
+}
+
+/** Bytes of the archive itself: a read that fails, or ends too soon, is the file's fault. */
+export async function readSource(archive: Blob, start: number, end: number): Promise<ArrayBuffer> {
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await archive.slice(start, end).arrayBuffer();
+  } catch (error) {
+    throw new ArchiveUnreadableError(error);
+  }
+  if (bytes.byteLength < Math.min(end, archive.size) - start) {
+    throw new ArchiveUnreadableError(new Error('the file ended early'));
+  }
+  return bytes;
+}
+
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
 

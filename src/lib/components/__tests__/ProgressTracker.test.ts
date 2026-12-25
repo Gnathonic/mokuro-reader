@@ -38,6 +38,22 @@ describe('ProgressTracker', () => {
     expect(queryByText('Fetching archive…')).not.toBeNull();
   });
 
+  it('says how far the work is, whatever waits in a queue', async () => {
+    const queue = { description: 'Download Queue', status: '3 in queue', progress: 0 };
+    progressTrackerStore.addProcess({ id: 'download-queue-overall', ...queue });
+    const { getByRole } = render(ProgressTracker);
+    await tick();
+    expect(getByRole('button').textContent).not.toContain('%');
+
+    progressTrackerStore.addProcess({ id: 'dl-1', description: 'Downloading', progress: 61 });
+    await tick();
+    expect(getByRole('button').textContent).toContain('61%');
+    progressTrackerStore.addProcess({ id: 'backup-queue-overall', ...queue });
+    progressTrackerStore.addProcess({ id: 'up-1', description: 'Uploading', progress: 21 });
+    await tick();
+    expect(getByRole('button').textContent).toContain('41%');
+  });
+
   it('stays bottom-right across views and slides left of QuickActions inside the reader', async () => {
     progressTrackerStore.addProcess({
       id: 'import-1',

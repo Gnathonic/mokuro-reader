@@ -547,7 +547,7 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
       } else if (files.size === 0 && asked.length > 0) {
         // Not one page: say why, rather than import a volume of nothing.
         await releaseScratch?.();
-        throw new Error(
+        throw new ArchiveRefusedError(
           whyUnreadable(name, asked) ??
             `No readable pages: every page of "${name}" is damaged, or the file is gone`
         );

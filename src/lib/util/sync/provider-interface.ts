@@ -689,8 +689,8 @@ export interface SyncProvider extends Partial<LibraryProvider> {
 
   /**
    * Indicates if this provider supports direct downloads in web workers.
-   * - true: Workers can download directly (Google Drive, WebDAV)
-   * - false: Main thread must download, workers decompress only (MEGA)
+   * - true: Workers can download directly (Google Drive, WebDAV, MEGA)
+   * - false: The worker is handed what `downloadFile` gives, unread (Local Folder)
    */
   readonly supportsWorkerDownload: boolean;
 

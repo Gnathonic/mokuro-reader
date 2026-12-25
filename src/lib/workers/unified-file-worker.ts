@@ -2,7 +2,7 @@
 // Combines functionality from universal-download-worker and upload-worker
 // Handles all cloud providers: Google Drive, WebDAV, MEGA
 
-import { ZipReader, type FileEntry } from '@zip.js/zip.js';
+import { ZipReader } from '@zip.js/zip.js';
 import {
   compressVolume,
   compressVolumeFromDb,
@@ -21,7 +21,8 @@ import {
   ArchiveRefusedError,
   entryByteLimit,
   inMemoryLimit,
-  listWithinLimits
+  listWithinLimits,
+  readSource
 } from '#lib/import/archive-limits.js';
 import {
   createScratchWriter,
@@ -86,25 +87,6 @@ interface DownloadAndDecompressMessage {
   scratch?: { directory: string; file: string };
   /** The archive's listed size, for the scratch space's room check. */
   expectedSize?: number;
-}
-
-interface DecompressOnlyMessage {
-  mode: 'decompress-only';
-  fileId: string;
-  fileName: string;
-  blob: Blob; // File/Blob for streaming - avoids loading entire file into ArrayBuffer
-  metadata?: VolumeMetadata;
-  /** Optional filter - only extract files matching these extensions or paths */
-  filter?: {
-    /** Extract only files with these extensions (e.g., ['mokuro']) */
-    extensions?: string[];
-    /** Extract only files matching these path prefixes */
-    pathPrefixes?: string[];
-  };
-  /** If true, return file list without extracting content (for planning extraction) */
-  listOnly?: boolean;
-  /** If true, list ALL files but only extract content for files matching filter */
-  listAllExtractFiltered?: boolean;
 }
 
 interface DownloadHttpBundleMessage {
@@ -215,7 +197,6 @@ type WorkerMessage =
   | InflateEntriesMessage
   | InflateAckMessage
   | DownloadAndDecompressMessage
-  | DecompressOnlyMessage
   | DownloadHttpBundleMessage
   | CompressAndUploadMessage
   | CompressAndReturnMessage
@@ -226,8 +207,10 @@ type WorkerMessage =
 interface DownloadProgressMessage {
   type: 'progress';
   fileId: string;
+  /** Bytes that arrived; files that were unpacked where `phase` says so. */
   loaded: number;
   total: number;
+  phase?: 'unpacking';
 }
 
 interface UploadProgressMessage {
@@ -325,7 +308,8 @@ interface ErrorMessage {
   /**
    * `'quota'` when the account is full: only the message crosses to the main
    * thread, and the backup queue must not show a raw `403 [reason]` for a
-   * failure the user has to act on (`storage-full.ts`).
+   * failure the user has to act on (`storage-full.ts`). `'no-room'` when this
+   * device is: the download queue then tries a Local Folder's file without a copy.
    */
   kind?: WorkerFailureKind;
 }
@@ -333,12 +317,6 @@ interface ErrorMessage {
 interface DecompressedEntry {
   filename: string;
   data: ArrayBuffer;
-}
-
-/** Filter options for selective extraction */
-interface ExtractFilter {
-  extensions?: string[];
-  pathPrefixes?: string[];
 }
 
 /**
@@ -401,32 +379,6 @@ function isSystemFile(path: string): boolean {
 }
 
 /**
- * Check if a filename matches the filter criteria
- */
-function matchesFilter(filename: string, filter?: ExtractFilter): boolean {
-  if (!filter) return true;
-
-  if (filter.extensions && filter.extensions.length > 0) {
-    const ext = filename.split('.').pop()?.toLowerCase() || '';
-    if (filter.extensions.includes(ext)) return true;
-  }
-
-  if (filter.pathPrefixes && filter.pathPrefixes.length > 0) {
-    for (const prefix of filter.pathPrefixes) {
-      if (filename.startsWith(prefix + '/') || filename === prefix) return true;
-    }
-  }
-
-  if (filter.extensions?.length && filter.pathPrefixes?.length) {
-    return false;
-  }
-  if (filter.extensions?.length) return false;
-  if (filter.pathPrefixes?.length) return false;
-
-  return true;
-}
-
-/**
  * Entries unpacked at once. Each may hold what its inflater made of one piece of
  * input before it is looked at (`bounded-inflate.ts`): 64 MiB of a lying entry.
  */
@@ -442,12 +394,9 @@ const isArchivePath = (path: string) => /\.(zip|cbz|cbr|rar|7z)$/i.test(path);
  */
 async function decompressCbz(
   name: string,
-  data: Blob | ArrayBuffer,
-  filter?: ExtractFilter,
-  listOnly?: boolean,
-  listAllExtractFiltered?: boolean
+  blob: Blob,
+  onProgress: (done: number, total: number) => void
 ): Promise<DecompressedEntry[]> {
-  const blob = data instanceof Blob ? data : new Blob([data]);
   const zipReader = new ZipReader(new ArchiveBlobReader(blob));
   const entries = await listWithinLimits(
     zipReader,
@@ -455,32 +404,9 @@ async function decompressCbz(
     { budget: new ArchiveBudget(blob.size), depth: 0, key: '' },
     isArchivePath
   );
+  const toExtract = [...entries.values()].filter(({ filename }) => !isSystemFile(filename));
 
-  const toExtract: { entry: FileEntry; filename: string }[] = [];
-  const toList: string[] = [];
-
-  for (const entry of entries.values()) {
-    if (isSystemFile(entry.filename)) continue;
-
-    const matchesFilterCriteria = matchesFilter(entry.filename, filter);
-    if (!listAllExtractFiltered && !matchesFilterCriteria) {
-      continue;
-    }
-
-    if (listOnly) {
-      toList.push(entry.filename);
-    } else if (listAllExtractFiltered) {
-      if (matchesFilterCriteria) {
-        toExtract.push({ entry, filename: entry.filename });
-      } else {
-        toList.push(entry.filename);
-      }
-    } else {
-      toExtract.push({ entry, filename: entry.filename });
-    }
-  }
-
-  const total = toExtract.reduce((sum, { entry }) => sum + entryByteLimit(entry, blob.size), 0);
+  const total = toExtract.reduce((sum, entry) => sum + entryByteLimit(entry, blob.size), 0);
   if (total > inMemoryLimit(blob.size)) {
     throw new ArchiveRefusedError(
       `Unpacks to far too much: "${name}" would not fit in this browser's memory.`
@@ -488,32 +414,19 @@ async function decompressCbz(
   }
 
   const decompressedEntries: DecompressedEntry[] = [];
-
-  for (const filename of toList) {
-    decompressedEntries.push({ filename, data: new ArrayBuffer(0) });
-  }
-
-  if (toExtract.length > 0) {
-    for (let i = 0; i < toExtract.length; i += EXTRACT_CONCURRENCY) {
-      const batch = toExtract.slice(i, i + EXTRACT_CONCURRENCY);
-
-      const results = await Promise.all(
-        batch.map(async ({ entry, filename }) => {
-          try {
-            return { filename, data: await inflateToBuffer(blob, entry) };
-          } catch (err) {
-            console.error(`Worker: Error extracting ${filename}:`, err);
-            return null;
-          }
-        })
-      );
-
-      for (const result of results) {
-        if (result) {
-          decompressedEntries.push(result);
+  for (let i = 0; i < toExtract.length; i += EXTRACT_CONCURRENCY) {
+    const results = await Promise.all(
+      toExtract.slice(i, i + EXTRACT_CONCURRENCY).map(async (entry) => {
+        try {
+          return { filename: entry.filename, data: await inflateToBuffer(blob, entry) };
+        } catch (err) {
+          console.error(`Worker: Error extracting ${entry.filename}:`, err);
+          return null;
         }
-      }
-    }
+      })
+    );
+    for (const result of results) if (result) decompressedEntries.push(result);
+    onProgress(Math.min(i + EXTRACT_CONCURRENCY, toExtract.length), toExtract.length);
   }
 
   await zipReader.close();
@@ -684,15 +597,18 @@ ctx.addEventListener('message', async (event) => {
       console.log(`Worker: Starting download for ${fileName} (${fileId})`);
 
       const cloudProvider = cloudProviderFor(provider);
-      const onProgress = (loaded: number, total: number) => {
+      const onProgress = (loaded: number, total: number, phase?: 'unpacking') => {
         const progressMessage: DownloadProgressMessage = {
           type: 'progress',
           fileId,
           loaded,
-          total
+          total,
+          ...(phase ? { phase } : {})
         };
         ctx.postMessage(progressMessage);
       };
+
+      const localFile = credentials.file instanceof Blob ? credentials.file : null;
 
       // To disk when the main thread offered scratch space: the archive then
       // never has to be decompressed into memory here, entry upon entry.
@@ -706,8 +622,10 @@ ctx.addEventListener('message', async (event) => {
           );
           scratchFile = await scratchWriter.create(message.scratch.file);
         } catch (error) {
-          console.warn('Worker: no scratch space for the download, keeping it in memory:', error);
           await scratchWriter?.discard();
+          // Its file can be unpacked without a copy, for which the queue counts other memory.
+          if (localFile) throw new DOMException(String(error), 'QuotaExceededError');
+          console.warn('Worker: no scratch space for the download, keeping it in memory:', error);
           scratchWriter = null;
           scratchFile = null;
         }
@@ -733,36 +651,42 @@ ctx.addEventListener('message', async (event) => {
             size = whole.byteLength;
           }
           out.close();
+          const onDisk: DownloadCompleteMessage = {
+            type: 'complete',
+            fileId,
+            fileName,
+            data: new ArrayBuffer(0),
+            entries: [],
+            archiveSize: size,
+            archiveOnDisk: true,
+            metadata
+          };
+          ctx.postMessage(onDisk);
+          console.log(`Worker: Download of ${fileName} is in scratch space`);
+          return;
         } catch (error) {
           await scratchWriter?.discard();
           throw error;
         }
-        const onDisk: DownloadCompleteMessage = {
-          type: 'complete',
-          fileId,
-          fileName,
-          data: new ArrayBuffer(0),
-          entries: [],
-          archiveSize: size,
-          archiveOnDisk: true,
-          metadata
-        };
-        ctx.postMessage(onDisk);
-        console.log(`Worker: Download of ${fileName} is in scratch space`);
-        return;
       }
 
-      const arrayBuffer = await cloudProvider.downloadFile({ fileId, credentials, onProgress });
+      // The file of a Local Folder as it lies there, though that takes many reads of it:
+      // a large one in memory beside its pages is more than a browser can hold.
+      const archive: Blob =
+        localFile ??
+        new Blob([await cloudProvider.downloadFile({ fileId, credentials, onProgress })]);
 
       console.log(`Worker: Download complete for ${fileName}`);
 
-      // Measured before decompression hands the buffer away: this is the size
-      // of the archive itself, the one fact the main thread cannot re-derive
-      // from the extracted entries.
-      const archiveSize = arrayBuffer.byteLength;
+      // The size of the archive itself, the one fact the main thread cannot
+      // re-derive from the extracted entries.
+      const archiveSize = archive.size;
 
-      // Decompress the ArrayBuffer
-      const entries = await decompressCbz(fileName, arrayBuffer);
+      // An entry that cannot be read is left out as damaged. Not when the file is gone, or
+      // was cut short: its start can still be read then.
+      const entries = await decompressCbz(fileName, archive, (done, total) =>
+        onProgress(done, total, 'unpacking')
+      ).finally(() => readSource(archive, Math.max(0, archive.size - 1), archive.size));
 
       // Send completion message
       const completeMessage: DownloadCompleteMessage = {
@@ -772,33 +696,6 @@ ctx.addEventListener('message', async (event) => {
         data: new ArrayBuffer(0),
         entries,
         archiveSize,
-        metadata
-      };
-
-      // Transfer ownership of ArrayBuffers to main thread
-      const transferables = entries.map((entry) => entry.data);
-      ctx.postMessage(completeMessage, transferables);
-
-      console.log(`Worker: Sent complete message for ${fileName}`);
-    } else if (message.mode === 'decompress-only') {
-      // ========== DECOMPRESS ONLY MODE ==========
-      const { fileId, fileName, blob, metadata, filter, listOnly, listAllExtractFiltered } =
-        message;
-
-      // Decompress with optional filter (for selective extraction)
-      // If listOnly, returns file list without extracting content
-      // If listAllExtractFiltered, lists all files but only extracts content for filtered ones
-      const entries = await decompressCbz(fileName, blob, filter, listOnly, listAllExtractFiltered);
-
-      // Send completion message
-      const completeMessage: DownloadCompleteMessage = {
-        type: 'complete',
-        fileId,
-        fileName,
-        data: new ArrayBuffer(0),
-        entries,
-        // The blob the main thread handed over IS the archive.
-        archiveSize: blob?.size,
         metadata
       };
 
@@ -1264,9 +1161,7 @@ ctx.addEventListener('message', async (event) => {
       type: 'error',
       fileId:
         'mode' in message &&
-        (message.mode === 'download-and-decompress' ||
-          message.mode === 'decompress-only' ||
-          message.mode === 'inflate-entries')
+        (message.mode === 'download-and-decompress' || message.mode === 'inflate-entries')
           ? message.fileId
           : undefined,
       error: error instanceof Error ? error.message : String(error),

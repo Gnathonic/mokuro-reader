@@ -190,12 +190,16 @@ export async function sweepScratchFiles(): Promise<void> {
     // `keys()` is the async iterator of directory entries (not in every TS DOM lib yet).
     const keys = (root as unknown as { keys(): AsyncIterable<string> }).keys();
     for await (const name of keys) names.push(name);
-    for (const name of names) {
-      await navigator.locks.request(lockName(name), { ifAvailable: true }, async (lock) => {
+    const sweep = (name: string) =>
+      navigator.locks.request(lockName(name), { ifAvailable: true }, async (lock) => {
         if (!lock) return; // an import in another tab is using it
-        await root.removeEntry(name, { recursive: true }).catch(() => {});
+        const remove = () => root.removeEntry(name, { recursive: true });
+        // After a reload the browser holds the file for up to a second longer than the lock.
+        await remove()
+          .catch(() => new Promise((resolve) => setTimeout(resolve, 5000)).then(remove))
+          .catch(() => {});
       });
-    }
+    await Promise.all(names.map(sweep));
   } catch {
     // nothing to sweep
   }
@@ -275,7 +279,11 @@ export async function createScratchWriter(
             const n = access.write(written === 0 ? chunk : chunk.subarray(written), {
               at: at + written
             });
-            if (!(n > 0)) throw new Error('scratch file write failed');
+            // Chrome does not throw on a full disk: it returns its error code, as an
+            // unsigned number (4294967288).
+            if (!(n > 0 && n <= chunk.byteLength - written)) {
+              throw new DOMException('Not enough space on this device.', 'QuotaExceededError');
+            }
             written += n;
           }
         },

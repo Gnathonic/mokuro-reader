@@ -1,4 +1,11 @@
-import { test, expect, type BrowserContext, type Page } from '@playwright/test';
+import {
+  chromium,
+  test,
+  expect,
+  type BrowserContext,
+  type Page,
+  type TestInfo
+} from '@playwright/test';
 import { gotoApp } from './helpers/app';
 import {
   FILES_OF_FOLDER,
@@ -10,6 +17,7 @@ import {
 import {
   ROOT,
   answer,
+  archived,
   counter,
   expectPage,
   exploded,
@@ -45,6 +53,8 @@ interface Disk {
   folders: string[];
   opened: string[];
   written: string[];
+  /** Name per read of a file of the library: each is an open of its own to Android. */
+  read: string[];
 }
 
 interface RawDisk {
@@ -53,11 +63,79 @@ interface RawDisk {
   values(this: FileSystemDirectoryHandle): AsyncIterable<FileSystemHandle>;
 }
 
+/**
+ * Counts reads of the library's files, in the page and (put before its code) in the worker: of a
+ * file, of a slice of it, and of one that is stored as it is. `slowness`: ms per eighth of a file
+ * that is read as a stream.
+ */
+const readsOf = (slowness = 0) => `(() => {
+  const channel = new BroadcastChannel('reads');
+  const names = new WeakMap();
+  const blob = Blob.prototype;
+  const { slice, arrayBuffer } = blob;
+  const inWorker = typeof document === 'undefined';
+  const note = (it) => {
+    const name = names.get(it);
+    if (name) inWorker ? channel.postMessage(name) : window.disk.read.push(name);
+    return !!name;
+  };
+  blob.slice = function (...range) {
+    const part = slice.apply(this, range);
+    if (names.has(this)) names.set(part, names.get(this));
+    return part;
+  };
+  for (const how of ['arrayBuffer', 'bytes', 'text', 'stream']) {
+    const read = blob[how];
+    blob[how] = function () {
+      if (!note(this) || how !== 'stream' || !${slowness}) return read.call(this);
+      let at = 0;
+      return new ReadableStream({
+        pull: async (controller) => {
+          if (at >= this.size) return controller.close();
+          await new Promise((resolve) => setTimeout(resolve, ${slowness}));
+          const piece = slice.call(this, at, (at += Math.ceil(this.size / 8)));
+          controller.enqueue(new Uint8Array(await arrayBuffer.call(piece)));
+        }
+      });
+    };
+  }
+  if (inWorker) {
+    // The library's own file, and not the copy of it that is unpacked later.
+    addEventListener('message', ({ data }) => {
+      const file = data.credentials?.file;
+      if (file) names.set(file, file.name);
+    });
+    return;
+  }
+  channel.onmessage = ({ data }) => window.disk.read.push(data);
+  const { getFile } = FileSystemFileHandle.prototype;
+  FileSystemFileHandle.prototype.getFile = async function () {
+    const file = await getFile.call(this);
+    names.set(file, this.name);
+    return file;
+  };
+  // A File made of nothing but another one is that one. Dexie goes by the constructor.
+  const Plain = File;
+  window.File = new Proxy(Plain, {
+    construct(target, args) {
+      const made = new target(...args);
+      if (args[0]?.length === 1 && names.has(args[0][0])) names.set(made, names.get(args[0][0]));
+      return made;
+    }
+  });
+  Plain.prototype.constructor = window.File;
+  const { put } = IDBObjectStore.prototype;
+  IDBObjectStore.prototype.put = function (value, ...key) {
+    if (this.name === 'volume_files') Object.values(value.files).forEach(note);
+    return put.call(this, value, ...key);
+  };
+})();`;
+
 /** The picker, and a count of what the app does on the disk. `slowness`: ms per page, across reloads. */
 const DISK = `(() => {
   window.showDirectoryPicker = async () =>
     (await navigator.storage.getDirectory()).getDirectoryHandle('library', { create: true });
-  const disk = (window.disk = { folders: [], opened: [], written: [] });
+  const disk = (window.disk = { folders: [], opened: [], written: [], read: [] });
   const file = FileSystemFileHandle.prototype;
   const folder = FileSystemDirectoryHandle.prototype;
   const { getFile, createWritable } = file;
@@ -93,6 +171,7 @@ const forgetDisk = (page: Page) =>
     disk.folders = [];
     disk.opened = [];
     disk.written = [];
+    disk.read = [];
   });
 
 const slowness = (page: Page, ms: number) =>
@@ -169,6 +248,7 @@ async function onDisk(page: Page, below = ''): Promise<Record<string, string>> {
 
 async function openApp(context: BrowserContext): Promise<Page> {
   await context.addInitScript(DISK);
+  await context.addInitScript(readsOf());
   const page = await context.newPage();
   await gotoApp(page);
   await page.evaluate(async () => {
@@ -353,7 +433,7 @@ test('6. download for offline, and back to the folder', async ({ context }) => {
   await download.click();
   await expect
     .poll(async () => (await diskOf(page)).opened.length, { intervals: [100] })
-    .toBeGreaterThan(PAGES + 8);
+    .toBeGreaterThan(PAGES / 3);
   await page.reload();
   await listed(page);
   // Nothing half-installed; the pages are read again from the folder they are in.
@@ -382,6 +462,184 @@ test('6. download for offline, and back to the folder', async ({ context }) => {
   expect((await diskOf(page)).opened).toContain(pageName(PAGES - 1));
 
   expect(await onDisk(page, `${SERIES}/`)).toEqual(before);
+});
+
+/** The worker takes `slowness` ms per eighth of an archive, and its reads are counted. */
+const slowWorker = (context: BrowserContext, slowness: number, first = '') =>
+  context.route(/unified-file-worker\.ts\?.*worker_file/, async (route) => {
+    const response = await route.fetch();
+    const body = `${first}\n${readsOf(slowness)}\n${await response.text()}`;
+    await route.fulfill({ response, body });
+  });
+
+/** What Chrome answers when the disk is full. It throws nothing. */
+const FULL_DISK = 'FileSystemSyncAccessHandle.prototype.write = () => 4294967288;';
+
+/** The test's own context is a private one, without scratch space. */
+const normalWindow = (info: TestInfo, baseURL: string | undefined) =>
+  chromium.launchPersistentContext(info.outputPath('profile'), {
+    baseURL,
+    executablePath: process.env.E2E_CHROMIUM || undefined
+  });
+
+/**
+ * From now on: what the row of Vol 1 in the task list says and how far its bar is (`said`),
+ * and the list as it stands on the screen, unfolded (`shown`).
+ */
+async function followRow(page: Page) {
+  await page.evaluate(async () => {
+    const { progressTrackerStore } = await import('/src/lib/util/progress-tracker.ts');
+    const row = { said: [] as [string, number][], shown: [] as string[] };
+    Object.assign(window, { row });
+    progressTrackerStore.subscribe(({ processes }) => {
+      const now = processes.find(({ description }) => description === 'Downloading Vol 1');
+      const last = row.said.at(-1);
+      if (!now?.status || (last?.[0] === now.status && last[1] === now.progress)) return;
+      row.said.push([now.status, now.progress]);
+    });
+    new MutationObserver(() => {
+      const list = document.querySelector<HTMLElement>('[data-testid="progress-tracker"]');
+      list?.querySelector<HTMLElement>('[aria-expanded="false"]')?.click();
+      if (list) row.shown.push(list.innerText);
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+  type Row = { said: [string, number][]; shown: string[] };
+  return () => page.evaluate(() => (window as unknown as { row: Row }).row);
+}
+
+/**
+ * A slow folder, taken into the app: what the user is told, and how often each file is read.
+ * `longest`: the part that takes the time, and how far it brings the bar.
+ */
+for (const { kind, where, longest, upTo } of [
+  { kind: 'an archive', where: 'normal', longest: 'Reading file', upTo: 30 },
+  // No scratch space there: the archive is unpacked from the file itself.
+  { kind: 'an archive', where: 'private', longest: 'Unpacking', upTo: 75 },
+  { kind: 'a page folder', where: 'normal', longest: 'Reading', upTo: 75 }
+]) {
+  test(`${kind} in a ${where} window: the row says what happens as it happens`, async ({
+    context: privateWindow,
+    baseURL
+  }, info) => {
+    test.setTimeout(120_000);
+    const context = where === 'private' ? privateWindow : await normalWindow(info, baseURL);
+    const isArchive = kind === 'an archive';
+    const library = new WebDavStub();
+    (isArchive ? archived : exploded)(library, SERIES, 'Vol 1', { pages: PAGES });
+    await slowWorker(context, 150);
+    const page = await openApp(context);
+    await put(page, library);
+    await connect(page);
+    const before = await onDisk(page, `${SERIES}/`);
+    await openSeries(page, SERIES);
+    await slowness(page, 200);
+    await forgetDisk(page);
+    const row = await followRow(page);
+
+    if (isArchive) await page.getByText('Vol 1', { exact: true }).first().click();
+    else await page.getByTitle('Download for offline reading').click();
+    await expect.poll(() => installed(page), { timeout: 60_000 }).toBe(PAGES);
+    await expect.poll(async () => (await row()).said.at(-1)).toEqual(['Download complete', 100]);
+
+    const { read } = await diskOf(page);
+    if (!isArchive) expect(timesOpened(read)).toEqual(Array(PAGES).fill(1));
+    // Whole, and one byte once more at the end: is it still the same file?
+    else if (where === 'normal') expect(countOf(read, 'Vol 1.cbz')).toBe(2);
+
+    const { said, shown } = await row();
+    const parts = said.map(([status]) => status.split('...')[0]);
+    expect(parts.filter((part, i) => part !== parts[i - 1])).toEqual([
+      'Starting download',
+      longest,
+      ...(longest === 'Reading file' ? ['Unpacking'] : []),
+      ...(isArchive ? ['Loading text and cover'] : []),
+      'Saving',
+      'Download complete'
+    ]);
+    const bar = said.map(([, progress]) => progress);
+    expect(bar).toEqual([...bar].sort((a, b) => a - b));
+    // As much of its part of the bar as was read by then, and not in one jump.
+    const reading = said.filter(([status]) => status.startsWith(longest));
+    expect(reading.length).toBeGreaterThanOrEqual(4);
+    for (const [status, progress] of reading) {
+      const [done, all] = status.match(/\d+(\.\d+)?/g)!.map(Number);
+      expect(progress / upTo).toBeCloseTo(done / all, 1);
+    }
+    const [status, progress] = reading[Math.floor(reading.length / 2)];
+    const onScreen = shown.filter((text) => text.includes(status));
+    expect(onScreen.length).toBeGreaterThan(0);
+    for (const text of onScreen) expect(text).toContain(`${Math.round(progress)}%`);
+
+    // The card follows the save a moment later; until then a tap downloads it again.
+    await expect(page.getByTestId('download-badge')).toHaveCount(0);
+    await volumeLink(page, 'Vol 1').click();
+    await expectPage(page, 0);
+    await page.keyboard.press('End');
+    await expectPage(page, PAGES - 1);
+    // A cover and `series.json` may come beside an archive; what was there is as it was.
+    expect(await onDisk(page, `${SERIES}/`)).toMatchObject(before);
+    if (context !== privateWindow) await context.close();
+  });
+}
+
+test('an archive whose copy does not fit on the device is unpacked where it is', async ({
+  baseURL
+}, info) => {
+  const context = await normalWindow(info, baseURL);
+  const library = new WebDavStub();
+  archived(library, SERIES, 'Vol 1', { pages: PAGES });
+  await slowWorker(context, 0, FULL_DISK);
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  await openSeries(page, SERIES);
+  const row = await followRow(page);
+  await page.getByText('Vol 1', { exact: true }).first().click();
+  await expect.poll(() => installed(page), { timeout: 60_000 }).toBe(PAGES);
+  await expect.poll(async () => (await row()).said.at(-1)).toEqual(['Download complete', 100]);
+  const { said } = await row();
+  const parts = said.map(([status]) => status.split('...')[0]);
+  expect(parts.filter((part, i) => part !== parts[i - 1])).toEqual([
+    'Starting download',
+    'Waiting to try again',
+    'Unpacking',
+    'Loading text and cover',
+    'Saving',
+    'Download complete'
+  ]);
+  await expect(page.getByTestId('download-badge')).toHaveCount(0);
+  await volumeLink(page, 'Vol 1').click();
+  await expectPage(page, 0);
+  await page.keyboard.press('End');
+  await expectPage(page, PAGES - 1);
+  await context.close();
+});
+
+test('an archive that changes while it is read is not installed with pages missing', async ({
+  context
+}) => {
+  const library = new WebDavStub();
+  archived(library, SERIES, 'Vol 1', { pages: PAGES });
+  await slowWorker(context, 500);
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  await openSeries(page, SERIES);
+  const row = await followRow(page);
+  const said = async () => (await row()).said.at(-1)?.[0];
+  const card = page.getByText('Vol 1', { exact: true }).first();
+  await card.click();
+  await expect
+    .poll(async () => (await diskOf(page)).read, { intervals: [20] })
+    .toContain('Vol 1.cbz');
+  // Another program writes it again.
+  await put(page, library);
+  await expect.poll(said, { timeout: 30_000 }).toMatch(/^(Error: |Download complete)/);
+  expect(await said()).toMatch(/^Error: /);
+  expect(await installed(page)).toBe(0);
+
+  await card.click();
+  await expect.poll(() => installed(page), { timeout: 60_000 }).toBe(PAGES);
 });
 
 /** What the page folder uses: everything of that name but the archive. */

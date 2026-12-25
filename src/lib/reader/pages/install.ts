@@ -2,6 +2,7 @@ import { streamScopeOf } from '#lib/catalog/stream-scope.js';
 import { libraryOf } from '#lib/util/sync/library-access.js';
 import {
   PageAccessError,
+  type PageAccess,
   type PageFile,
   type PageFolder
 } from '#lib/util/sync/provider-interface.js';
@@ -12,10 +13,26 @@ import { fetchPage } from './page-fetch';
 /** Installs load their pages in the order they ask. */
 let asked = 0;
 
+/**
+ * The bytes of a file of Local Folder, read once and whole. The file itself would be
+ * opened again by everything that follows (is it an image, the cover, the save), and on
+ * Android it is the number of reads that counts (docs/agents/streaming.md).
+ */
+export async function readWhole(file: Blob): Promise<Blob> {
+  return new Blob([await file.arrayBuffer()], { type: file.type });
+}
+
+const readingWhole = (access: PageAccess): PageAccess => ({
+  ...access,
+  readPage: async (...args) => readWhole(await access.readPage(...args))
+});
+
+/** `whole`: see {@link readWhole}. A page the reader is just loading comes as it loads it. */
 export async function fetchPageForInstall(
   folder: PageFolder,
   page: PageFile,
-  signal: AbortSignal
+  signal: AbortSignal,
+  { whole = false } = {}
 ): Promise<File> {
   signal.throwIfAborted();
   const provider = providerManager.getActiveProvider();
@@ -30,8 +47,9 @@ export async function fetchPageForInstall(
   signal.throwIfAborted();
   if (kept) return kept;
 
+  const { pages } = libraryOf(provider);
   const fetching = fetchPage(
-    { scope, folder, page, access: libraryOf(provider).pages },
+    { scope, folder, page, access: whole ? readingWhole(pages) : pages },
     { level: 'install', rank: asked++ }
   );
   const abort = () => fetching.abort();

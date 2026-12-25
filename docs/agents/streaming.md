@@ -94,8 +94,10 @@ cannot see their images once the first query leaves them out.
 - **On Android every Local Folder call is slow and they run one after another**: `getFile()` about 7 ms, a read 15 ms,
   a lookup by name 10 to 300 ms, growing with what the folder holds. Count the calls of a change, not the bytes.
 - `listPages` with `namesOnly` (the reader: opening, the page source) gives Local Folder's pages `size: 0` and no date, which `sameVersion`
-  takes for "not told". An upload, a "complete" check, a download and an export need the real ones: never
-  `namesOnly` there. The other providers have sizes in their listing and ignore it.
+  takes for "not told". An upload, a "complete" check and an export need the real ones: never
+  `namesOnly` there. The other providers have sizes in their listing and ignore it. An install goes without them too:
+  that there is no room is then told by the save, and a page that another program cuts short during the install is
+  stored as it is.
 - `KeptHandles` (`filesystem/kept-handles.ts`) keeps series and volume folders and the pages of the last 4 page folders,
   per root handle: every sign-in and folder change brings another root, so nothing is carried over. A page is then
   one `getFile()`. A handle that fails is looked up once more from the root (`viaKept`), and that answer counts. What the
@@ -475,6 +477,21 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - Images are stored under the name of the page that `matchPages` gives them, because the import's own match
   is another one and could pair them otherwise than the stream did.
 - An install from a page folder writes nothing to the cloud: no sidecar, no `series.json`, no description.
+- **An install from Local Folder reads each file ONCE, whole.** To Android every read is another open, of a slice and of a
+  stored file-backed Blob too: an archive read page by page took 400. So an archive goes through the worker's
+  `filesystem-core.ts` like a cloud download, and a page, the text and the cover through `readWhole`.
+  Where there is no scratch space (private window) an archive is unpacked from the file itself. So it is, once and
+  after everything was let go of, when there was no room for the copy or anything failed in unpacking or saving:
+  a full disk has a dozen names (`NotReadableError`, `UnknownError`, ...), so none is asked for. The queue does it,
+  not the worker, because the archive is in memory then, and counted as that.
+- **On a full disk `FileSystemSyncAccessHandle.write` throws nothing in Chrome**: it returns its error code as an
+  unsigned number (4294967288). Only 1 to as many bytes as were given are bytes written (`archive-scratch.ts`).
+- **A Local Folder's file that cannot be read, or was written anew meanwhile, fails the install**
+  (`ArchiveUnreadableError`); it never counts as a missing page. The browser goes by the file's date, but only when it
+  opens the file: hence the one byte read at the end.
+- What the row of a download says goes through `downloadRow` (`util/download-progress.ts`), and only once it happens.
+  It is drawn at most 4 times a second, and nothing on it is animated in every frame: that costs an install from a
+  page folder half its speed on Android.
 
 **The controls** (`util/page-folder-controls.ts`; volume items, cards, series page, cloud page, settings).
 

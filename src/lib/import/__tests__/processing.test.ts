@@ -677,6 +677,20 @@ describe('raster images only', () => {
     warn.mockRestore();
   });
 
+  it('fails for a page the browser cannot read, which is no missing page', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pages = images([
+      ['page001.jpg', JPEG],
+      ['page002.jpg', JPEG]
+    ]);
+    const arrayBuffer = () => Promise.reject(new DOMException('full', 'NotReadableError'));
+    Object.defineProperty(pages.get('page002.jpg'), 'slice', { value: () => ({ arrayBuffer }) });
+    await expect(processVolume(createDecompressedVolume({ imageFiles: pages }))).rejects.toThrow(
+      'Could not read all pages, so the volume was not added. Try again.'
+    );
+    warn.mockRestore();
+  });
+
   it('treats an SVG page of an OCR volume as a missing page', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const result = await processVolume(
