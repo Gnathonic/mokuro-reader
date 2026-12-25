@@ -20,7 +20,7 @@ import {
   readEntryWithZipJs,
   readSource
 } from './archive-limits';
-import { createScratchWriter, type ScratchWriter } from './archive-scratch';
+import { createScratchWriter, NoSpaceError, type ScratchWriter } from './archive-scratch';
 import { inflaterInput } from '#lib/util/bounded-inflate.js';
 
 export interface InflateRequest {
@@ -324,12 +324,12 @@ export async function inflateNatively(
   return true;
 }
 
-/** The scratch space itself failed (no room, a write error): not one entry's fault. */
+/** The scratch space itself failed: not one entry's fault. */
 class ScratchFailure extends Error {}
 
 type Post = (message: InflateMessage, transfer?: Transferable[]) => void;
 
-/** Write `wanted` into the scratch file. Throws `ScratchFailure` when the scratch space gives out. */
+/** Write `wanted` into the scratch file. Throws `NoSpaceError` or `ScratchFailure` when the scratch space gives out. */
 async function toScratch(
   archive: Blob,
   wanted: FileEntry[],
@@ -417,7 +417,7 @@ async function toScratch(
 
   for (const stage of stages) discard(stage);
   if (unreadable) throw unreadable;
-  if (broken) throw new ScratchFailure(String(broken));
+  if (broken) throw broken instanceof NoSpaceError ? broken : new ScratchFailure(String(broken));
   out.close();
   return placed;
 }
@@ -499,7 +499,10 @@ export async function inflateEntries(
       } catch (error) {
         await scratch?.discard();
         if (error instanceof ArchiveUnreadableError) throw error;
-        // No scratch space, or it gave out part-way: start over, in memory.
+        // Nor could the save find room for these pages. In memory they only seem
+        // to fit: Chrome moves them to the same disk, and cannot read them back.
+        if (error instanceof NoSpaceError) throw error;
+        // No scratch space, or it broke part-way: start over, in memory.
         console.warn('Worker: scratch files unavailable, extracting to memory:', error);
         done = 0;
       }
