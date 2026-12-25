@@ -206,7 +206,7 @@ class SharedFetch {
       const release = await this.limiter.take(this.ticket);
       this.running = true;
       try {
-        return await this.attempt();
+        return await this.attempt(tries > 0);
       } catch (error) {
         if (this.control.signal.aborted) throw this.control.signal.reason;
         wait = this.waitAfter(error, tries);
@@ -219,13 +219,13 @@ class SharedFetch {
     }
   }
 
-  private async attempt(): Promise<File> {
+  private async attempt(again: boolean): Promise<File> {
     const { access, folder, page } = this.spec;
     const blob = await withStallTimer(
       folder.provider,
       this.control.signal,
       STALL_MS,
-      (signal, onBytes) => access.readPage(folder, page, { signal, onBytes })
+      (signal, onBytes) => access.readPage(folder, page, { signal, onBytes, again })
     );
     const file = await toRasterImageFile(blob, page.name);
     if (file) return file;

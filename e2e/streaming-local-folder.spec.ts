@@ -16,6 +16,7 @@ import {
   goHash,
   installLocally,
   keptPages,
+  notice,
   openSeries,
   pageImage,
   pageName,
@@ -98,6 +99,19 @@ const slowness = (page: Page, ms: number) =>
   page.evaluate((ms) => localStorage.setItem('slowness', String(ms)), ms);
 
 const countOf = (names: string[], name: string) => names.filter((other) => other === name).length;
+
+/** Per page, how often its file was opened. */
+const timesOpened = (names: string[]) =>
+  Array.from({ length: PAGES }, (_, i) => countOf(names, pageName(i)));
+
+/** Another program deletes this file or folder of the library. */
+const deleteOnDisk = (page: Page, path: string) =>
+  page.evaluate(async (path) => {
+    const names = path.split('/');
+    let folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('library');
+    for (const name of names.slice(0, -1)) folder = await folder.getDirectoryHandle(name);
+    await folder.removeEntry(names.at(-1)!, { recursive: true });
+  }, path);
 
 /** Put what `library` holds on the disk; what is there under other names stays. */
 async function put(page: Page, library: WebDavStub) {
@@ -223,11 +237,8 @@ test('1. a page folder never opened before', async ({ context }) => {
   expect(countOf(folders, 'Vol 1')).toBe(1);
   expect(countOf(folders, 'Vol 2')).toBe(0);
   expect(countOf(opened, 'Vol 1.mokuro')).toBe(1);
-  // Each once for its size and its measures, and those near page 1 to be shown:
-  // three ahead, as always where pages are not kept.
-  expect(Array.from({ length: PAGES }, (_, i) => countOf(opened, pageName(i)))).toEqual(
-    Array.from({ length: PAGES }, (_, i) => (i <= 3 ? 2 : 1))
-  );
+  // Only what is shown, and three ahead, as always where pages are not kept: the text has the sizes.
+  expect(timesOpened(opened)).toEqual(Array.from({ length: PAGES }, (_, i) => (i <= 3 ? 1 : 0)));
   expect(await storedRow(page, UUID)).toMatchObject({ metadataOnly: true, files: 0 });
   // Its pages are on this device already: no second copy.
   expect(Object.values(await keptPages(page)).filter((pages) => pages > 0)).toEqual([]);
@@ -247,6 +258,83 @@ test('1. a page folder never opened before', async ({ context }) => {
   await expectPage(tab, 0, 1);
 
   expect(await onDisk(page, `${SERIES}/`)).toEqual(before);
+});
+
+test('raw scans: the page to read comes first, and the sizes of the others after it', async ({
+  context
+}) => {
+  const library = new WebDavStub();
+  exploded(library, SERIES, 'Scans', { pages: PAGES, mokuro: false, last: [600, 1800] });
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  await openSeries(page, SERIES);
+  await slowness(page, 200);
+  await forgetDisk(page);
+  await volumeLink(page, 'Scans').click();
+  await expectPage(page, 0);
+  // One after another, at 200 ms each: all of them would be here after five seconds.
+  const early = (await diskOf(page)).opened.filter((name) => /^\d+\.png$/.test(name));
+  expect(early[0]).toBe(pageName(0));
+  expect(early.length).toBeLessThan(PAGES / 2);
+
+  const sizes = () =>
+    page.evaluate(async () => {
+      const { db } = await import('/src/lib/catalog/db.ts');
+      const [row] = await db.page_locations.toArray();
+      return row.pages.map(({ width, height }) => `${width}x${height}`);
+    });
+  await expect
+    .poll(sizes, { timeout: 20_000 })
+    .toEqual(Array.from({ length: PAGES }, (_, i) => (i < PAGES - 1 ? '600x900' : '600x1800')));
+  // Each once, also those that were shown.
+  expect(timesOpened((await diskOf(page)).opened)).toEqual(new Array(PAGES).fill(1));
+
+  // They are remembered: opened again, only the pages near the first are read.
+  await goHash(page, '#/catalog');
+  await openSeries(page, SERIES);
+  await slowness(page, 0);
+  await forgetDisk(page);
+  await volumeLink(page, 'Scans').click();
+  await expectPage(page, 0);
+  await atRest(page);
+  expect(timesOpened((await diskOf(page)).opened)).toEqual(
+    Array.from({ length: PAGES }, (_, i) => (i <= 3 ? 1 : 0))
+  );
+});
+
+test('another program changes the folder while its volume is read', async ({ context }) => {
+  const library = new WebDavStub();
+  exploded(library, SERIES, 'Vol 1', { pages: PAGES });
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  await openSeries(page, SERIES);
+  await volumeLink(page, 'Vol 1').click();
+  await expectPage(page, 0);
+  await atRest(page);
+
+  const other = new WebDavStub();
+  other.file(`${ROOT}/${SERIES}/Vol 1/${pageName(6)}`, pageImage(6, 1), '');
+  await put(page, other);
+  await deleteOnDisk(page, `${SERIES}/Vol 1/${pageName(10)}`);
+  await forgetDisk(page);
+  const turnTo = async (index: number, volume = 0) => {
+    await page.keyboard.press('PageDown');
+    await expectPage(page, index, volume);
+  };
+  for (const index of [1, 2, 3, 4, 5]) await turnTo(index);
+  await turnTo(6, 1);
+  // By the handles of the listing: the folder was not read again for these.
+  expect((await diskOf(page)).folders).toEqual([]);
+  for (const index of [7, 8, 9]) await turnTo(index);
+  await page.keyboard.press('PageDown');
+  await expect(notice(page, 10)).toHaveAttribute('data-page-state', 'missing');
+  await turnTo(11);
+
+  await deleteOnDisk(page, `${SERIES}/Vol 1`);
+  await page.keyboard.press('End');
+  await expect(notice(page, PAGES - 1)).toHaveAttribute('data-page-state', 'missing');
 });
 
 test('6. download for offline, and back to the folder', async ({ context }) => {

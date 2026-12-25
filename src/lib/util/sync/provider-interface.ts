@@ -458,6 +458,7 @@ export interface PageFile {
   name: string;
   /** Provider id, or the path. */
   id: string;
+  /** 0 = empty, or not told (`namesOnly`). */
   size: number;
   modifiedTime?: string;
   /** Drive md5Checksum, OneDrive cTag, WebDAV etag, MEGA handle; Local Folder: none. */
@@ -546,13 +547,24 @@ export type PageAccessFailure =
 export interface PageAccess {
   /** How many requests the page limiter may run at once. */
   readonly concurrency: number;
-  /** `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives. */
-  listPages(folder: PageFolder, opts?: { signal?: AbortSignal }): Promise<PageFile[]>;
-  /** `onBytes`: bytes arrived; resets the caller's stall timer. */
+  /**
+   * `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives.
+   * `onBytes`: still at work; only Local Folder tells, whose calls can be slow.
+   * `namesOnly`: for a reader. Sizes and dates that cost a call for every page (Local
+   * Folder) stay out: `size` 0 and no `modifiedTime`. Where the listing has them they are in.
+   */
+  listPages(
+    folder: PageFolder,
+    opts?: { signal?: AbortSignal; onBytes?: () => void; namesOnly?: boolean }
+  ): Promise<PageFile[]>;
+  /**
+   * `onBytes`: bytes arrived; resets the caller's stall timer. `again`: what came the last
+   * time could not be used, so nothing remembered of where the page is may answer.
+   */
   readPage(
     folder: PageFolder,
     page: PageFile,
-    opts?: { signal?: AbortSignal; onBytes?: () => void }
+    opts?: { signal?: AbortSignal; onBytes?: () => void; again?: boolean }
   ): Promise<Blob>;
   /** Called inside a click: `reconnectProvider` (`library-access.ts`) for every provider. */
   reconnect(): void;

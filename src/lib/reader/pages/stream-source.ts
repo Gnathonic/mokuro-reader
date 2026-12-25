@@ -48,12 +48,13 @@ const AHEAD_MOBILE = 3;
 const AHEAD_MEMORY_ONLY = 3;
 /** A folder is listed at most this often because of pages that are not there. */
 const LIST_AGAIN_MS = 60_000;
-/** `listPages` cannot say that bytes arrive, so a whole listing gets more than one page does. */
+/** Only Local Folder says that it is still at work; elsewhere this is for the whole listing. */
 const LISTING_MS = 60_000;
 /** How long the app may take to connect after a start before the reader says so. */
 const CONNECT_MS = 30_000;
 const PROBE_MS = 30_000;
 const SAVE_SIZES_MS = 2000;
+const TELL_SIZES_MS = 1000;
 const TOUCH_MS = 60 * 60 * 1000;
 /** Pages asked for by `load` that are nowhere near the view: after those that are. */
 const FAR = 1000;
@@ -95,6 +96,11 @@ export class StreamPageSource implements PageSource, OpenSource {
   private readonly provider: ProviderType;
   private readonly volumeUuid: string;
   private readonly imageOnly: boolean;
+  /**
+   * Local Folder: its pages are on this device, so reading a header is no download. Its listing
+   * gives names alone. It tells no size, nor that a page was replaced; the page itself does.
+   */
+  private readonly local: boolean;
   /** Grows when pages are appended to an image-only folder. */
   private readonly pages: Pick<Page, 'img_path'>[];
   private readonly sizes = new Map<number, PageSize>();
@@ -106,6 +112,8 @@ export class StreamPageSource implements PageSource, OpenSource {
   private folder: PageFolder | null = null;
   /** This session's listing of the folder has been applied. */
   private current = false;
+  /** Of a listing that is not believed any more: only the sizes in it count. */
+  private formerly: PageFile[] = [];
   private folderGone = false;
   private listing: Promise<boolean> | null = null;
   private listAgain = false;
@@ -130,6 +138,12 @@ export class StreamPageSource implements PageSource, OpenSource {
   /** No answer for these either, since the source waits. */
   private readonly unanswered = new Set<number>();
 
+  /** The page whose header is being read. */
+  private measuring: PageFetch | null = null;
+  private readonly notMeasurable = new WeakSet<PageFile>();
+  /** Sizes learnt that way, which nobody was told of yet. */
+  private untold: number[] = [];
+
   private readonly jobs = new Map<number, Job>();
   private readonly waiters = new Map<number, Waiter>();
   private visible: number[] = [];
@@ -145,6 +159,7 @@ export class StreamPageSource implements PageSource, OpenSource {
   private connectTimer: ReturnType<typeof setTimeout> | undefined;
   private probeTimer: ReturnType<typeof setInterval> | undefined;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private tellTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly touchTimer: ReturnType<typeof setInterval>;
 
   private started = false;
@@ -158,6 +173,7 @@ export class StreamPageSource implements PageSource, OpenSource {
     this.path = input.path;
     this.provider = input.provider;
     this.imageOnly = input.imageOnly;
+    this.local = input.provider === 'filesystem';
     this.pages = input.pages.map(({ img_path }) => ({ img_path }));
     input.pages.forEach((page, index) => {
       const size = sizeOfPage(page);
@@ -269,9 +285,11 @@ export class StreamPageSource implements PageSource, OpenSource {
     if (this.saveTimer) void this.saveLocations();
     this.control.abort(new DOMException('The volume was closed', 'AbortError'));
     for (const index of [...this.jobs.keys()]) this.cancel(index);
+    this.measuring?.abort();
     for (const index of [...this.waiters.keys()]) this.refuse(index, 'aborted');
     for (const undo of this.cleanup.splice(0)) undo();
     clearTimeout(this.connectTimer);
+    clearTimeout(this.tellTimer);
     clearInterval(this.probeTimer);
     clearInterval(this.touchTimer);
     this.listeners.clear();
@@ -410,6 +428,7 @@ export class StreamPageSource implements PageSource, OpenSource {
       if (!this.wanted.has(index)) this.want(index, this.farTicket(index));
     }
     this.askAnother();
+    void this.measure();
   }
 
   private want(index: number, ticket: PageTicket): void {
@@ -516,6 +535,49 @@ export class StreamPageSource implements PageSource, OpenSource {
     if (reason === 'gone' || reason === 'nested') return void this.lookFor(index, job.page);
     if (reason === 'refused' || reason === 'not-an-image') return this.failPage(index, reason);
     this.serverFailed(index);
+  }
+
+  /**
+   * The sizes of an image-only Local Folder, from the first bytes of its pages. One page
+   * after another, and only while none is loading: its disk may do one thing at a time.
+   */
+  private async measure(): Promise<void> {
+    if (!this.local || !this.imageOnly || this.measuring || this.disposed) return;
+    if (this.jobs.size > 0 || this.visible.length === 0 || !this.mayFetch()) return;
+    const from = this.front();
+    const distance = (index: number) => Math.abs(index - from);
+    const lacking = this.located.flatMap((page, index) =>
+      page && !this.sizes.has(index) && !this.notMeasurable.has(page) ? [index] : []
+    );
+    if (lacking.length === 0) return;
+    const index = lacking.reduce((a, b) => (distance(b) < distance(a) ? b : a));
+    const page = this.located[index]!;
+    this.measuring = fetchPage(
+      { scope: this.scope, folder: this.folder!, page, access: this.access! },
+      this.farTicket(index),
+      { retry: false }
+    );
+    try {
+      const size = await readImageSize(await this.measuring.file);
+      if (!size) this.notMeasurable.add(page);
+      else if (this.located[index] === page) {
+        this.learnSize(index, { width: size.width, height: size.height }, false);
+        this.untold.push(index);
+        this.tellTimer ??= setTimeout(() => this.tellSizes(), TELL_SIZES_MS);
+      }
+    } catch (error) {
+      this.notMeasurable.add(page);
+      // The status says so in a moment, and the source waits. This one is measured later.
+      if (failureOf(error) === 'sign-in') return void this.notMeasurable.delete(page);
+    } finally {
+      this.measuring = null;
+    }
+    void this.measure();
+  }
+
+  private tellSizes(): void {
+    this.tellTimer = undefined;
+    for (const index of this.untold.splice(0)) this.changed(index);
   }
 
   private serverFailed(index: number): void {
@@ -774,7 +836,10 @@ export class StreamPageSource implements PageSource, OpenSource {
   private recall(row: PageLocationsRow): void {
     const fresh = Date.now() - row.listed_at < LIST_AGAIN_MS;
     // Local Folder's scope is only a folder's name, which two libraries can share.
-    if (this.provider === 'filesystem' && !fresh) return;
+    if (this.local && !fresh) {
+      this.formerly = row.pages;
+      return;
+    }
     this.folder = { provider: row.provider, folderId: row.folder_id, path: row.path };
     if (fresh) {
       this.listTriedAt = row.listed_at;
@@ -812,7 +877,7 @@ export class StreamPageSource implements PageSource, OpenSource {
           this.provider,
           this.control.signal,
           LISTING_MS,
-          (signal) => access.listPages(folder, { signal })
+          (signal, onBytes) => access.listPages(folder, { signal, onBytes, namesOnly: true })
         );
         if (this.disposed) return false;
         this.current = true;
@@ -885,7 +950,7 @@ export class StreamPageSource implements PageSource, OpenSource {
   /** What the folder holds now, compared with what was known. */
   private apply(files: PageFile[]): void {
     const first = this.files === null;
-    const known = new Map((this.files ?? []).map((file) => [file.name, file]));
+    const known = new Map((this.files ?? this.formerly).map((file) => [file.name, file]));
     this.files = files.map((file) => {
       const before = known.get(file.name);
       // Learnt from the bytes, it is more than the server knows.
@@ -943,7 +1008,7 @@ export class StreamPageSource implements PageSource, OpenSource {
   }
 
   private learnSize(index: number, size: PageSize, replaced: boolean): void {
-    if (replaced || !this.sizes.has(index)) this.sizes.set(index, size);
+    if (replaced || this.local || !this.sizes.has(index)) this.sizes.set(index, size);
     const page = this.located[index];
     if (!page || !this.files || (page.width === size.width && page.height === size.height)) return;
     const measured = { ...page, ...size };

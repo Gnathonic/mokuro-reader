@@ -37,7 +37,7 @@ import { buildVolumeSidecarsFromData } from './volume-sidecars';
  * changed, and nothing is installed here: that is the download queue's.
  */
 
-/** `listPages` cannot say that bytes arrive, so a whole listing gets more than one file does. */
+/** Only Local Folder says that it is still at work; elsewhere this is for the whole listing. */
 const LISTING_MS = 60_000;
 /** Pages that fail one after the other: the server has a problem, not the page. */
 const GIVE_UP_AFTER = 5;
@@ -125,8 +125,8 @@ async function listFolder(
   scope: string | null
 ): Promise<PageFile[]> {
   try {
-    return await withStallTimer(provider.type, undefined, LISTING_MS, (signal) =>
-      libraryOf(provider).pages.listPages(folder, { signal })
+    return await withStallTimer(provider.type, undefined, LISTING_MS, (signal, onBytes) =>
+      libraryOf(provider).pages.listPages(folder, { signal, onBytes })
     );
   } catch (error) {
     const reason = failureOf(error);

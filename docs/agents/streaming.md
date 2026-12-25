@@ -91,6 +91,15 @@ cannot see their images once the first query leaves them out.
   and retries for minutes.
 - Local Folder reads the names of every folder on every listing and calls `getFile()` only for listed
   files, never for a page. No date, no stamp, no verdict stored.
+- **On Android every Local Folder call is slow and they run one after another**: `getFile()` about 7 ms, a read 15 ms,
+  a lookup by name 10 to 300 ms, growing with what the folder holds. Count the calls of a change, not the bytes.
+- `listPages` with `namesOnly` (the reader: opening, the page source) gives Local Folder's pages `size: 0` and no date, which `sameVersion`
+  takes for "not told". An upload, a "complete" check, a download and an export need the real ones: never
+  `namesOnly` there. The other providers have sizes in their listing and ignore it.
+- `KeptHandles` (`filesystem/kept-handles.ts`) keeps series and volume folders and the pages of the last 4 page folders,
+  per root handle: every sign-in and folder change brings another root, so nothing is carried over. A page is then
+  one `getFile()`. A handle that fails is looked up once more from the root (`viaKept`), and that answer counts. What the
+  provider itself writes, renames or deletes calls `forgetHandles`. Writing goes by paths, never by kept handles.
 - These three never retry a page: they reject with a reason, and the caller waits.
 
 **Google Drive** (`drive-listing.ts`, `drive-tree.ts`, `drive-page-feed.ts`, `drive-pages.ts`).
@@ -300,15 +309,19 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   `retry` or a new view asks again. A reader that loads on every change would otherwise ask a broken
   server without end. States change by themselves: `subscribe`, never poll.
 - The source lists its folder itself: at open (not when `page_locations.listed_at` is under 60 s old),
-  on `relist`, and at most once a minute for a page answered 404. Local Folder's stored locations are
-  never used: its scope is only a folder's name.
+  on `relist`, and at most once a minute for a page answered 404. Of Local Folder's stored locations only the
+  sizes in pixels are used once they are older: its scope is only a folder's name. A page's own bytes correct them.
+- An image-only Local Folder volume has no sizes at first: the source reads them from the pages (`measure`), nearest to the view
+  first, one at a time and only while no page is loading, and tells the reader once a second. They are stored, so once.
 - `count` grows when pages are appended to an image-only folder. Any other change of the page order
   waits for the next open. With text, `count` is the `.mokuro`'s.
 - One limiter per provider type for reading AND installing (`page-limiter.ts`), one slot kept free for
   a visible page. After a jump every slot can be held by pages already left: one visible page may then start
   above the limit, one at a time. `fetchPage` (`page-fetch.ts`) is the only caller of `PageAccess.readPage`: one request
   per page and version whoever asks, with the stall timer and the retries. A provider retries nothing.
-  `listPages` cannot report bytes, so a listing gets 60 s in total.
+  Only Local Folder's `listPages` reports that it is at work, so elsewhere a listing gets 60 s in total.
+- Local Folder's limit is 1: a page that is waited for starts beside the one that runs, and more of those would be
+  worked off before it.
 - Pages without an answer do not stop the source. They are `doubted`, and one other page is asked once
   (`askAnother`), then, when that is silent too or there is none left to ask for, the folder's listing. Any answer,
   a refusal too, leaves the doubted pages alone `failed: server`; only without one the source waits as

@@ -14,14 +14,16 @@ import { evidenceInside, isOtherFolder } from './page-folders';
 /**
  * Requests for pages that run at once. MEGA stays below its file limit of 6
  * (decryption is on the main thread) and WebDAV below its 8 (HTTP/1.1 gives six
- * connections per host, and the progress sync needs one).
+ * connections per host, and the progress sync needs one). Android works the calls
+ * of a Local Folder off one after another: a page that is waited for starts beside
+ * the one that runs, and more of those would only stand in its way.
  */
 export const PAGE_CONCURRENCY: Readonly<Record<ProviderType, number>> = {
   'google-drive': 4,
   onedrive: 4,
   mega: 4,
   webdav: 5,
-  filesystem: 4
+  filesystem: 1
 };
 
 const known = new WeakMap<SyncProvider, LibraryProvider>();

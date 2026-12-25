@@ -89,7 +89,9 @@ const server = {
   answers: new Map<string, Blob | Error | 'silent'>(),
   reads: [] as string[],
   ids: [] as string[],
-  lists: 0
+  lists: 0,
+  /** What the last listing was asked with. */
+  asked: undefined as Parameters<PageAccess['listPages']>[1]
 };
 /** One for the file: the page cache under test opens it once per session. */
 const storage = fakeCacheStorage();
@@ -113,15 +115,16 @@ const readPage: PageAccess['readPage'] = async (_folder, page, opts) => {
   if (answer instanceof Error) throw answer;
   return answer;
 };
-const listPages = async () => {
+const listPages: PageAccess['listPages'] = async (_folder, opts) => {
   server.lists++;
+  server.asked = opts;
   if (server.listing) throw server.listing;
   return server.files;
 };
 const providerOf = (type: ProviderType = 'webdav', accountScope: string | undefined = scope) => ({
   type,
   getStatus: () => ({ accountScope }),
-  pages: { concurrency: 5, readPage, listPages, reconnect: vi.fn() }
+  pages: { concurrency: type === 'filesystem' ? 1 : 5, readPage, listPages, reconnect: vi.fn() }
 });
 const setStatus = (over: object) =>
   (h.status as Writable<object>).update((status) => ({ ...status, ...over }));
@@ -591,6 +594,143 @@ describe('an image-only folder', () => {
     expect((await db.page_locations.get([scope, path]))!.pages).toHaveLength(5);
     expect(await counted()).toBe(5);
     await db.volumes.clear();
+  });
+});
+
+describe('Local Folder, whose listing gives names alone', () => {
+  const local = 'filesystem:mokuro-reader';
+  const PAGE = { width: 800, height: 1200 };
+  /** As `listPages` answers it when asked for names. */
+  const named = (count: number, over: Partial<PageFile> = {}): PageFile[] =>
+    pageFiles(count).map(({ name, id }) => ({ name, id, size: 0, ...over }));
+  const openLocal = (files: PageFile[], options: OpenOptions = {}) => {
+    h.provider = providerOf('filesystem', local);
+    setStatus({ currentProviderType: 'filesystem' });
+    return open(files, { imageOnly: true, provider: 'filesystem', scope: local, ...options });
+  };
+  const measured = (source: PageSource) =>
+    Array.from({ length: source.count }, (_, i) => source.size(i)).filter(Boolean).length;
+  beforeEach(() => void server.answers.set('*', png(PAGE.width, PAGE.height)));
+
+  it('asks for no more than names, and hears that the disk is still at work', async () => {
+    await openLocal(named(3), { listedAgo: HOUR });
+    await idle();
+    expect(server.lists).toBe(1);
+    expect(server.asked).toMatchObject({ namesOnly: true, onBytes: expect.any(Function) });
+  });
+
+  it('measures the pages after those to show, the nearest first', async () => {
+    const { source } = await openLocal(named(12));
+    await idle();
+    // Nobody has said yet which page is read.
+    expect(server.reads).toEqual([]);
+    view(source, 5);
+    await idle();
+    const order = [5, 6, 7, 8, 4, 3, 2, 1, 9, 0, 10, 11];
+    expect(server.reads).toEqual(order.map((i) => nameOf(i + 1)));
+    expect(measured(source)).toBe(12);
+    // Only to measure them: they are not here.
+    expect(source.state(11).kind).toBe('loading');
+  });
+
+  it('tells the sizes together, for the pages are laid out again every time', async () => {
+    const { source, changes } = await openLocal(named(40));
+    await idle();
+    changes.length = 0;
+    view(source, 0);
+    await idle();
+    expect(measured(source)).toBe(40);
+    expect(changes).not.toContain(20);
+    changes.length = 0;
+    await after(1000);
+    expect(changes.sort((a, b) => a - b)).toEqual(Array.from({ length: 36 }, (_, i) => i + 4));
+  });
+
+  it('measures nothing twice: the next open has the sizes', async () => {
+    const first = await openLocal(named(12));
+    view(first.source, 0);
+    await idle();
+    await after(2000);
+    first.source.dispose();
+    const row = (await db.page_locations.get([local, path]))!;
+    expect(row.pages.every(({ width }) => width === PAGE.width)).toBe(true);
+    server.reads = [];
+    // As the app opens it an hour later: the row's sizes, and a listing without any.
+    const { source } = await openLocal(row.pages, { listedAgo: HOUR });
+    server.files = named(12);
+    view(source, 0);
+    await idle();
+    expect(measured(source)).toBe(12);
+    expect(server.reads).toEqual([0, 1, 2, 3].map((i) => nameOf(i + 1)));
+  });
+
+  it('believes the page itself, when it was replaced by one of another shape', async () => {
+    const { source, changes } = await openLocal(named(3, { width: 10, height: 20 }));
+    await idle();
+    expect(source.size(0)).toEqual({ width: 10, height: 20 });
+    changes.length = 0;
+    view(source, 0);
+    await idle();
+    expect(source.size(0)).toEqual(PAGE);
+    expect(changes).toContain(0);
+  });
+
+  it('never lets a page to show wait for one that is measured', async () => {
+    server.answers.set(nameOf(5), 'silent');
+    const { source } = await openLocal(named(40));
+    view(source, 0);
+    await idle();
+    expect(server.reads.at(-1)).toBe(nameOf(5));
+    view(source, 20);
+    await idle();
+    expect(source.state(20).kind).toBe('ready');
+  });
+
+  it('goes on past a page without a size, and asks for it once', async () => {
+    server.answers.set(nameOf(6), refusal('server'));
+    server.answers.set(nameOf(7), new Blob(['no image']));
+    server.answers.set(nameOf(8), jpeg());
+    const { source } = await openLocal(named(12));
+    view(source, 0);
+    await idle();
+    await after(60_000);
+    expect(measured(source)).toBe(9);
+    expect(server.reads).toHaveLength(12);
+    expect(source.state(5).kind).toBe('loading');
+  });
+
+  it('stops when the permission is gone, and goes on when it is back', async () => {
+    server.answers.set(nameOf(6), refusal('sign-in'));
+    const { source } = await openLocal(named(12));
+    view(source, 0);
+    await idle();
+    expect(server.reads.at(-1)).toBe(nameOf(6));
+    setStatus({ providers: { filesystem: { needsAttention: true } } });
+    const provider = h.provider;
+    h.provider = null;
+    setStatus({});
+    await idle();
+    expect(source.state(9)).toEqual({ kind: 'waiting', reason: 'sign-in' });
+    server.answers.delete(nameOf(6));
+    h.provider = provider;
+    setStatus({ providers: {} });
+    await idle();
+    expect(measured(source)).toBe(12);
+  });
+
+  it('measures nothing of a volume with text, nor of another provider', async () => {
+    const withText = await openLocal(named(12), { imageOnly: false });
+    view(withText.source, 0);
+    await idle();
+    expect(server.reads).toHaveLength(4);
+    withText.source.dispose();
+    server.reads = [];
+    h.provider = providerOf();
+    setStatus({ currentProviderType: 'webdav' });
+    const { source } = await open(pageFiles(30), { imageOnly: true });
+    view(source, 0);
+    await idle();
+    expect(server.reads).toHaveLength(11);
   });
 });
 

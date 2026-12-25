@@ -13,7 +13,7 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
 | MEGA         | Email/password (+ optional 2FA)                                    | Full support          |
 | WebDAV       | URL + credentials                                                  | Full support          |
 | OneDrive     | MSAL (OAuth2 auth code + PKCE)                                     | Full support          |
-| Local Folder | Directory picker (no account)                                      | Desktop Chromium only |
+| Local Folder | Directory picker (no account)                                      | Chromium, Android too |
 
 **Architecture:**
 

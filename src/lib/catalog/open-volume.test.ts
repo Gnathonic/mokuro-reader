@@ -6,6 +6,7 @@ import type { CloudCache } from '#lib/util/sync/cloud-cache-interface.js';
 import {
   PageAccessError,
   type CloudFileMetadata,
+  type PageAccess,
   type PageFile,
   type PageFolder,
   type SyncProvider
@@ -31,6 +32,7 @@ import { groupPageFolders } from '#lib/util/sync/page-folders.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import { generateDeterministicUUID } from '#lib/util/series-extraction.js';
 import { db } from './db';
+import { sha256Hex } from './mokuro-hash';
 import { ensureStreamOpen, openVolume, streamOpening } from './open-volume';
 import { LAST_SCOPE_KEY } from './stream-scope';
 
@@ -77,7 +79,7 @@ const mokuro = (volume_uuid: string, text = 'あいう') =>
 let listing: CoalescedCacheStore<CloudFileMetadata[]>;
 const fetching = writable(false);
 let signedIn = true;
-const listPages = vi.fn<(folder: PageFolder) => Promise<PageFile[]>>();
+const listPages = vi.fn<PageAccess['listPages']>();
 const downloadFile = vi.fn<(file: CloudFileMetadata) => Promise<Blob>>();
 const provider = {
   type: 'webdav',
@@ -252,6 +254,40 @@ describe('a first open', () => {
     expect(get(streamOpening)?.error).toBe(
       'Cannot reach WebDAV. Open this volume once while connected, or download it for offline reading.'
     );
+  });
+
+  it('asks for names alone, and waits for a disk that is slow but still at work', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    library([]);
+    const pages = deferred<PageFile[]>();
+    listPages.mockReturnValue(pages.promise);
+    const opened = go(PATH_UUID);
+    await vi.waitFor(() => expect(listPages).toHaveBeenCalled());
+    const { namesOnly, onBytes } = listPages.mock.calls[0][1]!;
+    expect(namesOnly).toBe(true);
+    for (let minutes = 0; minutes < 5; minutes++) {
+      await vi.advanceTimersByTimeAsync(59_000);
+      onBytes!();
+    }
+    vi.useRealTimers();
+    pages.resolve([{ id: '1.jpg', name: '1.jpg', size: 0 }]);
+    expect(await opened).toEqual({ uuid: PATH_UUID });
+  });
+
+  it('reads the .mokuro once, and its hash is that of the file', async () => {
+    library([file('Series/Vol 1.mokuro')]);
+    const stored = mokuro('from-mokuro');
+    const hash = await sha256Hex(stored);
+    let reads = 0;
+    // As a file of Local Folder: whatever is made of it reads the disk again.
+    for (const how of ['arrayBuffer', 'text', 'stream', 'slice'] as const) {
+      const read = stored[how].bind(stored) as (...args: unknown[]) => unknown;
+      Object.assign(stored, { [how]: (...args: unknown[]) => (reads++, read(...args)) });
+    }
+    downloadFile.mockResolvedValue(stored);
+    await go(PATH_UUID);
+    expect((await db.volumes.get('from-mokuro'))?.mokuro_sha256).toBe(hash);
+    expect(reads).toBe(1);
   });
 
   it('gives up on a server that went silent', async () => {

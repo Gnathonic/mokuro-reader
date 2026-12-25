@@ -84,16 +84,6 @@ function library(files: string[], emptyFolders: string[] = []) {
 const pathsOf = (items: { path: string }[]) => items.map(({ path }) => path).sort();
 const folder = (path: string): PageFolder => ({ provider: 'filesystem', folderId: path, path });
 
-function png(width: number, height: number): Uint8Array {
-  const bytes = new Uint8Array(40);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
-  const view = new DataView(bytes.buffer);
-  view.setUint32(16, width);
-  view.setUint32(20, height);
-  bytes.set([8, 6], 24);
-  return bytes;
-}
-
 describe('listLibrary', () => {
   it.each(PAGE_FOLDER_VECTORS)('$name', async ({ files, emptyFolders, pages }) => {
     const { provider } = library(files, emptyFolders);
@@ -188,20 +178,17 @@ describe('listSeriesFolder and listRoot', () => {
 });
 
 describe('pages', () => {
-  it('lists the pages in reading order, with their pixels', async () => {
+  it('lists the pages in reading order, with size and date', async () => {
     const { provider, root } = library(['S/V/10.png', 'S/V/a/1.png', 'S/V/x.txt', 'S/V/.h.png']);
-    root.put('S/V/2.png', png(1200, 1800));
+    root.put('S/V/2.png', new Uint8Array(40));
     const pages = await provider.pages.listPages(folder('S/V'));
     expect(pages.map(({ name }) => name)).toEqual(['2.png', '10.png', 'a/1.png']);
     expect(pages[0]).toEqual({
       name: '2.png',
       id: 'S/V/2.png',
       size: 40,
-      modifiedTime: new Date(1_700_000_000_000).toISOString(),
-      width: 1200,
-      height: 1800
+      modifiedTime: new Date(1_700_000_000_000).toISOString()
     });
-    expect(pages[1]).not.toHaveProperty('width');
   });
 
   it('hands out the file itself', async () => {
@@ -226,7 +213,10 @@ describe('pages', () => {
 
     await expect(read('S/V/2.png')).rejects.toMatchObject({ reason: 'gone' });
     await expect(provider.pages.listPages(folder('S/W'))).rejects.toMatchObject({ reason: 'gone' });
-    file.getFile.mockRejectedValueOnce(named('NotReadableError'));
+    // By the kept handle, and then looked up.
+    file.getFile
+      .mockRejectedValueOnce(named('NotReadableError'))
+      .mockRejectedValueOnce(named('NotReadableError'));
     await expect(read()).rejects.toMatchObject({ reason: 'server' });
     file.getFile.mockRejectedValueOnce(named('NotAllowedError'));
     await expect(read()).rejects.toMatchObject({ reason: 'sign-in' });

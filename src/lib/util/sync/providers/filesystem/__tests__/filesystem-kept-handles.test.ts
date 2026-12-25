@@ -1,0 +1,267 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => ({ stored: null as unknown }));
+vi.mock('$app/env', () => ({ browser: false }));
+vi.mock('../../../provider-manager', () => ({ providerManager: { updateStatus: vi.fn() } }));
+vi.mock('../handle-store', () => ({
+  loadRootHandle: async () => h.stored,
+  saveRootHandle: async () => {},
+  clearRootHandle: async () => {}
+}));
+
+import type { CloudFileMetadata, PageFile, PageFolder } from '../../../provider-interface';
+import { FilesystemProvider } from '../filesystem-provider';
+import { PathDisk } from './path-disk';
+
+const VOLUME: PageFolder = { provider: 'filesystem', folderId: 'S/V', path: 'S/V' };
+const folder = (path: string): PageFolder => ({ ...VOLUME, folderId: path, path });
+const file = (path: string): CloudFileMetadata => ({
+  provider: 'filesystem',
+  fileId: path,
+  path,
+  modifiedTime: '',
+  size: 1
+});
+const pageOf = (path: string): PageFile => ({
+  name: path.split('/').slice(2).join('/'),
+  id: path,
+  size: 0
+});
+const textOf = async (blob: Promise<Blob>) => (await blob).text();
+
+function on(disk: PathDisk) {
+  const provider = new FilesystemProvider();
+  const pick = (root: FileSystemDirectoryHandle | null) =>
+    Object.assign(provider, { rootHandle: root, hasStoredHandle: true });
+  pick(disk.root());
+  const read = (path: string, opts?: { again?: boolean }) =>
+    provider.pages.readPage(folder(path.split('/').slice(0, 2).join('/')), pageOf(path), opts);
+  const names = (path = 'S/V') => provider.pages.listPages(folder(path), { namesOnly: true });
+  return { provider, pick, read, names };
+}
+
+let disk: PathDisk;
+beforeEach(() => {
+  h.stored = null;
+  disk = new PathDisk(['S/V/1.jpg', 'S/V/2.jpg', 'S/V/a/3.jpg', 'S/V.mokuro', 'S/W/1.jpg']);
+});
+
+describe('the names of a page folder', () => {
+  it('come from one look into each folder: no page is opened', async () => {
+    const { names } = on(disk);
+    expect(await names()).toEqual([
+      { name: '1.jpg', id: 'S/V/1.jpg', size: 0 },
+      { name: '2.jpg', id: 'S/V/2.jpg', size: 0 },
+      { name: 'a/3.jpg', id: 'S/V/a/3.jpg', size: 0 }
+    ]);
+    expect(disk.taken()).toEqual(['folder S', 'folder S/V', 'list S/V', 'list S/V/a']);
+  });
+
+  it('are not enough for whoever does not say so: sizes and dates are real', async () => {
+    const { provider } = on(disk);
+    const [first] = await provider.pages.listPages(VOLUME);
+    const { bytes, date } = disk.files.get('S/V/1.jpg')!;
+    expect(first).toEqual({
+      name: '1.jpg',
+      id: 'S/V/1.jpg',
+      size: bytes.length,
+      modifiedTime: new Date(date).toISOString()
+    });
+  });
+
+  it.each([true, false])('tell all the time that the disk still answers (names: %s)', async (n) => {
+    const { provider } = on(disk);
+    const onBytes = vi.fn();
+    let silent = 0;
+    disk.meanwhile = () => {
+      silent = Math.max(silent, disk.calls.length - onBytes.mock.calls.length);
+    };
+    await provider.pages.listPages(VOLUME, { namesOnly: n, onBytes });
+    // The sizes are asked for together; the names one after the other.
+    expect(silent).toBeLessThanOrEqual(n ? 2 : 4);
+    expect(onBytes.mock.calls.length).toBeGreaterThanOrEqual(n ? 4 : 7);
+  });
+});
+
+describe('a page of a folder that was listed', () => {
+  it('is one call, and the file as it is now', async () => {
+    const { names, read } = on(disk);
+    await names();
+    disk.taken();
+    expect(await textOf(read('S/V/a/3.jpg'))).toBe('S/V/a/3.jpg');
+    disk.put('S/V/a/3.jpg', 'replaced');
+    expect(await textOf(read('S/V/a/3.jpg'))).toBe('replaced');
+    expect(disk.taken()).toEqual(['getFile S/V/a/3.jpg', 'getFile S/V/a/3.jpg']);
+  });
+
+  it('that another program deleted is looked up once from the root, and then gone', async () => {
+    const { names, read } = on(disk);
+    await names();
+    disk.move('S/V/1.jpg');
+    disk.taken();
+    await expect(read('S/V/1.jpg')).rejects.toMatchObject({ reason: 'gone' });
+    expect(disk.taken()).toEqual(['getFile S/V/1.jpg', 'folder S', 'folder S/V', 'file S/V/1.jpg']);
+    // The others are kept.
+    await read('S/V/2.jpg');
+    expect(disk.taken()).toEqual(['getFile S/V/2.jpg']);
+  });
+
+  it.each(['S', 'S/V'])('is gone when %s was renamed, and back when it is', async (path) => {
+    const { names, read } = on(disk);
+    await names();
+    disk.move(path, 'Elsewhere/X');
+    await expect(read('S/V/1.jpg')).rejects.toMatchObject({ reason: 'gone' });
+    await expect(names()).rejects.toMatchObject({ reason: 'gone' });
+    disk.move('Elsewhere/X', path);
+    expect(await textOf(read('S/V/1.jpg'))).toBe('S/V/1.jpg');
+    expect(await names()).toHaveLength(3);
+  });
+
+  it('whose handle fails in another way is looked up too', async () => {
+    const { names, read } = on(disk);
+    await names();
+    disk.failures.set('S/V/1.jpg', 'InvalidStateError');
+    expect(await textOf(read('S/V/1.jpg'))).toBe('S/V/1.jpg');
+  });
+
+  it('is looked up anew for whoever could not read the file it got', async () => {
+    const { names, read } = on(disk);
+    await names();
+    disk.taken();
+    await read('S/V/1.jpg', { again: true });
+    expect(disk.taken()).toEqual(['folder S', 'folder S/V', 'file S/V/1.jpg', 'getFile S/V/1.jpg']);
+  });
+
+  it('is asked for once when the permission is gone: the user has to sign in', async () => {
+    const { provider, names, read } = on(disk);
+    await names();
+    disk.taken();
+    disk.refused = true;
+    await expect(read('S/V/1.jpg')).rejects.toMatchObject({ reason: 'sign-in' });
+    expect(disk.taken()).toEqual(['getFile S/V/1.jpg']);
+    expect(provider.isAuthenticated()).toBe(false);
+  });
+});
+
+describe('the handles of folders', () => {
+  it('that the listing of the library saw need no lookup', async () => {
+    const { provider, names } = on(disk);
+    await provider.listLibrary();
+    disk.taken();
+    await names();
+    await provider.downloadFile(file('S/V.mokuro'));
+    expect(disk.taken()).toEqual([
+      'list S/V',
+      'list S/V/a',
+      'file S/V.mokuro',
+      'getFile S/V.mokuro'
+    ]);
+  });
+
+  it('a page of a folder nobody listed is found by its name, and only the first time', async () => {
+    const { read } = on(disk);
+    await read('S/V/1.jpg');
+    await read('S/V/1.jpg');
+    expect(disk.taken()).toEqual([
+      'folder S',
+      'folder S/V',
+      'file S/V/1.jpg',
+      'getFile S/V/1.jpg',
+      'getFile S/V/1.jpg'
+    ]);
+  });
+
+  it('a file that is not there is asked for once when nothing is kept of its path', async () => {
+    const { provider } = on(disk);
+    const gone = provider.downloadFile(file('none.json'));
+    await expect(gone).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(disk.taken()).toEqual(['file none.json']);
+  });
+});
+
+describe('another folder of the same name', () => {
+  it('shows no page of the one before, whichever way it came', async () => {
+    const other = new PathDisk();
+    other.put('S/V/1.jpg', 'of the other library');
+    const { provider, pick, names, read } = on(disk);
+    await names();
+    pick(other.root());
+    expect(await textOf(read('S/V/1.jpg'))).toBe('of the other library');
+
+    await provider.logout();
+    await expect(read('S/V/1.jpg')).rejects.toMatchObject({ reason: 'sign-in' });
+
+    pick(null);
+    h.stored = Object.assign(disk.root(), { requestPermission: async () => 'granted' });
+    disk.taken();
+    await provider.reauthenticate();
+    expect(await textOf(read('S/V/1.jpg'))).toBe('S/V/1.jpg');
+    // From the root on, although this library's handles were kept before.
+    expect(disk.taken()[0]).toBe('folder S');
+  });
+
+  it('picked while a folder is listed, gets none of its handles', async () => {
+    const other = new PathDisk();
+    other.put('S/V/1.jpg', 'of the other library');
+    const { pick, names, read } = on(disk);
+    disk.meanwhile = (call) => {
+      if (call === 'list S/V') pick(other.root());
+    };
+    await names();
+    expect(await textOf(read('S/V/1.jpg'))).toBe('of the other library');
+  });
+});
+
+describe('what this app changes itself', () => {
+  it.each<[string, (provider: FilesystemProvider) => Promise<unknown>, string]>([
+    ['an upload', (p) => p.uploadFile('S/V/1.jpg', new Blob(['new'])), 'new'],
+    ['a rename onto it', (p) => p.renameFile(file('S/W/1.jpg'), 'S/V/1.jpg'), 'S/W/1.jpg'],
+    ['a rename away', (p) => p.renameFile(file('S/V/1.jpg'), 'S/V/9.jpg'), 'gone'],
+    ['a delete', (p) => p.deleteFile(file('S/V/1.jpg')), 'gone'],
+    ['the delete of the series', (p) => p.deleteSeriesFolder('S'), 'gone']
+  ])('after %s nothing is kept of it', async (_what, change, then) => {
+    const { provider, names, read } = on(disk);
+    // The size decides whether a rename may write over what is there.
+    disk.put('S/V/1.jpg', 'S/V/1.jpg');
+    await names();
+    await change(provider);
+    disk.taken();
+    const now = read('S/V/1.jpg');
+    if (then === 'gone') await expect(now).rejects.toMatchObject({ reason: 'gone' });
+    else expect(await textOf(now)).toBe(then);
+    expect(disk.taken()[0]).toBe('folder S');
+  });
+});
+
+describe('how much is kept', () => {
+  it('the pages of the last few folders, those in use longest', async () => {
+    const volumes = Array.from({ length: 8 }, (_, i) => `T/V${i}`);
+    for (const volume of volumes) disk.put(`${volume}/1.jpg`);
+    const { names, read } = on(disk);
+    for (const volume of volumes) {
+      await names(volume);
+      await read('T/V0/1.jpg');
+    }
+    const isKept = async (volume: string) => {
+      disk.taken();
+      await read(`${volume}/1.jpg`);
+      return disk.taken().length === 1;
+    };
+    expect(await isKept('T/V0')).toBe(true);
+    expect(await isKept('T/V7')).toBe(true);
+    expect(await isKept('T/V1')).toBe(false);
+  });
+
+  it('at most a thousand folders of a large library', async () => {
+    const large = new PathDisk(Array.from({ length: 1200 }, (_, i) => `S${i}/v.cbz`));
+    const { provider } = on(large);
+    await provider.listLibrary();
+    const lookups = async (from: number, to: number) => {
+      large.taken();
+      for (let i = from; i < to; i++) await provider.downloadFile(file(`S${i}/v.cbz`));
+      return large.taken().filter((call) => call.startsWith('folder ')).length;
+    };
+    expect(await lookups(200, 1200)).toBe(0);
+    expect(await lookups(0, 200)).toBe(200);
+  });
+});

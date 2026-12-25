@@ -48,7 +48,7 @@ import { commitStreamOpen, rowsOfPageFolder, type StreamOpenInput } from './stre
 import { volumeRowSignature } from './volume-row-signature';
 import { isStreamable, isVolumeInstalled } from './volume-state';
 
-/** `listPages` cannot say that bytes arrive, so a whole listing gets more than one file does. */
+/** Only Local Folder says that it is still at work; elsewhere this is for the whole listing. */
 const LISTING_MS = 60_000;
 /** How long the app may take to begin its first listing after a start. */
 const CONNECT_MS = 30_000;
@@ -280,8 +280,12 @@ async function open(run: Run): Promise<Opened> {
   const listedAt = Date.now();
   let pages: PageFile[];
   try {
-    pages = await withStallTimer(provider.type, signal, LISTING_MS, (whileWanted) =>
-      libraryOf(provider).pages.listPages(folder, { signal: whileWanted })
+    pages = await withStallTimer(provider.type, signal, LISTING_MS, (whileWanted, onBytes) =>
+      libraryOf(provider).pages.listPages(folder, {
+        signal: whileWanted,
+        onBytes,
+        namesOnly: true
+      })
     );
   } catch (error) {
     signal.throwIfAborted();
@@ -500,7 +504,9 @@ async function readText(
   const unreadable = (cause?: unknown) =>
     new OpenError(`The text of this volume (${basename(sidecar)}) could not be read.`, { cause });
   try {
-    const file = await decodeMokuroSidecar(sidecar.path, blob);
+    // Local Folder's file would be read from the disk by each of the two below.
+    const bytes = new Blob([await blob.arrayBuffer()]);
+    const file = await decodeMokuroSidecar(sidecar.path, bytes);
     if (!file) throw unreadable();
     const [parsed, sha256] = await Promise.all([parseMokuroFile(file), sha256Hex(file)]);
     const ocr = parsed.pages as unknown as Page[];
