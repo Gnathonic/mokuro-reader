@@ -43,9 +43,31 @@ import {
   getActiveProviderKey
 } from '../../provider-detection';
 import { isFilesystemProviderSupported } from './feature-detect';
+import { FolderCalls, worksCallsOffOneByOne } from './folder-calls';
 import { saveRootHandle, loadRootHandle, clearRootHandle } from './handle-store';
 import { splitPathSegments, isSyncableFile, getBasename, getParentPath } from './filesystem-paths';
 import { KeptHandles } from './kept-handles';
+
+/** What somebody waits for. `listLibrary` alone is background work, call by call (`FolderCalls`). */
+const URGENT = [
+  'listSeriesFolder',
+  'listRoot',
+  'listFolder',
+  'uploadFile',
+  'downloadFile',
+  'statFile',
+  'readRootFileCopies',
+  'readControlFile',
+  'deleteFile',
+  'renameFile',
+  'renameFolder',
+  'deleteSeriesFolder',
+  'removeDirectoryIfEmpty'
+] as const satisfies (keyof SyncProvider)[];
+
+/** Runs one call to the folder, now or when it is that call's turn. */
+type Turn = <T>(call: () => Promise<T>) => Promise<T>;
+const atOnce: Turn = (call) => call();
 
 /** Every file and folder below a directory: names only, nothing opened. */
 interface FolderTree {
@@ -63,6 +85,7 @@ export class FilesystemProvider implements SyncProvider {
 
   private rootHandle: FileSystemDirectoryHandle | null = null;
   private hasStoredHandle = false;
+  private folderName: string | undefined;
   /** Until the folder in use is restored nobody knows whether it needs a reconnect. */
   private restoring = false;
   private initPromise: Promise<void>;
@@ -72,15 +95,23 @@ export class FilesystemProvider implements SyncProvider {
    * another root handle, so nothing of the one before can answer for it.
    */
   private readonly kept = new WeakMap<FileSystemDirectoryHandle, KeptHandles>();
+  private readonly oneByOne = worksCallsOffOneByOne();
+  private calls = new FolderCalls();
 
   readonly pages: PageAccess = {
-    concurrency: PAGE_CONCURRENCY.filesystem,
-    listPages: (folder, opts) => this.listPages(folder, opts),
-    readPage: (folder, page, opts) => this.readPage(folder, page, opts),
+    concurrency: this.oneByOne ? 1 : PAGE_CONCURRENCY.filesystem,
+    listPages: (folder, opts) => this.calls.urgent(() => this.listPages(folder, opts)),
+    readPage: (folder, page, opts) => this.calls.urgent(() => this.readPage(folder, page, opts)),
     reconnect: () => void reconnectProvider(this)
   };
 
   constructor() {
+    // Each as a whole: nothing of the listing comes between two of its steps.
+    for (const name of URGENT) {
+      const work = this[name] as (...args: unknown[]) => Promise<unknown>;
+      const urgently = (...args: unknown[]) => this.calls.urgent(() => work.apply(this, args));
+      Object.assign(this, { [name]: urgently });
+    }
     if (browser && isFilesystemProviderSupported()) {
       this.restoring = getActiveProviderKey() === this.type;
       this.initPromise = this.restoreHandle().finally(() => (this.restoring = false));
@@ -95,6 +126,16 @@ export class FilesystemProvider implements SyncProvider {
 
   isAuthenticated(): boolean {
     return this.rootHandle !== null;
+  }
+
+  /** For what nobody waits for. Where calls run side by side they do not stand in anybody's way. */
+  private background(): Turn {
+    const { calls } = this;
+    return this.oneByOne ? (call) => calls.background(call) : atOnce;
+  }
+
+  whenIdle(): Promise<void> {
+    return this.background()(async () => {});
   }
 
   getStatus(): ProviderStatus {
@@ -121,7 +162,8 @@ export class FilesystemProvider implements SyncProvider {
       // File System Access API exposes; two different folders that happen to
       // share a basename would collide, but that's an acceptable rough edge
       // versus never scoping this provider's cache at all.
-      accountScope: this.rootHandle?.name ? `filesystem:${this.rootHandle.name}` : undefined
+      accountScope: this.rootHandle?.name ? `filesystem:${this.rootHandle.name}` : undefined,
+      folderName: this.hasStoredHandle ? this.folderName : undefined
     });
   }
 
@@ -166,7 +208,10 @@ export class FilesystemProvider implements SyncProvider {
     if (!(await this.isPreviousRoot(handle))) this.forgetControlFiles();
 
     this.rootHandle = handle;
+    // What hangs in the folder before holds up nothing in this one.
+    this.calls = new FolderCalls();
     this.hasStoredHandle = true;
+    this.folderName = handle.name;
     await saveRootHandle(handle);
     setActiveProviderKey('filesystem');
     console.log(`✅ Filesystem provider connected to folder "${handle.name}"`);
@@ -174,6 +219,7 @@ export class FilesystemProvider implements SyncProvider {
 
   async logout(): Promise<void> {
     this.rootHandle = null;
+    this.calls = new FolderCalls();
     this.hasStoredHandle = false;
     this.forgetControlFiles();
     await clearRootHandle();
@@ -216,6 +262,7 @@ export class FilesystemProvider implements SyncProvider {
       throw new ProviderError('Permission was not granted', 'filesystem', 'PERMISSION_DENIED');
     }
     this.rootHandle = stored;
+    this.folderName = stored.name;
     setActiveProviderKey('filesystem');
     console.log(`✅ Filesystem provider reconnected to folder "${stored.name}"`);
   }
@@ -231,6 +278,7 @@ export class FilesystemProvider implements SyncProvider {
     }
     if (!stored) return;
     this.hasStoredHandle = true;
+    this.folderName = stored.name;
     try {
       // @ts-expect-error — queryPermission is Chromium-only, not in all TS lib.dom targets
       const permission = await stored.queryPermission({ mode: 'readwrite' });
@@ -343,7 +391,7 @@ export class FilesystemProvider implements SyncProvider {
     return kept;
   }
 
-  /** What is at `path` was changed here, or the handle kept of it did not do. */
+  /** What is at `path` was changed here. */
   private forgetHandles(path: string, root = this.rootHandle): void {
     if (root) this.kept.get(root)?.forget(path);
   }
@@ -359,7 +407,7 @@ export class FilesystemProvider implements SyncProvider {
       return await work(kept);
     } catch (error) {
       if (!mayBeStale || error instanceof PageAccessError || isRefusedOrAborted(error)) throw error;
-      kept.forget(path);
+      kept.forgetWayTo(path);
       return work(kept);
     }
   }
@@ -399,12 +447,35 @@ export class FilesystemProvider implements SyncProvider {
     return this.describeFiles(files);
   }
 
+  /**
+   * The listed files below the folder of exactly this spelling. A lookup by name cannot find
+   * it: a case-insensitive disk answers it for any spelling.
+   */
+  private async listExactly(
+    root: FileSystemDirectoryHandle,
+    folder: string
+  ): Promise<CloudFileMetadata[]> {
+    let dir = root;
+    for (const segment of folder.split('/')) {
+      let found: FileSystemDirectoryHandle | undefined;
+      for await (const entry of dir.values()) {
+        if (entry.name !== segment || entry.kind !== 'directory') continue;
+        found = entry as FileSystemDirectoryHandle;
+        break;
+      }
+      if (!found) return [];
+      dir = found;
+    }
+    return this.listDirectoryTree(dir, folder);
+  }
+
   /** `wanted`: which files to keep a handle of. `onEntry`: told of everything that is found. */
   private async readTree(
     startDir: FileSystemDirectoryHandle,
     startPrefix: string,
     wanted: (path: string) => boolean = () => true,
-    onEntry?: (path: string, entry: FileSystemHandle) => void
+    onEntry?: (path: string, entry: FileSystemHandle) => void,
+    turn: Turn = atOnce
   ): Promise<FolderTree> {
     const tree: FolderTree = { files: [], folders: startPrefix ? [startPrefix] : [] };
     const dirQueue: Array<{ dir: FileSystemDirectoryHandle; prefix: string }> = [
@@ -423,7 +494,7 @@ export class FilesystemProvider implements SyncProvider {
         while (activeDirs < DIR_CONCURRENCY && dirQueue.length > 0) {
           const { dir, prefix } = dirQueue.shift()!;
           activeDirs++;
-          (async () => {
+          turn(async () => {
             for await (const entry of dir.values()) {
               const entryPath = prefix ? `${prefix}/${entry.name}` : entry.name;
               onEntry?.(entryPath, entry);
@@ -434,7 +505,7 @@ export class FilesystemProvider implements SyncProvider {
                 tree.files.push({ path: entryPath, fileHandle: entry as FileSystemFileHandle });
               }
             }
-          })()
+          })
             .catch((err) => {
               if (!dirError) dirError = err;
             })
@@ -458,9 +529,9 @@ export class FilesystemProvider implements SyncProvider {
   }
 
   /** A `getFile()` for each, a few at a time instead of one round trip after another. */
-  private describeFiles(files: FolderTree['files']): Promise<CloudFileMetadata[]> {
+  private describeFiles(files: FolderTree['files'], turn = atOnce): Promise<CloudFileMetadata[]> {
     return inParallel(files, async ({ path, fileHandle }) => {
-      const file = await fileHandle.getFile();
+      const file = await turn(() => fileHandle.getFile());
       return {
         provider: 'filesystem',
         fileId: path,
@@ -490,11 +561,13 @@ export class FilesystemProvider implements SyncProvider {
   async listLibrary(): Promise<LibraryListing> {
     try {
       const kept = this.keptHandles();
-      const tree = await this.readTree(this.requireRoot(), '', undefined, (path, entry) => {
+      const keep = (path: string, entry: FileSystemHandle) => {
         if (entry.kind !== 'directory' || path.split('/').length > 2) return;
         kept.keepFolder(path, entry as FileSystemDirectoryHandle);
-      });
-      const { files, pageFolders } = await this.recognised(tree);
+      };
+      const turn = this.background();
+      const tree = await this.readTree(this.requireRoot(), '', undefined, keep, turn);
+      const { files, pageFolders } = await this.recognised(tree, turn);
       console.log(
         `✅ Listed ${files.length} files and ${pageFolders.length} page folders from filesystem provider`
       );
@@ -546,7 +619,7 @@ export class FilesystemProvider implements SyncProvider {
     }
   }
 
-  private async recognised({ files, folders }: FolderTree) {
+  private async recognised({ files, folders }: FolderTree, turn = atOnce) {
     const paths = files.map(({ path }) => path);
     const verdicts = recogniseTree(paths, folders);
     const withPages = new Set<string>();
@@ -565,7 +638,7 @@ export class FilesystemProvider implements SyncProvider {
     const listed = withoutPageImages(files, new Set(pageFolders.map(({ path }) => path))).filter(
       ({ path }) => isSyncableFile(path)
     );
-    return { files: await this.describeFiles(listed), pageFolders, verdicts };
+    return { files: await this.describeFiles(listed, turn), pageFolders, verdicts };
   }
 
   /** The names cost one look into the folder; sizes and dates a `getFile()` for every page. */
@@ -602,7 +675,7 @@ export class FilesystemProvider implements SyncProvider {
     { signal, onBytes, again }: Parameters<PageAccess['readPage']>[2] = {}
   ): Promise<Blob> {
     throwIfAborted(signal);
-    if (again) this.forgetHandles(id);
+    if (again && this.rootHandle) this.keptHandles().forgetWayTo(id);
     const read = async (kept: KeptHandles) => (await kept.pageAt(folderId, id, onBytes)).getFile();
     return this.pageRequest(() => this.viaKept(id, read), signal);
   }
@@ -999,14 +1072,9 @@ export class FilesystemProvider implements SyncProvider {
     const root = this.requireRoot();
     const normalizedOld = oldPath.replace(/^\/+|\/+$/g, '');
     const normalizedNew = newPath.replace(/^\/+|\/+$/g, '');
-    if (normalizedOld === normalizedNew) {
-      const all = await this.listDirectoryTree(root, '');
-      return all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
-    }
+    const affected = await this.listExactly(root, normalizedOld);
+    if (normalizedOld === normalizedNew) return affected;
 
-    // List all files currently under the old folder and rename each one
-    const all = await this.listDirectoryTree(root, '');
-    const affected = all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
     const renamed: CloudFileMetadata[] = [];
     for (const file of affected) {
       const suffix = file.path.slice(normalizedOld.length);

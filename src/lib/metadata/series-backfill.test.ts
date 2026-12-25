@@ -436,6 +436,27 @@ describe('gap detection', () => {
     ]);
   });
 
+  it('waits before each volume until nobody waits for the provider', async () => {
+    getCloudVolumesBySeries.mockReturnValue([
+      cloudFile('One Piece/Volume 01.cbz', 999),
+      cloudFile('One Piece/Volume 01.mokuro.gz', 321, '2026-02-01T00:00:00.000Z')
+    ]);
+    refreshSeriesIndexForSeries.mockResolvedValue(seriesFile([]));
+    downloadFile.mockResolvedValue(gzippedMokuro());
+    let idle!: () => void;
+    const whenIdle = vi.fn(() => new Promise<void>((resolve) => (idle = resolve)));
+    getActiveProvider.mockReturnValue({ ...getActiveProvider(), whenIdle });
+
+    const done = backfillSeriesEntries('One Piece');
+    await vi.waitFor(() => expect(whenIdle).toHaveBeenCalledTimes(1));
+    expect(downloadFile).not.toHaveBeenCalled();
+
+    idle();
+    await done;
+    expect(downloadFile).toHaveBeenCalledTimes(1);
+    expect(writeSeriesFile).toHaveBeenCalledTimes(1);
+  });
+
   it('a PROVISIONAL upload-time sidecar entry publishes its pulled entry with NO mokuro stamp', async () => {
     // The reconcile-off-the-cache shape from the backup buttons: sidecar
     // uploads put a client-clock cache entry (marked provisional) into the

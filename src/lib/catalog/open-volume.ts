@@ -213,7 +213,7 @@ function openError(type: ProviderType, reason: PageAccessFailure, cause?: unknow
   const provider = PROVIDER_SHORT_LABELS[type];
   const words: Partial<Record<PageAccessFailure, string>> = {
     'no-answer': `Cannot reach ${provider}. Open this volume once while connected, or download it for offline reading.`,
-    'sign-in': `Sign in to ${provider} to open this volume.`,
+    'sign-in': type === 'filesystem' ? allowAgain() : `Sign in to ${provider} to open this volume.`,
     gone: `This volume is no longer in ${provider}.`
   };
   return new OpenError(
@@ -222,6 +222,12 @@ function openError(type: ProviderType, reason: PageAccessFailure, cause?: unknow
       cause
     }
   );
+}
+
+/** There is no account to sign in to: the browser forgets the permission with every reload. */
+function allowAgain(): string {
+  const name = get(providerManager.status).providers.filesystem?.folderName;
+  return `Chrome needs your permission again to read ${name ? `the folder “${name}”` : 'your folder'}.`;
 }
 
 async function open(run: Run): Promise<Opened> {

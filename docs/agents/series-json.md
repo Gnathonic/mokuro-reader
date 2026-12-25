@@ -117,6 +117,8 @@ Rules:
   way (`reconcileMissingMetadataFiles`) — closes the hole left by libraries
   uploaded before this feature existed, or connected before their facts were
   ever set. The root `catalog.json` gets the same treatment when missing outright.
+- The entry backfill (`series-backfill.ts`) awaits `provider.whenIdle?.()` before each volume: a Local Folder on
+  Android works its calls off one after another, and a page would wait for them.
 - **Page folders** (`streaming.md`) count as volumes for reading, and for what a
   write keeps: the prune's title set (`cloudVolumeTitlesFor`), the index refresh,
   `materializeSeriesVolumes`. They are never a REASON to write: the reconcile, the

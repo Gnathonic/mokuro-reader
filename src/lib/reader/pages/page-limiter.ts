@@ -30,7 +30,11 @@ export class PageLimiter {
   private readonly running = new Set<PageTicket>();
   private pausedUntil = 0;
 
-  constructor(private readonly limit: number) {}
+  /** After `patienceMs` a page does not count any more: it may never end, and others wait. */
+  constructor(
+    private readonly limit: number,
+    private readonly patienceMs?: number
+  ) {}
 
   /** Resolves with the function that gives the slot back. */
   take(ticket: PageTicket): Promise<() => void> {
@@ -71,9 +75,12 @@ export class PageLimiter {
       const { start } = this.waiting.get(ticket)!;
       this.waiting.delete(ticket);
       this.running.add(ticket);
-      start(() => {
+      const giveBack = () => {
+        clearTimeout(timer);
         if (this.running.delete(ticket)) this.next();
-      });
+      };
+      const timer = this.patienceMs && setTimeout(giveBack, this.patienceMs);
+      start(giveBack);
     }
   }
 
@@ -89,12 +96,18 @@ export class PageLimiter {
   }
 }
 
+/** Where one page at a time is read, one that hangs (a network share that is gone) would stop them all. */
+const LOCAL_PATIENCE_MS = 1000;
+
 const limiters = new Map<ProviderType, PageLimiter>();
 
 /** The one limiter of a provider: the open volume and installs share it. */
 export function limiterOf(type: ProviderType, access: PageAccess): PageLimiter {
   let limiter = limiters.get(type);
-  if (!limiter) limiters.set(type, (limiter = new PageLimiter(access.concurrency)));
+  if (!limiter) {
+    const patience = type === 'filesystem' ? LOCAL_PATIENCE_MS : undefined;
+    limiters.set(type, (limiter = new PageLimiter(access.concurrency, patience)));
+  }
   return limiter;
 }
 

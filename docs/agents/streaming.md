@@ -93,13 +93,24 @@ cannot see their images once the first query leaves them out.
   files, never for a page. No date, no stamp, no verdict stored.
 - **On Android every Local Folder call is slow and they run one after another**: `getFile()` about 7 ms, a read 15 ms,
   a lookup by name 10 to 300 ms, growing with what the folder holds. Count the calls of a change, not the bytes.
-- `listPages` with `namesOnly` (the reader: opening, the page source) gives Local Folder's pages `size: 0` and no date, which `sameVersion`
-  takes for "not told". An upload, a "complete" check, a download and an export need the real ones: never
-  `namesOnly` there. The other providers have sizes in their listing and ignore it.
+- **There the reader's calls come before those of the listing** (`filesystem/folder-calls.ts`), because no call can be taken
+  back. Everything somebody waits for runs through `calls.urgent` (the list `URGENT` and `pages`), as a whole, and waits
+  for nothing. `listLibrary` asks `calls.background` before every single call, never from within urgent work: one at a
+  time, and none while urgent work runs. After 2 s of waiting it goes on for 2 s, so that a long backup does
+  not stop it. Elsewhere calls run side by side, and nothing waits. A new method that reaches the disk goes into
+  `URGENT`. Work that reads through a library file by file, like the `series.json` backfill, awaits
+  `provider.whenIdle?.()` before each.
+- `listPages` with `namesOnly` (the reader: opening, the page source) gives Local Folder's pages `size: 0` and no date, which
+  `sameVersion` takes for the same page: no version was told, and the sizes stored earlier stay. An upload, a "complete"
+  check, a download and an export need the real ones: never `namesOnly` there. The other providers have sizes in their
+  listing and ignore it.
 - `KeptHandles` (`filesystem/kept-handles.ts`) keeps series and volume folders and the pages of the last 4 page folders,
   per root handle: every sign-in and folder change brings another root, so nothing is carried over. A page is then
   one `getFile()`. A handle that fails is looked up once more from the root (`viaKept`), and that answer counts. What the
-  provider itself writes, renames or deletes calls `forgetHandles`. Writing goes by paths, never by kept handles.
+  provider itself writes, renames or deletes calls `forgetHandles`, which drops that path and what is below it, not the
+  folders it is in: another lookup of those is what costs. Writing goes by paths, never by kept handles.
+- `renameFolder` reads the old folder only, and finds it by reading names (`listExactly`): a lookup by name would take
+  another spelling for it on a case-insensitive disk.
 - These three never retry a page: they reject with a reason, and the caller waits.
 
 **Google Drive** (`drive-listing.ts`, `drive-tree.ts`, `drive-page-feed.ts`, `drive-pages.ts`).
@@ -320,8 +331,12 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   above the limit, one at a time. `fetchPage` (`page-fetch.ts`) is the only caller of `PageAccess.readPage`: one request
   per page and version whoever asks, with the stall timer and the retries. A provider retries nothing.
   Only Local Folder's `listPages` reports that it is at work, so elsewhere a listing gets 60 s in total.
-- Local Folder's limit is 1: a page that is waited for starts beside the one that runs, and more of those would be
-  worked off before it.
+- Local Folder's limit is 1 on Android (a page that is waited for starts beside the one that runs, and more of those would
+  be worked off before it) and 4 elsewhere. A read of it that takes over 1 s gives its slot back: one that hangs must not stop
+  the pages after it.
+- Local Folder does not tell the size of a page, so nothing shows that a file is still being written, or was
+  written again. Bytes that are no image are therefore read once more after 500 ms, "Try again" is offered for them, and
+  leaving the page and coming back asks again. A page not found, but still listed, is read once more before it is `missing`.
 - Pages without an answer do not stop the source. They are `doubted`, and one other page is asked once
   (`askAnother`), then, when that is silent too or there is none left to ask for, the folder's listing. Any answer,
   a refusal too, leaves the doubted pages alone `failed: server`; only without one the source waits as
@@ -518,3 +533,6 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   window, reading keeps no page there.
 - "Sign in" on a page goes through `reconnectProvider`. A provider that needs a form (WebDAV, MEGA) gets it on the
   cloud page through `signInAsked`: a sign-out first would delete the kept pages.
+- Local Folder says "Allow access" instead: Chrome asks for the permission again after a reload. The start could not
+  list the library then, and opening a volume waits for the listing, so `reconnectProvider` starts it
+  (`listAndSync`) when there is none.

@@ -1,7 +1,8 @@
 import { getBasename, getParentPath } from './filesystem-paths';
 
-/** Series and volume folders. A library can have more; those used last stay. */
-const MAX_FOLDERS = 1000;
+/** A library can have more; those used last stay. */
+const MAX_SERIES = 3000;
+const MAX_VOLUMES = 1000;
 /** Page folders whose pages are kept: the open one, the next one, an install, an upload. */
 const MAX_PAGE_FOLDERS = 4;
 
@@ -11,14 +12,17 @@ const MAX_PAGE_FOLDERS = 4;
  * nothing. A handle can be stale: another program moves, deletes and replaces.
  */
 export class KeptHandles {
-  private readonly folders = new Map<string, FileSystemDirectoryHandle>();
+  private readonly series = new Map<string, FileSystemDirectoryHandle>();
+  /** And deeper ones. Apart, or a large library's would push out the series, which lead to them. */
+  private readonly volumes = new Map<string, FileSystemDirectoryHandle>();
   /** By page folder, then by the page's path. */
   private readonly pages = new Map<string, Map<string, FileSystemFileHandle>>();
 
   constructor(private readonly root: FileSystemDirectoryHandle) {}
 
   keepFolder(path: string, folder: FileSystemDirectoryHandle): void {
-    putLast(this.folders, path, folder, MAX_FOLDERS);
+    const most = path.includes('/') ? MAX_VOLUMES : MAX_SERIES;
+    putLast(this.foldersLike(path), path, folder, most);
   }
 
   keepPages(folder: string, pages: Map<string, FileSystemFileHandle>): void {
@@ -28,7 +32,7 @@ export class KeptHandles {
   /** Looked up from the nearest folder that is kept. `onStep`: the disk answered. */
   async folderAt(path: string, onStep?: () => void): Promise<FileSystemDirectoryHandle> {
     if (!path) return this.root;
-    let folder = this.folders.get(path);
+    let folder = this.foldersLike(path).get(path);
     if (!folder) {
       const parent = await this.folderAt(getParentPath(path), onStep);
       folder = await parent.getDirectoryHandle(getBasename(path));
@@ -53,21 +57,31 @@ export class KeptHandles {
     return page;
   }
 
+  private foldersLike(path: string) {
+    return path.includes('/') ? this.volumes : this.series;
+  }
+
   /** Is anything kept that {@link fileAt}, {@link folderAt} or {@link pageAt} would go by? */
   leadsTo(path: string): boolean {
-    for (let at = path; at; at = getParentPath(at)) if (this.folders.has(at)) return true;
+    for (let at = path; at; at = getParentPath(at)) if (this.foldersLike(at).has(at)) return true;
     return [...this.pages.values()].some((pages) => pages.has(path));
   }
 
-  /** `path` changed: what is below it and what leads to it is looked up again. */
+  /** `path` was changed by us: it and what is below it. The folder it is in is still that one. */
   forget(path: string): void {
-    for (const folder of [...this.folders.keys()]) {
-      if (isIn(path, folder) || isIn(folder, path)) this.folders.delete(folder);
+    for (const folders of [this.series, this.volumes]) {
+      for (const folder of [...folders.keys()]) if (isIn(folder, path)) folders.delete(folder);
     }
     for (const [folder, pages] of [...this.pages]) {
       if (isIn(folder, path)) this.pages.delete(folder);
       else pages.delete(path);
     }
+  }
+
+  /** What was kept did not lead to `path`: nothing of the way there may do so again. */
+  forgetWayTo(path: string): void {
+    this.forget(path);
+    for (let at = getParentPath(path); at; at = getParentPath(at)) this.foldersLike(at).delete(at);
   }
 }
 

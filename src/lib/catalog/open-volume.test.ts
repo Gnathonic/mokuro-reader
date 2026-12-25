@@ -15,9 +15,13 @@ import {
 const h = vi.hoisted(() => ({
   queueVolume: vi.fn(),
   persist: vi.fn(async () => true),
-  resumeSession: vi.fn(async (_type: string) => {})
+  resumeSession: vi.fn(async (_type: string) => {}),
+  listAndSync: vi.fn(async (_provider: unknown) => {})
 }));
-vi.mock('#lib/util/sync/init-providers.js', () => ({ resumeSession: h.resumeSession }));
+vi.mock('#lib/util/sync/init-providers.js', () => ({
+  resumeSession: h.resumeSession,
+  listAndSync: h.listAndSync
+}));
 vi.mock('#lib/util/download-queue.js', () => ({ queueVolume: h.queueVolume }));
 vi.mock('#lib/util/upload.js', () => ({ requestPersistentStorage: h.persist }));
 vi.mock('#lib/util/sync/unified-sync-service.js', () => ({
@@ -29,6 +33,7 @@ import { currentView, nav } from '#lib/util/hash-router.js';
 import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { CoalescedCacheStore } from '#lib/util/sync/coalesced-cache-store.js';
 import { groupPageFolders } from '#lib/util/sync/page-folders.js';
+import { reconnectProvider } from '#lib/util/sync/library-access.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import { generateDeterministicUUID } from '#lib/util/series-extraction.js';
 import { db } from './db';
@@ -362,6 +367,63 @@ describe('a first open', () => {
     library([]);
     await Promise.all(opened);
     expect(notHere).not.toHaveBeenCalled();
+  });
+});
+
+describe('Local Folder after a reload, which takes its permission away', () => {
+  let allowed = false;
+  const folderProvider = {
+    ...provider,
+    type: 'filesystem',
+    name: 'Local Folder',
+    isAuthenticated: () => allowed,
+    getStatus: () => ({
+      isAuthenticated: allowed,
+      hasStoredCredentials: true,
+      needsAttention: !allowed,
+      folderName: 'Manga',
+      accountScope: allowed ? 'filesystem:Manga' : undefined
+    }),
+    reauthenticate: async () => void (allowed = true)
+  } as unknown as SyncProvider;
+
+  beforeEach(async () => {
+    allowed = false;
+    await providerManager.logout();
+    localStorage.setItem('active_cloud_provider', 'filesystem');
+    listing = new CoalescedCacheStore();
+    cacheManager.registerCache('filesystem', {
+      store: listing,
+      listing,
+      isFetchingState: fetching,
+      clear: () => listing.clear(),
+      isLoaded: () => listing.hasListing(),
+      isFetching: () => get(fetching),
+      getBySeries: (series: string) => listing.read().get(series) ?? []
+    } as unknown as CloudCache<CloudFileMetadata>);
+    providerManager.registerProvider(folderProvider);
+    h.listAndSync.mockReset();
+  });
+
+  it('says what is missing, in words that fit a folder', async () => {
+    await expect(go(PATH_UUID)).rejects.toThrow(
+      'Chrome needs your permission again to read the folder “Manga”.'
+    );
+  });
+
+  it('opens once the user allowed it: the listing the start left out begins', async () => {
+    h.listAndSync.mockImplementation(async () =>
+      library([], [{ ...folder(), provider: 'filesystem' }])
+    );
+    await go(PATH_UUID).catch(() => {});
+    await reconnectProvider(folderProvider);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const opened = go(PATH_UUID);
+    const outcome = opened.catch((error: Error) => error.message);
+    for (let i = 0; i < 60; i++) await vi.advanceTimersByTimeAsync(1000);
+    vi.useRealTimers();
+    expect(await outcome).toEqual({ uuid: PATH_UUID });
+    expect(h.listAndSync).toHaveBeenCalledTimes(1);
   });
 });
 

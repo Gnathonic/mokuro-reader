@@ -22,7 +22,8 @@ const h = vi.hoisted(() => ({
   signInAgain: vi.fn(),
   catalog: undefined as unknown as Writable<Record<string, VolumeMetadata> | undefined>,
   opening: undefined as unknown as Writable<StreamOpening | null>,
-  status: undefined as unknown as Writable<{ needsAttention: boolean } | null>
+  status: undefined as unknown as Writable<{ needsAttention: boolean } | null>,
+  provider: undefined as unknown as Writable<string>
 }));
 
 vi.mock('#lib/catalog/index.js', () => ({
@@ -60,7 +61,11 @@ vi.mock('#lib/util/sync/foreground-sync.js', () => ({ foregroundSync: { request:
 vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
   unifiedCloudManager: { getActiveProvider: () => null }
 }));
-vi.mock('#lib/util/sync/provider-manager.js', () => ({ activeProviderType: writable('webdav') }));
+vi.mock('#lib/util/sync/provider-manager.js', () => ({
+  get activeProviderType() {
+    return (h.provider ??= writable('webdav'));
+  }
+}));
 vi.mock('#lib/util/sync/active-provider-status.js', () => ({
   get activeProviderStatus() {
     return (h.status ??= writable(null));
@@ -107,6 +112,7 @@ beforeEach(() => {
   h.catalog?.set({});
   h.opening?.set(null);
   h.status?.set(null);
+  h.provider?.set('webdav');
 });
 afterEach(cleanup);
 
@@ -263,6 +269,21 @@ describe('ReaderView', () => {
     h.status.set({ needsAttention: false });
     await settle();
     expect(h.opens).toHaveLength(2);
+  });
+
+  it('asks for access to a folder, not for a sign-in: there is no account', async () => {
+    h.provider.set('filesystem');
+    h.status.set({ needsAttention: true });
+    await open();
+    await fail('Chrome needs your permission again to read the folder “Manga”.');
+    expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Allow access' }));
+    expect(h.signInAgain).toHaveBeenCalledExactlyOnceWith('filesystem');
+    h.status.set({ needsAttention: false });
+    await settle();
+    h.opens[1].resolve({ uuid: routed });
+    await settle();
+    expect(begun().started).toEqual([routed]);
   });
 
   it('opens again, once, when that sign-in was over before it failed', async () => {

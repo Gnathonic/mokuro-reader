@@ -636,6 +636,7 @@ async function runBackfill(seriesTitle: string, requireExisting: boolean): Promi
         while (next < tasks.length) {
           const task = tasks[next++];
           try {
+            await provider.whenIdle?.();
             const entry = await buildEntryForTask(folderTitle, task, provider);
             if (!entry) continue;
             builtEntries.push(entry);

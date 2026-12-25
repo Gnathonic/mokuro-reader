@@ -30,6 +30,10 @@
   /* Flowbite uses these CSS variables for form elements like range sliders */
   --color-brand: #2563eb;
   --color-body: #6b7280;
+
+  /* In steps: on an Android emulator one drawn in every frame made each call to a Local Folder
+     take three times as long. */
+  --animate-spin: spin 1s steps(8, end) infinite;
 }
 
 /* Theme system: canvas background + e-ink shadow suppression.

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 
 // Constructor should not attempt to restore a stored handle in tests.
 vi.mock('$app/env', () => ({ browser: false }));
@@ -320,6 +320,64 @@ describe('renameFile to another spelling of the same name', () => {
     const files = await provider.renameFolder('Series', 'series').catch(() => []);
     expect(await readTree(root)).toEqual({ 'Series/v1.cbz': 'ONE', 'Series/v2.cbz': 'TWO!' });
     expect(files.map((f) => f.path)).toEqual(['Series/v1.cbz', 'Series/v2.cbz']);
+  });
+});
+
+describe('renameFolder reads the old folder only', () => {
+  /** The names of the folders whose entries were read. */
+  function foldersRead() {
+    const read: string[] = [];
+    const values = FakeDirHandle.prototype.values;
+    vi.spyOn(FakeDirHandle.prototype, 'values').mockImplementation(function (this: FakeDirHandle) {
+      read.push(this.name);
+      return values.call(this);
+    });
+    return read;
+  }
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['New', 'Old'])('to %s', async (to) => {
+    const root = new FakeDirHandle('');
+    await seedFile(root, 'Old/v1.cbz', 'ONE');
+    await seedFile(root, 'Old/sub/v2.cbz', 'TWO!');
+    await seedFile(root, 'Other/v1.cbz', 'OTHER');
+    const provider = makeProvider(root);
+    const read = foldersRead();
+
+    const files = await provider.renameFolder('Old', to);
+    expect(files.map((f) => f.path).sort()).toEqual([`${to}/sub/v2.cbz`, `${to}/v1.cbz`]);
+    expect(read).toContain('Old');
+    expect(read).not.toContain('Other');
+  });
+
+  it.each([true, false])(
+    'renames nothing for another spelling (case-insensitive disk: %s)',
+    async (caseInsensitive) => {
+      const root = new FakeDirHandle('', caseInsensitive);
+      await seedFile(root, 'Series/v1.cbz', 'ONE');
+      const provider = makeProvider(root);
+
+      for (const [from, to] of [
+        ['series', 'New'],
+        ['series', 'series'],
+        ['Series/v1.cbz', 'New'],
+        ['Gone', 'New'],
+        ['', 'New']
+      ]) {
+        expect(await provider.renameFolder(from, to), `${from} -> ${to}`).toEqual([]);
+      }
+      expect(await readTree(root)).toEqual({ 'Series/v1.cbz': 'ONE' });
+    }
+  );
+
+  it('takes only the folder of that very spelling where a disk has both', async () => {
+    const root = new FakeDirHandle('');
+    await seedFile(root, 'S/v1.cbz', 'ONE');
+    await seedFile(root, 's/v1.cbz', 'ANOTHER');
+    const provider = makeProvider(root);
+
+    await provider.renameFolder('s', 'New');
+    expect(await readTree(root)).toEqual({ 'S/v1.cbz': 'ONE', 'New/v1.cbz': 'ANOTHER' });
   });
 });
 

@@ -14,16 +14,15 @@ import { evidenceInside, isOtherFolder } from './page-folders';
 /**
  * Requests for pages that run at once. MEGA stays below its file limit of 6
  * (decryption is on the main thread) and WebDAV below its 8 (HTTP/1.1 gives six
- * connections per host, and the progress sync needs one). Android works the calls
- * of a Local Folder off one after another: a page that is waited for starts beside
- * the one that runs, and more of those would only stand in its way.
+ * connections per host, and the progress sync needs one). On Android a Local Folder
+ * reads one page at a time (`worksCallsOffOneByOne`).
  */
 export const PAGE_CONCURRENCY: Readonly<Record<ProviderType, number>> = {
   'google-drive': 4,
   onedrive: 4,
   mega: 4,
   webdav: 5,
-  filesystem: 1
+  filesystem: 4
 };
 
 const known = new WeakMap<SyncProvider, LibraryProvider>();
@@ -134,6 +133,13 @@ export async function reconnectProvider(provider: SyncProvider): Promise<void> {
     } else {
       providerManager.updateStatus();
     }
+    // Drive has only begun its sign-in here, and lists after it by itself.
+    if (provider.type === 'google-drive' || !provider.isAuthenticated()) return;
+    const { cacheManager } = await import('./cache-manager');
+    if (cacheManager.hasListing()) return;
+    // The start could not list the library, and a volume that is being opened waits for that.
+    const { listAndSync } = await import('./init-providers');
+    void listAndSync(provider);
   } catch (error) {
     console.warn(`[${provider.type}] reconnect failed:`, error);
     if (error instanceof ProviderError && error.code === 'NOT_CONFIGURED') await openCloudPage();

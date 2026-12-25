@@ -4,8 +4,12 @@ const h = vi.hoisted(() => ({
   toCloud: vi.fn(),
   active: null as unknown,
   updateStatus: vi.fn(),
-  setCurrentProvider: vi.fn(async () => {})
+  setCurrentProvider: vi.fn(async (provider: unknown) => void (h.active = provider)),
+  hasListing: vi.fn(() => true),
+  listAndSync: vi.fn(async () => {})
 }));
+vi.mock('./cache-manager', () => ({ cacheManager: { hasListing: h.hasListing } }));
+vi.mock('./init-providers', () => ({ listAndSync: h.listAndSync }));
 vi.mock('#lib/util/hash-router.js', () => ({ nav: { toCloud: h.toCloud } }));
 vi.mock('./provider-manager', () => ({
   providerManager: {
@@ -94,6 +98,7 @@ describe('reconnectProvider: what "Sign in" on a page does', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     h.active = null;
+    h.hasListing.mockReturnValue(true);
   });
 
   it('opens the cloud page for a provider that needs its form (MEGA, WebDAV)', async () => {
@@ -112,10 +117,33 @@ describe('reconnectProvider: what "Sign in" on a page does', () => {
     expect(h.toCloud).not.toHaveBeenCalled();
   });
 
-  it('makes a provider current that lost its permission before the start', async () => {
+  it('makes up for the start when the permission was lost before it: current, then listed once', async () => {
+    h.hasListing.mockReturnValue(false);
     const provider = double({ reauthenticate: async () => {}, isAuthenticated: () => true });
     await reconnectProvider(provider);
     expect(h.setCurrentProvider).toHaveBeenCalledWith(provider);
+    expect(h.listAndSync).toHaveBeenCalledExactlyOnceWith(provider);
+  });
+
+  it('lists what a permission lost in the middle of the first listing left out', async () => {
+    h.hasListing.mockReturnValue(false);
+    const provider = double({ reauthenticate: async () => {}, isAuthenticated: () => true });
+    h.active = provider;
+    await reconnectProvider(provider);
+    expect(h.setCurrentProvider).not.toHaveBeenCalled();
+    expect(h.listAndSync).toHaveBeenCalledExactlyOnceWith(provider);
+  });
+
+  it.each([
+    ['the library is listed', true, true, 'filesystem'],
+    ['the user refused', false, false, 'filesystem'],
+    ['Drive has only opened its sign-in, and lists after it itself', false, true, 'google-drive']
+  ])('lists nothing when %s', async (_when, listed, signedIn, type) => {
+    h.hasListing.mockReturnValue(listed);
+    await reconnectProvider(
+      double({ type, reauthenticate: async () => {}, isAuthenticated: () => signedIn })
+    );
+    expect(h.listAndSync).not.toHaveBeenCalled();
   });
 
   it('opens the cloud page when there is nothing left to reconnect, and stays after a refusal', async () => {
