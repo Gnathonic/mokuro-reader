@@ -1318,6 +1318,8 @@ class UnifiedSyncService {
       // finish has an order of its own (`mergeFinish`) and does not count here;
       // where one has it, a finish of the other's own goes first, at the point
       // where `completed` decides for an older client: after what sorts before it.
+      // `beforeMark` is such a field too: it decides only between copies that are
+      // the same without it, and the one that has it wins.
       const addedA = new Date(a.addedOn || 0).getTime();
       const addedB = new Date(b.addedOn || 0).getTime();
       const both = a.finishClearedAt && b.finishClearedAt;
@@ -1325,8 +1327,12 @@ class UnifiedSyncService {
         stableStringify({
           ...plain(vol),
           finishClearedAt: undefined,
+          beforeMark: undefined,
           ...(both && { completed: undefined, completedAt: undefined })
         });
+      const [contentA, contentB] = [contentOf(a), contentOf(b)];
+      // '~' sorts after every '{': no mark comes last.
+      const markOf = ({ beforeMark }: any) => (beforeMark ? stableStringify(beforeMark) : '~');
       const headOf = ({ archivedReads, chars }: any) => stableStringify([archivedReads, chars]);
       const ownA = ownsFinish(a);
       const ownB = ownsFinish(b);
@@ -1337,7 +1343,9 @@ class UnifiedSyncService {
               (a.finishClearedAt || b.finishClearedAt) &&
               headOf(plain(a)) === headOf(plain(b))
             ? ownB
-            : contentOf(b) < contentOf(a);
+            : contentA !== contentB
+              ? contentB < contentA
+              : markOf(b) < markOf(a);
       [winner, loser] = bFirst ? [b, a] : [a, b];
     } else {
       // Both deleted - arbitrary choice: a
