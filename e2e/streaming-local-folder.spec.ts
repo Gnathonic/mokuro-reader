@@ -10,6 +10,7 @@ import {
 import {
   ROOT,
   answer,
+  archived,
   counter,
   expectPage,
   exploded,
@@ -21,6 +22,7 @@ import {
   pageImage,
   pageName,
   pickInMenu,
+  seenPages,
   storedRow,
   uuidOf,
   volumeLink
@@ -54,18 +56,25 @@ interface RawDisk {
 }
 
 /**
- * The picker, and a count of what the app does on the disk. Across reloads: `slowness`, ms per page, and
- * `forgetful`, a browser that asks for the permission again after each of them.
+ * The picker, and a count of what the app does on the disk. Across reloads: `slowness`, ms per page,
+ * `forgetful`, a browser that asks for the permission again after each of them, `stuck`, a folder whose names
+ * do not come until this is removed, so that the library's listing does not end, and `disk`, the folder the
+ * picked `library` is in. `window.revoked`: the permission is gone until the user gives it again.
  */
 const DISK = `(() => {
-  window.showDirectoryPicker = async () =>
-    (await navigator.storage.getDirectory()).getDirectoryHandle('library', { create: true });
+  window.showDirectoryPicker = async () => {
+    let folder = await navigator.storage.getDirectory();
+    for (const name of [localStorage.getItem('disk'), 'library'])
+      if (name) folder = await folder.getDirectoryHandle(name, { create: true });
+    return folder;
+  };
   const disk = (window.disk = { folders: [], opened: [], written: [] });
   let allowed = false;
   FileSystemHandle.prototype.queryPermission = async () =>
     localStorage.getItem('forgetful') && !allowed ? 'prompt' : 'granted';
   FileSystemHandle.prototype.requestPermission = async () => {
     allowed = true;
+    window.revoked = false;
     return 'granted';
   };
   const file = FileSystemFileHandle.prototype;
@@ -78,11 +87,23 @@ const DISK = `(() => {
     const ms = /^\\d+\\.png$/.test(name) ? Number(localStorage.getItem('slowness')) : 0;
     if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
   };
+  const mayRead = () => {
+    if (window.revoked) throw new DOMException('revoked', 'NotAllowedError');
+  };
   folder.values = function () {
+    mayRead();
     disk.folders.push(this.name);
-    return values.call(this);
+    const names = values.call(this);
+    const isStuck = () => this.name === localStorage.getItem('stuck');
+    if (!isStuck()) return names;
+    const next = async () => {
+      while (isStuck()) await new Promise((resolve) => setTimeout(resolve, 50));
+      return names.next();
+    };
+    return { [Symbol.asyncIterator]: () => ({ next }) };
   };
   file.getFile = async function () {
+    mayRead();
     disk.opened.push(this.name);
     await slowly(this.name);
     return getFile.call(this);
@@ -123,17 +144,24 @@ const deleteOnDisk = (page: Page, path: string) =>
     await folder.removeEntry(names.at(-1)!, { recursive: true });
   }, path);
 
-/** Put what `library` holds on the disk; what is there under other names stays. */
-async function put(page: Page, library: WebDavStub) {
+/** Put what `library` holds on the disk; what is there under other names stays. `disk`: see `DISK`. */
+async function put(page: Page, library: WebDavStub, disk?: string) {
   const files = [...library.files]
     .filter(([path, { dir }]) => !dir && path.startsWith(`${ROOT}/`))
     .map(([path, { body }]) => ({
       path: path.slice(ROOT.length + 1),
       body: body.toString('base64')
     }));
-  await page.evaluate(async (files) => {
+  const put = async ({
+    files,
+    disk
+  }: {
+    files: { path: string; body: string }[];
+    disk?: string;
+  }) => {
     const { createWritable } = (window as unknown as { rawDisk: RawDisk }).rawDisk;
-    const root = await navigator.storage.getDirectory();
+    let root = await navigator.storage.getDirectory();
+    if (disk) root = await root.getDirectoryHandle(disk, { create: true });
     const library = await root.getDirectoryHandle('library', { create: true });
     for (const { path, body } of files) {
       const names = path.split('/');
@@ -146,7 +174,8 @@ async function put(page: Page, library: WebDavStub) {
       await writable.write(Uint8Array.from(atob(body), (c) => c.charCodeAt(0)));
       await writable.close();
     }
-  }, files);
+  };
+  await page.evaluate(put, { files, disk });
 }
 
 /** Every file of the library: path → size, date and bytes. A file written again shows by its date. */
@@ -175,6 +204,30 @@ async function onDisk(page: Page, below = ''): Promise<Record<string, string>> {
     await walk(await root.getDirectoryHandle('library', { create: true }), '');
     return found;
   }, below);
+}
+
+/** One of the files that all devices sync through, as it is on the disk. */
+const syncFile = (page: Page, name: string): Promise<Record<string, any>> =>
+  page.evaluate(async (name) => {
+    const { getFile } = (window as unknown as { rawDisk: RawDisk }).rawDisk;
+    const library = await (await navigator.storage.getDirectory()).getDirectoryHandle('library');
+    return JSON.parse(await (await getFile.call(await library.getFileHandle(name))).text());
+  }, name);
+
+const putSyncFile = (library: WebDavStub, name: string, data: unknown) =>
+  library.file(`${ROOT}/${name}`, Buffer.from(JSON.stringify(data)), '');
+
+/** Another tab picks the `library` that is in `disk`. */
+async function pickInAnotherTab(context: BrowserContext, page: Page, disk: string) {
+  await remember(page, 'disk', disk);
+  const tab = await context.newPage();
+  await tab.goto('/#/cloud');
+  await tab.evaluate(async () => {
+    const { providerManager } = await import('/src/lib/util/sync/provider-manager.ts');
+    await (await providerManager.getOrLoadProvider('filesystem')).login();
+  });
+  await tab.close();
+  await page.bringToFront();
 }
 
 async function openApp(context: BrowserContext): Promise<Page> {
@@ -347,32 +400,327 @@ test('another program changes the folder while its volume is read', async ({ con
   await expect(notice(page, PAGES - 1)).toHaveAttribute('data-page-state', 'missing');
 });
 
-test('a reload that takes the permission away: one tap gives it back, and the library is listed', async ({
+const remember = (page: Page, key: string, value: string) =>
+  page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, value]);
+
+const forget = (page: Page, key: string) =>
+  page.evaluate((key) => localStorage.removeItem(key), key);
+
+/** A link from another device to a volume this one has never opened: the uuid is that of its path. */
+async function followLink(page: Page, volume: string) {
+  const uuid = await page.evaluate(async (path) => {
+    const { generateDeterministicUUID } = await import('/src/lib/util/series-extraction.ts');
+    return generateDeterministicUUID(path);
+  }, `${SERIES}/${volume}`);
+  await goHash(page, `#/reader/${encodeURIComponent(SERIES)}/${uuid}`);
+  await page.reload();
+}
+
+const isListed = (page: Page) =>
+  page.evaluate(async () => {
+    const { cacheManager } = await import('/src/lib/util/sync/cache-manager.ts');
+    return cacheManager.hasListing();
+  });
+
+test.describe('a reload that takes the permission away', () => {
+  const allowAccess = (page: Page) => page.getByRole('button', { name: 'Allow access' });
+  const ASKS = 'Chrome needs your permission again to read the folder “library”.';
+
+  /** Vol 1 was read, Vol 2 never; the browser forgets the permission with the next reload. */
+  async function readBefore(context: BrowserContext) {
+    const library = new WebDavStub();
+    exploded(library, SERIES, 'Vol 1', { pages: PAGES, cover: true });
+    exploded(library, SERIES, 'Vol 2', { pages: PAGES, number: 1 });
+    exploded(library, SERIES, 'Vol 3', { pages: PAGES, number: 2 });
+    exploded(library, 'Other', 'Vol 1', { pages: 2 });
+    const page = await openApp(context);
+    await put(page, library);
+    await connect(page);
+    await openSeries(page, SERIES);
+    await volumeLink(page, 'Vol 1').click();
+    await expectPage(page, 0);
+    await atRest(page);
+    await remember(page, 'forgetful', 'yes');
+    return page;
+  }
+
+  test('the volume is there at once, and one tap gives its pages and the library', async ({
+    context
+  }) => {
+    const page = await readBefore(context);
+    await page.reload();
+    await expect(notice(page, 0)).toContainText('Allow access to your Local Folder again');
+    await expect(counter(page, 1, PAGES)).toBeVisible();
+    // Nothing may touch the folder before the user allowed it.
+    expect(await diskOf(page)).toEqual({ folders: [], opened: [], written: [] });
+
+    await allowAccess(page).first().click();
+    await expectPage(page, 0, 0, 15_000);
+    await atRest(page);
+    expect(countOf((await diskOf(page)).folders, 'library')).toBe(1);
+    await openSeries(page, SERIES);
+    await expect(volumeLink(page, 'Vol 2')).toContainText('Streams from Local Folder');
+  });
+
+  test('its pages wait for no listing, nor does a volume that was never opened', async ({
+    context
+  }) => {
+    const page = await readBefore(context);
+    await remember(page, 'stuck', 'Other');
+    await page.reload();
+    await allowAccess(page).first().click();
+    await expectPage(page, 0, 0, 15_000);
+    await page.keyboard.press('PageDown');
+    await expectPage(page, 1);
+    expect(await isListed(page)).toBe(false);
+
+    await followLink(page, 'Vol 2');
+    await expect(page.getByText(ASKS)).toBeVisible();
+    expect((await diskOf(page)).folders).toEqual([]);
+    await allowAccess(page).click();
+    await expectPage(page, 0, 1, 15_000);
+    await expect(counter(page, 1, PAGES)).toBeVisible();
+    await atRest(page);
+    expect(await isListed(page)).toBe(false);
+    expect((await diskOf(page)).written).toEqual([]);
+
+    // And with the permission kept, right after a start.
+    await forget(page, 'forgetful');
+    await followLink(page, 'Vol 3');
+    await expectPage(page, 0, 2, 15_000);
+    expect(await isListed(page)).toBe(false);
+  });
+
+  for (const isLeft of [false, true]) {
+    test(`read ${isLeft ? 'and left ' : ''}before the library is listed: what another device added stays`, async ({
+      context
+    }) => {
+      const page = await readBefore(context);
+      await forget(page, 'forgetful');
+      await page.evaluate(async () => {
+        const { setGoalTarget } = await import('/src/lib/goals/goals-data.ts');
+        setGoalTarget('year', '2026', 30);
+      });
+      const now = new Date().toISOString();
+      const profiles = await syncFile(page, 'profiles.json');
+      const goal = { goalType: 'year', periodKey: '2027', targetVolumes: 7 };
+      const other = new WebDavStub();
+      putSyncFile(other, 'profiles.json', {
+        ...profiles,
+        Tablet: { ...profiles.Desktop, lastUpdated: now }
+      });
+      putSyncFile(other, 'goals.json', {
+        version: 1,
+        updated_at: now,
+        targets: { 'year:2027': { ...goal, createdAt: now, lastUpdated: now } }
+      });
+      await put(page, other);
+
+      await remember(page, 'stuck', 'Other');
+      await page.reload();
+      await expectPage(page, 0, 0, 15_000);
+      await page.keyboard.press('PageDown');
+      await expectPage(page, 1);
+      if (isLeft) await goHash(page, '#/catalog');
+      // A page turn is synced after five seconds, or once the reader is left.
+      await page.waitForTimeout(isLeft ? 3000 : 8000);
+      expect(await isListed(page)).toBe(false);
+      expect(Object.keys(await syncFile(page, 'profiles.json'))).toContain('Tablet');
+      expect(Object.keys((await syncFile(page, 'goals.json')).targets)).toEqual(['year:2027']);
+      expect((await diskOf(page)).written).toEqual([]);
+
+      await forget(page, 'stuck');
+      await listed(page);
+      const goals = Object.keys((await syncFile(page, 'goals.json')).targets);
+      expect(goals.sort()).toEqual(['year:2026', 'year:2027']);
+      expect(Object.keys(await syncFile(page, 'profiles.json'))).toContain('Tablet');
+      expect((await syncFile(page, 'volume-data.json'))[UUID].progress).toBe(2);
+      const here = await page.evaluate(() => localStorage.getItem('profiles') ?? '{}');
+      expect(Object.keys(JSON.parse(here))).toContain('Tablet');
+    });
+  }
+
+  test('the reader is fullscreen again after that tap, when it opens so', async ({ context }) => {
+    const page = await readBefore(context);
+    await page.evaluate(async () => {
+      const { updateSetting } = await import('/src/lib/settings/index.ts');
+      updateSetting('defaultFullscreen', true);
+    });
+    await page.reload();
+    await expect(counter(page, 1, PAGES)).toBeVisible();
+    // Without a tap a reader gets none after a reload; this browser takes the test's own calls for one.
+    const isFullscreen = () => page.evaluate(() => !!document.fullscreenElement);
+    if (await isFullscreen()) await page.evaluate(() => document.exitFullscreen());
+    await allowAccess(page).first().click();
+    await expect.poll(isFullscreen).toBe(true);
+    await expectPage(page, 0, 0, 15_000);
+  });
+
+  test('a volume replaced meanwhile is opened again once that is known', async ({ context }) => {
+    const page = await readBefore(context);
+    await deleteOnDisk(page, `${SERIES}/Vol 1`);
+    const other = new WebDavStub();
+    exploded(other, SERIES, 'Vol 1', { pages: PAGES + 10, number: 4, uuid: 'another' });
+    await put(page, other);
+    await remember(page, 'stuck', 'Other');
+    await page.reload();
+    await allowAccess(page).first().click();
+    await expectPage(page, 0, 4, 15_000);
+    // The text of before, until the library is listed.
+    await expect(counter(page, 1, PAGES)).toBeVisible();
+    await forget(page, 'stuck');
+    await expect(counter(page, 1, PAGES + 10)).toBeVisible({ timeout: 15_000 });
+    await page.keyboard.press('End');
+    await expectPage(page, PAGES + 9, 4);
+  });
+
+  test('a volume that became an archive meanwhile says so once that is known', async ({
+    context
+  }) => {
+    const page = await readBefore(context);
+    await deleteOnDisk(page, `${SERIES}/Vol 1`);
+    const other = new WebDavStub();
+    archived(other, SERIES, 'Vol 1', { pages: PAGES });
+    await put(page, other);
+    await remember(page, 'stuck', 'Other');
+    await page.reload();
+    await allowAccess(page).first().click();
+    await expect(notice(page, 0)).toContainText('It may still be uploading', { timeout: 15_000 });
+    await forget(page, 'stuck');
+    await expect(page.getByText('This volume is not on this device')).toBeVisible();
+    await expect(
+      page.getByText('Download it again from the series page to read it.')
+    ).toBeVisible();
+  });
+
+  test('a tab with the released version picked another folder: nothing of the one before shows', async ({
+    context
+  }) => {
+    const page = await readBefore(context);
+    const other = new WebDavStub();
+    exploded(other, SERIES, 'Vol 1', { pages: PAGES + 6, number: 3 });
+    await put(page, other, 'elsewhere');
+    // That version stores the folder alone.
+    await page.evaluate(async () => {
+      let folder = await navigator.storage.getDirectory();
+      for (const name of ['elsewhere', 'library']) folder = await folder.getDirectoryHandle(name);
+      await new Promise<void>((resolve, reject) => {
+        const opening = indexedDB.open('mokuro-filesystem-provider');
+        opening.onerror = () => reject(opening.error);
+        opening.onsuccess = () => {
+          const tx = opening.result.transaction('handles', 'readwrite');
+          tx.objectStore('handles').put(folder, 'root');
+          tx.oncomplete = () => (opening.result.close(), resolve());
+        };
+      });
+    });
+    await page.reload();
+    await expect(page.getByText(ASKS)).toBeVisible();
+    expect(await seenPages(page)).toEqual([]);
+    await allowAccess(page).click();
+    await expectPage(page, 0, 3, 15_000);
+    await expect(counter(page, 1, PAGES + 6)).toBeVisible();
+    // It has an id of its own from then on.
+    await page.reload();
+    await expect(counter(page, 1, PAGES + 6)).toBeVisible();
+    await expect(notice(page, 0)).toContainText('Allow access to your Local Folder again');
+  });
+
+  test('another tab picked another folder: the tap that allows it shows that one', async ({
+    context
+  }) => {
+    const page = await readBefore(context);
+    const other = new WebDavStub();
+    exploded(other, SERIES, 'Vol 1', { pages: PAGES + 6, number: 3 });
+    exploded(other, 'Other', 'Vol 1', { pages: 2 });
+    await put(page, other, 'elsewhere');
+    await page.reload();
+    await expect(counter(page, 1, PAGES)).toBeVisible();
+    await remember(page, 'stuck', 'Other');
+    await pickInAnotherTab(context, page, 'elsewhere');
+    await allowAccess(page).first().click();
+    await expectPage(page, 0, 3, 15_000);
+    await expect(counter(page, 1, PAGES + 6)).toBeVisible();
+    expect(await isListed(page)).toBe(false);
+  });
+
+  test('another folder of the same name shows its own pages', async ({ context }) => {
+    const page = await readBefore(context);
+    const other = new WebDavStub();
+    exploded(other, SERIES, 'Vol 1', { pages: PAGES + 1, number: 3 });
+    await put(page, other, 'elsewhere');
+    await remember(page, 'disk', 'elsewhere');
+    // As picked in another tab, whose sign-out this one does not see.
+    await page.evaluate(async () => {
+      const { providerManager } = await import('/src/lib/util/sync/provider-manager.ts');
+      await providerManager.getProviderInstance('filesystem')!.login();
+    });
+    await page.reload();
+    await expect(page.getByText(ASKS)).toBeVisible();
+    expect(await seenPages(page)).toEqual([]);
+    await allowAccess(page).click();
+    await expectPage(page, 0, 3, 15_000);
+    await expect(counter(page, 1, PAGES + 1)).toBeVisible();
+  });
+});
+
+test('the permission goes while a volume is read, and another tab has picked another folder', async ({
   context
 }) => {
   const library = new WebDavStub();
-  exploded(library, SERIES, 'Vol 1', { pages: PAGES, cover: true });
-  exploded(library, SERIES, 'Vol 2', { pages: PAGES, number: 1 });
+  exploded(library, SERIES, 'Vol 1', { pages: PAGES });
+  exploded(library, 'Only here', 'Vol 1', { pages: 2 });
+  const other = new WebDavStub();
+  exploded(other, SERIES, 'Vol 1', { pages: PAGES + 6, number: 3 });
+  exploded(other, 'Only there', 'Vol 1', { pages: 2 });
   const page = await openApp(context);
   await put(page, library);
+  await put(page, other, 'elsewhere');
   await connect(page);
   await openSeries(page, SERIES);
   await volumeLink(page, 'Vol 1').click();
   await expectPage(page, 0);
-  await page.evaluate(() => localStorage.setItem('forgetful', 'yes'));
-  await page.reload();
-  await expect(
-    page.getByText('Chrome needs your permission again to read the folder “library”.')
-  ).toBeVisible();
-  // Nothing may touch the folder before the user allowed it.
-  expect((await diskOf(page)).folders).toEqual([]);
-
-  await page.getByRole('button', { name: 'Allow access' }).click();
-  await expectPage(page, 0, 0, 15_000);
   await atRest(page);
-  expect(countOf((await diskOf(page)).folders, 'library')).toBe(1);
-  await openSeries(page, SERIES);
-  await expect(volumeLink(page, 'Vol 2')).toContainText('Streams from Local Folder');
+
+  await pickInAnotherTab(context, page, 'elsewhere');
+  await page.evaluate(() => void ((window as unknown as { revoked: boolean }).revoked = true));
+  for (const index of [1, 2, 3]) {
+    await page.keyboard.press('PageDown');
+    await expectPage(page, index);
+  }
+  await page.keyboard.press('PageDown');
+  await expect(notice(page, 4)).toContainText('Allow access to your Local Folder again');
+  await page.getByRole('button', { name: 'Allow access' }).first().click();
+  await expectPage(page, 4, 3, 15_000);
+  await expect(counter(page, 5, PAGES + 6)).toBeVisible();
+  await listed(page);
+  await goHash(page, '#/catalog');
+  await expect(page.getByText('Only there').first()).toBeVisible();
+  await expect(page.getByText('Only here')).toHaveCount(0);
+});
+
+test('the first listing failed: "Try again" lists again', async ({ context }) => {
+  const library = new WebDavStub();
+  exploded(library, SERIES, 'Vol 1', { pages: PAGES });
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  // The disk is unplugged when the app starts, and back a moment later.
+  await context.addInitScript(() => {
+    const folder = FileSystemDirectoryHandle.prototype as unknown as RawDisk;
+    const { values } = folder;
+    folder.values = function () {
+      if (localStorage.getItem('unplugged')) throw new DOMException('gone', 'NotFoundError');
+      return values.call(this);
+    };
+  });
+  await remember(page, 'unplugged', 'yes');
+  await followLink(page, 'Vol 1');
+  await expect(page.getByText(/^Cannot reach Local Folder/)).toBeVisible();
+  await forget(page, 'unplugged');
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expectPage(page, 0);
+  await expect.poll(() => isListed(page)).toBe(true);
 });
 
 test('6. download for offline, and back to the folder', async ({ context }) => {
@@ -469,6 +817,48 @@ for (const when of ['listed', 'added after the listing'] as const) {
     });
   }
 }
+
+test('10. an upload broken half-way is not taken for a backup after a sign-out', async ({
+  context
+}) => {
+  test.setTimeout(120_000);
+  const page = await openApp(context);
+  await installLocally(page, SERIES, 'Vol 1', { pages: PAGES });
+  // Without text no missing `.mokuro` tells that the upload was not finished.
+  await page.evaluate(async (uuid) => {
+    const { db } = await import('/src/lib/catalog/db.ts');
+    await db.volumes.update(uuid, { mokuro_version: '', character_count: 0 });
+    await db.volume_ocr.delete(uuid);
+  }, UUID);
+  await connect(page);
+  await slowness(page, 300);
+  await openSeries(page, SERIES);
+  await pickInMenu(page, UUID, 'Back up as page folder');
+  await answer(page, 'Pages are uploaded one by one', 'Back up');
+  const pages = async () => Object.values(await onDisk(page, `${SERIES}/Vol 1/`));
+  await expect
+    .poll(async () => (await pages()).length, { intervals: [100] })
+    .toBeGreaterThan(PAGES / 3);
+  await goHash(page, '#/cloud');
+  await page.reload();
+  await listed(page);
+  await slowness(page, 0);
+  expect((await pages()).length).toBeLessThan(PAGES);
+
+  const signOut = async () => {
+    await goHash(page, '#/cloud');
+    await page.getByRole('button', { name: 'Log out' }).first().click();
+  };
+  await signOut();
+  await connect(page);
+  await openSeries(page, SERIES);
+  await pickInMenu(page, UUID, 'Back up as page folder');
+  await expect.poll(async () => (await pages()).length, { timeout: 30_000 }).toBe(PAGES);
+  await atRest(page);
+  await page.locator(`#volume-menu-${UUID}`).click();
+  await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Back up as page folder' })).toHaveCount(0);
+});
 
 test('10. back up as a page folder, broken half-way and repeated', async ({ context }) => {
   test.setTimeout(120_000);

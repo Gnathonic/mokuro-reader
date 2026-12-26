@@ -13,12 +13,13 @@
   import { Spinner } from 'flowbite-svelte';
   import { navigateBack, routeParams } from '#lib/util/hash-router.js';
   import { volumes as catalog } from '#lib/catalog/index.js';
-  import { ensureStreamOpen, streamOpening } from '#lib/catalog/open-volume.js';
+  import { ensureStreamOpen, streamOpening, whenOutdated } from '#lib/catalog/open-volume.js';
   import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
   import { signInAgain } from '#lib/components/Reader/sign-in.js';
   import { activeProviderStatus } from '#lib/util/sync/active-provider-status.js';
   import { activeProviderType } from '#lib/util/sync/provider-manager.js';
   import { PROVIDER_SHORT_LABELS } from '#lib/util/sync/provider-display.js';
+  import type { ProviderType } from '#lib/util/sync/provider-interface.js';
   import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
   import { tokenManager } from '#lib/util/sync/providers/google-drive/token-manager.js';
   import { foregroundSync } from '#lib/util/sync/foreground-sync.js';
@@ -71,6 +72,14 @@
       ready = null;
       attempt++;
     }
+  });
+  // Shown before the folder could be read, a volume can turn out to be another one by now.
+  $effect(() => {
+    if (!ready?.opened) return;
+    return whenOutdated(ready.id, () => {
+      ready = null;
+      attempt++;
+    });
   });
   let volumeId = $derived(ready?.id === routedId ? routedId : '');
 
@@ -176,6 +185,12 @@
       ? $streamOpening.error
       : undefined
   );
+  /** The volume a sign-in was asked for here: its open says at once that it goes on. */
+  let signedInFor = $state('');
+  function signIn(type: ProviderType) {
+    signedInFor = routedId;
+    void signInAgain(type);
+  }
   // Signed in again: that is what the open was waiting for, also when it said so only then.
   let signInNeeded = $derived(!!$activeProviderStatus?.needsAttention);
   let wasNeeded = false;
@@ -222,7 +237,7 @@
     <div class="flex gap-4">
       {#if signInNeeded && $activeProviderType}
         {@const type = $activeProviderType}
-        <button class={BUTTON} onclick={() => signInAgain(type)}>
+        <button class={BUTTON} onclick={() => signIn(type)}>
           {type === 'filesystem' ? 'Allow access' : 'Sign in'}
         </button>
       {/if}
@@ -235,7 +250,10 @@
     <Spinner size="12" />
     {#if !volumeId && $streamOpening}
       <!-- Below the spinner, which stays where it is. -->
-      <div class="slow absolute inset-x-0 top-1/2 mt-12 flex flex-col items-center gap-4">
+      <div
+        class="absolute inset-x-0 top-1/2 mt-12 flex flex-col items-center gap-4"
+        class:slow={signedInFor !== routedId}
+      >
         <p class="text-gray-400">
           Opening from {$activeProviderType
             ? PROVIDER_SHORT_LABELS[$activeProviderType]

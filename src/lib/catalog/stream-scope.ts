@@ -1,6 +1,6 @@
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { cacheManager } from '#lib/util/sync/cache-manager.js';
-import type { SyncProvider } from '#lib/util/sync/provider-interface.js';
+import type { ProviderType, SyncProvider } from '#lib/util/sync/provider-interface.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 
 /**
@@ -27,7 +27,22 @@ export function streamScopeOf(provider: SyncProvider): string | null {
   if (provider.type === 'google-drive') {
     return driveStreamScope(cacheManager.getCache('google-drive')?.listedAccountId?.());
   }
+  if (provider.libraryId) {
+    const id = provider.libraryId();
+    return id ? `${provider.type}:${id}` : null;
+  }
   return provider.getStatus?.().accountScope ?? null;
+}
+
+/**
+ * The scope that counts now for streams of this provider; null = nobody can say yet. Local
+ * Folder knows which folder it is before the user has allowed it again, too.
+ */
+export function countingScope(type: ProviderType | null): string | null {
+  const active = providerManager.getActiveProvider();
+  if (active) return streamScopeOf(active);
+  const folder = type && providerManager.getProviderInstance(type);
+  return folder?.libraryId ? streamScopeOf(folder) : null;
 }
 
 /**
@@ -43,7 +58,7 @@ export function streamOf(volume: VolumeMetadata): { scope: string; path: string 
   // While Drive's scope is not known yet, the last one can be another
   // provider's: a catalog update during the sign-in stores it again.
   if (provider && marker.provider !== provider.type) return null;
-  const active = provider ? streamScopeOf(provider) : null;
+  const active = countingScope(marker.provider);
   if (marker.account_scope !== (active ?? lastStreamScope())) return null;
   if (cacheManager.hasListing()) {
     // Remembered from here, so a library without streams stores nothing.

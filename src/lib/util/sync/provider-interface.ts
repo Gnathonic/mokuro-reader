@@ -569,7 +569,7 @@ export interface PageAccess {
     opts?: { signal?: AbortSignal; onBytes?: () => void; again?: boolean }
   ): Promise<Blob>;
   /** Called inside a click: `reconnectProvider` (`library-access.ts`) for every provider. */
-  reconnect(): void;
+  reconnect(): void | Promise<void>;
 }
 
 /** What a provider offers for libraries that hold page folders. */
@@ -722,6 +722,25 @@ export interface SyncProvider extends Partial<LibraryProvider> {
 
   /** Get current provider status */
   getStatus(): ProviderStatus;
+
+  /**
+   * Which library this is, where the account does not tell: two picked folders can share the
+   * name in `accountScope`. Known without the permission too; null = no folder. Only Local
+   * Folder has it, and its library takes long to list, so a volume opens without that.
+   *
+   * What is in the folder can have changed since. So this allows to show and to open, never
+   * to write, delete or sync: that takes a listing.
+   */
+  libraryId?(): string | null;
+
+  /**
+   * A look by name finds that spelling alone, and is much cheaper than reading the names of
+   * the library's root: Local Folder on Android, where each folder in it costs some 45 ms.
+   */
+  readonly findsExactNames?: boolean;
+
+  /** Optional: resolves once what is stored of the last session has been read. */
+  whenReady?(): Promise<void>;
 
   /**
    * Authenticate with the provider

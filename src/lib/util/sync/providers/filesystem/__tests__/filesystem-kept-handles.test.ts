@@ -4,9 +4,9 @@ const h = vi.hoisted(() => ({ stored: null as unknown }));
 vi.mock('$app/env', () => ({ browser: false }));
 vi.mock('../../../provider-manager', () => ({ providerManager: { updateStatus: vi.fn() } }));
 vi.mock('../handle-store', () => ({
-  loadRootHandle: async () => h.stored,
-  saveRootHandle: async () => {},
-  clearRootHandle: async () => {}
+  loadRoot: async () => h.stored,
+  saveRoot: async () => {},
+  clearRoot: async () => {}
 }));
 
 import type { CloudFileMetadata, PageFile, PageFolder } from '../../../provider-interface';
@@ -171,6 +171,26 @@ describe('the handles of folders', () => {
     ]);
   });
 
+  it('are looked up once for all who ask at the same time', async () => {
+    const { names, read } = on(disk);
+    // An open and its first page.
+    const [listed, page] = await Promise.all([names(), textOf(read('S/V/1.jpg'))]);
+    expect([listed.length, page]).toEqual([3, 'S/V/1.jpg']);
+    expect(disk.taken().filter((call) => call.startsWith('folder'))).toEqual([
+      'folder S',
+      'folder S/V'
+    ]);
+  });
+
+  it('that were looked up in vain are looked up again by the next who asks', async () => {
+    const { names, read } = on(disk);
+    disk.move('S', 'Elsewhere');
+    const both = await Promise.allSettled([names(), read('S/V/1.jpg')]);
+    expect(both.map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+    disk.move('Elsewhere', 'S');
+    expect(await names()).toHaveLength(3);
+  });
+
   it('a file that is not there is asked for once when nothing is kept of its path', async () => {
     const { provider } = on(disk);
     const gone = provider.downloadFile(file('none.json'));
@@ -192,7 +212,8 @@ describe('another folder of the same name', () => {
     await expect(read('S/V/1.jpg')).rejects.toMatchObject({ reason: 'sign-in' });
 
     pick(null);
-    h.stored = Object.assign(disk.root(), { requestPermission: async () => 'granted' });
+    const handle = Object.assign(disk.root(), { requestPermission: async () => 'granted' });
+    h.stored = { handle, id: 'a' };
     disk.taken();
     await provider.reauthenticate();
     expect(await textOf(read('S/V/1.jpg'))).toBe('S/V/1.jpg');
@@ -308,8 +329,74 @@ describe('on Android the reader’s calls come before those of the listing', () 
     const page = read('S0/V/1.jpg');
     await vi.advanceTimersByTimeAsync(159);
     await page;
-    expect(disk.taken()).toEqual(['file S0/V/1.jpg', 'getFile S0/V/1.jpg']);
+    expect(disk.taken()).toEqual(['file S0/V/1.jpg', 'getFile S0/V/1.jpg', 'bytes S0/V/1.jpg']);
     await vi.advanceTimersByTimeAsync(3000);
+    expect((await listing).files).toHaveLength(60);
+  });
+
+  it('a busy device takes long for the bytes of a page: the listing waits for them too', async () => {
+    onAndroid(true);
+    const disk = library();
+    const { provider, read } = on(disk);
+    disk.meanwhile = (call) =>
+      new Promise((resolve) => setTimeout(resolve, call.startsWith('bytes') ? 900 : 10));
+    const listing = provider.listLibrary();
+    await vi.advanceTimersByTimeAsync(300);
+    disk.taken();
+    const page = read('S0/V/1.jpg');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(disk.taken()).toEqual(['file S0/V/1.jpg', 'getFile S0/V/1.jpg', 'bytes S0/V/1.jpg']);
+    // Whoever shows it goes to the disk no more, and still gets the file that was there.
+    const file = (await page) as File;
+    expect(await file.text()).toBe('S0/V/1.jpg');
+    expect([file.name, file.lastModified]).toEqual(['1.jpg', disk.files.get('S0/V/1.jpg')!.date]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect((await listing).files).toHaveLength(60);
+  });
+
+  it('nor while the reader that has just looked into a folder comes to its first page', async () => {
+    onAndroid(true);
+    const disk = library();
+    slow(disk);
+    const { provider, read } = on(disk);
+    const folder = { provider: 'filesystem', folderId: 'S0/V', path: 'S0/V' } as const;
+    const names = provider.pages.listPages(folder, { namesOnly: true });
+    const listing = provider.listLibrary();
+    await vi.advanceTimersByTimeAsync(100);
+    await names;
+    disk.taken();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(disk.taken()).toEqual([]);
+    const page = read('S0/V/1.jpg');
+    await vi.advanceTimersByTimeAsync(20);
+    await page;
+    await vi.advanceTimersByTimeAsync(4000);
+    expect((await listing).files).toHaveLength(60);
+  });
+
+  it('a slow phone reads its first page before the root, which takes longest, and turns before the rest', async () => {
+    onAndroid(true);
+    const disk = library();
+    for (const page of ['2', '3', '4', '5']) disk.put(`S0/V/${page}.jpg`);
+    const { provider, read } = on(disk);
+    disk.meanwhile = () => new Promise((resolve) => setTimeout(resolve, 1500));
+    const folder = { provider: 'filesystem', folderId: 'S0/V', path: 'S0/V' } as const;
+    const opened = provider.listSeriesFolder('S0').then(async () => {
+      await provider.pages.listPages(folder, { namesOnly: true });
+      for (const page of [1, 2, 3, 4, 5]) await read(`S0/V/${page}.jpg`);
+    });
+    const listing = provider.listLibrary();
+    await vi.advanceTimersByTimeAsync(40_000);
+    await opened;
+    const calls = disk.taken();
+    const root = calls.indexOf('list /');
+    expect(root).toBeGreaterThan(calls.indexOf('bytes S0/V/1.jpg'));
+    // No call of the listing stands between the steps of a page.
+    for (const page of [2, 3, 4, 5]) {
+      const at = calls.indexOf(`getFile S0/V/${page}.jpg`);
+      expect(calls[at + 1]).toBe(`bytes S0/V/${page}.jpg`);
+    }
+    await vi.advanceTimersByTimeAsync(300_000);
     expect((await listing).files).toHaveLength(60);
   });
 
@@ -328,15 +415,15 @@ describe('on Android the reader’s calls come before those of the listing', () 
   });
 
   it.each([
-    [true, 1999],
+    [true, 4999],
     [false, 0]
   ])('on Android: %s — other work in the background waits %d ms at most', async (android, ms) => {
     onAndroid(android);
     const disk = library();
-    const { provider, read } = on(disk);
+    const { provider } = on(disk);
     let idle = false;
     disk.meanwhile = () => new Promise(() => {});
-    void read('S0/V/1.jpg');
+    void provider.downloadFile(file('S0/V0.cbz'));
     void provider.whenIdle().then(() => (idle = true));
     await vi.advanceTimersByTimeAsync(ms);
     expect(idle).toBe(!android);

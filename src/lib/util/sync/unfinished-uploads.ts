@@ -12,6 +12,8 @@ const STORAGE_KEY = 'page_folder_uploads_unfinished';
 interface Note {
   account: string;
   path: string;
+  /** This folder has every page, while the note of another one is kept that may be the same. */
+  done?: true;
 }
 
 function notes(): Note[] {
@@ -29,27 +31,39 @@ function notes(): Note[] {
 /**
  * Is `note` about this folder of the account that is signed in? While either
  * account is not known, the provider's type decides: a doubt keeps the archive.
+ * `maybe`: a Local Folder has another id when it is picked again after a sign-out.
  */
-function isAbout(note: Note, provider: SyncProvider, path: string): boolean {
-  if (note.path !== normalizeVolumeTitleKey(path)) return false;
+function match(note: Note, provider: SyncProvider, path: string): 'yes' | 'maybe' | 'no' {
+  if (note.path !== normalizeVolumeTitleKey(path)) return 'no';
   const scope = streamScopeOf(provider);
-  if (note.account === provider.type || note.account === scope) return true;
-  return scope === null && note.account.startsWith(`${provider.type}:`);
+  if (note.account === provider.type || note.account === scope) return 'yes';
+  if (!note.account.startsWith(`${provider.type}:`)) return 'no';
+  if (provider.libraryId) return 'maybe';
+  return scope === null ? 'yes' : 'no';
 }
+
+const isInDoubt = (held: Note[], provider: SyncProvider, path: string) =>
+  held.some((note) => !note.done && match(note, provider, path) === 'maybe');
 
 /** `path`: `<Series>/<Volume>`, in any spelling. */
 export function isUploadUnfinished(provider: SyncProvider, path: string): boolean {
-  return notes().some((note) => isAbout(note, provider, path));
+  const held = notes();
+  const own = held.find((note) => match(note, provider, path) === 'yes');
+  return own ? !own.done : isInDoubt(held, provider, path);
 }
 
 export function noteUpload(provider: SyncProvider, path: string, unfinished: boolean): void {
   const held = notes();
-  const others = held.filter((note) => !isAbout(note, provider, path));
-  if (!unfinished && others.length === held.length) return;
-  const account = streamScopeOf(provider) ?? provider.type;
-  const own = unfinished ? [{ account, path: normalizeVolumeTitleKey(path) }] : [];
+  const kept = held.filter((note) => match(note, provider, path) !== 'yes');
+  const own = {
+    account: streamScopeOf(provider) ?? provider.type,
+    path: normalizeVolumeTitleKey(path)
+  };
+  if (unfinished) kept.push(own);
+  else if (isInDoubt(kept, provider, path)) kept.push({ ...own, done: true });
+  else if (kept.length === held.length) return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify([...others, ...own]));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(kept));
   } catch (error) {
     console.warn('[page folders] could not note an unfinished upload:', error);
   }

@@ -112,8 +112,6 @@ export class StreamPageSource implements PageSource, OpenSource {
   private folder: PageFolder | null = null;
   /** This session's listing of the folder has been applied. */
   private current = false;
-  /** Of a listing that is not believed any more: only the sizes in it count. */
-  private formerly: PageFile[] = [];
   private folderGone = false;
   private listing: Promise<boolean> | null = null;
   private listAgain = false;
@@ -846,11 +844,6 @@ export class StreamPageSource implements PageSource, OpenSource {
 
   private recall(row: PageLocationsRow): void {
     const fresh = Date.now() - row.listed_at < LIST_AGAIN_MS;
-    // Local Folder's scope is only a folder's name, which two libraries can share.
-    if (this.local && !fresh) {
-      this.formerly = row.pages;
-      return;
-    }
     this.folder = { provider: row.provider, folderId: row.folder_id, path: row.path };
     if (fresh) {
       this.listTriedAt = row.listed_at;
@@ -961,7 +954,7 @@ export class StreamPageSource implements PageSource, OpenSource {
   /** What the folder holds now, compared with what was known. */
   private apply(files: PageFile[]): void {
     const first = this.files === null;
-    const known = new Map((this.files ?? this.formerly).map((file) => [file.name, file]));
+    const known = new Map((this.files ?? []).map((file) => [file.name, file]));
     this.files = files.map((file) => {
       const before = known.get(file.name);
       // Learnt from the bytes, it is more than the server knows.

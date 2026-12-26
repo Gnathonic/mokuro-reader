@@ -7,7 +7,7 @@ import {
   unifiedCloudManager,
   type CloudVolumeWithProvider
 } from '#lib/util/sync/unified-cloud-manager.js';
-import { lastStreamScope, streamScopeOf } from './stream-scope';
+import { countingScope, lastStreamScope } from './stream-scope';
 
 /** The cloud half of the catalog join: `cloudFiles` and the page folders of the same listing. */
 export interface CloudLibrary {
@@ -82,10 +82,9 @@ export function streamAccountOf(
         set('');
         return;
       }
-      return providerManager.status.subscribe(() => {
-        const provider = providerManager.getActiveProvider();
-        const scope = provider && streamScopeOf(provider);
-        set(JSON.stringify([provider?.type, scope, lastStreamScope()]));
+      return providerManager.status.subscribe(({ currentProviderType }) => {
+        const active = providerManager.getActiveProvider()?.type;
+        set(JSON.stringify([active, countingScope(currentProviderType), lastStreamScope()]));
       });
     },
     ''
