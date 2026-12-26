@@ -206,7 +206,7 @@ class SharedFetch {
       const release = await this.limiter.take(this.ticket);
       this.running = true;
       try {
-        return await this.attempt();
+        return await this.attempt(tries > 0);
       } catch (error) {
         if (this.control.signal.aborted) throw this.control.signal.reason;
         wait = this.waitAfter(error, tries);
@@ -219,13 +219,13 @@ class SharedFetch {
     }
   }
 
-  private async attempt(): Promise<File> {
+  private async attempt(again: boolean): Promise<File> {
     const { access, folder, page } = this.spec;
     const blob = await withStallTimer(
       folder.provider,
       this.control.signal,
       STALL_MS,
-      (signal, onBytes) => access.readPage(folder, page, { signal, onBytes })
+      (signal, onBytes) => access.readPage(folder, page, { signal, onBytes, again })
     );
     const file = await toRasterImageFile(blob, page.name);
     if (file) return file;
@@ -237,7 +237,12 @@ class SharedFetch {
 
   /** How long to wait before the next try; null = there is none. */
   private waitAfter(error: unknown, tries: number): number | null {
-    const reason = error instanceof NotAnImageError ? 'refused' : failureOf(error);
+    if (error instanceof NotAnImageError) {
+      // Nobody told its size, so it may be half written. Then it is whole a moment later.
+      const maybeCut = this.spec.page.size === 0;
+      return this.retry && maybeCut && tries === 0 ? RETRY_WAITS_MS[0] : null;
+    }
+    const reason = failureOf(error);
     if (!['no-answer', 'server', 'rate-limit'].includes(reason)) return null;
     // A Retry-After of 0 is no advice.
     const named = error instanceof PageAccessError ? error.retryAfterMs || undefined : undefined;

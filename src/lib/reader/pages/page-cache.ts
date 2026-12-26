@@ -64,7 +64,7 @@ const holds = (entry: CachedPage, page: PageFile) =>
   sameVersion({ ...entry, modifiedTime: entry.modified }, page);
 const isProtected = (row: PageCacheRow, ms = INSTALL_PROTECTS_MS) =>
   Date.now() - (row.installing_at ?? 0) < ms;
-/** Local Folder's pages are on this device already, and its scope is only a folder's name. */
+/** Local Folder's pages are on this device already. */
 const isLocal = (scope: string) => scope.startsWith('filesystem:');
 const isQuotaError = (error: unknown) =>
   error instanceof Error || error instanceof DOMException

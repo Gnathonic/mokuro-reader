@@ -57,7 +57,9 @@
     if (status.kind === 'waiting' && status.reason === 'sign-in') {
       return provider === 'filesystem' ? 'Allow access' : 'Sign in';
     }
-    return status.kind === 'failed' && status.reason === 'not-an-image' ? null : 'Try again';
+    // A file of Local Folder can be another one by now, and nothing tells the reader.
+    const final = status.kind === 'failed' && status.reason === 'not-an-image';
+    return final && provider !== 'filesystem' ? null : 'Try again';
   });
 
   /** The button had the keyboard when it was pressed. It is not there while the page loads. */
@@ -66,7 +68,7 @@
   function press({ currentTarget }: MouseEvent) {
     hadFocus = document.activeElement === currentTarget;
     if (status.kind === 'waiting' && status.reason === 'sign-in') {
-      if (provider) signInAgain(provider);
+      if (provider) void signInAgain(provider);
     } else {
       onRetry();
     }

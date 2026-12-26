@@ -131,6 +131,24 @@ describe('PageLimiter', () => {
     expect(run.started).toEqual(['visible', 'ahead', 'install']);
   });
 
+  it('counts a page that runs for long no more: it may never end', async () => {
+    const limiter = new PageLimiter(1, 1000);
+    const run = runner(limiter);
+    run.take('silent', ticket('visible'));
+    run.take('beside', ticket('visible', 1));
+    run.take('ahead', ticket('ahead'));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(run.started).toEqual(['silent']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.started).toEqual(['silent', 'beside']);
+    await run.free('beside');
+    expect(run.started).toEqual(['silent', 'beside', 'ahead']);
+    // Its slot was given back already.
+    run.take('next', ticket('ahead', 1));
+    await run.free('silent');
+    expect(run.started).toHaveLength(3);
+  });
+
   it('counts a slot given back twice once', async () => {
     const limiter = new PageLimiter(1);
     const run = runner(limiter);

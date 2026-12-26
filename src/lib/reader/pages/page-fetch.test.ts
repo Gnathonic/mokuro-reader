@@ -259,6 +259,21 @@ describe('when it fails', () => {
     expect(a.file).toBeDefined();
   });
 
+  it('reads once more what is no image when nobody told its size: it may be half written', async () => {
+    const page = { ...pageFile(1), size: 0 };
+    answers = [new Blob([]), jpeg()];
+    const a = start(1, { page });
+    await after(500);
+    expect(a.file).toBeDefined();
+
+    answers = [new Blob(['no image'])];
+    readPage.mockClear();
+    const b = start(1, { page });
+    await after(500);
+    expect(b.error).toBeInstanceOf(NotAnImageError);
+    expect(readPage).toHaveBeenCalledTimes(2);
+  });
+
   it('tries once only when asked to probe', async () => {
     answers = [refusal('no-answer')];
     const a = start(1, { retry: false });

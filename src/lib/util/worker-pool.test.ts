@@ -126,6 +126,18 @@ describe('a task settles exactly once', () => {
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ error: 'crashed' }));
   });
 
+  it('a worker whose script did not load, which gives no reason, still yields one', async () => {
+    const { pool, worker } = poolOfOne('no-script');
+    const onError = vi.fn();
+    pool.addTask(task('t', onError));
+    await Promise.resolve();
+    worker().onerror!({} as ErrorEvent);
+
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Reload the page and try again.' })
+    );
+  });
+
   it('so does one reached through its data failing to prepare', async () => {
     const { pool } = poolOfOne('reentrant-prepare');
     const onError = vi.fn(() => pool.terminate());

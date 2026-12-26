@@ -77,6 +77,13 @@ describe('PageNotice', () => {
     expect(screen.queryByRole('button')?.textContent?.trim() ?? null).toBe(button);
   });
 
+  it('offers another try for a file of Local Folder: it may have been written just then', () => {
+    const shown = notice({ kind: 'failed', reason: 'not-an-image' }, 'filesystem');
+    expect(shown.text()).toBe('This file is not an image the reader supports.');
+    screen.getByRole('button', { name: 'Try again' }).click();
+    expect(shown.onRetry).toHaveBeenCalledOnce();
+  });
+
   it('says that the device is offline', () => {
     onLine = false;
     expect(notice({ kind: 'waiting', reason: 'unreachable' }).text()).toBe(

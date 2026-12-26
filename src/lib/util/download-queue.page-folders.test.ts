@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { CloudCache } from '#lib/util/sync/cloud-cache-interface.js';
 import {
+  type PageAccess,
   PageAccessError,
   type CloudFileMetadata,
   type PageAccessFailure,
@@ -60,18 +61,22 @@ vi.mock('#lib/import/archive-reader.js', async (original) => ({
 }));
 
 import { db } from '#lib/catalog/db.js';
+import { goneWhen } from '#lib/import/__tests__/helpers/failing-file.js';
 import { removeVolumeFiles, saveVolume } from '#lib/import/database.js';
 import { fakeCacheStorage, FakeLocks, jpeg, png } from '#lib/reader/pages/__fixtures__/fakes.js';
 import { pageCache } from '#lib/reader/pages/page-cache.js';
 import { RETRY_WAITS_MS } from '#lib/reader/pages/page-fetch.js';
 import { _resetLimitersForTests } from '#lib/reader/pages/page-limiter.js';
 import { downloadProcessId, downloadQueue, processVolumeData } from './download-queue';
+import { downloadPageFolder } from './page-folder-download';
 import { progressTrackerStore } from './progress-tracker';
 import { generateDeterministicUUID } from './series-extraction';
 import { cacheManager } from './sync/cache-manager';
 import { CoalescedCacheStore } from './sync/coalesced-cache-store';
 import { groupPageFolders } from './sync/page-folders';
 import { providerManager } from './sync/provider-manager';
+import { PathDisk } from './sync/providers/filesystem/__tests__/path-disk';
+import { FilesystemProvider } from './sync/providers/filesystem/filesystem-provider';
 
 RETRY_WAITS_MS.fill(0);
 const GB = 2 ** 30;
@@ -121,10 +126,11 @@ let scope = 'webdav:a';
 let bytes: Record<string, Blob | PageAccessFailure>;
 let estimate: { usage: number; quota: number };
 const listPages = vi.fn<(folder: PageFolder) => Promise<PageFile[]>>();
-const readPage = vi.fn<(folder: PageFolder, page: PageFile) => Promise<Blob>>();
+const readPage = vi.fn<PageAccess['readPage']>();
 const downloadFile = vi.fn<(file: CloudFileMetadata) => Promise<Blob>>();
 
-function providerOf(type: ProviderType): SyncProvider {
+/** `oneByOne`: as Local Folder is on Android. */
+function providerOf(type: ProviderType, oneByOne?: boolean): SyncProvider {
   return {
     type,
     name: type,
@@ -139,11 +145,11 @@ function providerOf(type: ProviderType): SyncProvider {
     }),
     logout: async () => {},
     downloadFile,
-    pages: { concurrency: 2, listPages, readPage, reconnect: vi.fn() }
+    pages: { concurrency: 2, oneByOne, listPages, readPage, reconnect: vi.fn() }
   } as unknown as SyncProvider;
 }
 const webdav = providerOf('webdav');
-const filesystem = providerOf('filesystem');
+const filesystem = providerOf('filesystem', true);
 
 function answer(key: string): Blob {
   const found = bytes[key];
@@ -245,6 +251,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+/** The row shows some of the pages only: not those that come right after one another. */
+function everyPageShows() {
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => (now += 1000));
+}
+
 describe('installing a page folder', () => {
   it('saves every page with the text beside the folder, under the titles of the folder', async () => {
     await download(volume());
@@ -284,6 +296,7 @@ describe('installing a page folder', () => {
   });
 
   it('counts pages in the row of the progress tracker', async () => {
+    everyPageShows();
     const seen: string[] = [];
     const stop = progressTrackerStore.subscribe(({ processes }) => {
       const mine = processes.find(({ id }) => id === downloadProcessId(volume()));
@@ -297,7 +310,7 @@ describe('installing a page folder', () => {
       'Downloading... 1 of 3 pages',
       'Downloading... 2 of 3 pages',
       'Downloading... 3 of 3 pages',
-      'Processing files...',
+      'Saving...',
       'Download complete'
     ]);
   });
@@ -366,7 +379,7 @@ describe('a download that does not finish', () => {
     expect(await installed()).toEqual([]);
     expect(await db.volumes.count()).toBe(0);
     expect(messages()).toEqual([
-      'Vol 1: 1 page could not be downloaded. Download again to continue.'
+      'Download failed: Vol 1 — 1 page could not be downloaded. Download again to continue.'
     ]);
     expect(storage.pages().entries.size).toBe(2);
 
@@ -400,7 +413,9 @@ describe('a download that does not finish', () => {
     );
     await download(volume());
     expect(await db.volumes.count()).toBe(0);
-    expect(messages()).toEqual(['Vol 1: Not enough space on this device.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Not enough space on this device, so the volume was not added.'
+    ]);
     expect(storage.pages().entries.size).toBe(3);
     await pageCache.flush();
     expect(Object.keys((await db.page_cache.get([scope, PATH]))!.pages)).toHaveLength(3);
@@ -413,7 +428,9 @@ describe('a download that does not finish', () => {
     for (const name of names) bytes[name] = 'no-answer';
     await download(volume());
     expect(new Set(read()).size).toBeLessThanOrEqual(2);
-    expect(messages()).toEqual(['Vol 1: Cannot reach WebDAV. Download again to continue.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Cannot reach WebDAV. Download again to continue.'
+    ]);
 
     readPage.mockClear();
     h.snackbar.mockClear();
@@ -421,7 +438,7 @@ describe('a download that does not finish', () => {
     await download(volume());
     expect(new Set(read()).size).toBeLessThanOrEqual(6);
     expect(messages()).toEqual([
-      'Vol 1: 40 pages could not be downloaded. Download again to continue.'
+      'Download failed: Vol 1 — 40 pages could not be downloaded. Download again to continue.'
     ]);
   });
 
@@ -432,14 +449,18 @@ describe('a download that does not finish', () => {
     });
     await download(volume());
     expect(await installed()).toEqual([]);
-    expect(messages()).toEqual(['Vol 1: Sign in to WebDAV, then download again to continue.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Sign in to WebDAV, then download again to continue.'
+    ]);
   });
 
   it('says so when a page is no image', async () => {
     bytes['3.jpg'] = new Blob(['<html>'.padEnd(100)]);
     await download(volume());
     expect(await installed()).toEqual([]);
-    expect(messages()).toEqual(['Vol 1: 1 page is not a picture the reader can show.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — 1 page is not a picture the reader can show.'
+    ]);
   });
 
   it('installs no page that arrived cut short', async () => {
@@ -447,7 +468,7 @@ describe('a download that does not finish', () => {
     await download(volume());
     expect(await installed()).toEqual([]);
     expect(messages()).toEqual([
-      'Vol 1: 1 page could not be downloaded. Download again to continue.'
+      'Download failed: Vol 1 — 1 page could not be downloaded. Download again to continue.'
     ]);
     expect(storage.pages().entries.size).toBe(2);
   });
@@ -459,8 +480,8 @@ describe('a download that does not finish', () => {
     await download(volume());
     expect(readPage).not.toHaveBeenCalled();
     expect(messages()).toEqual([
-      'Vol 1: 1 page is not in WebDAV yet.',
-      'Vol 1: The pages of this volume are not in WebDAV yet.'
+      'Download failed: Vol 1 — 1 page is not in WebDAV yet.',
+      'Download failed: Vol 1 — The pages of this volume are not in WebDAV yet.'
     ]);
   });
 
@@ -471,8 +492,8 @@ describe('a download that does not finish', () => {
     }
     expect(await installed()).toEqual([]);
     expect(messages()).toEqual([
-      'Vol 1: The text of this volume could not be read.',
-      'Vol 1: The text of this volume could not be read.'
+      'Download failed: Vol 1 — The text of this volume could not be read.',
+      'Download failed: Vol 1 — The text of this volume could not be read.'
     ]);
   });
 
@@ -483,7 +504,9 @@ describe('a download that does not finish', () => {
     free(123 * mb);
     await download(volume());
     expect(readPage).not.toHaveBeenCalled();
-    expect(messages()).toEqual(['Vol 1: Not enough space on this device.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Not enough space on this device, so the volume was not added.'
+    ]);
 
     // Under 1 GB free nothing is kept while reading; an install that fits is.
     free(125 * mb);
@@ -617,27 +640,207 @@ describe('Local Folder', () => {
   const local = () =>
     volume({ cloudProvider: 'filesystem', cloudPageFolder: folder(PATH, 'filesystem') });
 
-  it('uses the files themselves and keeps no copy on the way', async () => {
+  /** A file of the folder that notes how it is read: each time costs Android an open. */
+  const reads: string[] = [];
+  function picked(name: string, content: Blob): File {
+    const from = new File([content], name);
+    for (const how of ['arrayBuffer', 'text', 'stream', 'slice'] as const) {
+      const real = from[how].bind(from) as (...args: unknown[]) => unknown;
+      Object.assign(from, {
+        [how]: (...args: unknown[]) => (reads.push(`${name} ${how}`), real(...args))
+      });
+    }
+    return from;
+  }
+  beforeEach(() => {
+    reads.length = 0;
+    readPage.mockImplementation(async (_, { id }, opts) => {
+      const from = picked(id, answer(id));
+      return opts?.whole ? new File([await from.arrayBuffer()], id) : from;
+    });
+    downloadFile.mockImplementation(async ({ path }) => picked(path, answer(path)));
+  });
+
+  it('reads every file once, whole, and asks for nothing but names before', async () => {
+    library([file('Series/Vol 1.mokuro'), file('Series/Vol 1.webp')], [folder(PATH, 'filesystem')]);
+    bytes['Series/Vol 1.webp'] = png(7, 9);
     const kept = vi.spyOn(storage.pages(), 'put');
     await download(local());
     expect(messages()).toEqual([]);
-    expect(await installed()).toEqual([local().volume_uuid]);
+    expect(await installed()).toEqual(['from-mokuro']);
+    expect(reads.sort()).toEqual([
+      '1.jpg arrayBuffer',
+      '2.jpg arrayBuffer',
+      '3.jpg arrayBuffer',
+      'Series/Vol 1.mokuro arrayBuffer',
+      'Series/Vol 1.webp arrayBuffer'
+    ]);
+    expect(listPages).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ namesOnly: true })
+    );
     expect(kept).not.toHaveBeenCalled();
   });
 
-  it('copies them where the browser would store a reference to the file', async () => {
+  it('copies no page where calls run side by side: the save copies the file itself', async () => {
+    const desktop = providerOf('filesystem');
+    await use(desktop);
+    const { volume: got } = await downloadPageFolder(desktop, local(), () => {});
+    expect(got.imageFiles.size).toBe(3);
+    // The first bytes of each, which say that it is an image.
+    expect(reads.sort()).toEqual(['1.jpg slice', '2.jpg slice', '3.jpg slice']);
+  });
+
+  it('says that a page is gone, not that the device is full, when it fails the save', async () => {
+    await use(providerOf('filesystem'));
+    let gone = false;
+    const second = goneWhen(() => gone, jpeg(100, 2), '2.jpg', 'image/jpeg');
+    readPage.mockImplementation(async (_, { id }) => (id === '2.jpg' ? second : answer(id)));
+    const add = vi.spyOn(db.volume_files, 'add').mockImplementationOnce((() => {
+      gone = true;
+      return Promise.reject(new DOMException('Failed to write blobs (IOError)', 'DataError'));
+    }) as never);
+    await download(local());
+    expect(add).toHaveBeenCalledTimes(1);
+    add.mockRestore();
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Could not read all pages, so the volume was not added. Try again.'
+    ]);
+    expect(await installed()).toEqual([]);
+  });
+
+  /** Once the pages are handed to the save, `change` happens; the save itself goes well. */
+  function whileSaved(change: () => void) {
+    const add = db.volume_files.add.bind(db.volume_files);
+    vi.spyOn(db.volume_files, 'add').mockImplementation(((...args: Parameters<typeof add>) => {
+      change();
+      return add(...args);
+    }) as never);
+  }
+
+  it.each([
+    ['window', true],
+    ['private window, which stores copies of the pages', false]
+  ])('takes the save back when a page was written anew during it (%s)', async (_, faithful) => {
+    h.faithful = faithful;
+    await use(providerOf('filesystem'));
+    let anew = false;
+    const second = goneWhen(() => anew, jpeg(100, 2), '2.jpg', 'image/jpeg');
+    readPage.mockImplementation(async (_, { id }) => (id === '2.jpg' ? second : answer(id)));
+    whileSaved(() => (anew = true));
+    await download(local());
+    expect(anew).toBe(true);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Could not read all pages, so the volume was not added. Try again.'
+    ]);
+    for (const table of [db.volumes, db.volume_ocr, db.volume_files]) {
+      expect(await table.count()).toBe(0);
+    }
+    expect(h.pullLayers).not.toHaveBeenCalled();
+
+    // The row that history hangs on, with the cover and the text a stream has.
+    anew = false;
+    const stream = { account_scope: scope, provider: 'filesystem' as const, path: PATH };
+    const cover = new File(['cover'], 'cover.webp', { type: 'image/webp' });
+    await db.volumes.put(row({ volume_uuid: 'streamed', stream, thumbnail: cover, page_count: 7 }));
+    await db.volume_ocr.put({ volume_uuid: 'streamed', pages: [] });
+    const before = [await db.volumes.toArray(), await db.volume_ocr.toArray()];
+    await download(local());
+    expect(messages()).toHaveLength(2);
+    expect([await db.volumes.toArray(), await db.volume_ocr.toArray()]).toEqual(before);
+    expect(await db.volume_files.count()).toBe(0);
+  });
+
+  it('looks at no page of a cloud again: a sign-out may have taken what was kept of it', async () => {
+    await use(webdav);
+    library([]);
+    let gone = false;
+    const first = goneWhen(() => gone, jpeg(100, 1), '1.jpg', 'image/jpeg');
+    readPage.mockImplementation(async (_, { id }) => (id === '1.jpg' ? first : answer(id)));
+    vi.spyOn(pageCache, 'beginInstall').mockResolvedValue(false);
+    whileSaved(() => (gone = true));
+    await download(volume());
+    expect(messages()).toEqual([]);
+    expect(await installed()).toHaveLength(1);
+  });
+
+  it('reads no page again to learn that the device is full', async () => {
+    await use(providerOf('filesystem'));
+    let asked = 0;
+    const counted = () => (asked++, false);
+    readPage.mockImplementation(async (_, { id }) =>
+      goneWhen(counted, answer(id), id, 'image/jpeg')
+    );
+    let before = 0;
+    vi.spyOn(db.volume_files, 'add').mockImplementationOnce((() => {
+      before = asked;
+      return Promise.reject(new DOMException('full', 'QuotaExceededError'));
+    }) as never);
+    await download(local());
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Not enough space on this device, so the volume was not added.'
+    ]);
+    expect(before).toBeGreaterThan(0);
+    expect(asked).toBe(before);
+  });
+
+  it('holds no more copies than a small device has room for', async () => {
+    // Two at a time here, so two have begun before the first one is counted.
+    const { volume: got } = await downloadPageFolder(filesystem, local(), () => {}, 100);
+    expect(reads.filter((read) => read.endsWith('arrayBuffer')).length).toBe(2);
+    expect([...got.imageFiles.values()].map(({ size }) => size)).toEqual([100, 100, 100]);
+  });
+
+  // A private window needs a copy of each: its database stores a reference to the file.
+  it.each([
+    [false, undefined, 3],
+    [false, 0, 0],
+    [true, undefined, 3],
+    [true, 0, 3]
+  ])(
+    'a phone (private: %s) with room for %s bytes copies %s of 3 pages',
+    async (own, room, copies) => {
+      h.faithful = !own;
+      vi.stubGlobal('navigator', {
+        userAgent: 'Mozilla/5.0 (Linux; Android 16)',
+        maxTouchPoints: 5
+      });
+      const phone = new FilesystemProvider();
+      const pages = ['1.jpg', '2.jpg', '3.jpg'];
+      const disk = new PathDisk([]);
+      for (const name of pages)
+        disk.put(`${PATH}/${name}`, new Uint8Array(await answer(name).arrayBuffer()));
+      Object.assign(phone, { rootHandle: disk.root(), hasStoredHandle: true });
+      await use(phone);
+      const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
+      const { volume: got } = await downloadPageFolder(phone, local(), () => {}, room);
+      // Not the reads of a header, which are slices.
+      expect(whole.mock.contexts.filter((blob) => blob instanceof File)).toHaveLength(copies);
+      expect([...got.imageFiles.keys()]).toHaveLength(pages.length);
+    }
+  );
+
+  it('copies the rest as well where the browser would store a reference to the file', async () => {
     const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
     // Not the reads of a header, which are slices.
-    const pagesCopied = () => whole.mock.contexts.filter((blob) => blob instanceof File);
-    await download(local());
-    expect(pagesCopied()).toHaveLength(0);
-
-    await db.volumes.clear();
-    await db.volume_files.clear();
+    const copied = () => whole.mock.contexts.filter((blob) => blob instanceof File);
+    readPage.mockImplementation(async (_, { id }) => answer(id));
+    await downloadPageFolder(filesystem, local(), () => {}, 0);
+    expect(copied()).toHaveLength(0);
     h.faithful = false;
+    await downloadPageFolder(filesystem, local(), () => {}, 0);
+    expect(copied()).toHaveLength(3);
+  });
+
+  it('says that it reads, not that it downloads', async () => {
+    everyPageShows();
+    const seen = new Set<string | undefined>();
+    const stop = progressTrackerStore.subscribe(({ processes }) => {
+      seen.add(processes.find(({ id }) => id === downloadProcessId(local()))?.status);
+    });
     await download(local());
-    expect(await installed()).toEqual([local().volume_uuid]);
-    expect(pagesCopied()).toHaveLength(3);
+    stop();
+    expect(seen).toContain('Reading... 2 of 3 pages');
   });
 });
 
@@ -694,7 +897,7 @@ describe('the queue', () => {
     library([], [folder(), folder(second)]);
     listPages.mockRejectedValueOnce(new PageAccessError('no', 'webdav', 'gone'));
     await download(...both());
-    expect(messages()).toEqual(['Vol 1: This volume is no longer in WebDAV.']);
+    expect(messages()).toEqual(['Download failed: Vol 1 — This volume is no longer in WebDAV.']);
     expect(await installed()).toEqual(['v2']);
   });
 
@@ -711,7 +914,7 @@ describe('the queue', () => {
   it('takes a folder that holds archives out of the listing', async () => {
     listPages.mockRejectedValue(new PageAccessError('no', 'webdav', 'nested'));
     await download(volume());
-    expect(messages()).toEqual(['Vol 1: This folder holds archives, not pages.']);
+    expect(messages()).toEqual(['Download failed: Vol 1 — This folder holds archives, not pages.']);
     expect(cacheManager.getPageFolder(PATH)).toBeNull();
     expect(await db.page_folders.get([scope, PATH])).toMatchObject({ verdict: 'nested' });
   });

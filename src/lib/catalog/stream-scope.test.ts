@@ -4,12 +4,17 @@ import type { ProviderType, SyncProvider } from '#lib/util/sync/provider-interfa
 
 const h = vi.hoisted(() => ({
   provider: null as unknown,
+  /** Loaded, whether signed in or not. */
+  loaded: null as { type: string } | null,
   listed: false,
   driveFolder: null as string | null,
   folders: new Set<string>()
 }));
 vi.mock('#lib/util/sync/provider-manager.js', () => ({
-  providerManager: { getActiveProvider: () => h.provider }
+  providerManager: {
+    getActiveProvider: () => h.provider,
+    getProviderInstance: (type: string) => (h.loaded?.type === type ? h.loaded : undefined)
+  }
 }));
 vi.mock('#lib/util/sync/cache-manager.js', () => ({
   cacheManager: {
@@ -37,7 +42,7 @@ const counts = { scope: 'webdav:a', path: 'S/V' };
 
 beforeEach(() => {
   localStorage.clear();
-  Object.assign(h, { provider: null, listed: false, driveFolder: null });
+  Object.assign(h, { provider: null, loaded: null, listed: false, driveFolder: null });
   h.folders.clear();
 });
 
@@ -55,6 +60,39 @@ describe('streamScopeOf', () => {
     // Inside the first listing, which knows the folder before it is installed.
     expect(driveStreamScope('ROOT')).toBe(streamScopeOf(drive));
     expect(driveStreamScope(null)).toBeNull();
+  });
+});
+
+describe('Local Folder: two folders can share a name', () => {
+  const localFolder = (id: string | null) =>
+    ({ ...provider('filesystem', 'filesystem:Manga'), libraryId: () => id }) as SyncProvider;
+
+  it('has the id of the folder as its scope, never the name', () => {
+    expect(streamScopeOf(localFolder('A'))).toBe('filesystem:A');
+    expect(streamScopeOf(localFolder(null))).toBeNull();
+  });
+
+  it('counts a stream of this folder only, permission or not', () => {
+    h.provider = localFolder('A');
+    expect(streamOf(streamed('filesystem:A'))).toEqual({ scope: 'filesystem:A', path: 'S/V' });
+    expect(streamOf(streamed('filesystem:B'))).toBeNull();
+    expect(streamOf(streamed('filesystem:Manga'))).toBeNull(); // from before the ids
+
+    // After a reload, before the user has allowed it again.
+    Object.assign(h, { provider: null, loaded: localFolder('A') });
+    localStorage.setItem('stream_last_scope', 'filesystem:A');
+    expect(streamOf(streamed('filesystem:A'))).toEqual({ scope: 'filesystem:A', path: 'S/V' });
+    // Another tab read B last, or picked it: what is stored here is the folder A.
+    localStorage.setItem('stream_last_scope', 'filesystem:B');
+    expect(streamOf(streamed('filesystem:B'))).toBeNull();
+    expect(streamOf(streamed('filesystem:A'))).not.toBeNull();
+  });
+
+  it('goes by the last one until it is known which folder this is', () => {
+    h.loaded = localFolder(null);
+    localStorage.setItem('stream_last_scope', 'filesystem:A');
+    expect(streamOf(streamed('filesystem:A'))).not.toBeNull();
+    expect(streamOf(streamed('filesystem:B'))).toBeNull();
   });
 });
 

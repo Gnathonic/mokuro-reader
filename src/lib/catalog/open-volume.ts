@@ -26,6 +26,7 @@ import type {
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import {
   classifyMokuroSidecar,
+  foldFolderName,
   foldStem,
   isCbzFile,
   isDirectlyInFolder,
@@ -48,7 +49,7 @@ import { commitStreamOpen, rowsOfPageFolder, type StreamOpenInput } from './stre
 import { volumeRowSignature } from './volume-row-signature';
 import { isStreamable, isVolumeInstalled } from './volume-state';
 
-/** `listPages` cannot say that bytes arrive, so a whole listing gets more than one file does. */
+/** Only Local Folder says that it is still at work; elsewhere this is for the whole listing. */
 const LISTING_MS = 60_000;
 /** How long the app may take to begin its first listing after a start. */
 const CONNECT_MS = 30_000;
@@ -206,6 +207,45 @@ async function finish(run: Run): Promise<Opened> {
   }
 }
 
+/**
+ * Local Folder opens a volume by what this device remembers of it, before the folder was read.
+ * `tell` is called once when that was wrong: the library's first listing has another text or no
+ * such page folder, or the permission came for another folder, at any time. Open it again then.
+ * Returns what ends the wait.
+ */
+export function whenOutdated(uuid: string, tell: () => void): () => void {
+  const wasListed = cacheManager.hasListing();
+  let over = false;
+  const stops: (() => void)[] = [];
+  const end = () => {
+    over = true;
+    stops.forEach((stop) => stop());
+  };
+  const opened = db.volumes.get(uuid).catch(() => undefined);
+  const check = async () => {
+    const row = await opened;
+    const provider = providerManager.getActiveProvider();
+    const scope = provider && streamScopeOf(provider);
+    if (over || !scope) return;
+    if (row?.stream?.provider !== 'filesystem') return end();
+    const isAnother = scope !== row.stream.account_scope;
+    if (!isAnother && (wasListed || !cacheManager.hasListing())) return;
+    end();
+    const folder = cacheManager.getPageFolder(row.stream.path);
+    const text = folder && mokuroOf(cacheManager, folder);
+    const isGone = !folder || (folder.empty && hasArchive(cacheManager, folder));
+    if (!isAnother && !isGone && !(text && isNewer(row, text))) return;
+    // The reader has that text still, and would show it where the volume cannot be opened.
+    forgetVolumeData(uuid);
+    tell();
+  };
+  stops.push(
+    cacheManager.library.subscribe(() => void check()),
+    providerManager.status.subscribe(() => void check())
+  );
+  return end;
+}
+
 /** Its message is what the user reads. */
 class OpenError extends Error {}
 
@@ -213,7 +253,7 @@ function openError(type: ProviderType, reason: PageAccessFailure, cause?: unknow
   const provider = PROVIDER_SHORT_LABELS[type];
   const words: Partial<Record<PageAccessFailure, string>> = {
     'no-answer': `Cannot reach ${provider}. Open this volume once while connected, or download it for offline reading.`,
-    'sign-in': `Sign in to ${provider} to open this volume.`,
+    'sign-in': type === 'filesystem' ? allowAgain() : `Sign in to ${provider} to open this volume.`,
     gone: `This volume is no longer in ${provider}.`
   };
   return new OpenError(
@@ -224,6 +264,12 @@ function openError(type: ProviderType, reason: PageAccessFailure, cause?: unknow
   );
 }
 
+/** There is no account to sign in to: the browser forgets the permission with every reload. */
+function allowAgain(): string {
+  const name = get(providerManager.status).providers.filesystem?.folderName;
+  return `Chrome needs your permission again to read ${name ? `the folder “${name}”` : 'your folder'}.`;
+}
+
 async function open(run: Run): Promise<Opened> {
   const { uuid } = run;
   const { signal } = run.control;
@@ -231,17 +277,20 @@ async function open(run: Run): Promise<Opened> {
 
   let row = await db.volumes.get(uuid);
   if (row && isVolumeInstalled(row)) return { uuid, installed: true };
+  const pickedPath = pick?.volume.cloudPageFolder?.path;
+  let alone: OwnSeries | null = null;
   if (!cacheManager.hasListing()) {
-    // A folder of this device can be another one of the same name: list it first.
-    if (row && row.stream?.provider !== 'filesystem' && (await keptOf(row))?.located) {
-      return { uuid };
-    }
+    if (row?.stream?.provider === 'filesystem') await folderKnown();
+    if (row && (await keptOf(row))?.located) return { uuid };
     signal.throwIfAborted();
     if (isMine(run)) opening.set({ uuid, state: 'connecting' });
     if (!row || row.stream) await signInFirst();
     signal.throwIfAborted();
     if (row && !row.stream) run.notHere.forEach((tell) => tell());
-    const outcome = await firstListing(signal);
+    const first = await firstListing(signal, folderAllowed);
+    if (first === 'folder') alone = await ownSeries(uuid, row, pickedPath);
+    signal.throwIfAborted();
+    const outcome = alone ? 'listed' : first === 'folder' ? await firstListing(signal) : first;
     if (outcome !== 'listed') {
       // An archive that is not here, as far as anybody knows: that has its own screen.
       if (outcome === 'nobody' || (row && !row.stream)) return 'not-streamable';
@@ -251,7 +300,10 @@ async function open(run: Run): Promise<Opened> {
     row = await db.volumes.get(uuid);
   }
 
-  const folder = await findFolder(uuid, row, pick?.volume.cloudPageFolder?.path);
+  const { listed, folder } = alone ?? {
+    listed: cacheManager,
+    folder: await findFolder(cacheManager, uuid, row, pickedPath)
+  };
   const provider = providerManager.getActiveProvider();
   const scope = provider && streamScopeOf(provider);
   if (!folder || !provider || !scope || folder.provider !== provider.type) return 'not-streamable';
@@ -265,11 +317,11 @@ async function open(run: Run): Promise<Opened> {
     }
     return 'not-streamable';
   };
-  const archive = hasArchive(folder);
+  const archive = hasArchive(listed, folder);
   if (folder.empty && archive) return leftover();
 
   const kept = held && (await keptOf(held, folder.path));
-  const sidecar = mokuroOf(folder);
+  const sidecar = mokuroOf(listed, folder);
   const newer = !!sidecar && (!kept || isNewer(held!, sidecar));
   if (kept?.located && !newer) return { uuid: held!.volume_uuid };
   signal.throwIfAborted();
@@ -280,8 +332,12 @@ async function open(run: Run): Promise<Opened> {
   const listedAt = Date.now();
   let pages: PageFile[];
   try {
-    pages = await withStallTimer(provider.type, signal, LISTING_MS, (whileWanted) =>
-      libraryOf(provider).pages.listPages(folder, { signal: whileWanted })
+    pages = await withStallTimer(provider.type, signal, LISTING_MS, (whileWanted, onBytes) =>
+      libraryOf(provider).pages.listPages(folder, {
+        signal: whileWanted,
+        onBytes,
+        namesOnly: true
+      })
     );
   } catch (error) {
     signal.throwIfAborted();
@@ -372,10 +428,37 @@ async function signInFirst(): Promise<void> {
   await resumeSession(type);
 }
 
+/** A listing that failed is not tried again by itself, and an open would wait for the next one in vain. */
+async function listAgain(): Promise<void> {
+  const provider = providerManager.getActiveProvider();
+  if (!provider || cacheManager.hasListing() || get(cacheManager.isFetchingState)) return;
+  if (provider.getStatus().needsAttention || isOffline(provider.type)) return;
+  const { listAndSync } = await import('#lib/util/sync/init-providers.js');
+  await listAndSync(provider);
+}
+
+/** After a start it takes a moment until Local Folder knows which folder is picked. */
+async function folderKnown(): Promise<void> {
+  if (get(providerManager.status).currentProviderType !== 'filesystem') return;
+  const provider = await providerManager.getOrLoadProvider('filesystem');
+  await provider.whenReady?.();
+}
+
+const isOffline = (type: ProviderType) => type !== 'filesystem' && navigator.onLine === false;
+
 type NoListing = 'nobody' | { type: ProviderType; reason: 'no-answer' | 'sign-in' };
 
-/** Wait for the first listing of the session; what it says once none is coming. */
-function firstListing(signal: AbortSignal): Promise<'listed' | NoListing> {
+/** A Local Folder may be read: a series of it can be listed alone ({@link ownSeries}). */
+const folderAllowed = () => (providerManager.getActiveProvider()?.libraryId?.() ? 'folder' : null);
+
+/**
+ * Wait for the first listing of the session, or until `sooner` answers. Starts one when none
+ * runs. What it says once none is coming.
+ */
+function firstListing<T extends string = never>(
+  signal: AbortSignal,
+  sooner?: () => T | null
+): Promise<'listed' | NoListing | T> {
   return new Promise((resolve, reject) => {
     const stops: (() => void)[] = [];
     let fetched = false;
@@ -390,7 +473,7 @@ function firstListing(signal: AbortSignal): Promise<'listed' | NoListing> {
     };
     const abort = () => settle(() => reject(signal.reason));
     const check = (late = false) => {
-      const outcome = listingOutcome(fetched || late);
+      const outcome = (!cacheManager.hasListing() && sooner?.()) || listingOutcome(fetched || late);
       if (outcome) settle(() => resolve(outcome));
     };
     const timer = setTimeout(() => {
@@ -407,6 +490,8 @@ function firstListing(signal: AbortSignal): Promise<'listed' | NoListing> {
         if (failed) check(true);
       })
     );
+    // Only now: it can fail before anybody who looks later sees it run.
+    listAgain().catch((error) => console.warn('[Streaming] library not listed:', error));
   });
 }
 
@@ -416,25 +501,93 @@ function listingOutcome(over: boolean): 'listed' | NoListing | null {
   const type = status.currentProviderType;
   if (!type) return 'nobody';
   if (get(cacheManager.isFetchingState)) return null;
-  const own = status.providers[type];
+  // The provider itself: a permission that just went is not published yet.
+  const own = providerManager.getProviderInstance(type)?.getStatus() ?? status.providers[type];
   if (own && (own.needsAttention || !(own.isAuthenticated || own.hasStoredCredentials))) {
     return { type, reason: 'sign-in' };
   }
-  const offline = type !== 'filesystem' && navigator.onLine === false;
   const away = providerManager.getProviderInstance(type)?.sessionPending;
-  return over || offline || away ? { type, reason: 'no-answer' } : null;
+  return over || away || isOffline(type) ? { type, reason: 'no-answer' } : null;
+}
+
+/** What a listing answers: the library's, or that of one series. */
+type Listed = Pick<typeof cacheManager, 'getPageFolder' | 'getPageFolders' | 'getBySeries'>;
+
+interface OwnSeries {
+  listed: Listed;
+  folder: PageFolder;
+}
+
+/**
+ * The volume's page folder from a listing of its series alone; it goes into no cache, so
+ * whatever writes still waits for the library. Null = only the library can tell.
+ */
+async function ownSeries(
+  uuid: string,
+  row: VolumeMetadata | undefined,
+  pickedPath: string | undefined
+): Promise<OwnSeries | null> {
+  const provider = providerManager.getActiveProvider();
+  if (!provider) return null;
+  const lookIn = async (series: string): Promise<OwnSeries | null> => {
+    const { files, pageFolders } = await libraryOf(provider).listSeriesFolder(series);
+    const listed: Listed = {
+      getPageFolder: (path) => pageFolders.find((folder) => folder.path === path) ?? null,
+      getPageFolders: () => pageFolders,
+      getBySeries: () => files
+    };
+    const folder = await findFolder(listed, uuid, row, pickedPath);
+    return folder && !(folder.empty && hasArchive(listed, folder)) ? { listed, folder } : null;
+  };
+  try {
+    const path = (row && streamOf(row)?.path) ?? pickedPath;
+    if (path) return await lookIn(path.split('/')[0]);
+    const asked = await seriesOf(uuid, row);
+    if (!asked) return null;
+    const found = provider.findsExactNames ? await lookIn(asked) : null;
+    if (found) return found;
+    const series = await seriesOnDisk(provider, asked);
+    return series && !(provider.findsExactNames && series === asked) ? await lookIn(series) : null;
+  } catch (error) {
+    console.warn('[Streaming] series not listed, waiting for the library:', error);
+    return null;
+  }
+}
+
+/** The series to look for a volume without a path in: its row's, or the route's, as a title or a uuid. */
+async function seriesOf(uuid: string, row: VolumeMetadata | undefined): Promise<string> {
+  if (row) return row.series_title;
+  const { manga } = get(routeParams);
+  if (!manga || !isVolumeOpen(uuid)) return '';
+  const sibling = await db.volumes.where('series_uuid').equals(manga).first();
+  return sibling?.series_title ?? manga;
+}
+
+/**
+ * As the disk spells it. A look by name can find a folder in any case and answer with the
+ * asked spelling, and the path stored with that would be in no listing.
+ */
+async function seriesOnDisk(provider: SyncProvider, series: string): Promise<string | undefined> {
+  const { folders } = await libraryOf(provider).listRoot();
+  if (folders.includes(series)) return series;
+  const alike = folders.filter(
+    (name) =>
+      foldFolderName(name) === foldFolderName(series) || generateDeterministicUUID(name) === series
+  );
+  return alike.length === 1 ? alike[0] : undefined;
 }
 
 async function findFolder(
+  listed: Listed,
   uuid: string,
   row: VolumeMetadata | undefined,
   pickedPath: string | undefined
 ): Promise<PageFolder | null> {
   const from = row && streamOf(row);
   const path = from?.path ?? pickedPath;
-  const direct = path ? cacheManager.getPageFolder(path) : null;
+  const direct = path ? listed.getPageFolder(path) : null;
   if (direct) return direct;
-  const folders = groupPageFolders(cacheManager.getPageFolders());
+  const folders = groupPageFolders(listed.getPageFolders());
   if (folders.size === 0) return null;
   const records = await listSeriesIndexes();
   const index = indexPageFolders(
@@ -451,9 +604,12 @@ async function findFolder(
 }
 
 /** What lies directly beside a page folder. */
-function beside(folder: PageFolder): { files: CloudFileMetadata[]; series: string; stem: string } {
+function beside(
+  listed: Listed,
+  folder: PageFolder
+): { files: CloudFileMetadata[]; series: string; stem: string } {
   const [series, name] = folder.path.split('/');
-  const files = (cacheManager.getBySeries(series) as CloudFileMetadata[]).filter((file) =>
+  const files = (listed.getBySeries(series) as CloudFileMetadata[]).filter((file) =>
     isDirectlyInFolder(file.path, series)
   );
   return { files, series, stem: name };
@@ -461,8 +617,8 @@ function beside(folder: PageFolder): { files: CloudFileMetadata[]; series: strin
 
 const basename = (file: CloudFileMetadata) => file.path.slice(file.path.lastIndexOf('/') + 1);
 
-function hasArchive(folder: PageFolder): boolean {
-  const { files, stem } = beside(folder);
+function hasArchive(listed: Listed, folder: PageFolder): boolean {
+  const { files, stem } = beside(listed, folder);
   return files.some(
     (file) =>
       isCbzFile(file.path) && foldStem(basename(file).slice(0, -'.cbz'.length)) === foldStem(stem)
@@ -473,9 +629,9 @@ function hasArchive(folder: PageFolder): boolean {
  * The folder's own `.mokuro`: one that lies beside it first, then the name spelled
  * the same, then plain before `.gz`, then the newest.
  */
-function mokuroOf(folder: PageFolder): CloudFileMetadata | undefined {
-  const { files, series, stem } = beside(folder);
-  const stems = volumeStemsOf(files, cacheManager.getPageFolders(series));
+function mokuroOf(listed: Listed, folder: PageFolder): CloudFileMetadata | undefined {
+  const { files, series, stem } = beside(listed, folder);
+  const stems = volumeStemsOf(files, listed.getPageFolders(series));
   const ranked = files.flatMap((file) => {
     const sidecar = classifyMokuroSidecar(basename(file), stems);
     if (sidecar.kind !== 'primary' || foldStem(sidecar.stem) !== foldStem(stem)) return [];
@@ -500,7 +656,9 @@ async function readText(
   const unreadable = (cause?: unknown) =>
     new OpenError(`The text of this volume (${basename(sidecar)}) could not be read.`, { cause });
   try {
-    const file = await decodeMokuroSidecar(sidecar.path, blob);
+    // Local Folder's file would be read from the disk by each of the two below.
+    const bytes = new Blob([await blob.arrayBuffer()]);
+    const file = await decodeMokuroSidecar(sidecar.path, bytes);
     if (!file) throw unreadable();
     const [parsed, sha256] = await Promise.all([parseMokuroFile(file), sha256Hex(file)]);
     const ocr = parsed.pages as unknown as Page[];
@@ -567,22 +725,20 @@ async function identityOf(folder: PageFolder) {
  * a moment later: mounted before that, it would show the row of before.
  */
 async function rowShown(uuid: string, signal: AbortSignal): Promise<void> {
-  const row = await db.volumes.get(uuid);
-  if (!row) return;
-  const signature = volumeRowSignature(row);
   await new Promise<void>((resolve) => {
-    let stop = () => {};
     const done = () => {
       clearTimeout(timer);
       signal.removeEventListener('abort', done);
-      queueMicrotask(() => stop());
+      stop();
       resolve();
     };
     const timer = setTimeout(done, SHOWN_MS);
     signal.addEventListener('abort', done, { once: true });
-    stop = volumes.subscribe((all) => {
+    const stop = volumes.subscribe(async (all) => {
       const shown = all?.[uuid];
-      if (shown && volumeRowSignature(shown) === signature) done();
+      // Read each time: right after the row its cover is written, and the store shows both at once.
+      const row = shown && (await db.volumes.get(uuid).catch(() => undefined));
+      if (row && volumeRowSignature(row) === volumeRowSignature(shown)) done();
     });
   });
 }

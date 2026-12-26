@@ -441,6 +441,20 @@ describe('what ends a stream drops the pages kept of it', () => {
     expect(h.dropped).toHaveBeenCalledTimes(2);
   });
 
+  it('a download that replaces an installed volume does, once that is saved', async () => {
+    await saveVolume(install('held'), { preserveTitles: true });
+    const stream = { account_scope: SCOPE, provider: 'webdav' as const, path: PATH };
+    await db.volumes.update('held', { stream });
+    // Within the save only the database may be waited for.
+    h.dropped.mockImplementationOnce(async () => {
+      expect((await db.volumes.get('held'))?.stream).toBeUndefined();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await saveVolume(install('held'), { preserveTitles: true, replaceInstalled: true });
+    expect(h.dropped.mock.calls).toEqual([[SCOPE, PATH]]);
+    expect(await db.volume_files.count()).toBe(1);
+  });
+
   it('a page store that fails does not fail the save', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     h.dropped.mockRejectedValueOnce(new Error('no cache'));

@@ -134,7 +134,7 @@ export async function initializeProviders(): Promise<void> {
   ) {
     // MEGA, WebDAV, and filesystem restore credentials in their constructors via whenReady()
     console.log(`⏳ Waiting for ${activeProviderType} to restore credentials...`);
-    await (activeProvider as any).whenReady();
+    await activeProvider.whenReady?.();
     console.log(`✅ ${activeProviderType} credentials restored`);
   }
 
@@ -163,7 +163,8 @@ export async function initializeProviders(): Promise<void> {
   }
 }
 
-async function listAndSync(provider: SyncProvider): Promise<void> {
+/** What a start does once somebody is signed in. Never rejects. */
+export async function listAndSync(provider: SyncProvider): Promise<void> {
   console.log(`📦 Populating cloud cache from ${provider.type}...`);
   try {
     await unifiedCloudManager.fetchAllCloudVolumes();

@@ -5,6 +5,7 @@ vi.mock('$app/env', () => ({ browser: false }));
 import { FilesystemProvider } from '../filesystem-provider';
 import type { PageFolder } from '../../../provider-interface';
 import { PAGE_FOLDER_VECTORS } from '../../../__fixtures__/page-folder-vectors';
+import { PathDisk } from './path-disk';
 
 const named = (name: string, message = name) => Object.assign(new Error(message), { name });
 
@@ -84,16 +85,6 @@ function library(files: string[], emptyFolders: string[] = []) {
 const pathsOf = (items: { path: string }[]) => items.map(({ path }) => path).sort();
 const folder = (path: string): PageFolder => ({ provider: 'filesystem', folderId: path, path });
 
-function png(width: number, height: number): Uint8Array {
-  const bytes = new Uint8Array(40);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
-  const view = new DataView(bytes.buffer);
-  view.setUint32(16, width);
-  view.setUint32(20, height);
-  bytes.set([8, 6], 24);
-  return bytes;
-}
-
 describe('listLibrary', () => {
   it.each(PAGE_FOLDER_VECTORS)('$name', async ({ files, emptyFolders, pages }) => {
     const { provider } = library(files, emptyFolders);
@@ -139,6 +130,80 @@ describe('listLibrary', () => {
     const { provider } = library(['S/Vol 1.mokuro'], ['S/Vol 1']);
     const listing = await provider.listLibrary();
     expect(listing.pageFolders).toEqual([{ ...folder('S/Vol 1'), empty: true }]);
+  });
+});
+
+describe('listLibrary while another program changes the library', () => {
+  const FILES = ['S/Vol 1.cbz', 'S/Vol 1.mokuro', 'S/Vol 2.mokuro', 'S/Vol 2/1.jpg', 'T/Vol 1.cbz'];
+  /** `change` runs once, right before the first call that starts with `when` is answered. */
+  function changing(when: string, change: (disk: PathDisk) => void) {
+    const disk = new PathDisk(FILES);
+    disk.meanwhile = (call) => {
+      if (!call.startsWith(when)) return;
+      disk.meanwhile = undefined;
+      change(disk);
+    };
+    const provider = new FilesystemProvider();
+    Object.assign(provider, { rootHandle: disk.root() });
+    return { disk, provider };
+  }
+  const listed = async (provider: FilesystemProvider) => {
+    const { files, pageFolders } = await provider.listLibrary();
+    return { files: pathsOf(files), pageFolders: pathsOf(pageFolders) };
+  };
+
+  it.each([
+    ['a file, before its size is read', 'getFile S/Vol 1.cbz', 'S/Vol 1.cbz'],
+    ['a page folder, whose .mokuro stays', 'list S/Vol 2', 'S/Vol 2'],
+    ['a series, before it is read', 'list T', 'T'],
+    ['a series, when its files are asked for', 'getFile T/Vol 1.cbz', 'T']
+  ])('leaves out what is deleted meanwhile: %s', async (_what, when, path) => {
+    const { disk, provider } = changing(when, (disk) => disk.move(path));
+    const first = await listed(provider);
+    // The next listing has nothing to leave out.
+    expect(first).toEqual(await listed(provider));
+    expect(first.files).not.toContain(path);
+    expect(first.files).toContain('S/Vol 1.mokuro');
+    expect(disk.files.size).toBeLessThan(FILES.length);
+  });
+
+  it('leaves out what lies below a folder that went while it was read', async () => {
+    const { provider } = changing('list S/Vol 2', (disk) => disk.move('S'));
+    expect(await listed(provider)).toEqual({ files: ['T/Vol 1.cbz'], pageFolders: [] });
+  });
+
+  it.each([
+    ['at the first look', 'list /'],
+    ['while the folders are read', 'list S'],
+    ['while the files are looked at', 'getFile T']
+  ])('fails when the whole library went, %s: it is not empty', async (_when, call) => {
+    const { provider } = changing(call, (disk) => (disk.gone = true));
+    await expect(provider.listLibrary()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it.each(['list S', 'getFile T'])(
+    'fails when an empty folder is left of the library, as of a disk that is unplugged (%s)',
+    async (call) => {
+      const { disk, provider } = changing(call, (disk) => disk.files.clear());
+      await expect(provider.listLibrary()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      // Asked again it is what it says.
+      expect(await listed(provider)).toEqual({ files: [], pageFolders: [] });
+      expect(disk.files.size).toBe(0);
+    }
+  );
+
+  it.each(['NotReadableError', 'InvalidStateError', 'NotAllowedError', 'TypeMismatchError'])(
+    'fails for every other error (%s)',
+    async (error) => {
+      const { disk, provider } = changing('nothing', () => {});
+      disk.failures.set('S/Vol 1.cbz', error);
+      await expect(provider.listLibrary()).rejects.toBeDefined();
+    }
+  );
+
+  it('a listing of one series, which deletes go by, still fails', async () => {
+    const { provider } = changing('getFile S/Vol 1.cbz', (disk) => disk.move('S/Vol 1.cbz'));
+    await expect(provider.listSeriesFolder('S')).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });
 
@@ -188,20 +253,17 @@ describe('listSeriesFolder and listRoot', () => {
 });
 
 describe('pages', () => {
-  it('lists the pages in reading order, with their pixels', async () => {
+  it('lists the pages in reading order, with size and date', async () => {
     const { provider, root } = library(['S/V/10.png', 'S/V/a/1.png', 'S/V/x.txt', 'S/V/.h.png']);
-    root.put('S/V/2.png', png(1200, 1800));
+    root.put('S/V/2.png', new Uint8Array(40));
     const pages = await provider.pages.listPages(folder('S/V'));
     expect(pages.map(({ name }) => name)).toEqual(['2.png', '10.png', 'a/1.png']);
     expect(pages[0]).toEqual({
       name: '2.png',
       id: 'S/V/2.png',
       size: 40,
-      modifiedTime: new Date(1_700_000_000_000).toISOString(),
-      width: 1200,
-      height: 1800
+      modifiedTime: new Date(1_700_000_000_000).toISOString()
     });
-    expect(pages[1]).not.toHaveProperty('width');
   });
 
   it('hands out the file itself', async () => {
@@ -226,7 +288,10 @@ describe('pages', () => {
 
     await expect(read('S/V/2.png')).rejects.toMatchObject({ reason: 'gone' });
     await expect(provider.pages.listPages(folder('S/W'))).rejects.toMatchObject({ reason: 'gone' });
-    file.getFile.mockRejectedValueOnce(named('NotReadableError'));
+    // By the kept handle, and then looked up.
+    file.getFile
+      .mockRejectedValueOnce(named('NotReadableError'))
+      .mockRejectedValueOnce(named('NotReadableError'));
     await expect(read()).rejects.toMatchObject({ reason: 'server' });
     file.getFile.mockRejectedValueOnce(named('NotAllowedError'));
     await expect(read()).rejects.toMatchObject({ reason: 'sign-in' });

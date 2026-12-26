@@ -787,10 +787,7 @@ async function writeSeriesIndexesForRun(): Promise<void> {
  */
 export async function finishBackupRun(): Promise<void> {
   closedSeriesSkippedThisRun.clear();
-  if (
-    pageFoldersOf(unifiedCloudManager.getActiveProvider()).length > 0 &&
-    unifiedCloudManager.refreshesSeriesAlone()
-  ) {
+  if (unifiedCloudManager.refreshesSeriesAlone()) {
     // Not stamped fresh as a whole: the metadata writers share these answers.
     if (!(await unifiedCloudManager.refreshListingFor([...seriesNeedingIndexWrite]))) {
       // Stale: write nothing from it. What this run owes stays for the next one.

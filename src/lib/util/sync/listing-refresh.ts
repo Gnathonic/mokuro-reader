@@ -2,8 +2,8 @@
  * The listing brought up to date for a few series without listing the library
  * (`docs/agents/streaming.md`): the root once, then each named series and each
  * folder the root shows and the cache does not know. For providers without a
- * change feed, and only while the library holds a page folder: a library of
- * archives keeps the whole listing it has always asked for.
+ * change feed. On a server only while the library holds a page folder: a library
+ * of archives keeps the whole listing it has always asked for.
  */
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { cacheManager } from './cache-manager';
@@ -34,7 +34,9 @@ function scopedCacheOf(provider: SyncProvider): ListingCache | null {
   if (provider.type === 'google-drive') return null;
   const cache = cacheManager.getCache(provider.type);
   if (!cache?.isLoaded() || !cache.replaceFolderEntries || !cache.replaceRootEntries) return null;
-  return cache.listing?.getPageFolders().length ? (cache as ListingCache) : null;
+  // Local Folder has no server to ask: a listing is one call per file, minutes on a phone.
+  const alone = provider.type === 'filesystem' || !!cache.listing?.getPageFolders().length;
+  return alone ? (cache as ListingCache) : null;
 }
 
 export class ListingRefresh {

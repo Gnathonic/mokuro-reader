@@ -77,7 +77,12 @@ const cloudVolumeTitlesFor = vi.hoisted(() =>
 );
 const fetchAllCloudVolumes = vi.hoisted(() => vi.fn(async (_options?: unknown) => {}));
 vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
-  unifiedCloudManager: { writeSeriesFile, cloudVolumeTitlesFor, fetchAllCloudVolumes }
+  unifiedCloudManager: {
+    writeSeriesFile,
+    cloudVolumeTitlesFor,
+    fetchAllCloudVolumes,
+    refreshesSeriesAlone: () => false
+  }
 }));
 
 // An in-memory stand-in for the two tables involved: the gate reads the

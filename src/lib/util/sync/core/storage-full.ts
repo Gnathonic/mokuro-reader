@@ -11,8 +11,8 @@
 
 import { DriveHttpError, isQuotaExceededError } from './providers/drive-http';
 
-/** The one failure kind a worker names on its error message. */
-export type WorkerFailureKind = 'quota';
+/** What a worker names on its error message: `quota` = the account is full, `no-room` = this device. */
+export type WorkerFailureKind = 'quota' | 'no-room';
 
 /** The providers' own storage-full wording (see {@link storageFullMessage}). */
 const STORAGE_FULL_MESSAGE = /storage is full/;
@@ -32,9 +32,10 @@ function isDriveQuotaMessage(message: string): boolean {
   return !!match && match[1] !== '429';
 }
 
-/** `'quota'` for a full account on any provider the worker uploads to. */
+/** `'quota'` for a full account on any provider the worker uploads to, `'no-room'` for a full device. */
 export function workerFailureKind(error: unknown): WorkerFailureKind | undefined {
   if (isQuotaExceededError(error)) return 'quota';
+  if ((error as { name?: unknown } | null)?.name === 'QuotaExceededError') return 'no-room';
   if (error instanceof DriveHttpError) return error.kind === 'quota' ? 'quota' : undefined;
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   return STORAGE_FULL_MESSAGE.test(message) ||

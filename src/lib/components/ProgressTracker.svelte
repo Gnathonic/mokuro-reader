@@ -32,12 +32,11 @@
   );
 
   let aggregateProgress = $derived.by(() => {
-    if (visibleProcesses.length === 0) return 0;
-    const sum = visibleProcesses.reduce(
-      (acc, p) => acc + Math.max(0, Math.min(100, p.progress || 0)),
-      0
-    );
-    return Math.round(sum / visibleProcesses.length);
+    // The row of a queue itself never has a progress: counted, it halves that of the work.
+    const work = visibleProcesses.filter(({ id }) => !id.endsWith('-queue-overall'));
+    if (work.length === 0) return 0;
+    const sum = work.reduce((acc, p) => acc + Math.max(0, Math.min(100, p.progress || 0)), 0);
+    return Math.round(sum / work.length);
   });
 
   $effect(() => {
@@ -139,10 +138,8 @@
               ? 'pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/15'
               : 'pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-gray-200 dark:bg-gray-700'}
           >
-            <span
-              class="block h-full bg-primary-500 transition-[width] duration-200"
-              style:width={`${aggregateProgress}%`}
-            ></span>
+            <!-- Not eased: on an Android emulator that took 17 to 30% of an install from a page folder. -->
+            <span class="block h-full bg-primary-500" style:width={`${aggregateProgress}%`}></span>
           </span>
         {/if}
       </button>

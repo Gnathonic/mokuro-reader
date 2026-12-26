@@ -9,8 +9,8 @@ import { db } from './db';
  * listing does not look again (`storedVerdict` decides whether a row still
  * holds). `scope` is `streamScopeOf(provider)`, and inside Google Drive's own
  * listing `driveStreamScope(readerFolderId)`. Without a scope, and for Local
- * Folder (its scope is only the folder's name, which two libraries can share),
- * nothing is read or written. Never rejects: a lost verdict costs one look.
+ * Folder (it tells no date of a folder, so nothing would show that a verdict is
+ * old), nothing is read or written. Never rejects: a lost verdict costs one look.
  */
 export type FoundVerdict = Pick<PageFolderRow, 'path' | 'stamp' | 'verdict'>;
 

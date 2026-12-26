@@ -18,7 +18,7 @@ export { cachedPages } from './cached-pages';
  * Rejects with the signal's reason, a `PageAccessError` after the retries, a
  * {@link NotAnImageError}, or the `QuotaExceededError` of a full device.
  */
-export { fetchPageForInstall } from './install';
+export { fetchPageForInstall, readWhole } from './install';
 export { matchPages } from './match-pages';
 export { NotAnImageError } from './page-fetch';
 /**

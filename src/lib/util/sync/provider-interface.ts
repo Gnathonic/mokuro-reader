@@ -198,6 +198,8 @@ export interface ProviderStatus {
    * account, and the cache is skipped entirely for it.
    */
   accountScope?: string;
+  /** Local Folder: the picked folder's name, also while its permission is missing. */
+  folderName?: string;
   /**
    * What this library's cloud-direct mokuro-bunko marker
    * (`mokuro-reader/.mokuro-bunko.json`) says, when one has been read for this
@@ -458,6 +460,7 @@ export interface PageFile {
   name: string;
   /** Provider id, or the path. */
   id: string;
+  /** 0 = empty, or not told (`namesOnly`). */
   size: number;
   modifiedTime?: string;
   /** Drive md5Checksum, OneDrive cTag, WebDAV etag, MEGA handle; Local Folder: none. */
@@ -546,16 +549,34 @@ export type PageAccessFailure =
 export interface PageAccess {
   /** How many requests the page limiter may run at once. */
   readonly concurrency: number;
-  /** `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives. */
-  listPages(folder: PageFolder, opts?: { signal?: AbortSignal }): Promise<PageFile[]>;
-  /** `onBytes`: bytes arrived; resets the caller's stall timer. */
+  /**
+   * Every read of a page is slow and waits for the one before (Local Folder on Android):
+   * whoever needs all of a page reads it once, whole.
+   */
+  readonly oneByOne?: boolean;
+  /**
+   * `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives.
+   * `onBytes`: still at work; only Local Folder tells, whose calls can be slow.
+   * `namesOnly`: for a reader. Sizes and dates that cost a call for every page (Local
+   * Folder) stay out: `size` 0 and no `modifiedTime`. Where the listing has them they are in.
+   */
+  listPages(
+    folder: PageFolder,
+    opts?: { signal?: AbortSignal; onBytes?: () => void; namesOnly?: boolean }
+  ): Promise<PageFile[]>;
+  /**
+   * `onBytes`: bytes arrived; resets the caller's stall timer. `again`: what came the last
+   * time could not be used, so nothing remembered of where the page is may answer.
+   * `whole` (Local Folder): a copy of the bytes, not the file on the disk, or never one.
+   * Unsaid: a copy where {@link oneByOne}.
+   */
   readPage(
     folder: PageFolder,
     page: PageFile,
-    opts?: { signal?: AbortSignal; onBytes?: () => void }
+    opts?: { signal?: AbortSignal; onBytes?: () => void; again?: boolean; whole?: boolean }
   ): Promise<Blob>;
   /** Called inside a click: `reconnectProvider` (`library-access.ts`) for every provider. */
-  reconnect(): void;
+  reconnect(): void | Promise<void>;
 }
 
 /** What a provider offers for libraries that hold page folders. */
@@ -677,8 +698,8 @@ export interface SyncProvider extends Partial<LibraryProvider> {
 
   /**
    * Indicates if this provider supports direct downloads in web workers.
-   * - true: Workers can download directly (Google Drive, WebDAV)
-   * - false: Main thread must download, workers decompress only (MEGA)
+   * - true: Workers can download directly (Google Drive, WebDAV, MEGA)
+   * - false: The worker is handed what `downloadFile` gives, unread (Local Folder)
    */
   readonly supportsWorkerDownload: boolean;
 
@@ -708,6 +729,25 @@ export interface SyncProvider extends Partial<LibraryProvider> {
 
   /** Get current provider status */
   getStatus(): ProviderStatus;
+
+  /**
+   * Which library this is, where the account does not tell: two picked folders can share the
+   * name in `accountScope`. Known without the permission too; null = no folder. Only Local
+   * Folder has it, and its library takes long to list, so a volume opens without that.
+   *
+   * What is in the folder can have changed since. So this allows to show and to open, never
+   * to write, delete or sync: that takes a listing.
+   */
+  libraryId?(): string | null;
+
+  /**
+   * A look by name finds that spelling alone, and is much cheaper than reading the names of
+   * the library's root: Local Folder on Android, where each folder in it costs some 45 ms.
+   */
+  readonly findsExactNames?: boolean;
+
+  /** Optional: resolves once what is stored of the last session has been read. */
+  whenReady?(): Promise<void>;
 
   /**
    * Authenticate with the provider
@@ -758,6 +798,13 @@ export interface SyncProvider extends Partial<LibraryProvider> {
    * absent = the probe waits for the listing, as before.
    */
   readRootFileCopies?(name: string): Promise<Blob[]>;
+
+  /**
+   * Resolves once the user waits for nothing that comes from this provider, or after a
+   * few seconds. Whoever reads through a library in the background asks before each file.
+   * Only Local Folder has it, whose calls stand in each other's way (`folder-calls.ts`).
+   */
+  whenIdle?(): Promise<void>;
 
   /**
    * Every syncable file under ONE folder of the reader root (e.g. `history`),

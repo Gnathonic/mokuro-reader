@@ -28,7 +28,6 @@ import {
   withoutPageImages
 } from '../../page-folders';
 import { abortable, otherFoldersOf, throwIfAborted } from '../../core/page-request';
-import { readImageSize } from '#lib/import/image-size.js';
 import {
   ControlNodeCache,
   controlReadKey,
@@ -44,13 +43,45 @@ import {
   getActiveProviderKey
 } from '../../provider-detection';
 import { isFilesystemProviderSupported } from './feature-detect';
-import { saveRootHandle, loadRootHandle, clearRootHandle } from './handle-store';
+import { FolderCalls, ROOT_PATIENCE_MS, worksCallsOffOneByOne } from './folder-calls';
+import { saveRoot, loadRoot, clearRoot, type StoredRoot } from './handle-store';
 import { splitPathSegments, isSyncableFile, getBasename, getParentPath } from './filesystem-paths';
+import { KeptHandles } from './kept-handles';
+
+/** What somebody waits for. `listLibrary` alone is background work, call by call (`FolderCalls`). */
+const URGENT = [
+  'listSeriesFolder',
+  'listRoot',
+  'listFolder',
+  'uploadFile',
+  'downloadFile',
+  'statFile',
+  'readRootFileCopies',
+  'readControlFile',
+  'deleteFile',
+  'renameFile',
+  'renameFolder',
+  'deleteSeriesFolder',
+  'removeDirectoryIfEmpty'
+] as const satisfies (keyof SyncProvider)[];
+
+/** Runs one call to the folder, now or when it is that call's turn. */
+type Turn = <T>(call: () => Promise<T>, patienceMs?: number) => Promise<T>;
+const atOnce: Turn = (call) => call();
 
 /** Every file and folder below a directory: names only, nothing opened. */
 interface FolderTree {
   files: { path: string; fileHandle: FileSystemFileHandle }[];
   folders: string[];
+}
+
+interface ReadOptions {
+  turn?: Turn;
+  /**
+   * Told of what is not there any more when it is read; it is left out then. Without this it
+   * is an error. So is a folder to start from that is missing, always.
+   */
+  onGone?: (path: string) => void;
 }
 
 export class FilesystemProvider implements SyncProvider {
@@ -62,20 +93,39 @@ export class FilesystemProvider implements SyncProvider {
   readonly downloadConcurrencyLimit = 4;
 
   private rootHandle: FileSystemDirectoryHandle | null = null;
+  /** As it was loaded or picked in this tab: another tab may have stored another folder since. */
+  private rootId: string | null = null;
   private hasStoredHandle = false;
+  private folderName: string | undefined;
   /** Until the folder in use is restored nobody knows whether it needs a reconnect. */
   private restoring = false;
   private initPromise: Promise<void>;
   private controlCache = new ControlNodeCache();
+  /**
+   * By the root they were found below. Every sign-in and every change of the folder brings
+   * another root handle, so nothing of the one before can answer for it.
+   */
+  private readonly kept = new WeakMap<FileSystemDirectoryHandle, KeptHandles>();
+  private readonly oneByOne = worksCallsOffOneByOne();
+  readonly findsExactNames = this.oneByOne;
+  private calls = new FolderCalls();
 
   readonly pages: PageAccess = {
-    concurrency: PAGE_CONCURRENCY.filesystem,
-    listPages: (folder, opts) => this.listPages(folder, opts?.signal),
-    readPage: (_folder, page, opts) => this.readPage(page, opts?.signal),
-    reconnect: () => void reconnectProvider(this)
+    concurrency: this.oneByOne ? 1 : PAGE_CONCURRENCY.filesystem,
+    oneByOne: this.oneByOne,
+    listPages: (folder, opts) =>
+      this.calls[opts?.namesOnly ? 'names' : 'urgent'](() => this.listPages(folder, opts)),
+    readPage: (folder, page, opts) => this.calls.page(() => this.readPage(folder, page, opts)),
+    reconnect: () => reconnectProvider(this)
   };
 
   constructor() {
+    // Each as a whole: nothing of the listing comes between two of its steps.
+    for (const name of URGENT) {
+      const work = this[name] as (...args: unknown[]) => Promise<unknown>;
+      const urgently = (...args: unknown[]) => this.calls.urgent(() => work.apply(this, args));
+      Object.assign(this, { [name]: urgently });
+    }
     if (browser && isFilesystemProviderSupported()) {
       this.restoring = getActiveProviderKey() === this.type;
       this.initPromise = this.restoreHandle().finally(() => (this.restoring = false));
@@ -90,6 +140,20 @@ export class FilesystemProvider implements SyncProvider {
 
   isAuthenticated(): boolean {
     return this.rootHandle !== null;
+  }
+
+  libraryId(): string | null {
+    return this.hasStoredHandle ? this.rootId : null;
+  }
+
+  /** For what nobody waits for. Where calls run side by side they do not stand in anybody's way. */
+  private background(): Turn {
+    const { calls } = this;
+    return this.oneByOne ? (...call) => calls.background(...call) : atOnce;
+  }
+
+  whenIdle(): Promise<void> {
+    return this.background()(async () => {});
   }
 
   getStatus(): ProviderStatus {
@@ -112,11 +176,10 @@ export class FilesystemProvider implements SyncProvider {
         : this.hasStoredHandle
           ? 'Folder permission needs to be reconnected'
           : 'Not configured',
-      // The picked folder's own name is the only non-secret discriminator the
-      // File System Access API exposes; two different folders that happen to
-      // share a basename would collide, but that's an acceptable rough edge
-      // versus never scoping this provider's cache at all.
-      accountScope: this.rootHandle?.name ? `filesystem:${this.rootHandle.name}` : undefined
+      // Two folders can share this name, unlike `libraryId`. But personal
+      // layers and covers are stored under it by released versions.
+      accountScope: this.rootHandle?.name ? `filesystem:${this.rootHandle.name}` : undefined,
+      folderName: this.hasStoredHandle ? this.folderName : undefined
     });
   }
 
@@ -156,22 +219,27 @@ export class FilesystemProvider implements SyncProvider {
       );
     }
 
-    // A different folder is a different library: what was read of the old
-    // one's Bunko marker must not speak for the new one.
-    if (!(await this.isPreviousRoot(handle))) this.forgetControlFiles();
-
-    this.rootHandle = handle;
+    const id = await this.idOf(handle);
+    this.useRoot({ handle, id });
+    // What hangs in the folder before holds up nothing in this one.
+    this.calls = new FolderCalls();
     this.hasStoredHandle = true;
-    await saveRootHandle(handle);
+    try {
+      await saveRoot({ handle, id });
+    } catch (error) {
+      // Without space for it the folder can still be read until the next start.
+      console.warn('The Local Folder could not be stored:', error);
+    }
     setActiveProviderKey('filesystem');
     console.log(`✅ Filesystem provider connected to folder "${handle.name}"`);
   }
 
   async logout(): Promise<void> {
     this.rootHandle = null;
+    this.calls = new FolderCalls();
     this.hasStoredHandle = false;
     this.forgetControlFiles();
-    await clearRootHandle();
+    await clearRoot();
     clearActiveProviderKey();
     console.log('Filesystem provider logged out');
   }
@@ -185,7 +253,7 @@ export class FilesystemProvider implements SyncProvider {
     if (!this.hasStoredHandle) {
       throw new ProviderError('No stored folder to reconnect', 'filesystem', 'NOT_CONFIGURED');
     }
-    const stored = await loadRootHandle();
+    const stored = await loadRoot();
     if (!stored) {
       this.hasStoredHandle = false;
       throw new ProviderError('Stored folder reference is missing', 'filesystem', 'NOT_CONFIGURED');
@@ -193,12 +261,12 @@ export class FilesystemProvider implements SyncProvider {
     let permission: string;
     try {
       // @ts-expect-error — requestPermission is Chromium-only, not in all TS lib.dom targets
-      permission = await stored.requestPermission({ mode: 'readwrite' });
+      permission = await stored.handle.requestPermission({ mode: 'readwrite' });
     } catch (error) {
       // Handle is dead (folder deleted/moved) — clear it so login() offers a fresh picker.
       console.warn('Stored filesystem handle is unusable; clearing:', error);
       this.hasStoredHandle = false;
-      await clearRootHandle().catch(() => {});
+      await clearRoot().catch(() => {});
       clearActiveProviderKey();
       throw new ProviderError(
         'The previously chosen folder no longer exists — choose a folder again',
@@ -210,22 +278,25 @@ export class FilesystemProvider implements SyncProvider {
       // Keep the stored handle — user may grant on a later attempt
       throw new ProviderError('Permission was not granted', 'filesystem', 'PERMISSION_DENIED');
     }
-    this.rootHandle = stored;
+    this.useRoot(stored);
     setActiveProviderKey('filesystem');
-    console.log(`✅ Filesystem provider reconnected to folder "${stored.name}"`);
+    console.log(`✅ Filesystem provider reconnected to folder "${stored.handle.name}"`);
   }
 
   private async restoreHandle(): Promise<void> {
-    let stored: FileSystemDirectoryHandle | null = null;
+    let root: StoredRoot | null = null;
     try {
-      stored = await loadRootHandle();
+      root = await loadRoot();
     } catch (error) {
       // IndexedDB read failed (transient) — keep config; a reload can retry.
       console.warn('Failed to load stored filesystem handle:', error);
       return;
     }
-    if (!stored) return;
+    if (!root) return;
+    const { handle: stored, id } = root;
     this.hasStoredHandle = true;
+    this.rootId = id;
+    this.folderName = stored.name;
     try {
       // @ts-expect-error — queryPermission is Chromium-only, not in all TS lib.dom targets
       const permission = await stored.queryPermission({ mode: 'readwrite' });
@@ -235,7 +306,7 @@ export class FilesystemProvider implements SyncProvider {
       } else if (permission === 'denied') {
         // Clear on outright denial
         this.hasStoredHandle = false;
-        await clearRootHandle();
+        await clearRoot();
         clearActiveProviderKey();
       }
       // 'prompt' → leave rootHandle null; UI will show "Reconnect"
@@ -245,31 +316,31 @@ export class FilesystemProvider implements SyncProvider {
       // Reconnect button that can never succeed.
       console.warn('Stored filesystem handle is unusable; clearing:', error);
       this.hasStoredHandle = false;
-      await clearRootHandle().catch(() => {});
+      await clearRoot().catch(() => {});
       clearActiveProviderKey();
     }
   }
 
-  /**
-   * Is `handle` the folder this provider had before (connected, or stored and
-   * waiting for a reconnect)? False when there was none, or the old handle is
-   * dead.
-   */
-  private async isPreviousRoot(handle: FileSystemDirectoryHandle): Promise<boolean> {
-    let prev: FileSystemDirectoryHandle | null = this.rootHandle;
-    if (!prev) {
-      try {
-        prev = await loadRootHandle();
-      } catch {
-        prev = null;
-      }
+  /** The id `handle` has when it is the folder in use, or the stored one; else a new one. */
+  private async idOf(handle: FileSystemDirectoryHandle): Promise<string> {
+    const inUse = this.rootHandle && this.rootId && { handle: this.rootHandle, id: this.rootId };
+    for (const known of [inUse, await loadRoot().catch(() => null)]) {
+      // It throws for a dead handle: whatever that one was, it is not this folder.
+      if (known && (await known.handle.isSameEntry(handle).catch(() => false))) return known.id;
     }
-    if (!prev) return false;
-    try {
-      return await prev.isSameEntry(handle);
-    } catch {
-      return false;
+    return crypto.randomUUID();
+  }
+
+  private useRoot({ handle, id }: StoredRoot): void {
+    // A different folder is a different library: what was read of the old
+    // one's Bunko marker must not speak for the new one, nor may its listing.
+    if (id !== this.rootId) {
+      this.forgetControlFiles();
+      cacheManager.forgetLibrary(this.type);
     }
+    this.rootHandle = handle;
+    this.rootId = id;
+    this.folderName = handle.name;
   }
 
   /** Forget the folder's control files: the cached bodies and its Bunko marker. */
@@ -331,6 +402,34 @@ export class FilesystemProvider implements SyncProvider {
     return new ProviderError(`${operation} failed: ${message}`, 'filesystem', 'OPERATION_FAILED');
   }
 
+  private keptHandles(): KeptHandles {
+    const root = this.requireRoot();
+    let kept = this.kept.get(root);
+    if (!kept) this.kept.set(root, (kept = new KeptHandles(root)));
+    return kept;
+  }
+
+  /** What is at `path` was changed here. */
+  private forgetHandles(path: string, root = this.rootHandle): void {
+    if (root) this.kept.get(root)?.forget(path);
+  }
+
+  /**
+   * `work` with what is kept of the way to `path`. When that fails, another program may have
+   * moved or deleted something: then once more, looked up from the root, and that answer counts.
+   */
+  private async viaKept<T>(path: string, work: (kept: KeptHandles) => Promise<T>): Promise<T> {
+    const kept = this.keptHandles();
+    const mayBeStale = kept.leadsTo(path);
+    try {
+      return await work(kept);
+    } catch (error) {
+      if (!mayBeStale || error instanceof PageAccessError || isRefusedOrAborted(error)) throw error;
+      kept.forgetWayTo(path);
+      return work(kept);
+    }
+  }
+
   /** `root`: of a run of several steps, for another folder can be picked between two of them. */
   private async resolveDirectoryHandle(
     relativePath: string,
@@ -362,15 +461,45 @@ export class FilesystemProvider implements SyncProvider {
     startDir: FileSystemDirectoryHandle,
     startPrefix: string
   ): Promise<CloudFileMetadata[]> {
-    const { files } = await this.readTree(startDir, startPrefix, isSyncableFile);
+    const { files } = await this.readTree(startDir, startPrefix, { wanted: isSyncableFile });
     return this.describeFiles(files);
   }
 
-  /** `wanted`: which files to keep a handle of. */
+  /**
+   * The listed files below the folder of exactly this spelling. A lookup by name cannot find
+   * it: a case-insensitive disk answers it for any spelling.
+   */
+  private async listExactly(
+    root: FileSystemDirectoryHandle,
+    folder: string
+  ): Promise<CloudFileMetadata[]> {
+    let dir = root;
+    for (const segment of folder.split('/')) {
+      let found: FileSystemDirectoryHandle | undefined;
+      for await (const entry of dir.values()) {
+        if (entry.name !== segment || entry.kind !== 'directory') continue;
+        found = entry as FileSystemDirectoryHandle;
+        break;
+      }
+      if (!found) return [];
+      dir = found;
+    }
+    return this.listDirectoryTree(dir, folder);
+  }
+
+  /** `wanted`: which files to keep a handle of. `onEntry`: told of everything that is found. */
   private async readTree(
     startDir: FileSystemDirectoryHandle,
     startPrefix: string,
-    wanted: (path: string) => boolean = () => true
+    {
+      wanted = () => true,
+      onEntry,
+      turn = atOnce,
+      onGone
+    }: ReadOptions & {
+      wanted?: (path: string) => boolean;
+      onEntry?: (path: string, entry: FileSystemHandle) => void;
+    } = {}
   ): Promise<FolderTree> {
     const tree: FolderTree = { files: [], folders: startPrefix ? [startPrefix] : [] };
     const dirQueue: Array<{ dir: FileSystemDirectoryHandle; prefix: string }> = [
@@ -379,6 +508,7 @@ export class FilesystemProvider implements SyncProvider {
     const DIR_CONCURRENCY = 8;
     let activeDirs = 0;
     let dirError: unknown = null;
+    const gone: string[] = [];
 
     await new Promise<void>((resolve, reject) => {
       const pump = () => {
@@ -389,9 +519,10 @@ export class FilesystemProvider implements SyncProvider {
         while (activeDirs < DIR_CONCURRENCY && dirQueue.length > 0) {
           const { dir, prefix } = dirQueue.shift()!;
           activeDirs++;
-          (async () => {
+          const read = async () => {
             for await (const entry of dir.values()) {
               const entryPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+              onEntry?.(entryPath, entry);
               if (entry.kind === 'directory') {
                 tree.folders.push(entryPath);
                 dirQueue.push({ dir: entry as FileSystemDirectoryHandle, prefix: entryPath });
@@ -399,9 +530,11 @@ export class FilesystemProvider implements SyncProvider {
                 tree.files.push({ path: entryPath, fileHandle: entry as FileSystemFileHandle });
               }
             }
-          })()
+          };
+          turn(read, prefix ? undefined : ROOT_PATIENCE_MS)
             .catch((err) => {
-              if (!dirError) dirError = err;
+              if (onGone && dir !== startDir && isNotFound(err)) gone.push(prefix);
+              else if (!dirError) dirError = err;
             })
             .finally(() => {
               activeDirs--;
@@ -419,21 +552,34 @@ export class FilesystemProvider implements SyncProvider {
       };
       pump();
     });
-    return tree;
+    if (gone.length === 0) return tree;
+    gone.forEach((folder) => onGone?.(folder));
+    const isLeft = (path: string) =>
+      !gone.some((folder) => path === folder || path.startsWith(`${folder}/`));
+    return {
+      files: tree.files.filter(({ path }) => isLeft(path)),
+      folders: tree.folders.filter(isLeft)
+    };
   }
 
   /** A `getFile()` for each, a few at a time instead of one round trip after another. */
-  private describeFiles(files: FolderTree['files']): Promise<CloudFileMetadata[]> {
-    return inParallel(files, async ({ path, fileHandle }) => {
-      const file = await fileHandle.getFile();
-      return {
-        provider: 'filesystem',
-        fileId: path,
-        path,
-        modifiedTime: new Date(file.lastModified).toISOString(),
-        size: file.size
-      };
+  private async describeFiles(
+    files: FolderTree['files'],
+    { turn = atOnce, onGone }: ReadOptions = {}
+  ): Promise<CloudFileMetadata[]> {
+    const described = await inParallel(files, async ({ path, fileHandle }) => {
+      let file: File;
+      try {
+        file = await turn(() => fileHandle.getFile());
+      } catch (error) {
+        if (!onGone || !isNotFound(error)) throw error;
+        onGone(path);
+        return [];
+      }
+      const modifiedTime = new Date(file.lastModified).toISOString();
+      return [{ provider: this.type, fileId: path, path, modifiedTime, size: file.size }];
     });
+    return described.flat();
   }
 
   async listCloudVolumes(): Promise<CloudFileMetadata[]> {
@@ -448,15 +594,29 @@ export class FilesystemProvider implements SyncProvider {
   }
 
   /**
-   * Reads every name on every listing and stores no verdict: the account scope
-   * is only the picked folder's name, which two libraries can share. Files are
-   * opened for their size and date, so the pages of page folders are not.
+   * Reads every name on every listing and stores no verdict: a folder tells no date that
+   * would show that one is old. Files are opened for their size and date, so the pages of
+   * page folders are not. It takes long enough for another program to delete something meanwhile.
    */
   async listLibrary(): Promise<LibraryListing> {
     try {
-      const { files, pageFolders } = await this.recognised(
-        await this.readTree(this.requireRoot(), '')
-      );
+      const kept = this.keptHandles();
+      const keep = (path: string, entry: FileSystemHandle) => {
+        if (entry.kind !== 'directory' || path.split('/').length > 2) return;
+        kept.keepFolder(path, entry as FileSystemDirectoryHandle);
+      };
+      const root = this.requireRoot();
+      const gone: string[] = [];
+      const reading = { turn: this.background(), onGone: (path: string) => void gone.push(path) };
+      const tree = await this.readTree(root, '', { ...reading, onEntry: keep });
+      const { files, pageFolders } = await this.recognised(tree, reading);
+      if (gone.length > 0) {
+        // An unplugged disk has none of its folders either, and is no empty library. An
+        // empty folder can be left where it was.
+        const { done } = await reading.turn(() => root.values().next());
+        if (done) throw new ProviderError('The folder is empty now', this.type, 'NOT_FOUND');
+        console.log(`Left out of the listing, deleted meanwhile: ${gone.join(', ')}`);
+      }
       console.log(
         `✅ Listed ${files.length} files and ${pageFolders.length} page folders from filesystem provider`
       );
@@ -508,7 +668,7 @@ export class FilesystemProvider implements SyncProvider {
     }
   }
 
-  private async recognised({ files, folders }: FolderTree) {
+  private async recognised({ files, folders }: FolderTree, reading?: ReadOptions) {
     const paths = files.map(({ path }) => path);
     const verdicts = recogniseTree(paths, folders);
     const withPages = new Set<string>();
@@ -527,43 +687,52 @@ export class FilesystemProvider implements SyncProvider {
     const listed = withoutPageImages(files, new Set(pageFolders.map(({ path }) => path))).filter(
       ({ path }) => isSyncableFile(path)
     );
-    return { files: await this.describeFiles(listed), pageFolders, verdicts };
+    return { files: await this.describeFiles(listed, reading), pageFolders, verdicts };
   }
 
-  /**
-   * Sizes in pixels too, from the first bytes of every page: the files are
-   * here, and an image-only volume then needs no layout after the first one.
-   */
-  private async listPages({ folderId }: PageFolder, signal?: AbortSignal): Promise<PageFile[]> {
+  /** The names cost one look into the folder; sizes and dates a `getFile()` for every page. */
+  private async listPages(
+    { folderId }: PageFolder,
+    { signal, onBytes, namesOnly }: Parameters<PageAccess['listPages']>[1] = {}
+  ): Promise<PageFile[]> {
     throwIfAborted(signal);
-    const list = async () => {
-      const dir = await this.resolveDirectoryHandle(folderId, { create: false });
-      const { files } = await this.readTree(dir, '');
+    const list = async (kept: KeptHandles) => {
+      const dir = await kept.folderAt(folderId, onBytes);
+      const { files } = await this.readTree(dir, '', { onEntry: () => onBytes?.() });
       const handles = new Map(files.map(({ path, fileHandle }) => [path, fileHandle]));
       if (evidenceInside(handles.keys()).archiveInside) {
         throw new PageAccessError('This folder holds archives', 'filesystem', 'nested');
       }
-      const pages = pagesOf([...handles.keys()].map((name) => ({ name, id: name, size: 0 })));
-      return inParallel(pages, async ({ name }): Promise<PageFile> => {
+      const pages = pagesOf(
+        [...handles.keys()].map((name) => ({ name, id: `${folderId}/${name}`, size: 0 }))
+      );
+      kept.keepPages(folderId, new Map(pages.map(({ id, name }) => [id, handles.get(name)!])));
+      if (namesOnly) return pages;
+      return inParallel(pages, async (page): Promise<PageFile> => {
         throwIfAborted(signal);
-        const file = await handles.get(name)!.getFile();
-        const size = await readImageSize(file);
-        return {
-          name,
-          id: `${folderId}/${name}`,
-          size: file.size,
-          modifiedTime: new Date(file.lastModified).toISOString(),
-          ...(size ? { width: size.width, height: size.height } : {})
-        };
+        const { size, lastModified } = await handles.get(page.name)!.getFile();
+        onBytes?.();
+        return { ...page, size, modifiedTime: new Date(lastModified).toISOString() };
       });
     };
-    return this.pageRequest(list, signal);
+    return this.pageRequest(() => this.viaKept(folderId, list), signal);
   }
 
-  private async readPage({ id }: PageFile, signal?: AbortSignal): Promise<Blob> {
+  private async readPage(
+    { folderId }: PageFolder,
+    { id }: PageFile,
+    { signal, onBytes, again, whole = this.oneByOne }: Parameters<PageAccess['readPage']>[2] = {}
+  ): Promise<Blob> {
     throwIfAborted(signal);
-    const read = async () => (await this.resolveFileHandle(id, { create: false })).getFile();
-    return this.pageRequest(read, signal);
+    if (again && this.rootHandle) this.keptHandles().forgetWayTo(id);
+    const read = async (kept: KeptHandles) => {
+      const file = await (await kept.pageAt(folderId, id, onBytes)).getFile();
+      if (!whole) return file;
+      // Read later, the bytes would come after what the listing asks for meanwhile.
+      const { name, type, lastModified } = file;
+      return new File([await file.arrayBuffer()], name, { type, lastModified });
+    };
+    return this.pageRequest(() => this.viaKept(id, read), signal);
   }
 
   private async pageRequest<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -622,6 +791,8 @@ export class FilesystemProvider implements SyncProvider {
     } catch (error) {
       if (root) await this.removeIfEmpty(root, path).catch(() => {});
       throw this.toProviderError(error, 'Upload', path);
+    } finally {
+      this.forgetHandles(path, root);
     }
   }
 
@@ -640,9 +811,9 @@ export class FilesystemProvider implements SyncProvider {
     onProgress?: (loaded: number, total: number) => void
   ): Promise<Blob> {
     try {
-      this.requireRoot();
-      const fileHandle = await this.resolveFileHandle(file.fileId, { create: false });
-      const data = await fileHandle.getFile();
+      const data = await this.viaKept(file.fileId, async (kept) =>
+        (await kept.fileAt(file.fileId, () => onProgress?.(0, file.size))).getFile()
+      );
       onProgress?.(data.size, data.size);
       console.log(`✅ Downloaded ${file.path} from filesystem`);
       return data;
@@ -773,6 +944,7 @@ export class FilesystemProvider implements SyncProvider {
   }
 
   async deleteFile(file: CloudFileMetadata): Promise<void> {
+    const root = this.rootHandle;
     try {
       this.requireRoot();
       const parentPath = getParentPath(file.fileId);
@@ -784,6 +956,8 @@ export class FilesystemProvider implements SyncProvider {
       console.log(`✅ Deleted ${file.path} from filesystem`);
     } catch (error) {
       throw this.toProviderError(error, 'Delete', file.path);
+    } finally {
+      this.forgetHandles(file.fileId, root);
     }
   }
 
@@ -794,8 +968,9 @@ export class FilesystemProvider implements SyncProvider {
     within?: FileSystemDirectoryHandle
   ): Promise<CloudFileMetadata> {
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
+    const inUse = within ?? this.rootHandle;
     try {
-      const root = within ?? this.requireRoot();
+      const root = inUse ?? this.requireRoot();
       if (file.path === normalizedNewPath) {
         return file;
       }
@@ -882,6 +1057,9 @@ export class FilesystemProvider implements SyncProvider {
       };
     } catch (error) {
       throw this.toProviderError(error, 'Rename', file.path);
+    } finally {
+      this.forgetHandles(file.fileId, inUse);
+      this.forgetHandles(normalizedNewPath, inUse);
     }
   }
 
@@ -949,14 +1127,9 @@ export class FilesystemProvider implements SyncProvider {
     const root = this.requireRoot();
     const normalizedOld = oldPath.replace(/^\/+|\/+$/g, '');
     const normalizedNew = newPath.replace(/^\/+|\/+$/g, '');
-    if (normalizedOld === normalizedNew) {
-      const all = await this.listDirectoryTree(root, '');
-      return all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
-    }
+    const affected = await this.listExactly(root, normalizedOld);
+    if (normalizedOld === normalizedNew) return affected;
 
-    // List all files currently under the old folder and rename each one
-    const all = await this.listDirectoryTree(root, '');
-    const affected = all.filter((f) => f.path.startsWith(`${normalizedOld}/`));
     const renamed: CloudFileMetadata[] = [];
     for (const file of affected) {
       const suffix = file.path.slice(normalizedOld.length);
@@ -997,6 +1170,8 @@ export class FilesystemProvider implements SyncProvider {
         'filesystem',
         'DELETE_FAILED'
       );
+    } finally {
+      this.forgetHandles(normalized, root);
     }
   }
 
@@ -1022,6 +1197,7 @@ export class FilesystemProvider implements SyncProvider {
         root
       });
       await parent.removeEntry(getBasename(normalized));
+      this.forgetHandles(normalized, root);
       console.log(`✅ Pruned empty folder '${normalized}' from filesystem`);
     } catch {
       // Already gone or unreadable — harmless.
@@ -1057,10 +1233,17 @@ async function inParallel<T, R>(items: T[], work: (item: T) => Promise<R>): Prom
   return results;
 }
 
+/** What another look at the disk would not change. */
+function isRefusedOrAborted(error: unknown): boolean {
+  const name = (error as { name?: string })?.name ?? '';
+  return ['NotAllowedError', 'SecurityError', 'AbortError'].includes(name);
+}
+
+const isNotFound = (error: unknown) => (error as { name?: string })?.name === 'NotFoundError';
+
 /** No entry of that name, or one of the other kind: either way, not there. */
 function isAbsentEntry(error: unknown): boolean {
-  const name = (error as { name?: string })?.name;
-  return name === 'NotFoundError' || name === 'TypeMismatchError';
+  return isNotFound(error) || (error as { name?: string })?.name === 'TypeMismatchError';
 }
 
 /** The file `name` directly in `dir`, or null when there is none. */

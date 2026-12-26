@@ -28,6 +28,7 @@ import { ProviderError } from './provider-interface';
 import { refreshGates } from './identity-gates';
 import type { SyncProvider, ProviderType, CloudFileMetadata } from './provider-interface';
 import { cacheManager } from './cache-manager';
+import { notListed } from './not-listed';
 import { uploadCacheEntry } from './cloud-cache-interface';
 import { noteRootFileUpload, readRootFile } from './root-file-memo';
 import { isHistoryFilePath } from '#lib/reading-history/paths.js';
@@ -326,14 +327,33 @@ class UnifiedSyncService {
         }
       }
 
+      const cache = cacheManager.getCache(provider.type);
+      const began = Date.now();
       // Google Drive's listing moves only when this device lists or writes, and
       // every step below reads it: other devices' root files, their copies,
       // their history. Its change feed brings it current first — one small
       // request when nothing changed (a full listing when the feed cannot
       // answer). The other providers have no feed (MEGA's tree is live).
+      let refreshed = true;
       if (provider.type === 'google-drive') {
-        await cacheManager.getCache(provider.type)?.refreshFromChanges?.();
+        refreshed = (await cache?.refreshFromChanges?.()) !== 'failed';
+      } else if (cache?.isLoaded?.() === false) {
+        await cache.fetch();
       }
+      // A volume can be read before the library is listed. Until it is, a file that another
+      // device wrote looks like none, and this device's copy would go over it.
+      // The same goes for a file the last listing lacks, when this refresh failed.
+      const unseen =
+        !refreshed &&
+        ['volume-data.json', 'profiles.json', GOALS_FILE_NAME].some(
+          (name) => !cache?.getAll(name)?.length
+        );
+      const unlisted = cache?.isLoaded?.() === false || unseen;
+      // Given up on meanwhile (`withDeadline`): another sync may be running by now.
+      const tooLate = Date.now() - began >= SYNC_FLIGHT_DEADLINE_MS;
+      if (!tooLate) notListed.set(unlisted ? provider.type : null);
+      if (unlisted) throw new Error(`${provider.name} could not be listed`);
+      if (tooLate) throw new Error('Listed too late');
       // What the server keeps per user can change under an open tab (a bunko
       // upgrade or rollback); the per-user files below follow it. Fails quietly.
       await refreshGates(provider);
@@ -1318,6 +1338,8 @@ class UnifiedSyncService {
       // finish has an order of its own (`mergeFinish`) and does not count here;
       // where one has it, a finish of the other's own goes first, at the point
       // where `completed` decides for an older client: after what sorts before it.
+      // `beforeMark` is such a field too: it decides only between copies that are
+      // the same without it, and the one that has it wins.
       const addedA = new Date(a.addedOn || 0).getTime();
       const addedB = new Date(b.addedOn || 0).getTime();
       const both = a.finishClearedAt && b.finishClearedAt;
@@ -1326,8 +1348,12 @@ class UnifiedSyncService {
           ...plain(vol),
           finishClearedAt: undefined,
           finishedPages: undefined,
+          beforeMark: undefined,
           ...(both && { completed: undefined, completedAt: undefined })
         });
+      const [contentA, contentB] = [contentOf(a), contentOf(b)];
+      // '~' sorts after every '{': no mark comes last.
+      const markOf = ({ beforeMark }: any) => (beforeMark ? stableStringify(beforeMark) : '~');
       const headOf = ({ archivedReads, chars }: any) => stableStringify([archivedReads, chars]);
       const ownA = ownsFinish(a);
       const ownB = ownsFinish(b);
@@ -1338,7 +1364,9 @@ class UnifiedSyncService {
               (a.finishClearedAt || b.finishClearedAt) &&
               headOf(plain(a)) === headOf(plain(b))
             ? ownB
-            : contentOf(b) < contentOf(a);
+            : contentA !== contentB
+              ? contentB < contentA
+              : markOf(b) < markOf(a);
       [winner, loser] = bFirst ? [b, a] : [a, b];
     } else {
       // Both deleted - arbitrary choice: a
@@ -1494,7 +1522,11 @@ class UnifiedSyncService {
       } else if (!cloudProfile) {
         // Only in local - use local version (already migrated)
         merged[profileName] = localProfile;
-      } else if (this.isBogusCloudProfile(rawCloudProfile, now)) {
+      } else if (
+        this.isBogusCloudProfile(rawCloudProfile, now) &&
+        // A built-in profile nobody touched here is no local content to protect.
+        new Date(localProfile.lastUpdated || 0).getTime() > 0
+      ) {
         // FORFEIT-ON-BOGUS: the cloud entry's raw stamp needed clamping, and
         // local content exists — local wins outright regardless of stamps.
         // The upload below then carries the honest local content and its
@@ -1544,6 +1576,12 @@ class UnifiedSyncService {
           } else if (localProfile.deletedOn && !cloudProfile.deletedOn) {
             console.log(`  ☁️ Cloud wins (active vs deleted)`);
             winner = cloudProfile; // Cloud is active, keep it
+          } else if (cloudMostRecent === 0) {
+            // Neither side was ever touched: two builds' defaults. The copy in
+            // the cloud stands, or devices on different builds would each
+            // write their own over it on every sync.
+            console.log(`  ☁️ Cloud wins (both untouched)`);
+            winner = cloudProfile;
           } else {
             // Both same state (both active or both deleted) - prefer local
             console.log(`  💻 Local wins (tie, prefer local)`);

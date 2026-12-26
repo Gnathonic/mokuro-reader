@@ -1,5 +1,7 @@
 import { writable, get } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { downloadRow } from './download-progress';
+import { showErrorNotice } from './error-notice';
 import { progressTrackerStore } from './progress-tracker';
 import type { WorkerTask } from './worker-pool';
 import type { VolumeMetadata as WorkerVolumeMetadata } from './worker-pool';
@@ -29,11 +31,21 @@ import {
   isImageExtension,
   processVolume,
   saveVolume,
-  deleteVolumeCompletely,
   isSystemFile
 } from '#lib/import/index.js';
 import type { DecompressedVolume } from '#lib/import/index.js';
-import { readArchive, storesBlobsFaithfully } from '#lib/import/archive-reader.js';
+import {
+  ArchiveRefusedError,
+  ArchiveUnreadableError,
+  isQuotaError,
+  readSource
+} from '#lib/import/archive-limits.js';
+import {
+  assertReadable,
+  readArchive,
+  storesBlobsFaithfully,
+  type ArchiveReader
+} from '#lib/import/archive-reader.js';
 import {
   leaseScratchDirectory,
   scratchFilesSupported,
@@ -42,7 +54,6 @@ import {
 import { generateUUID } from './uuid';
 import { extractTitlesFromPath, generateDeterministicUUID } from './series-extraction';
 import { shouldReplaceDownloadedVolume, uuidToInstallUnder } from './download-volume-repair';
-import { showSnackbar } from './snackbar';
 import { hasWritableNonServerProvider } from '#lib/metadata/series-backfill.js';
 import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import { dropStrandedMetadataOnlyRow } from '#lib/catalog/stranded-rows.js';
@@ -349,12 +360,24 @@ export function getSeriesQueueStatus(seriesTitle: string): SeriesQueueStatus {
 /**
  * Get provider credentials for worker downloads
  * For MEGA, creates a temporary share link instead of passing credentials
+ * For Local Folder, whose handles no worker can use, the file itself, unread: the one an
+ * earlier try was `given`, which cannot be read any more if it was written anew since
  * Implements rate limiting to prevent API congestion
  */
-async function getProviderCredentials(provider: ProviderType, fileId: string): Promise<any> {
+async function getProviderCredentials(
+  provider: ProviderType,
+  fileId: string,
+  given?: Blob
+): Promise<any> {
   const activeProvider = unifiedCloudManager.getActiveProvider();
   if (!activeProvider || activeProvider.type !== provider) {
     throw new Error(`Active provider mismatch for download credentials: expected ${provider}`);
+  }
+  if (!activeProvider.supportsWorkerDownload) {
+    if (given) return { file: given };
+    const listed = unifiedCloudManager.getCloudVolume(fileId);
+    if (!listed) throw new Error('Cloud file not found in cache');
+    return { file: await activeProvider.downloadFile(listed) };
   }
   return activeProvider.getWorkerDownloadCredentials
     ? await activeProvider.getWorkerDownloadCredentials(fileId)
@@ -364,6 +387,9 @@ async function getProviderCredentials(provider: ProviderType, fileId: string): P
 /** The scratch file a downloaded archive is left in (`download-and-decompress`, `scratch`). */
 const SCRATCH_ARCHIVE = 'archive';
 
+/** The browser frees what a failed save has written only some 2 s later (Chromium 159). */
+const CLEARED_AWAY_MS = 3000;
+
 /**
  * The entries of a downloaded archive that was left on disk, in the shape the
  * worker used to return them: pages as Files that point into the archive (or
@@ -372,9 +398,9 @@ const SCRATCH_ARCHIVE = 'archive';
  * `release` lets go of what the page Files point at: after the volume is saved.
  */
 async function entriesOfArchiveOnDisk(
-  archive: File
+  reader: ArchiveReader,
+  onProgress: (done: number, total: number) => void
 ): Promise<{ entries: DecompressedEntry[]; release: () => Promise<void> }> {
-  const reader = await readArchive(archive);
   const pages: string[] = [];
   const small: string[] = [];
   for (const { filename } of reader.entries) {
@@ -385,9 +411,10 @@ async function entriesOfArchiveOnDisk(
     // opens those, and they are no small files to hold in memory.
     else if (/\.mokuro(\.gz)?$/i.test(filename)) small.push(filename);
   }
-  const extracted = await reader.files(pages);
   const entries: DecompressedEntry[] = [];
+  // Before the pages: nothing is held in scratch space yet if this fails.
   for (const [filename, data] of await reader.read(small)) entries.push({ filename, data });
+  const extracted = await reader.files(pages, { onProgress });
   for (const [filename, data] of extracted.files) entries.push({ filename, data });
   return { entries, release: extracted.release };
 }
@@ -527,7 +554,16 @@ export async function processVolumeData(
 async function installVolume(
   decompressedVolume: DecompressedVolume,
   placeholder: VolumeMetadata,
-  { archiveBytes, folder }: { archiveBytes?: number; folder?: PageFolder }
+  {
+    archiveBytes,
+    folder,
+    checkSaved
+  }: {
+    archiveBytes?: number;
+    folder?: PageFolder;
+    /** See `saveVolume`. */
+    checkSaved?: () => Promise<void>;
+  }
 ): Promise<void> {
   // Use unified import system to process the volume
   // This handles missing pages, image-only volumes, placeholder generation, etc.
@@ -601,17 +637,21 @@ async function installVolume(
   ) {
     // A metadata-only row is this volume's history: leave it for `saveVolume`
     // to fill in place (same uuid, same cover). Any other stale row is replaced
-    // wholesale by the save below, so it can go.
-    if (existingVolume && !isMetadataOnly(existingVolume)) {
-      await deleteVolumeCompletely(processedVolume.metadata.volumeUuid);
-    }
+    // wholesale, by the save itself: one that fails leaves the old volume whole.
+    const replaceInstalled = existingVolume !== undefined && !isMetadataOnly(existingVolume);
 
     // Save using unified database function. preserveTitles: the titles here
     // come from the cloud path / legacy .mokuro — sanitizing them would break
     // the stored-title === cloud-path identity for legacy backups (volume
     // reads as un-backed-up, renames miss its files). Legacy titles are
     // sanitized at rename time instead, when the cloud files move with them.
-    saved = await saveVolume(processedVolume, { preserveTitles: true });
+    // Never `replaceInstalled` with `checkSaved`: only a page folder has a check, and one
+    // whose volume is installed does not come here.
+    saved = await saveVolume(processedVolume, {
+      preserveTitles: true,
+      replaceInstalled,
+      checkSaved
+    });
     await dropStrandedMetadataOnlyRow(processedVolume.metadata.volumeUuid);
 
     // How big the archive we just installed was — inside this branch on
@@ -829,7 +869,7 @@ async function downloadSidecarEntries(placeholder: VolumeMetadata): Promise<Deco
   const sidecarEntries: DecompressedEntry[] = [];
   for (const sidecar of selected) {
     const blob = await provider.downloadFile(sidecar);
-    const data = await blob.arrayBuffer();
+    const data = await readSource(blob, 0, blob.size);
     const filename = sidecar.path.split('/').pop() || sidecar.path;
     const cloudSidecar = /\.mokuro(\.gz)?$/i.test(filename)
       ? listedSidecarAttestation(provider.type, sidecar, data.byteLength)
@@ -848,6 +888,7 @@ function handleDownloadError(item: QueueItem, processId: string, errorMessage: s
     progress: 0,
     status: `Error: ${errorMessage}`
   });
+  showErrorNotice(`Download failed: ${item.volumeTitle} — ${errorMessage || 'Unknown error'}`);
   queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
   removeProcessLater(processId);
 }
@@ -896,6 +937,8 @@ async function cleanupProviderDownloadCredentials(
  * - Google Drive: Workers download with OAuth token and decompress
  * - WebDAV: Workers download with Basic Auth and decompress
  * - MEGA: Workers download from share link via MEGA API and decompress
+ * - Local Folder: Workers copy the file they are handed to scratch space, in one read;
+ *   where that cannot be had, or when it came to nothing, they unpack the file where it is
  */
 async function processDownload(item: ArchiveItem, processId: string): Promise<void> {
   const provider = unifiedCloudManager.getActiveProvider();
@@ -910,146 +953,23 @@ async function processDownload(item: ArchiveItem, processId: string): Promise<vo
 
   const providerType = provider.type;
   const downloadConcurrencyLimit = provider.downloadConcurrencyLimit;
-  const supportsWorkerDownload = provider.supportsWorkerDownload;
+  const row = downloadRow(processId, providerType === 'filesystem');
 
-  if (supportsWorkerDownload) {
-    // Strategy 1: Worker handles download + decompress (Drive, WebDAV, MEGA)
-    // Estimate memory requirement (download + decompress + processing overhead)
-    // More accurate multiplier: compressed file + decompressed data + working memory
-    // Where the archive is left on disk (see `scratch` below) the worker holds a
-    // download's pieces only while writing them (WebDAV, MEGA), or the archive
-    // once (providers that receive it whole) — never its decompressed pages.
-    const onDisk = (await storesBlobsFaithfully()) && (await scratchFilesSupported());
-    const streamsToDisk = providerType === 'webdav' || providerType === 'mega';
-    const memoryRequirement = !onDisk
-      ? Math.max(fileSize * 2.8, 50 * 1024 * 1024)
-      : streamsToDisk
-        ? 64 * 1024 * 1024
-        : fileSize * 1.1 + 50 * 1024 * 1024;
+  // Estimate memory requirement (download + decompress + processing overhead)
+  // More accurate multiplier: compressed file + decompressed data + working memory
+  // Where the archive is left on disk (see `scratch` below) the worker holds a
+  // download's pieces only while writing them (WebDAV, MEGA, Local Folder), or the archive
+  // once (providers that receive it whole) — never its decompressed pages.
+  let onDisk = (await storesBlobsFaithfully()) && (await scratchFilesSupported());
+  const streamsToDisk = ['webdav', 'mega', 'filesystem'].includes(providerType);
+  const inMemory = Math.max(fileSize * 2.8, 50 * 1024 * 1024);
+  const memoryRequirement = !onDisk
+    ? inMemory
+    : streamsToDisk
+      ? 64 * 1024 * 1024
+      : fileSize * 1.1 + 50 * 1024 * 1024;
 
-    // Create worker metadata
-    const workerMetadata: WorkerVolumeMetadata = {
-      volumeUuid: item.volumeUuid,
-      driveFileId: item.cloudFileId,
-      seriesTitle: item.seriesTitle,
-      volumeTitle: item.volumeTitle,
-      driveModifiedTime: getCloudModifiedTime(item.volumeMetadata) ?? undefined,
-      driveSize: getCloudSize(item.volumeMetadata) ?? undefined
-    };
-
-    // Where the browser can import a file-backed archive by reference, the worker
-    // leaves the download on disk and nothing is decompressed into memory.
-    let scratch: ScratchLease | null = null;
-
-    // Create worker task for download+decompress
-    const task: WorkerTask = {
-      id: item.cloudFileId,
-      memoryRequirement,
-      provider: `${providerType}:download`,
-      providerConcurrencyLimit: downloadConcurrencyLimit,
-      metadata: workerMetadata,
-      // Defer credential fetching until worker is actually ready (prevents race conditions in queue ordering)
-      prepareData: async () => {
-        // Get provider credentials (for MEGA, this creates a temporary share link)
-        const credentials = await getProviderCredentials(providerType, item.cloudFileId);
-        if (onDisk) {
-          scratch = await leaseScratchDirectory(`download-${generateUUID()}`).catch(() => null);
-        }
-
-        return {
-          mode: 'download-and-decompress',
-          provider: providerType,
-          fileId: item.cloudFileId,
-          fileName: item.volumeTitle + '.cbz',
-          credentials,
-          metadata: workerMetadata,
-          ...(scratch
-            ? {
-                scratch: { directory: scratch.directory, file: SCRATCH_ARCHIVE },
-                expectedSize: fileSize
-              }
-            : {})
-        };
-      },
-      onProgress: (data) => {
-        const percent = Math.round((data.loaded / data.total) * 100);
-        progressTrackerStore.updateProcess(processId, {
-          progress: percent * 0.9, // 0-90% for download
-          status: `Downloading... ${percent}%`
-        });
-      },
-      onComplete: async (data, releaseMemory) => {
-        let releasePages: () => Promise<void> = async () => {};
-        try {
-          progressTrackerStore.updateProcess(processId, {
-            progress: 95,
-            status: 'Processing files...'
-          });
-
-          let archiveEntries: DecompressedEntry[] = data.entries;
-          if (data.archiveOnDisk && scratch) {
-            const onDisk = await entriesOfArchiveOnDisk(await scratch.open(SCRATCH_ARCHIVE));
-            archiveEntries = onDisk.entries;
-            releasePages = onDisk.release;
-          }
-
-          const sidecarEntries = await downloadSidecarEntries(item.volumeMetadata);
-          const allEntries =
-            sidecarEntries.length > 0 ? [...archiveEntries, ...sidecarEntries] : archiveEntries;
-          console.log(
-            '[Download Queue] Sidecar entries merged:',
-            sidecarEntries.map((entry) => entry.filename)
-          );
-          // Saved in here — only then may what the page Files point at go (the `finally`).
-          await processVolumeData(allEntries, item.volumeMetadata, data.archiveSize);
-
-          progressTrackerStore.updateProcess(processId, {
-            progress: 100,
-            status: 'Download complete'
-          });
-
-          queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
-          setTimeout(() => progressTrackerStore.removeProcess(processId), 3000);
-
-          // Process next item in queue
-          processQueue();
-        } catch (error) {
-          console.error(`Failed to process ${item.volumeTitle}:`, error);
-          handleDownloadError(
-            item,
-            processId,
-            error instanceof Error ? error.message : 'Unknown error'
-          );
-        } finally {
-          await releasePages();
-          await scratch?.release();
-          await cleanupProviderDownloadCredentials(provider.type, item.cloudFileId);
-          releaseMemory();
-          checkAndTerminatePool();
-        }
-      },
-      onError: async (data) => {
-        console.error(`Error downloading ${item.volumeTitle}:`, data.error);
-        await scratch?.release();
-        await cleanupProviderDownloadCredentials(provider.type, item.cloudFileId);
-        handleDownloadError(item, processId, data.error);
-        checkAndTerminatePool();
-
-        // Process next item in queue even after error
-        processQueue();
-      }
-    };
-
-    pool.addTask(task);
-    return;
-  }
-
-  // Strategy 2: Main-thread fetch + worker decompression (e.g. filesystem provider)
-  // Providers that opt out of worker download can't be reached from a worker
-  // context (FileSystemDirectoryHandle is bound to the window). Fetch the blob
-  // on the main thread inside prepareData, then hand it off to the worker's
-  // decompress-only mode — the pool keeps managing memory and concurrency.
-  const memoryRequirement = Math.max(fileSize * 2.8, 50 * 1024 * 1024);
+  // Create worker metadata
   const workerMetadata: WorkerVolumeMetadata = {
     volumeUuid: item.volumeUuid,
     driveFileId: item.cloudFileId,
@@ -1059,78 +979,129 @@ async function processDownload(item: ArchiveItem, processId: string): Promise<vo
     driveSize: getCloudSize(item.volumeMetadata) ?? undefined
   };
 
+  // Where the browser can import a file-backed archive by reference, the worker
+  // leaves the download on disk and nothing is decompressed into memory.
+  let scratch: ScratchLease | null = null;
+  let given: Blob | undefined;
+  const fileName = item.volumeTitle + '.cbz';
+
+  /**
+   * A Local Folder's file is still there, and its copy may have had the room that the
+   * volume needs: once more, from the file itself. For after everything was let go of.
+   */
+  const tryWithoutCopy = async () => {
+    await new Promise((resolve) => setTimeout(resolve, CLEARED_AWAY_MS));
+    onDisk = false;
+    task.memoryRequirement = inMemory;
+    pool.addTask(task);
+  };
+
+  // Create worker task for download+decompress
   const task: WorkerTask = {
     id: item.cloudFileId,
     memoryRequirement,
     provider: `${providerType}:download`,
     providerConcurrencyLimit: downloadConcurrencyLimit,
     metadata: workerMetadata,
+    // Defer credential fetching until worker is actually ready (prevents race conditions in queue ordering)
     prepareData: async () => {
-      const metadata = unifiedCloudManager.getCloudVolume(item.cloudFileId);
-      if (!metadata) {
-        throw new Error('Cloud file not found in cache');
-      }
-      progressTrackerStore.updateProcess(processId, {
-        progress: 0,
-        status: 'Reading file...'
-      });
-      const blob = await provider.downloadFile(metadata, (loaded, total) => {
-        if (total > 0) {
-          const percent = Math.round((loaded / total) * 90);
-          progressTrackerStore.updateProcess(processId, {
-            progress: percent,
-            status: `Reading file... ${percent}%`
-          });
-        }
-      });
-      progressTrackerStore.updateProcess(processId, {
-        progress: 90,
-        status: 'Extracting files...'
-      });
+      // Get provider credentials (for MEGA, this creates a temporary share link)
+      const credentials = await getProviderCredentials(providerType, item.cloudFileId, given);
+      given = credentials.file;
+      scratch = onDisk
+        ? await leaseScratchDirectory(`download-${generateUUID()}`).catch(() => null)
+        : null;
+
       return {
-        mode: 'decompress-only',
+        mode: 'download-and-decompress',
+        provider: providerType,
         fileId: item.cloudFileId,
-        fileName: item.volumeTitle + '.cbz',
-        blob,
-        metadata: workerMetadata
+        fileName,
+        credentials,
+        metadata: workerMetadata,
+        ...(scratch
+          ? {
+              scratch: { directory: scratch.directory, file: SCRATCH_ARCHIVE },
+              expectedSize: credentials.file?.size ?? fileSize
+            }
+          : {})
       };
     },
-    onProgress: () => {
-      // decompress-only emits no progress — status already set from prepareData
-    },
+    onProgress: ({ loaded, total, phase }) =>
+      phase === 'unpacking' ? row.unpacked(loaded, total) : row.arrived(loaded, total),
     onComplete: async (data, releaseMemory) => {
+      let releasePages: () => Promise<void> = async () => {};
+      let again = false;
+      // Unpacking and saving: nothing but this device's own storage is read and written.
+      let storing = false;
       try {
-        progressTrackerStore.updateProcess(processId, {
-          progress: 95,
-          status: 'Processing files...'
-        });
+        let archiveEntries: DecompressedEntry[] = data.entries;
+        if (data.archiveOnDisk && scratch) {
+          // Under its own name, by which what is wrong with it is told.
+          const archive = new File([await scratch.open(SCRATCH_ARCHIVE)], fileName);
+          const reader = await readArchive(archive);
+          storing = true;
+          const unpacked = await entriesOfArchiveOnDisk(reader, row.unpacked);
+          archiveEntries = unpacked.entries;
+          releasePages = unpacked.release;
+          storing = false;
+        }
+
+        row.besides();
         const sidecarEntries = await downloadSidecarEntries(item.volumeMetadata);
         const allEntries =
-          sidecarEntries.length > 0 ? [...data.entries, ...sidecarEntries] : data.entries;
+          sidecarEntries.length > 0 ? [...archiveEntries, ...sidecarEntries] : archiveEntries;
+        console.log(
+          '[Download Queue] Sidecar entries merged:',
+          sidecarEntries.map((entry) => entry.filename)
+        );
+        row.saving();
+        storing = true;
+        // Saved in here — only then may what the page Files point at go (the `finally`).
         await processVolumeData(allEntries, item.volumeMetadata, data.archiveSize);
-        progressTrackerStore.updateProcess(processId, {
-          progress: 100,
-          status: 'Download complete'
-        });
+
+        row.done();
+
         queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
         setTimeout(() => progressTrackerStore.removeProcess(processId), 3000);
+
+        // Process next item in queue
         processQueue();
       } catch (error) {
         console.error(`Failed to process ${item.volumeTitle}:`, error);
-        handleDownloadError(
-          item,
-          processId,
-          error instanceof Error ? error.message : 'Unknown error'
-        );
+        // Whatever it was: a full device shows itself in many ways.
+        again =
+          storing &&
+          !!data.archiveOnDisk &&
+          providerType === 'filesystem' &&
+          !(error instanceof ArchiveRefusedError);
+        if (again) row.waiting();
+        else {
+          row.stop();
+          handleDownloadError(item, processId, messageOf(error, storing));
+        }
       } finally {
+        await releasePages();
+        await scratch?.release();
+        await cleanupProviderDownloadCredentials(provider.type, item.cloudFileId);
         releaseMemory();
-        checkAndTerminatePool();
+        if (again) await tryWithoutCopy();
+        else checkAndTerminatePool();
       }
     },
     onError: async (data) => {
       console.error(`Error downloading ${item.volumeTitle}:`, data.error);
-      handleDownloadError(item, processId, data.error);
+      const noRoom = data.kind === 'no-room';
+      const again = noRoom && onDisk && providerType === 'filesystem';
+      if (again) row.waiting();
+      else row.stop();
+      await scratch?.release();
+      await cleanupProviderDownloadCredentials(provider.type, item.cloudFileId);
+      if (again) return tryWithoutCopy();
+      handleDownloadError(item, processId, noRoom ? NO_SPACE : data.error);
       checkAndTerminatePool();
+
+      // Process next item in queue even after error
       processQueue();
     }
   };
@@ -1146,45 +1117,59 @@ async function processFolderDownload(
   item: Extract<QueueItem, { source: 'folder' }>,
   processId: string
 ): Promise<void> {
+  const row = downloadRow(processId, item.cloudProvider === 'filesystem');
+  let storing = false;
   try {
     const provider = unifiedCloudManager.getActiveProvider();
     if (!provider) throw new Error('No cloud provider authenticated');
     const { downloadPageFolder } = await import('./page-folder-download');
-    const downloaded = await downloadPageFolder(provider, item.volumeMetadata, (done, total) =>
-      progressTrackerStore.updateProcess(processId, {
-        progress: (done / total) * 90,
-        status: `Downloading... ${done} of ${total} pages`
-      })
-    );
-    progressTrackerStore.updateProcess(processId, {
-      progress: 95,
-      status: 'Processing files...'
+    const downloaded = await downloadPageFolder(provider, item.volumeMetadata, row.pages);
+    row.saving();
+    storing = true;
+    const checkPages = () => assertReadable(downloaded.sources);
+    await installVolume(downloaded.volume, item.volumeMetadata, {
+      folder: downloaded.folder,
+      checkSaved: downloaded.checkSaved ? checkPages : undefined
+    }).catch(async (error) => {
+      // Where the save copies the files of the folder, one that is gone fails it by any name.
+      if (!isQuotaError(error)) await checkPages();
+      throw error;
     });
-    await installVolume(downloaded.volume, item.volumeMetadata, { folder: downloaded.folder });
     // Not before: until the save the kept pages are all a next try would have.
     await downloaded.endStream();
-    progressTrackerStore.updateProcess(processId, { progress: 100, status: 'Download complete' });
+    row.done();
     queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
     removeProcessLater(processId);
   } catch (error) {
     console.error(`Failed to download the pages of ${item.volumeTitle}:`, error);
-    const message = messageOf(error);
-    handleDownloadError(item, processId, message);
-    // The row is folded away, and what to do next is in the message.
-    showSnackbar(`${item.volumeTitle}: ${message}`, 8000);
+    // Of a Local Folder some pages are read only now: that they cannot be is not for want of space.
+    const unreadable = error instanceof ArchiveUnreadableError;
+    handleDownloadError(item, processId, messageOf(error, storing && !unreadable));
   } finally {
+    row.stop();
     checkAndTerminatePool();
     processQueue();
   }
 }
 
-function messageOf(error: unknown): string {
-  // Dexie wraps what ended a transaction.
-  const { name, inner } = (error ?? {}) as { name?: string; inner?: { name?: string } };
-  if (name === 'QuotaExceededError' || inner?.name === 'QuotaExceededError') {
-    return 'Not enough space on this device.';
+const NO_SPACE = 'Not enough space on this device, so the volume was not added.';
+
+/** The browser's own errors, also as Dexie hands them on, and pages it cannot give back. */
+const isBrowserError = (error: unknown) =>
+  error instanceof DOMException ||
+  error instanceof ArchiveUnreadableError ||
+  (error instanceof Error && 'inner' in error);
+
+/**
+ * `storing`: it happened while only this device's own storage was at work. A full disk
+ * has a dozen names there, none of which says so.
+ */
+function messageOf(error: unknown, storing: boolean): string {
+  if (isQuotaError(error)) return NO_SPACE;
+  if (storing && isBrowserError(error)) {
+    return 'The volume could not be saved. This device may be out of space.';
   }
-  return error instanceof Error ? error.message : 'Unknown error';
+  return (error as Partial<Error> | null)?.message || 'Unknown error';
 }
 
 /**

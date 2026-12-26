@@ -22,6 +22,7 @@
   import { providerManager } from '#lib/util/sync/index.js';
   import { queueVolumesFromCloudFiles } from '#lib/util/download-queue.js';
   import { cacheManager } from '#lib/util/sync/cache-manager.js';
+  import { notListed } from '#lib/util/sync/not-listed.js';
   import { isFilesystemProviderSupported } from '#lib/util/sync/providers/filesystem/feature-detect.js';
   import { PROVIDER_LABELS } from '#lib/util/sync/provider-display.js';
   import { isLoginCancelled } from '#lib/util/sync/provider-interface.js';
@@ -72,6 +73,13 @@
   // Use active_cloud_provider key (via currentProviderType) for UI state
   // This properly clears on logout unlike hasStoredCredentials
   let currentProvider = $derived<ProviderType | null>($providerStatusStore.currentProviderType);
+  // "Action Required" and "Initializing..." already say why nothing syncs.
+  let showNotSynced = $derived.by(() => {
+    const status = currentProvider && $providerStatusStore.providers[currentProvider];
+    return (
+      !!status && $notListed === currentProvider && status.isAuthenticated && !status.needsAttention
+    );
+  });
 
   // A WebDAV session flagged for attention but NOT authenticated has no usable
   // connection (its password was rejected or cleared, and we no longer fall
@@ -999,7 +1007,7 @@
       <div class="flex flex-col items-center justify-center gap-6">
         <div class="w-full max-w-3xl">
           <!-- Header with provider name and logout -->
-          <div class="mb-6 flex items-center justify-between">
+          <div class="mb-1 flex items-center justify-between">
             <div class="flex items-center gap-3">
               <h2 class="text-3xl font-semibold">{providerNames[currentProvider]}</h2>
               {#if $providerStatusStore.providers[currentProvider]?.needsAttention}
@@ -1025,6 +1033,15 @@
               {/if}
             </div>
           </div>
+
+          <!-- Always there, one line high: nothing below it moves when the note comes or goes. -->
+          <p
+            role="status"
+            data-testid="sync-note"
+            class="mb-2 min-h-5 text-sm text-yellow-600 dark:text-yellow-400"
+          >
+            {#if showNotSynced}<span>Not synced: could not list the cloud library</span>{/if}
+          </p>
 
           {#if currentProvider === 'filesystem' && filesystemNeedsReconnect}
             <Alert color="yellow" class="mb-4">

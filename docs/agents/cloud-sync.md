@@ -13,7 +13,7 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
 | MEGA         | Email/password (+ optional 2FA)                                    | Full support          |
 | WebDAV       | URL + credentials                                                  | Full support          |
 | OneDrive     | MSAL (OAuth2 auth code + PKCE)                                     | Full support          |
-| Local Folder | Directory picker (no account)                                      | Desktop Chromium only |
+| Local Folder | Directory picker (no account)                                      | Chromium, Android too |
 
 **Architecture:**
 
@@ -126,6 +126,12 @@ something calls `providerManager.updateStatus()`. A provider that changes its ow
 `notifyStatusChanged`, OneDrive's `setNeedsAttention`, MEGA's `markSessionExpired`); the
 interop rig's `providerStatus()` reads the store as published, so a flag kept to itself
 fails the rig as the user would miss it.
+
+**A sync that could not list the library says so on the cloud screen**
+(`notListed`, `util/sync/not-listed.ts`): it wrote nothing, and a background
+sync has no other way to tell. The sync sets it, the next one that lists clears
+it, and so do a connect and a sign-out (`cacheManager`). The line keeps its
+height while empty, so nothing below it moves.
 
 **mokuro-bunko specifics** (the WebDAV provider against a bunko server):
 

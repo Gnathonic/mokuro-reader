@@ -15,7 +15,7 @@ import { isUploadUnfinished } from './unfinished-uploads';
 
 type NamedPage = Pick<Page, 'img_path'>;
 
-/** `listPages` cannot say that bytes arrive. */
+/** Only Local Folder says that it is still at work; elsewhere this is for the whole listing. */
 const LISTING_MS = 60_000;
 const SIDECAR_MS = 20_000;
 /**
@@ -43,8 +43,8 @@ export async function holdsEveryPage(
   volumeUuid?: string
 ): Promise<'yes' | 'no' | 'unknown'> {
   if (isUploadUnfinished(provider, folder.path)) return 'no';
-  const pages = await withStallTimer(provider.type, undefined, LISTING_MS, (signal) =>
-    libraryOf(provider).pages.listPages(folder, { signal })
+  const pages = await withStallTimer(provider.type, undefined, LISTING_MS, (signal, onBytes) =>
+    libraryOf(provider).pages.listPages(folder, { signal, onBytes })
   );
   if (pages.length === 0 || pages.some((page) => page.size === 0)) return 'no';
   const bytes = pages.reduce((sum, page) => sum + page.size, 0);

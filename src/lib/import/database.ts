@@ -14,7 +14,7 @@ import { deleteLayersOfVolume, layerTables } from '#lib/catalog/layer-store.js';
 import { requestPersistentStorage } from '#lib/util/upload.js';
 import { sanitizeTitleSegment } from '#lib/util/sanitize-title.js';
 import type { ProcessedVolume } from './types';
-import type { StreamMarker, VolumeMetadata } from '#lib/types/index.js';
+import type { StreamMarker, VolumeMetadata, VolumeOCR } from '#lib/types/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 
@@ -118,7 +118,20 @@ export async function saveVolume(
   volume: ProcessedVolume,
   options?: {
     preserveTitles?: boolean;
+    /**
+     * Take the place of an installed volume with this uuid, layers included. In
+     * the save's own transaction, so a save that fails leaves the old one whole.
+     */
+    replaceInstalled?: boolean;
     beforeWrite?: (row: VolumeMetadata) => Promise<void>;
+    /**
+     * Runs once the volume is stored, before anything goes by that. If it throws, the
+     * save is taken back and fails with that error: the volume's row is what it was, or
+     * none. For pages that are files somebody else may write to: the browser copies them
+     * during the save and does not notice when one changes meanwhile. Not together with
+     * `replaceInstalled`: what was replaced would not come back.
+     */
+    checkSaved?: () => Promise<void>;
   }
 ): Promise<SavedVolumeData> {
   const { metadata, ocrData, fileData } = volume;
@@ -184,16 +197,32 @@ export async function saveVolume(
   // Write to all 3 tables atomically. A `beforeWrite` check reads the series
   // tables too, so they join the transaction only then.
   const beforeWrite = options?.beforeWrite;
-  const tables = beforeWrite
-    ? [db.volumes, db.volume_ocr, db.volume_files, db.series_metadata, db.series_index]
-    : [db.volumes, db.volume_ocr, db.volume_files];
+  const replaceInstalled = options?.replaceInstalled === true;
+  const tables = [
+    db.volumes,
+    db.volume_ocr,
+    db.volume_files,
+    ...(beforeWrite ? [db.series_metadata, db.series_index] : []),
+    ...(replaceInstalled ? layerTables(db) : [])
+  ];
   let endedStream: StreamMarker | undefined;
+  let before: { row?: VolumeMetadata; ocr?: VolumeOCR } = {};
   await db.transaction('rw', tables, async () => {
+    if (replaceInstalled) {
+      const old = await db.volumes.get(canonicalVolumeUuid);
+      if (old && isVolumeInstalled(old)) {
+        endedStream = old.stream;
+        await deleteRowsOf(canonicalVolumeUuid);
+      }
+    }
+
     const [existingVolume, existingOcr, existingFiles] = await Promise.all([
       db.volumes.get(canonicalVolumeUuid),
       db.volume_ocr.get(canonicalVolumeUuid),
       db.volume_files.get(canonicalVolumeUuid)
     ]);
+
+    before = { row: existingVolume, ocr: existingOcr };
 
     // An INSTALLED row is a real duplicate. A metadata-only row is not: this
     // save is the reinstall, and it fills that row.
@@ -261,6 +290,13 @@ export async function saveVolume(
     });
   });
 
+  try {
+    await options?.checkSaved?.();
+  } catch (error) {
+    await takeBackSave(canonicalVolumeUuid, before);
+    throw error;
+  }
+
   await dropPagesOf(endedStream);
 
   // Import-time thumbnail generation can fail for some files.
@@ -282,6 +318,18 @@ export async function saveVolume(
   // only ever no-oped. Cloud downloads nominate from `download-queue.ts`,
   // and the listing-load sweep remains the catch-all for installed volumes.
   return { metadata: volumeMetadata, ocrPages: pagesForDb };
+}
+
+/** The row as it was, not merely `metadata_only`: with its own cover, counts and stream. */
+async function takeBackSave(
+  volumeUuid: string,
+  before: { row?: VolumeMetadata; ocr?: VolumeOCR }
+): Promise<void> {
+  await db.transaction('rw', [db.volumes, db.volume_ocr, db.volume_files], async () => {
+    await db.volume_files.delete(volumeUuid);
+    await (before.row ? db.volumes.put(before.row) : db.volumes.delete(volumeUuid));
+    await (before.ocr ? db.volume_ocr.put(before.ocr) : db.volume_ocr.delete(volumeUuid));
+  });
 }
 
 /**
@@ -317,9 +365,7 @@ export async function removeVolumeFiles(volumeUuid: string): Promise<void> {
  *
  * Removes all data for a volume from every table that holds any (the three
  * volume tables and both layer tables) atomically — the row included, so nothing is left to attach history to. Used by the delete
- * confirmations when the user also asked to forget the stats, and by the
- * download queue's replace-before-resave (which writes a fresh row straight
- * afterwards).
+ * confirmations when the user also asked to forget the stats.
  *
  * @param volumeUuid - The volume UUID to delete
  * @param when - Asked inside the transaction, with the row as it is now. False
@@ -338,15 +384,20 @@ export async function deleteVolumeCompletely(
       const row = await db.volumes.get(volumeUuid);
       if (when && !(row && when(row))) return;
       endedStream = row?.stream;
-      await db.volumes.delete(volumeUuid);
-      await db.volume_ocr.delete(volumeUuid);
-      await db.volume_files.delete(volumeUuid);
-      // Layers are OCR, not pages: they go only when the volume itself goes
-      // (`removeVolumeFiles` keeps them, like the row and its history).
-      // Metadata AND pages rows: an orphaned pages row is a volume of OCR that
-      // nothing would ever list or delete again.
-      await deleteLayersOfVolume(db, volumeUuid);
+      await deleteRowsOf(volumeUuid);
     }
   );
   await dropPagesOf(endedStream);
+}
+
+/** Within the caller's transaction, which spans the volume tables and both layer tables. */
+async function deleteRowsOf(volumeUuid: string): Promise<void> {
+  await db.volumes.delete(volumeUuid);
+  await db.volume_ocr.delete(volumeUuid);
+  await db.volume_files.delete(volumeUuid);
+  // Layers are OCR, not pages: they go only when the volume itself goes
+  // (`removeVolumeFiles` keeps them, like the row and its history).
+  // Metadata AND pages rows: an orphaned pages row is a volume of OCR that
+  // nothing would ever list or delete again.
+  await deleteLayersOfVolume(db, volumeUuid);
 }

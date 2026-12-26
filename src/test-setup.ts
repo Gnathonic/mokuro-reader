@@ -230,7 +230,13 @@ class MockWorker {
       try {
         await inflateEntries(message, deliver, gate);
       } catch (error) {
-        deliver({ type: 'error', fileId: message.fileId, error: String(error) });
+        const { name, message: reason } = error as Error;
+        deliver({
+          type: 'error',
+          fileId: message.fileId,
+          error: reason,
+          ...(name === 'ArchiveUnreadableError' ? { unreadable: true } : {})
+        });
       }
     })();
   }

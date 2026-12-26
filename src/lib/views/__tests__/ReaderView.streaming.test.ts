@@ -20,9 +20,11 @@ const h = vi.hoisted(() => ({
   checked: vi.fn(async (_uuid: string) => {}),
   started: vi.fn(),
   signInAgain: vi.fn(),
+  watched: [] as { uuid: string; tell: () => void; ended: boolean }[],
   catalog: undefined as unknown as Writable<Record<string, VolumeMetadata> | undefined>,
   opening: undefined as unknown as Writable<StreamOpening | null>,
-  status: undefined as unknown as Writable<{ needsAttention: boolean } | null>
+  status: undefined as unknown as Writable<{ needsAttention: boolean } | null>,
+  provider: undefined as unknown as Writable<string>
 }));
 
 vi.mock('#lib/catalog/index.js', () => ({
@@ -43,6 +45,11 @@ vi.mock('#lib/catalog/open-volume.js', () => ({
         reject(signal.reason);
       });
     });
+  },
+  whenOutdated: (uuid: string, tell: () => void) => {
+    const watch = { uuid, tell, ended: false };
+    h.watched.push(watch);
+    return () => (watch.ended = true);
   }
 }));
 vi.mock(
@@ -60,7 +67,11 @@ vi.mock('#lib/util/sync/foreground-sync.js', () => ({ foregroundSync: { request:
 vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
   unifiedCloudManager: { getActiveProvider: () => null }
 }));
-vi.mock('#lib/util/sync/provider-manager.js', () => ({ activeProviderType: writable('webdav') }));
+vi.mock('#lib/util/sync/provider-manager.js', () => ({
+  get activeProviderType() {
+    return (h.provider ??= writable('webdav'));
+  }
+}));
 vi.mock('#lib/util/sync/active-provider-status.js', () => ({
   get activeProviderStatus() {
     return (h.status ??= writable(null));
@@ -101,12 +112,14 @@ function fail(error: string) {
 beforeEach(() => {
   routed = `volume-${++id}-`;
   h.opens.length = 0;
+  h.watched.length = 0;
   h.checked.mockClear();
   h.started.mockClear();
   h.signInAgain.mockClear();
   h.catalog?.set({});
   h.opening?.set(null);
   h.status?.set(null);
+  h.provider?.set('webdav');
 });
 afterEach(cleanup);
 
@@ -152,6 +165,29 @@ describe('ReaderView', () => {
       expect(reader()).toBeDefined();
     }
   );
+
+  it('opens again what turns out to be another volume by now, and nothing that was not opened', async () => {
+    await open();
+    expect(h.watched).toEqual([]);
+    h.catalog.set({ [routed]: { volume_uuid: routed, metadata_only: true } as VolumeMetadata });
+    h.opens[0].resolve({ uuid: routed });
+    await settle();
+    expect(h.watched.map(({ uuid, ended }) => [uuid, ended])).toEqual([[routed, false]]);
+    h.watched[0].tell();
+    await settle();
+    expect(reader()).toBeUndefined();
+    expect(h.watched[0].ended).toBe(true);
+    expect(h.opens).toHaveLength(2);
+    h.opens[1].resolve({ uuid: routed });
+    await settle();
+    expect(reader()?.dataset.opened).toBe('true');
+
+    cleanup();
+    expect(h.watched[1].ended).toBe(true);
+    h.catalog.set(installed(routed));
+    await open();
+    expect(h.watched).toHaveLength(2);
+  });
 
   it('leaves the screens of a volume that cannot be streamed to the reader', async () => {
     await open();
@@ -263,6 +299,25 @@ describe('ReaderView', () => {
     h.status.set({ needsAttention: false });
     await settle();
     expect(h.opens).toHaveLength(2);
+  });
+
+  it('asks for access to a folder, not for a sign-in: there is no account', async () => {
+    h.provider.set('filesystem');
+    h.status.set({ needsAttention: true });
+    await open();
+    await fail('Chrome needs your permission again to read the folder “Manga”.');
+    expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Allow access' }));
+    expect(h.signInAgain).toHaveBeenCalledExactlyOnceWith('filesystem');
+    h.status.set({ needsAttention: false });
+    await settle();
+    // Shown at once now: the user has just tapped, and waits for something to happen.
+    expect(document.querySelector('.slow')).toBeNull();
+    expect(screen.getByText('Opening from Local Folder…')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    h.opens[1].resolve({ uuid: routed });
+    await settle();
+    expect(begun().started).toEqual([routed]);
   });
 
   it('opens again, once, when that sign-in was over before it failed', async () => {

@@ -117,6 +117,8 @@ Rules:
   way (`reconcileMissingMetadataFiles`) — closes the hole left by libraries
   uploaded before this feature existed, or connected before their facts were
   ever set. The root `catalog.json` gets the same treatment when missing outright.
+- The entry backfill (`series-backfill.ts`) awaits `provider.whenIdle?.()` before each volume: a Local Folder on
+  Android works its calls off one after another, and a page would wait for them.
 - **Page folders** (`streaming.md`) count as volumes for reading, and for what a
   write keeps: the prune's title set (`cloudVolumeTitlesFor`), the index refresh,
   `materializeSeriesVolumes`. They are never a REASON to write: the reconcile, the
@@ -126,8 +128,9 @@ Rules:
   entries out again, and the two would rewrite the files for ever. The cleanup
   keeps `series.json` while the folder holds a page folder.
 - **The listing before a write** (`ensureFreshCloudListing([series])`): the whole
-  library, or Drive's feed. While the library holds a page folder, on other
-  providers: the root and the series written, shared by a burst for 30 s. A
+  library, or Drive's feed. On Local Folder, and on the other providers while the
+  library holds a page folder: the root and the series written, shared by a burst
+  for 30 s (a whole listing on a phone slowed the next import down fourfold). A
   failed listing writes nothing.
 - **Cached** in the `series_index` Dexie table with the cloud file's
   `size`/`modifiedTime`. After every cloud listing, `series-index-sync.ts`

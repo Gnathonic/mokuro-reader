@@ -69,6 +69,7 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
     writeSeriesFile,
     refreshSeriesIndexesInBackground,
     getDefaultProvider: () => null,
+    refreshesSeriesAlone: () => false,
     // Identity, as the real one is for a series the cloud does not hold.
     resolveCloudFolderTitle: (title: string) => resolveCloudFolderTitle(title),
     // Queueing a volume kicks off `processQueue` in the background. Without

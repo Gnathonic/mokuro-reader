@@ -58,7 +58,8 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
     writeSeriesFile,
     cloudVolumeTitlesFor,
     fetchAllCloudVolumes,
-    getAllCloudVolumes
+    getAllCloudVolumes,
+    refreshesSeriesAlone: () => false
   }
 }));
 

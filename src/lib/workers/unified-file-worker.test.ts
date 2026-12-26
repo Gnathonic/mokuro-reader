@@ -5,7 +5,9 @@
  * is told were sent — is pinned here, not only in `volume-upload-order.ts`.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fullDisk } from '#lib/import/__tests__/helpers/full-disk.js';
 import { deflatedZeros, zipBytes, type RawEntry } from '#lib/import/__tests__/helpers/raw-zip.js';
+import { failingAfter } from '#lib/import/__tests__/helpers/failing-file.js';
 
 const uploadFile = vi.fn();
 const downloadFile = vi.fn();
@@ -17,9 +19,21 @@ vi.mock('#lib/util/compress-volume.js', () => ({
   generateVolumeSidecarsFromDb: (...args: unknown[]) => generateVolumeSidecarsFromDb(...args)
 }));
 
-vi.mock('./cloud-providers', () => ({
-  getWorkerCloudProvider: () => ({ uploadFile, downloadFile })
+const createScratchWriter = vi.fn();
+vi.mock('#lib/import/archive-scratch.js', async (original) => ({
+  ...(await original<object>()),
+  createScratchWriter: (...args: unknown[]) => createScratchWriter(...args)
 }));
+
+vi.mock('./cloud-providers', async (original) => {
+  const real = await original<typeof import('./cloud-providers')>();
+  return {
+    getWorkerCloudProvider: (provider: 'filesystem' | 'webdav') =>
+      provider === 'filesystem'
+        ? real.getWorkerCloudProvider(provider)
+        : { uploadFile, downloadFile }
+  };
+});
 
 const layer = (layerId: string) => ({
   layerId,
@@ -148,8 +162,8 @@ describe('unified-file-worker compress-from-db backup', () => {
 });
 
 /**
- * The download lanes that unpack in memory: Local Folder, and every provider
- * where the browser gives no scratch file (Safari and iOS).
+ * The download lanes that unpack in memory, where the browser gives no scratch
+ * file (Safari and iOS, a private window) or has no room for one.
  */
 describe('unified-file-worker unpacking a download in memory', { timeout: 30_000 }, () => {
   const MiB = 2 ** 20;
@@ -185,14 +199,20 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     return end() as unknown as Done;
   }
 
+  const sendFile = (file: Blob, rest = {}) =>
+    send({
+      mode: 'download-and-decompress',
+      provider: 'filesystem',
+      fileId: 'f',
+      fileName: 'x.cbz',
+      credentials: { file },
+      ...rest
+    });
+
   const LANES: [string, (bytes: Uint8Array<ArrayBuffer>) => Promise<Done>][] = [
+    ['Local Folder', (bytes) => sendFile(new File([bytes], 'x.cbz'))],
     [
-      'decompress-only',
-      (bytes) =>
-        send({ mode: 'decompress-only', fileId: 'f', fileName: 'x.cbz', blob: new Blob([bytes]) })
-    ],
-    [
-      'download-and-decompress',
+      'a cloud provider',
       (bytes) => {
         downloadFile.mockResolvedValue(bytes.buffer);
         return send({
@@ -219,6 +239,27 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     }
   ];
 
+  it.each([
+    ['fails', 'NotReadableError'],
+    ['ends early', undefined]
+  ])(
+    'Local Folder: an archive whose reading %s part-way is refused, not handed over in part',
+    async (_, error) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const pages = Array.from({ length: 12 }, (_, i) => ({
+        name: `a/${String(i).padStart(3, '0')}.png`,
+        data: new Uint8Array(5000).fill(i)
+      }));
+      const bytes = zipBytes(pages);
+      expect(await sendFile(failingAfter(bytes, bytes.length / 2, error))).toMatchObject({
+        type: 'error',
+        unreadable: true,
+        error: expect.stringMatching(/^Could not read all pages/)
+      });
+      vi.mocked(console.error).mockRestore();
+    }
+  );
+
   it.each(LANES)('%s: hands over what the archive holds', async (_, unpack) => {
     const bytes = zipBytes([...good, { name: '__MACOSX/a/._001.png', data: text('x') }]);
     const done = await unpack(bytes);
@@ -228,6 +269,134 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
       ['a/001.png', 'stored page'],
       ['a/002.png', 'packed page']
     ]);
+  });
+
+  it.each(LANES)('%s: counts the files it unpacks', async (_, unpack) => {
+    await unpack(zipBytes(good));
+    const told = posted.filter((m) => m.type === 'progress' && m.phase === 'unpacking');
+    expect(told.at(-1)).toMatchObject({ fileId: 'f', loaded: 2, total: 2 });
+  });
+
+  it('Local Folder: is unpacked from the file itself, of which no copy is held', async () => {
+    // A small file is read whole for its listing.
+    const page = { name: 'a/003.png', data: new Uint8Array(200_000) };
+    const file = new File([zipBytes([...good, page])], 'x.cbz');
+    const whole = { stream: vi.spyOn(file, 'stream'), arrayBuffer: vi.spyOn(file, 'arrayBuffer') };
+    expect((await sendFile(file)).entries).toHaveLength(3);
+    expect(whole.stream).not.toHaveBeenCalled();
+    expect(whole.arrayBuffer).not.toHaveBeenCalled();
+    // Nothing was read ahead of the unpacking, so nothing says so.
+    expect(posted.filter((m) => m.type === 'progress' && !m.phase)).toEqual([]);
+  });
+
+  describe('Local Folder, with scratch space', () => {
+    const scratch = { scratch: { directory: 'd', file: 'archive' }, expectedSize: 1 };
+    const discard = vi.fn(async () => {});
+    const writer = (write: (chunk: Uint8Array, at: number) => void) =>
+      createScratchWriter.mockResolvedValue({
+        create: async () => ({ write, close: () => {} }),
+        discard
+      });
+    beforeEach(() => {
+      discard.mockClear();
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    it('is copied there and not unpacked here', async () => {
+      let size = 0;
+      writer((chunk) => (size += chunk.byteLength));
+      const bytes = zipBytes(good);
+      const done = await sendFile(new File([bytes], 'x.cbz'), scratch);
+      expect(done).toMatchObject({ archiveOnDisk: true, entries: [], archiveSize: bytes.length });
+      expect(size).toBe(bytes.length);
+    });
+
+    it('says so when there is no room for the copy, and unpacks nothing here', async () => {
+      // The browser had said that there is room: it goes by the size of the disk.
+      writer(() => {
+        throw new DOMException('No space available for this operation', 'QuotaExceededError');
+      });
+      const file = new File([zipBytes(good)], 'x.cbz');
+      expect(await sendFile(file, scratch)).toMatchObject({ type: 'error', kind: 'no-room' });
+      expect(discard).toHaveBeenCalledTimes(1);
+
+      createScratchWriter.mockRejectedValue(new Error('no scratch files here'));
+      expect(await sendFile(file, scratch)).toMatchObject({ type: 'error', kind: 'no-room' });
+    });
+
+    it('fails with any other fault of the copy', async () => {
+      writer(() => {
+        throw new Error('the file changed');
+      });
+      const done = await sendFile(new File([zipBytes(good)], 'x.cbz'), scratch);
+      expect(done).toMatchObject({ type: 'error', error: 'the file changed' });
+      expect(done).not.toHaveProperty('kind');
+      expect(discard).toHaveBeenCalled();
+    });
+  });
+
+  it('a cloud provider: a full disk ends the download, there is no file to go back to', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    downloadFile.mockRejectedValue(new DOMException('No space', 'QuotaExceededError'));
+    createScratchWriter.mockResolvedValue({
+      create: async () => ({ write: () => {}, close: () => {} }),
+      discard: async () => {}
+    });
+    const done = await send({
+      mode: 'download-and-decompress',
+      provider: 'webdav',
+      fileId: 'f',
+      fileName: 'x.cbz',
+      credentials: {},
+      scratch: { directory: 'd', file: 'archive' }
+    });
+    expect(done).toMatchObject({ type: 'error', kind: 'no-room' });
+    expect(downloadFile).toHaveBeenCalledTimes(1);
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it('a cloud provider: is unpacked in memory where no scratch file can be made', async () => {
+    downloadFile.mockResolvedValue(zipBytes(good).buffer);
+    createScratchWriter.mockRejectedValue(new Error('no scratch files here'));
+    const done = await send({
+      mode: 'download-and-decompress',
+      provider: 'webdav',
+      fileId: 'f',
+      fileName: 'x.cbz',
+      credentials: {},
+      scratch: { directory: 'd', file: 'archive' }
+    });
+    expect(done.entries).toHaveLength(2);
+  });
+
+  it.each([
+    ['goes away', 'stored', 0, 0],
+    ['goes away', 'packed', 8, 0],
+    ['is cut short', 'stored', 0, 20_000],
+    ['is cut short', 'packed', 8, 20_000]
+  ])('Local Folder: no part of an archive that %s (%s pages)', async (_, __, method, left) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const pages = Array.from({ length: 12 }, (_, i) => {
+      const data = crypto.getRandomValues(new Uint8Array(5000));
+      return method === 0
+        ? { name: `${i}.png`, data }
+        : { name: `${i}.png`, data: deflateRawSync(data), method, declared: data.length };
+    });
+    const bytes = zipBytes(pages);
+    const file = new File([bytes], 'x.cbz');
+    const unreadable = failingAfter(bytes, 0, 'NotReadableError').slice(1, 2);
+    const { slice } = file;
+    let reads = 0;
+    // The listing and the first pages were read by then. What is left of it can still be.
+    file.slice = (start = 0, end = bytes.length) =>
+      reads++ < 6 || end <= left ? slice.call(file, start, end) : unreadable;
+    const done = await sendFile(file);
+    expect(done).toMatchObject({
+      type: 'error',
+      error: 'Could not read all pages, so the volume was not added. Try again.'
+    });
+    vi.mocked(console.error).mockRestore();
   });
 
   it.each(LANES)('%s: refuses what a disk has room for and memory has not', async (_, unpack) => {
@@ -258,6 +427,24 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     expect(done.type).toBe('error');
     expect(done.error).toMatch(/^Unpacks to far too much: "x\.cbz"/);
     expect(inflater).not.toHaveBeenCalled();
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it.each(LANES)('%s: refuses an archive of which no page can be unpacked', async (_, unpack) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const data = new Uint8Array(1000).fill(7);
+    const damaged = { name: 'a/001.png', data, method: 8, declared: 5000 };
+    const words = { type: 'error', error: expect.stringMatching(/^No readable pages: .*"x\.cbz"/) };
+    expect(await unpack(zipBytes([damaged]))).toMatchObject(words);
+    // Its text alone is no volume.
+    expect(await unpack(zipBytes([damaged, { name: 'a.mokuro', data }]))).toMatchObject(words);
+    expect(await unpack(zipBytes([{ ...damaged, encrypted: true }]))).toMatchObject({
+      type: 'error',
+      error: expect.stringMatching(/^Protected with a password: "x\.cbz"/)
+    });
+    // One page that can be, or none in it at all: as ever.
+    expect((await unpack(zipBytes([damaged, ...good.slice(1)]))).entries).toHaveLength(1);
+    expect((await unpack(zipBytes([{ name: 'a.mokuro', data }]))).entries).toHaveLength(1);
     vi.mocked(console.error).mockRestore();
   });
 
@@ -292,6 +479,61 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     // A few pieces of the 2 MB settle it; the rest is never unpacked.
     expect(given).toBeGreaterThan(0);
     expect(given).toBeLessThan(data.byteLength / 4);
+    vi.mocked(console.error).mockRestore();
+  });
+});
+
+/** The lane that leaves a download on disk, when the disk fills up on the way. */
+describe('unified-file-worker saving a download to a full disk', () => {
+  beforeEach(async () => {
+    const real = await vi.importActual<typeof import('#lib/import/archive-scratch.js')>(
+      '#lib/import/archive-scratch.js'
+    );
+    createScratchWriter.mockImplementation(
+      real.createScratchWriter as (...args: unknown[]) => unknown
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    downloadFile.mockReset();
+  });
+
+  const pieces = [new Uint8Array(4).fill(1), new Uint8Array(4).fill(2), new Uint8Array(4).fill(3)];
+
+  it.each([
+    [
+      'piece by piece',
+      async ({ sink }: { sink: { write(chunk: Uint8Array, at: number): void } }) => {
+        pieces.forEach((piece, i) => sink.write(piece, i * 4));
+        return new ArrayBuffer(0);
+      }
+    ],
+    ['in one piece', async () => new ArrayBuffer(12)]
+  ])('fails, and leaves nothing behind: %s', async (_, download) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { directory, removed } = fullDisk();
+    vi.stubGlobal('navigator', { storage: { getDirectory: async () => directory } });
+    downloadFile.mockImplementation(download);
+    posted.length = 0;
+    self.dispatchEvent(
+      new MessageEvent('message', {
+        data: {
+          mode: 'download-and-decompress',
+          provider: 'webdav',
+          fileId: 'f',
+          fileName: 'x.cbz',
+          credentials: {},
+          scratch: { directory: 'download-1', file: 'archive' }
+        }
+      })
+    );
+    const end = () => posted.find((m) => m.type === 'complete' || m.type === 'error');
+    await vi.waitFor(() => expect(end()).toBeDefined());
+    expect(end()).toMatchObject({
+      type: 'error',
+      error: 'Not enough space on this device, so the volume was not added.'
+    });
+    expect(removed).toEqual(['download-1']);
     vi.mocked(console.error).mockRestore();
   });
 });

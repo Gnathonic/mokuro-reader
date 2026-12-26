@@ -219,7 +219,7 @@ jobs:
         run: >-
           npx playwright test -c playwright.import.config.ts
           --project="$PROJECT"
-          platform integrity durability sources image-size
+          platform integrity durability sources image-size unreadable
 
       - name: Upload import test results on failure
         if: failure()

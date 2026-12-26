@@ -410,6 +410,16 @@ describe('archives that cannot be read', () => {
     await expect(readArchive(archive)).rejects.toThrow(/^Unsupported compression: "lzma\.cbz"/);
   });
 
+  // The download queue tries everything else once more, in a way that leaves such pages out.
+  it('refuses for good when no page can be unpacked', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const damaged = { name: page(1), data: noise(1000, 9), method: 8, declared: 5000 };
+    const reader = await readArchive(zipOf([damaged], 'broken.cbz'));
+    const files = reader.files([page(1)]);
+    await expect(files).rejects.toThrow(/^No readable pages: every page of "broken\.cbz"/);
+    await expect(files).rejects.toBeInstanceOf(ArchiveRefusedError);
+  });
+
   it('still reads the rest when only some entries are like that', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const good = noise(1000, 8);
