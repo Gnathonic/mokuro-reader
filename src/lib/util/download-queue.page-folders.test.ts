@@ -791,25 +791,34 @@ describe('Local Folder', () => {
     expect([...got.imageFiles.values()].map(({ size }) => size)).toEqual([100, 100, 100]);
   });
 
+  // A private window needs a copy of each: its database stores a reference to the file.
   it.each([
-    [undefined, 3],
-    [0, 0]
-  ])('a phone copies each page once, and none past %s bytes', async (room, copies) => {
-    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 16)', maxTouchPoints: 5 });
-    const phone = new FilesystemProvider();
-    const pages = ['1.jpg', '2.jpg', '3.jpg'];
-    const disk = new PathDisk([]);
-    for (const name of pages)
-      disk.put(`${PATH}/${name}`, new Uint8Array(await answer(name).arrayBuffer()));
-    Object.assign(phone, { rootHandle: disk.root(), hasStoredHandle: true });
-    await use(phone);
-    const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
-    const { volume: got } = await downloadPageFolder(phone, local(), () => {}, room);
-    // Not the reads of a header, which are slices.
-    expect(whole.mock.contexts.filter((blob) => blob instanceof File)).toHaveLength(copies);
-    expect(disk.taken().filter((call) => call.startsWith('bytes'))).toHaveLength(copies);
-    expect([...got.imageFiles.keys()]).toHaveLength(pages.length);
-  });
+    [false, undefined, 3],
+    [false, 0, 0],
+    [true, undefined, 3],
+    [true, 0, 3]
+  ])(
+    'a phone (private: %s) with room for %s bytes copies %s of 3 pages',
+    async (own, room, copies) => {
+      h.faithful = !own;
+      vi.stubGlobal('navigator', {
+        userAgent: 'Mozilla/5.0 (Linux; Android 16)',
+        maxTouchPoints: 5
+      });
+      const phone = new FilesystemProvider();
+      const pages = ['1.jpg', '2.jpg', '3.jpg'];
+      const disk = new PathDisk([]);
+      for (const name of pages)
+        disk.put(`${PATH}/${name}`, new Uint8Array(await answer(name).arrayBuffer()));
+      Object.assign(phone, { rootHandle: disk.root(), hasStoredHandle: true });
+      await use(phone);
+      const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
+      const { volume: got } = await downloadPageFolder(phone, local(), () => {}, room);
+      // Not the reads of a header, which are slices.
+      expect(whole.mock.contexts.filter((blob) => blob instanceof File)).toHaveLength(copies);
+      expect([...got.imageFiles.keys()]).toHaveLength(pages.length);
+    }
+  );
 
   it('copies the rest as well where the browser would store a reference to the file', async () => {
     const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');

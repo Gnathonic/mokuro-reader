@@ -323,7 +323,9 @@ async function fetchPages(
         if (file.size < pages[index].size) throw new Error('The page arrived cut short');
         files.set(
           index,
-          copies ? new File([await file.arrayBuffer()], file.name, { type: file.type }) : file
+          copies && !whole
+            ? new File([await file.arrayBuffer()], file.name, { type: file.type })
+            : file
         );
         inARow = 0;
         if (!stop.signal.aborted) onProgress(files.size, pages.length);
