@@ -134,7 +134,7 @@ export async function initializeProviders(): Promise<void> {
   ) {
     // MEGA, WebDAV, and filesystem restore credentials in their constructors via whenReady()
     console.log(`⏳ Waiting for ${activeProviderType} to restore credentials...`);
-    await (activeProvider as any).whenReady();
+    await activeProvider.whenReady?.();
     console.log(`✅ ${activeProviderType} credentials restored`);
   }
 

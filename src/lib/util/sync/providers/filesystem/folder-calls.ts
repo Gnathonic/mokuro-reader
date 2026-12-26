@@ -1,16 +1,25 @@
 /**
  * Chrome on Android works the calls to a picked folder off one after another, each of them
- * slowly. A tablet may call itself a Linux desktop, but it has a touch screen.
+ * slowly. A tablet may call itself a Linux desktop. But its main pointer is a finger, where
+ * a laptop with a touch screen has its touchpad.
  */
 export function worksCallsOffOneByOne(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  return navigator.maxTouchPoints > 0 && /android|linux/i.test(navigator.userAgent);
+  if (typeof navigator === 'undefined' || !(navigator.maxTouchPoints > 0)) return false;
+  if (/android/i.test(navigator.userAgent)) return true;
+  return /linux/i.test(navigator.userAgent) && matchMedia('(pointer: coarse)').matches;
 }
 
 /** The browser reads a file's bytes after the call that found it: they are waited for as well. */
 const AFTER_URGENT_MS = 150;
+/**
+ * The reader has the names of a volume's pages now, and comes to its first page after the text
+ * and the positions: up to 2.5 s in an emulator slowed down. {@link FolderCalls.page} ends this wait.
+ */
+export const BEFORE_FIRST_PAGE_MS = 10_000;
 /** So long the listing waits at most, and so long it goes on then. */
-const PATIENCE_MS = 2000;
+const PATIENCE_MS = 5000;
+/** With the root it waits longer: that one call takes 45 ms per folder in it, slowed down 15 s in all. */
+export const ROOT_PATIENCE_MS = 30_000;
 
 /**
  * Who may call the folder now, on Android. No call can be taken back: a page asked for while
@@ -18,16 +27,20 @@ const PATIENCE_MS = 2000;
  *
  * Urgent work never waits here, whatever it calls, so it cannot get stuck. Only the calls in
  * the background wait: for the one before, and until no urgent work is under way. Where that
- * takes too long (a backup of a whole library) they get every other two seconds.
+ * takes too long (a backup of a whole library) they get every other five seconds. But never
+ * in the middle of a page: reading one takes several steps, and each would wait for another
+ * call of the listing. While pages are read without a break it gets one call after each.
  */
 export class FolderCalls {
   private urgentNow = 0;
   private quietFrom = 0;
-  private readonly waiting: (() => void)[] = [];
+  /** Of the urgent work, the pages and the look for their names. */
+  private readingNow = 0;
+  private firstPageUntil = 0;
+  private readonly waiting: { start: () => void; patienceMs: number }[] = [];
   private busy = false;
   /** Since when the first of them could not start because of urgent work. */
   private heldSince: number | null = null;
-  private turnUntil = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   async urgent<T>(work: () => Promise<T>): Promise<T> {
@@ -41,10 +54,34 @@ export class FolderCalls {
     }
   }
 
+  /** The names of a volume's pages, for the reader: its first page comes next. */
+  async names<T>(work: () => Promise<T>): Promise<T> {
+    return this.read(work, BEFORE_FIRST_PAGE_MS);
+  }
+
+  /** A page, whole. */
+  async page<T>(work: () => Promise<T>): Promise<T> {
+    return this.read(work, 0);
+  }
+
+  private async read<T>(work: () => Promise<T>, nextWithinMs: number): Promise<T> {
+    let next = 0;
+    this.readingNow++;
+    try {
+      const result = await this.urgent(work);
+      next = nextWithinMs;
+      return result;
+    } finally {
+      this.readingNow--;
+      this.firstPageUntil = performance.now() + next;
+      this.next({ betweenPages: true });
+    }
+  }
+
   /** One call. Never from within {@link urgent}. */
-  async background<T>(call: () => Promise<T>): Promise<T> {
+  async background<T>(call: () => Promise<T>, patienceMs = PATIENCE_MS): Promise<T> {
     await new Promise<void>((start) => {
-      this.waiting.push(start);
+      this.waiting.push({ start, patienceMs });
       this.next();
     });
     try {
@@ -55,27 +92,33 @@ export class FolderCalls {
     }
   }
 
-  private next(): void {
+  private next({ betweenPages = false } = {}): void {
     clearTimeout(this.timer);
     if (this.busy || this.waiting.length === 0) return;
-    const wait = this.msToWait();
-    if (wait > 0) {
+    const wait = this.msToWait(betweenPages);
+    if (wait <= 0) {
+      this.busy = true;
+      this.waiting.shift()!.start();
+    } else if (wait < Infinity) {
       this.timer = setTimeout(() => this.next(), wait);
-      return;
     }
-    this.busy = true;
-    this.waiting.shift()!();
   }
 
-  private msToWait(): number {
+  /** Infinity: until the page ends. */
+  private msToWait(betweenPages: boolean): number {
     const now = performance.now();
-    if (now < this.turnUntil) return 0;
-    const quietIn = this.urgentNow > 0 ? Infinity : this.quietFrom - now;
+    const pageIn =
+      this.readingNow > 0 && !betweenPages ? Infinity : Math.max(0, this.firstPageUntil - now);
+    const quietIn = this.urgentNow > 0 ? Infinity : Math.max(pageIn, this.quietFrom - now);
+    if (quietIn <= 0) {
+      this.heldSince = null;
+      return 0;
+    }
     this.heldSince ??= now;
-    const turnIn = this.heldSince + PATIENCE_MS - now;
-    if (quietIn > 0 && turnIn > 0) return Math.min(quietIn, turnIn);
-    this.heldSince = null;
-    if (quietIn > 0) this.turnUntil = now + PATIENCE_MS;
-    return 0;
+    const turnIn = this.heldSince + this.waiting[0].patienceMs - now;
+    const wait = Math.max(pageIn, Math.min(quietIn, turnIn));
+    // Its turn is over: this call is the last of it.
+    if (wait <= 0 && turnIn <= -PATIENCE_MS) this.heldSince = null;
+    return wait;
   }
 }

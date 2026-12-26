@@ -10,6 +10,8 @@ export class PathDisk {
   calls: string[] = [];
   /** The user took the permission back. */
   refused = false;
+  /** The whole library went: unplugged, or deleted. */
+  gone = false;
   /** The next `getFile` of this path fails with that name. */
   readonly failures = new Map<string, string>();
   /** Runs in every call, before it answers. */
@@ -50,6 +52,7 @@ export class PathDisk {
   }
 
   private isFolder(path: string): boolean {
+    if (this.gone) return false;
     return path === '' || [...this.files.keys()].some((file) => file.startsWith(`${path}/`));
   }
 
@@ -107,9 +110,12 @@ export class PathDisk {
           disk.failures.delete(path);
           throw named(failure);
         }
-        const file = disk.files.get(path);
+        const file = disk.gone ? undefined : disk.files.get(path);
         if (!file) throw named('NotFoundError');
-        return new File([file.bytes as BlobPart], name, { lastModified: file.date });
+        const found = new File([file.bytes as BlobPart], name, { lastModified: file.date });
+        const arrayBuffer = found.arrayBuffer.bind(found);
+        found.arrayBuffer = () => disk.call(`bytes ${path}`).then(arrayBuffer);
+        return found;
       },
       async createWritable() {
         const parts: BlobPart[] = [];

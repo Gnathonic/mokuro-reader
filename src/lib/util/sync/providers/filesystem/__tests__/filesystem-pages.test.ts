@@ -5,6 +5,7 @@ vi.mock('$app/env', () => ({ browser: false }));
 import { FilesystemProvider } from '../filesystem-provider';
 import type { PageFolder } from '../../../provider-interface';
 import { PAGE_FOLDER_VECTORS } from '../../../__fixtures__/page-folder-vectors';
+import { PathDisk } from './path-disk';
 
 const named = (name: string, message = name) => Object.assign(new Error(message), { name });
 
@@ -129,6 +130,80 @@ describe('listLibrary', () => {
     const { provider } = library(['S/Vol 1.mokuro'], ['S/Vol 1']);
     const listing = await provider.listLibrary();
     expect(listing.pageFolders).toEqual([{ ...folder('S/Vol 1'), empty: true }]);
+  });
+});
+
+describe('listLibrary while another program changes the library', () => {
+  const FILES = ['S/Vol 1.cbz', 'S/Vol 1.mokuro', 'S/Vol 2.mokuro', 'S/Vol 2/1.jpg', 'T/Vol 1.cbz'];
+  /** `change` runs once, right before the first call that starts with `when` is answered. */
+  function changing(when: string, change: (disk: PathDisk) => void) {
+    const disk = new PathDisk(FILES);
+    disk.meanwhile = (call) => {
+      if (!call.startsWith(when)) return;
+      disk.meanwhile = undefined;
+      change(disk);
+    };
+    const provider = new FilesystemProvider();
+    Object.assign(provider, { rootHandle: disk.root() });
+    return { disk, provider };
+  }
+  const listed = async (provider: FilesystemProvider) => {
+    const { files, pageFolders } = await provider.listLibrary();
+    return { files: pathsOf(files), pageFolders: pathsOf(pageFolders) };
+  };
+
+  it.each([
+    ['a file, before its size is read', 'getFile S/Vol 1.cbz', 'S/Vol 1.cbz'],
+    ['a page folder, whose .mokuro stays', 'list S/Vol 2', 'S/Vol 2'],
+    ['a series, before it is read', 'list T', 'T'],
+    ['a series, when its files are asked for', 'getFile T/Vol 1.cbz', 'T']
+  ])('leaves out what is deleted meanwhile: %s', async (_what, when, path) => {
+    const { disk, provider } = changing(when, (disk) => disk.move(path));
+    const first = await listed(provider);
+    // The next listing has nothing to leave out.
+    expect(first).toEqual(await listed(provider));
+    expect(first.files).not.toContain(path);
+    expect(first.files).toContain('S/Vol 1.mokuro');
+    expect(disk.files.size).toBeLessThan(FILES.length);
+  });
+
+  it('leaves out what lies below a folder that went while it was read', async () => {
+    const { provider } = changing('list S/Vol 2', (disk) => disk.move('S'));
+    expect(await listed(provider)).toEqual({ files: ['T/Vol 1.cbz'], pageFolders: [] });
+  });
+
+  it.each([
+    ['at the first look', 'list /'],
+    ['while the folders are read', 'list S'],
+    ['while the files are looked at', 'getFile T']
+  ])('fails when the whole library went, %s: it is not empty', async (_when, call) => {
+    const { provider } = changing(call, (disk) => (disk.gone = true));
+    await expect(provider.listLibrary()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it.each(['list S', 'getFile T'])(
+    'fails when an empty folder is left of the library, as of a disk that is unplugged (%s)',
+    async (call) => {
+      const { disk, provider } = changing(call, (disk) => disk.files.clear());
+      await expect(provider.listLibrary()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      // Asked again it is what it says.
+      expect(await listed(provider)).toEqual({ files: [], pageFolders: [] });
+      expect(disk.files.size).toBe(0);
+    }
+  );
+
+  it.each(['NotReadableError', 'InvalidStateError', 'NotAllowedError', 'TypeMismatchError'])(
+    'fails for every other error (%s)',
+    async (error) => {
+      const { disk, provider } = changing('nothing', () => {});
+      disk.failures.set('S/Vol 1.cbz', error);
+      await expect(provider.listLibrary()).rejects.toBeDefined();
+    }
+  );
+
+  it('a listing of one series, which deletes go by, still fails', async () => {
+    const { provider } = changing('getFile S/Vol 1.cbz', (disk) => disk.move('S/Vol 1.cbz'));
+    await expect(provider.listSeriesFolder('S')).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });
 

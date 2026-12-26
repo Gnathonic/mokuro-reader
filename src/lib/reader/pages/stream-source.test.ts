@@ -475,20 +475,25 @@ describe('an open volume and its folder', () => {
     expect(row!.pages[nameOf(1)].modified).toBe(newer.modifiedTime);
   });
 
-  it('never trusts Local Folder’s stored locations, nor keeps its pages', async () => {
+  it('reads Local Folder’s pages where they were, before its listing answers, and keeps none', async () => {
     const local = 'filesystem:mokuro-reader';
     h.provider = providerOf('filesystem', local);
     setStatus({ currentProviderType: 'filesystem' });
-    const { source } = await open(pageFiles(3), {
+    const listed = Promise.withResolvers<PageFile[]>();
+    const { pages } = h.provider as ReturnType<typeof providerOf>;
+    vi.spyOn(pages, 'listPages').mockReturnValue(listed.promise);
+    const { source } = await open(pageFiles(6), {
       provider: 'filesystem',
       scope: local,
       listedAgo: HOUR
     });
-    server.files = pageFiles(2);
     view(source, 0);
     await idle();
-    expect(server.lists).toBe(1);
-    expect(kinds(source)).toEqual(['ready', 'ready', 'missing']);
+    const here = ['ready', 'ready', 'ready', 'ready'];
+    expect(kinds(source)).toEqual([...here, 'loading', 'loading']);
+    listed.resolve(pageFiles(5));
+    await idle();
+    expect(kinds(source)).toEqual([...here, 'loading', 'missing']);
     expect(storage.pages().entries.size).toBe(0);
   });
 

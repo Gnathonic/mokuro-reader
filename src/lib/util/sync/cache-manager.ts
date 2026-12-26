@@ -113,6 +113,14 @@ class CacheManager {
     return this.cacheRegistry.get(provider) || null;
   }
 
+  /** Behind this provider is another library now: nothing that was read of the one before counts. */
+  forgetLibrary(provider: ProviderType): void {
+    this.getCache(provider)?.clear();
+    clearRootFileMemo();
+    clearCloudPositions();
+    clearVolumeDataDeferred();
+  }
+
   // Memoized derived stores so every subscriber shares ONE derived chain
   // instead of constructing a brand-new `derived()` per component instance.
   private readonly allFilesStore: Readable<Map<string, any[]>> = derived(

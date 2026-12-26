@@ -207,6 +207,30 @@ describe('a row that streams', () => {
     expect(await db.volumes.bulkGet(['row', 'b'])).toEqual(rows);
   });
 
+  it('of a Local Folder shows as soon as the app knows which folder that is, permission or not', async () => {
+    await providerManager.logout();
+    localStorage.setItem('active_cloud_provider', 'filesystem');
+    localStorage.setItem(LAST_SCOPE_KEY, 'filesystem:B');
+    let id: string | null = null;
+    providerManager.registerProvider({
+      ...provider,
+      type: 'filesystem',
+      isAuthenticated: () => false,
+      getStatus: () => ({ hasStoredCredentials: true, needsAttention: true }),
+      libraryId: () => id
+    } as unknown as SyncProvider);
+    const of = (name: string) =>
+      row({
+        volume_uuid: name,
+        volume_title: name,
+        stream: { ...stream(`Series/${name}`, `filesystem:${name}`), provider: 'filesystem' }
+      });
+    await watch([of('A'), of('B')]);
+    id = 'A';
+    providerManager.updateStatus();
+    await vi.waitFor(() => expect(shown()).toEqual(['A']));
+  });
+
   it('is not shown any more once its account signed out', async () => {
     localStorage.setItem(LAST_SCOPE_KEY, SCOPE);
     await watch([row({ stream: stream('Series/Vol 1') })]);

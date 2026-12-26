@@ -90,16 +90,24 @@ cannot see their images once the first query leaves them out.
 - MEGA pages download through `downloadMegaPage`, never `node.download()`: that one cannot be aborted
   and retries for minutes.
 - Local Folder reads the names of every folder on every listing and calls `getFile()` only for listed
-  files, never for a page. No date, no stamp, no verdict stored.
-- **On Android every Local Folder call is slow and they run one after another**: `getFile()` about 7 ms, a read 15 ms,
-  a lookup by name 10 to 300 ms, growing with what the folder holds. Count the calls of a change, not the bytes.
-- **There the reader's calls come before those of the listing** (`filesystem/folder-calls.ts`), because no call can be taken
-  back. Everything somebody waits for runs through `calls.urgent` (the list `URGENT` and `pages`), as a whole, and waits
-  for nothing. `listLibrary` asks `calls.background` before every single call, never from within urgent work: one at a
-  time, and none while urgent work runs. After 2 s of waiting it goes on for 2 s, so that a long backup does
-  not stop it. Elsewhere calls run side by side, and nothing waits. A new method that reaches the disk goes into
-  `URGENT`. Work that reads through a library file by file, like the `series.json` backfill, awaits
-  `provider.whenIdle?.()` before each.
+  files, never for a page. No date, no stamp, no verdict stored. A file or folder that another program deletes
+  meanwhile is left out, and then the root is read once more: an unplugged disk has nothing either, or left an
+  empty folder where it was, and that listing fails, as with any other error. `listSeriesFolder` and `listRoot` leave nothing out: deletes go by them.
+- **On Android (`worksCallsOffOneByOne`; a laptop with a touch screen is none) every Local Folder call is slow and they
+  run one after another**: `getFile()` about 7 ms, a read 15 ms, a lookup by name 10 to 300 ms, growing with what
+  the folder holds. Count the calls of a change, not the bytes.
+- **There the reader's calls come before those of the listing** (`filesystem/folder-calls.ts`), because no call can be
+  taken back. Everything somebody waits for runs through `calls.urgent` (the list `URGENT` and `pages`), as a whole,
+  and waits for nothing. `listLibrary` asks `calls.background` before every single call, never from within urgent
+  work: one at a time, and none while urgent work runs. After 5 s of waiting it goes on for 5 s, so that a long backup
+  does not stop it; with the root, one call that takes seconds in a large library, it waits up to 30 s.
+- **In the middle of a page no call of the listing starts, also when it is its turn** (`calls.page`), nor between the
+  reader's look into a page folder and its first page (`calls.names`, 10 s at most). `readPage` has the bytes read in that
+  call, or they would come after the listing. They take several steps, and each would wait for another call of the
+  listing: with 1.6 cores a page turn stood still for 3 s. While pages are read without a break the listing gets one
+  call after each, so an install makes it take about twice as long.
+- Elsewhere calls run side by side, and nothing waits. A new method that reaches the disk goes into `URGENT`. Work that
+  reads through a library file by file, like the `series.json` backfill, awaits `provider.whenIdle?.()` before each.
 - `listPages` with `namesOnly` (the reader: opening, the page source; an install) gives Local Folder's pages `size: 0`
   and no date, which `sameVersion` takes for the same page: no version was told, and the sizes stored earlier stay. An
   upload, a "complete" check and an export need the real ones: never `namesOnly` there. The other providers have sizes
@@ -107,7 +115,8 @@ cannot see their images once the first query leaves them out.
   another program has cut short by the time it is opened is stored as it is.
 - `KeptHandles` (`filesystem/kept-handles.ts`) keeps series and volume folders and the pages of the last 4 page folders,
   per root handle: every sign-in and folder change brings another root, so nothing is carried over. A page is then
-  one `getFile()`. A handle that fails is looked up once more from the root (`viaKept`), and that answer counts. What the
+  one `getFile()`. Who asks for a folder that is
+  being looked up waits for that answer. A handle that fails is looked up once more from the root (`viaKept`), and that answer counts. What the
   provider itself writes, renames or deletes calls `forgetHandles`, which drops that path and what is below it, not the
   folders it is in: another lookup of those is what costs. Writing goes by paths, never by kept handles.
 - `renameFolder` reads the old folder only, and finds it by reading names (`listExactly`): a lookup by name would take
@@ -190,7 +199,16 @@ cannot see their images once the first query leaves them out.
 **Whose pages these are** (`catalog/stream-scope.ts`).
 
 - The scope is `streamScopeOf(provider)`, never `getStatus().accountScope`: Drive's is
-  `google-drive:default` until the first upload. Null = not known yet: read and write nothing.
+  `google-drive:default` until the first upload, and Local Folder's is the folder's name, which two folders can
+  share (released versions keep layers and covers under it). Null = not known yet: read and write nothing.
+- Local Folder's is the id stored beside its handle (`libraryId()`, `filesystem/handle-store.ts`), with the folder it was
+  made for: a tab that still runs a released version stores another folder and leaves the id. Picking the same
+  folder again keeps it, but not after a sign-out, nor when there was no space to store it. So one folder can have
+  several ids in the course of time, and what outlives a sign-out may not rely on it (`unfinished-uploads.ts`).
+  It is known without the permission, so what was streamed shows and opens at
+  once after a reload (`countingScope`). **The id allows to show and to open, never to write:** what is in the folder can
+  have changed. Deletes, renames, uploads and sync wait for `cacheManager.hasListing()` or look themselves. Another id
+  behind the provider (another tab picked another folder) drops the listing at once (`cacheManager.forgetLibrary`).
 - `streamOf(volume)` is the only test of a stored `stream` marker. Never test `volume.stream`
   raw: another account or provider, or a folder that is gone, makes the marker void without
   changing the row.
@@ -306,6 +324,17 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   `ensureStreamOpen(uuid, signal)` for a volume that is not installed, shows `streamOpening`, and aborts
   the signal when the route leaves. It rejects after a failure and after an abort; only the first sets
   `streamOpening` to `failed`. Try again = call it again.
+- Without a listing, a volume with stored text and locations opens at once. Any other waits for the first listing; one that
+  failed is started again (`listAgain`), so "Try again" does something. In Local Folder, whose listing takes long, it
+  comes from its series alone (`ownSeries`, by `listSeriesFolder`). That answer goes into no cache: `hasListing()` stays
+  false. The series is spelled as the root lists it, never as the link does: a disk that ignores case finds any
+  spelling, and a marker with that path is in no listing. On Android a name finds its own spelling alone
+  (`findsExactNames`), and the root is read only when it finds nothing: that takes about 45 ms per folder in it.
+- What Local Folder opened without a listing is checked when the first one is in, without a call of its own
+  (`whenOutdated`): with another `.mokuro` than the stored text's the reader opens it again, and without that page
+  folder too: it says then that the volume is not here. So it does at once, and after a listing too, when the
+  permission came for another folder, picked in another tab. Known limit: until then the old text stands over the new
+  pages, and a volume finished in that time stays finished.
 - A listed `.mokuro` that cannot be read is an error, never "image-only": that would store
   `mokuro_version: ''` over a volume that has text. Known text stays when newer text cannot be read.
 - A row keeps its uuid, whatever the `.mokuro` says; the route follows when the uuid is another one.
@@ -321,8 +350,8 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   `retry` or a new view asks again. A reader that loads on every change would otherwise ask a broken
   server without end. States change by themselves: `subscribe`, never poll.
 - The source lists its folder itself: at open (not when `page_locations.listed_at` is under 60 s old),
-  on `relist`, and at most once a minute for a page answered 404. Of Local Folder's stored locations only the
-  sizes in pixels are used once they are older: its scope is only a folder's name. A page's own bytes correct them.
+  on `relist`, and at most once a minute for a page answered 404. Stored locations are used meanwhile. In Local Folder
+  a page's own bytes correct the size stored for it.
 - An image-only Local Folder volume has no sizes at first: the source reads them from the pages (`measure`), nearest to the view
   first, one at a time and only while no page is loading, and tells the reader once a second. They are stored, so once.
 - `count` grows when pages are appended to an image-only folder. Any other change of the page order
@@ -448,7 +477,8 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - At the end of a run one `refreshListingFor(series)`. A page folder alone writes no `series.json`.
 - `isBackedUpAsPages` is the one test of "whole in the cloud as pages". A listing does not show that pages
   are missing, so an unfinished upload is noted in localStorage (`unfinished-uploads.ts`), with its account,
-  until it is done. Another device cannot know it.
+  until it is done. Another device cannot know it. A note of a Local Folder with another id may be about this one: it
+  counts until this folder was seen to have every page (`done`), and stays for the folder it was made in.
 - Every sign-out cancels these uploads (and the archive backups) and waits for the requests under way (`cancelUploadsAtSignOut`, at most
   10 s), before the provider's own logout: the rest would go into the next account. Whatever sends a file for a
   page folder asks before EACH one whether the account is still the one it began in (`stopIfUnwanted`,
@@ -568,5 +598,6 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - "Sign in" on a page goes through `reconnectProvider`. A provider that needs a form (WebDAV, MEGA) gets it on the
   cloud page through `signInAsked`: a sign-out first would delete the kept pages.
 - Local Folder says "Allow access" instead: Chrome asks for the permission again after a reload. The start could not
-  list the library then, and opening a volume waits for the listing, so `reconnectProvider` starts it
-  (`listAndSync`) when there is none.
+  list the library then, so `reconnectProvider` starts it (`listAndSync`) when there is none. The reader stood there before
+  that tap and could not ask for fullscreen, so `signInAgain` does.
+- `localStorage.stuck` in the Local Folder spec holds the library's listing back: what must not wait for it is tested so.

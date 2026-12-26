@@ -8,9 +8,9 @@ vi.mock('../feature-detect', () => ({
 }));
 
 vi.mock('../handle-store', () => ({
-  loadRootHandle: vi.fn(async () => null),
-  saveRootHandle: vi.fn(async () => {}),
-  clearRootHandle: vi.fn(async () => {})
+  loadRoot: vi.fn(async () => null),
+  saveRoot: vi.fn(async () => {}),
+  clearRoot: vi.fn(async () => {})
 }));
 
 vi.mock('../../../provider-detection', () => ({
@@ -20,7 +20,7 @@ vi.mock('../../../provider-detection', () => ({
 }));
 
 import { FilesystemProvider } from '../filesystem-provider';
-import { saveRootHandle } from '../handle-store';
+import { saveRoot } from '../handle-store';
 import { setFolderTestHandle } from '../../../cloud-test-hooks';
 
 /** A folder the user (or the rig) gave read-write access to. */
@@ -54,7 +54,7 @@ describe('FilesystemProvider.login with a folder handed by a test (the interop r
     await provider.login();
     expect(picker).not.toHaveBeenCalled();
     expect(given.requestPermission).toHaveBeenCalledWith({ mode: 'readwrite' });
-    expect(saveRootHandle).toHaveBeenCalledWith(given);
+    expect(saveRoot).toHaveBeenCalledWith({ handle: given, id: provider.libraryId() });
     expect(provider.isAuthenticated()).toBe(true);
     expect(provider.getStatus().statusMessage).toBe('Connected to folder "Library"');
   });
@@ -66,7 +66,7 @@ describe('FilesystemProvider.login with a folder handed by a test (the interop r
     await provider.whenReady();
     await provider.login();
     expect(picker).toHaveBeenCalledWith({ mode: 'readwrite' });
-    expect(saveRootHandle).toHaveBeenCalledWith(picked);
+    expect(saveRoot).toHaveBeenCalledWith({ handle: picked, id: provider.libraryId() });
   });
 
   it('a handed folder still needs its read-write grant', async () => {

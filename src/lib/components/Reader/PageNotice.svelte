@@ -68,7 +68,7 @@
   function press({ currentTarget }: MouseEvent) {
     hadFocus = document.activeElement === currentTarget;
     if (status.kind === 'waiting' && status.reason === 'sign-in') {
-      if (provider) signInAgain(provider);
+      if (provider) void signInAgain(provider);
     } else {
       onRetry();
     }

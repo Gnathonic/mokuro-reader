@@ -17,6 +17,8 @@ export class KeptHandles {
   private readonly volumes = new Map<string, FileSystemDirectoryHandle>();
   /** By page folder, then by the page's path. */
   private readonly pages = new Map<string, Map<string, FileSystemFileHandle>>();
+  /** Folders being looked up: an open asks for the names and for the first page at the same time. */
+  private readonly lookups = new Map<string, Promise<FileSystemDirectoryHandle>>();
 
   constructor(private readonly root: FileSystemDirectoryHandle) {}
 
@@ -34,12 +36,22 @@ export class KeptHandles {
     if (!path) return this.root;
     let folder = this.foldersLike(path).get(path);
     if (!folder) {
-      const parent = await this.folderAt(getParentPath(path), onStep);
-      folder = await parent.getDirectoryHandle(getBasename(path));
+      let lookup = this.lookups.get(path);
+      if (!lookup) this.lookups.set(path, (lookup = this.lookUp(path, onStep)));
+      try {
+        folder = await lookup;
+      } finally {
+        if (this.lookups.get(path) === lookup) this.lookups.delete(path);
+      }
       onStep?.();
     }
     this.keepFolder(path, folder);
     return folder;
+  }
+
+  private async lookUp(path: string, onStep?: () => void): Promise<FileSystemDirectoryHandle> {
+    const parent = await this.folderAt(getParentPath(path), onStep);
+    return parent.getDirectoryHandle(getBasename(path));
   }
 
   async fileAt(path: string, onStep?: () => void): Promise<FileSystemFileHandle> {
@@ -72,6 +84,10 @@ export class KeptHandles {
     for (const folders of [this.series, this.volumes]) {
       for (const folder of [...folders.keys()]) if (isIn(folder, path)) folders.delete(folder);
     }
+    // One that began before says nothing of what is there now.
+    for (const folder of [...this.lookups.keys()]) {
+      if (isIn(folder, path)) this.lookups.delete(folder);
+    }
     for (const [folder, pages] of [...this.pages]) {
       if (isIn(folder, path)) this.pages.delete(folder);
       else pages.delete(path);
@@ -81,7 +97,10 @@ export class KeptHandles {
   /** What was kept did not lead to `path`: nothing of the way there may do so again. */
   forgetWayTo(path: string): void {
     this.forget(path);
-    for (let at = getParentPath(path); at; at = getParentPath(at)) this.foldersLike(at).delete(at);
+    for (let at = getParentPath(path); at; at = getParentPath(at)) {
+      this.foldersLike(at).delete(at);
+      this.lookups.delete(at);
+    }
   }
 }
 
