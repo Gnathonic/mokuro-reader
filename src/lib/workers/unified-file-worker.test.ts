@@ -5,6 +5,7 @@
  * is told were sent — is pinned here, not only in `volume-upload-order.ts`.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fullDisk } from '#lib/import/__tests__/helpers/full-disk.js';
 import { deflatedZeros, zipBytes, type RawEntry } from '#lib/import/__tests__/helpers/raw-zip.js';
 import { failingAfter } from '#lib/import/__tests__/helpers/failing-file.js';
 
@@ -19,7 +20,8 @@ vi.mock('#lib/util/compress-volume.js', () => ({
 }));
 
 const createScratchWriter = vi.fn();
-vi.mock('#lib/import/archive-scratch.js', () => ({
+vi.mock('#lib/import/archive-scratch.js', async (original) => ({
+  ...(await original<object>()),
   createScratchWriter: (...args: unknown[]) => createScratchWriter(...args)
 }));
 
@@ -477,6 +479,61 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     // A few pieces of the 2 MB settle it; the rest is never unpacked.
     expect(given).toBeGreaterThan(0);
     expect(given).toBeLessThan(data.byteLength / 4);
+    vi.mocked(console.error).mockRestore();
+  });
+});
+
+/** The lane that leaves a download on disk, when the disk fills up on the way. */
+describe('unified-file-worker saving a download to a full disk', () => {
+  beforeEach(async () => {
+    const real = await vi.importActual<typeof import('#lib/import/archive-scratch.js')>(
+      '#lib/import/archive-scratch.js'
+    );
+    createScratchWriter.mockImplementation(
+      real.createScratchWriter as (...args: unknown[]) => unknown
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    downloadFile.mockReset();
+  });
+
+  const pieces = [new Uint8Array(4).fill(1), new Uint8Array(4).fill(2), new Uint8Array(4).fill(3)];
+
+  it.each([
+    [
+      'piece by piece',
+      async ({ sink }: { sink: { write(chunk: Uint8Array, at: number): void } }) => {
+        pieces.forEach((piece, i) => sink.write(piece, i * 4));
+        return new ArrayBuffer(0);
+      }
+    ],
+    ['in one piece', async () => new ArrayBuffer(12)]
+  ])('fails, and leaves nothing behind: %s', async (_, download) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { directory, removed } = fullDisk();
+    vi.stubGlobal('navigator', { storage: { getDirectory: async () => directory } });
+    downloadFile.mockImplementation(download);
+    posted.length = 0;
+    self.dispatchEvent(
+      new MessageEvent('message', {
+        data: {
+          mode: 'download-and-decompress',
+          provider: 'webdav',
+          fileId: 'f',
+          fileName: 'x.cbz',
+          credentials: {},
+          scratch: { directory: 'download-1', file: 'archive' }
+        }
+      })
+    );
+    const end = () => posted.find((m) => m.type === 'complete' || m.type === 'error');
+    await vi.waitFor(() => expect(end()).toBeDefined());
+    expect(end()).toMatchObject({
+      type: 'error',
+      error: 'Not enough space on this device, so the volume was not added.'
+    });
+    expect(removed).toEqual(['download-1']);
     vi.mocked(console.error).mockRestore();
   });
 });

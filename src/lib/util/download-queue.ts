@@ -1,6 +1,7 @@
 import { writable, get } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { downloadRow } from './download-progress';
+import { showErrorNotice } from './error-notice';
 import { progressTrackerStore } from './progress-tracker';
 import type { WorkerTask } from './worker-pool';
 import type { VolumeMetadata as WorkerVolumeMetadata } from './worker-pool';
@@ -53,7 +54,6 @@ import {
 import { generateUUID } from './uuid';
 import { extractTitlesFromPath, generateDeterministicUUID } from './series-extraction';
 import { shouldReplaceDownloadedVolume, uuidToInstallUnder } from './download-volume-repair';
-import { showSnackbar } from './snackbar';
 import { hasWritableNonServerProvider } from '#lib/metadata/series-backfill.js';
 import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import { dropStrandedMetadataOnlyRow } from '#lib/catalog/stranded-rows.js';
@@ -888,6 +888,7 @@ function handleDownloadError(item: QueueItem, processId: string, errorMessage: s
     progress: 0,
     status: `Error: ${errorMessage}`
   });
+  showErrorNotice(`Download failed: ${item.volumeTitle} — ${errorMessage || 'Unknown error'}`);
   queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
   removeProcessLater(processId);
 }
@@ -1142,10 +1143,8 @@ async function processFolderDownload(
   } catch (error) {
     console.error(`Failed to download the pages of ${item.volumeTitle}:`, error);
     // Of a Local Folder some pages are read only now: that they cannot be is not for want of space.
-    const message = messageOf(error, storing && !(error instanceof ArchiveUnreadableError));
-    handleDownloadError(item, processId, message);
-    // The row is folded away, and what to do next is in the message.
-    showSnackbar(`${item.volumeTitle}: ${message}`, 8000);
+    const unreadable = error instanceof ArchiveUnreadableError;
+    handleDownloadError(item, processId, messageOf(error, storing && !unreadable));
   } finally {
     row.stop();
     checkAndTerminatePool();
@@ -1153,7 +1152,7 @@ async function processFolderDownload(
   }
 }
 
-const NO_SPACE = 'Not enough space on this device.';
+const NO_SPACE = 'Not enough space on this device, so the volume was not added.';
 
 /** The browser's own errors, also as Dexie hands them on, and pages it cannot give back. */
 const isBrowserError = (error: unknown) =>

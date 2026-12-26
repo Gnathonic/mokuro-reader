@@ -20,6 +20,7 @@
     promptConfirmationWith,
     showSnackbar
   } from '#lib/util/index.js';
+  import { showBackgroundNotice, showErrorNotice } from '#lib/util/error-notice.js';
   import { requestPersistentStorage } from '#lib/util/upload.js';
   import { nav } from '#lib/util/hash-router.js';
   import { progressTrackerStore } from '#lib/util/progress-tracker.js';
@@ -189,7 +190,8 @@
 
       progressTrackerStore.updateProcess(processId, { status, progress: 100 });
 
-      showSnackbar(message);
+      // Yields to what the import itself reported as failed.
+      showBackgroundNotice(message);
 
       // Remove from tracker after a short delay
       setTimeout(() => {
@@ -201,7 +203,7 @@
         status: `Failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         progress: 0
       });
-      showSnackbar(`Import failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      showErrorNotice(`Import failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
 
       // Remove failed process after delay
       setTimeout(() => {

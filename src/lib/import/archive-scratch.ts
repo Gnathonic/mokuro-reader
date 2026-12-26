@@ -216,9 +216,26 @@ interface SyncAccessHandle {
   close(): void;
 }
 
+/** The disk, or the browser's share of it, is full: what does not fit here could not be saved either. */
+export class NoSpaceError extends Error {
+  override name = 'QuotaExceededError';
+  constructor(cause?: unknown) {
+    super('Not enough space on this device, so the volume was not added.', { cause });
+  }
+}
+
+/** Run a call on a scratch file, naming a full disk by {@link NoSpaceError}. */
+function withSpace<T>(call: () => T): T {
+  try {
+    return call();
+  } catch (error) {
+    throw (error as Error | null)?.name === 'QuotaExceededError' ? new NoSpaceError(error) : error;
+  }
+}
+
 /** One scratch file open for writing. */
 export interface ScratchFileWriter {
-  /** Write `bytes` at byte offset `at`. Synchronous: nothing interleaves. */
+  /** Write `bytes` at byte offset `at`, all of them or throw. Synchronous: nothing interleaves. */
   write(bytes: Uint8Array, at: number): void;
   /** Flush and close. After this the file can be opened for reading. */
   close(): void;
@@ -226,7 +243,7 @@ export interface ScratchFileWriter {
 
 /** A scratch directory open for writing. */
 export interface ScratchWriter {
-  /** Create file `name`; `size`, when given, is reserved up front. */
+  /** Create file `name`; `size`, when given, is reserved up front (`NoSpaceError`: no room). */
   create(name: string, size?: number): Promise<ScratchFileWriter>;
   /** Close whatever is still open and delete the directory: the import failed. */
   discard(): Promise<void>;
@@ -260,7 +277,7 @@ export async function createScratchWriter(
       open.add(access);
       if (size) {
         try {
-          access.truncate(size);
+          withSpace(() => access.truncate(size));
         } catch (error) {
           open.delete(access);
           try {
@@ -276,14 +293,12 @@ export async function createScratchWriter(
           let written = 0;
           // A short write is legal; finish it.
           while (written < chunk.byteLength) {
-            const n = access.write(written === 0 ? chunk : chunk.subarray(written), {
-              at: at + written
-            });
-            // Chrome does not throw on a full disk: it returns its error code, as an
-            // unsigned number (4294967288).
-            if (!(n > 0 && n <= chunk.byteLength - written)) {
-              throw new DOMException('Not enough space on this device.', 'QuotaExceededError');
-            }
+            const n = withSpace(() =>
+              access.write(written === 0 ? chunk : chunk.subarray(written), { at: at + written })
+            );
+            // Chrome on Android does not throw on a full disk: it returns its error
+            // code, as an unsigned number (4294967288).
+            if (!(n > 0 && n <= chunk.byteLength - written)) throw new NoSpaceError();
             written += n;
           }
         },

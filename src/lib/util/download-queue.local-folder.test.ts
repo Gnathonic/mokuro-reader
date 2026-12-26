@@ -294,7 +294,10 @@ describe('an archive from Local Folder', () => {
     [full(), NOT_SAVED],
     [dexie(), NOT_SAVED],
     [new ArchiveUnreadableError(null), NOT_SAVED],
-    [new DOMException('full', 'QuotaExceededError'), 'Error: Not enough space on this device.'],
+    [
+      new DOMException('full', 'QuotaExceededError'),
+      'Error: Not enough space on this device, so the volume was not added.'
+    ],
     [new Error('no text in it'), 'Error: no text in it']
   ])('is not tried a third time: %s', async (error, message) => {
     const { task, ended } = await failOnce('save', error);
@@ -365,7 +368,9 @@ describe('an archive from Local Folder', () => {
     let task = await start('webdav');
     await task.prepareData();
     await task.onError({ error: 'No space available for this operation', kind: 'no-room' });
-    expect(said()?.status).toBe('Error: Not enough space on this device.');
+    expect(said()?.status).toBe(
+      'Error: Not enough space on this device, so the volume was not added.'
+    );
 
     h.addTask.mockClear();
     h.saveVolume.mockRejectedValue(dexie());

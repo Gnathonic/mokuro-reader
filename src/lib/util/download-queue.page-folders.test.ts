@@ -376,7 +376,7 @@ describe('a download that does not finish', () => {
     expect(await installed()).toEqual([]);
     expect(await db.volumes.count()).toBe(0);
     expect(messages()).toEqual([
-      'Vol 1: 1 page could not be downloaded. Download again to continue.'
+      'Download failed: Vol 1 — 1 page could not be downloaded. Download again to continue.'
     ]);
     expect(storage.pages().entries.size).toBe(2);
 
@@ -410,7 +410,9 @@ describe('a download that does not finish', () => {
     );
     await download(volume());
     expect(await db.volumes.count()).toBe(0);
-    expect(messages()).toEqual(['Vol 1: Not enough space on this device.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Not enough space on this device, so the volume was not added.'
+    ]);
     expect(storage.pages().entries.size).toBe(3);
     await pageCache.flush();
     expect(Object.keys((await db.page_cache.get([scope, PATH]))!.pages)).toHaveLength(3);
@@ -423,7 +425,9 @@ describe('a download that does not finish', () => {
     for (const name of names) bytes[name] = 'no-answer';
     await download(volume());
     expect(new Set(read()).size).toBeLessThanOrEqual(2);
-    expect(messages()).toEqual(['Vol 1: Cannot reach WebDAV. Download again to continue.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Cannot reach WebDAV. Download again to continue.'
+    ]);
 
     readPage.mockClear();
     h.snackbar.mockClear();
@@ -431,7 +435,7 @@ describe('a download that does not finish', () => {
     await download(volume());
     expect(new Set(read()).size).toBeLessThanOrEqual(6);
     expect(messages()).toEqual([
-      'Vol 1: 40 pages could not be downloaded. Download again to continue.'
+      'Download failed: Vol 1 — 40 pages could not be downloaded. Download again to continue.'
     ]);
   });
 
@@ -442,14 +446,18 @@ describe('a download that does not finish', () => {
     });
     await download(volume());
     expect(await installed()).toEqual([]);
-    expect(messages()).toEqual(['Vol 1: Sign in to WebDAV, then download again to continue.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Sign in to WebDAV, then download again to continue.'
+    ]);
   });
 
   it('says so when a page is no image', async () => {
     bytes['3.jpg'] = new Blob(['<html>'.padEnd(100)]);
     await download(volume());
     expect(await installed()).toEqual([]);
-    expect(messages()).toEqual(['Vol 1: 1 page is not a picture the reader can show.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — 1 page is not a picture the reader can show.'
+    ]);
   });
 
   it('installs no page that arrived cut short', async () => {
@@ -457,7 +465,7 @@ describe('a download that does not finish', () => {
     await download(volume());
     expect(await installed()).toEqual([]);
     expect(messages()).toEqual([
-      'Vol 1: 1 page could not be downloaded. Download again to continue.'
+      'Download failed: Vol 1 — 1 page could not be downloaded. Download again to continue.'
     ]);
     expect(storage.pages().entries.size).toBe(2);
   });
@@ -469,8 +477,8 @@ describe('a download that does not finish', () => {
     await download(volume());
     expect(readPage).not.toHaveBeenCalled();
     expect(messages()).toEqual([
-      'Vol 1: 1 page is not in WebDAV yet.',
-      'Vol 1: The pages of this volume are not in WebDAV yet.'
+      'Download failed: Vol 1 — 1 page is not in WebDAV yet.',
+      'Download failed: Vol 1 — The pages of this volume are not in WebDAV yet.'
     ]);
   });
 
@@ -481,8 +489,8 @@ describe('a download that does not finish', () => {
     }
     expect(await installed()).toEqual([]);
     expect(messages()).toEqual([
-      'Vol 1: The text of this volume could not be read.',
-      'Vol 1: The text of this volume could not be read.'
+      'Download failed: Vol 1 — The text of this volume could not be read.',
+      'Download failed: Vol 1 — The text of this volume could not be read.'
     ]);
   });
 
@@ -493,7 +501,9 @@ describe('a download that does not finish', () => {
     free(123 * mb);
     await download(volume());
     expect(readPage).not.toHaveBeenCalled();
-    expect(messages()).toEqual(['Vol 1: Not enough space on this device.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Not enough space on this device, so the volume was not added.'
+    ]);
 
     // Under 1 GB free nothing is kept while reading; an install that fits is.
     free(125 * mb);
@@ -688,7 +698,7 @@ describe('Local Folder', () => {
     expect(add).toHaveBeenCalledTimes(1);
     add.mockRestore();
     expect(messages()).toEqual([
-      'Vol 1: Could not read all pages, so the volume was not added. Try again.'
+      'Download failed: Vol 1 — Could not read all pages, so the volume was not added. Try again.'
     ]);
     expect(await installed()).toEqual([]);
   });
@@ -715,7 +725,7 @@ describe('Local Folder', () => {
     await download(local());
     expect(anew).toBe(true);
     expect(messages()).toEqual([
-      'Vol 1: Could not read all pages, so the volume was not added. Try again.'
+      'Download failed: Vol 1 — Could not read all pages, so the volume was not added. Try again.'
     ]);
     for (const table of [db.volumes, db.volume_ocr, db.volume_files]) {
       expect(await table.count()).toBe(0);
@@ -761,7 +771,9 @@ describe('Local Folder', () => {
       return Promise.reject(new DOMException('full', 'QuotaExceededError'));
     }) as never);
     await download(local());
-    expect(messages()).toEqual(['Vol 1: Not enough space on this device.']);
+    expect(messages()).toEqual([
+      'Download failed: Vol 1 — Not enough space on this device, so the volume was not added.'
+    ]);
     expect(before).toBeGreaterThan(0);
     expect(asked).toBe(before);
   });
@@ -850,7 +862,7 @@ describe('the queue', () => {
     library([], [folder(), folder(second)]);
     listPages.mockRejectedValueOnce(new PageAccessError('no', 'webdav', 'gone'));
     await download(...both());
-    expect(messages()).toEqual(['Vol 1: This volume is no longer in WebDAV.']);
+    expect(messages()).toEqual(['Download failed: Vol 1 — This volume is no longer in WebDAV.']);
     expect(await installed()).toEqual(['v2']);
   });
 
@@ -867,7 +879,7 @@ describe('the queue', () => {
   it('takes a folder that holds archives out of the listing', async () => {
     listPages.mockRejectedValue(new PageAccessError('no', 'webdav', 'nested'));
     await download(volume());
-    expect(messages()).toEqual(['Vol 1: This folder holds archives, not pages.']);
+    expect(messages()).toEqual(['Download failed: Vol 1 — This folder holds archives, not pages.']);
     expect(cacheManager.getPageFolder(PATH)).toBeNull();
     expect(await db.page_folders.get([scope, PATH])).toMatchObject({ verdict: 'nested' });
   });

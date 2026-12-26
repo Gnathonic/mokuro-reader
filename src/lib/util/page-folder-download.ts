@@ -278,7 +278,9 @@ async function checkSpace(
 }
 
 const noSpace = (cause?: unknown) =>
-  new PageFolderDownloadError('Not enough space on this device.', { cause });
+  new PageFolderDownloadError('Not enough space on this device, so the volume was not added.', {
+    cause
+  });
 
 async function fetchPages(
   provider: SyncProvider,
