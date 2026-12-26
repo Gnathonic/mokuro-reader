@@ -86,6 +86,8 @@ vi.mock('#lib/positions/positions-sync.js', () => ({
 }));
 vi.mock('#lib/positions/positions-local.js', () => ({ changedMark: () => undefined }));
 
+import { get } from 'svelte/store';
+import { notListed } from './not-listed';
 import { unifiedSyncService } from './unified-sync-service';
 import { driveFilesCache } from './providers/google-drive/drive-files-cache';
 import { filesystemCache } from './providers/filesystem/filesystem-cache';
@@ -163,6 +165,7 @@ describe.each([
     for (const path of Object.keys(written)) delete written[path];
     active.cache = cache;
     cache.clear();
+    notListed.set(null);
     h.list.mockReset();
     h.changes.mockReset().mockResolvedValue({ changes: [], newStartPageToken: 'token-1' });
     volumesWithTrash.set({ 'vol-1': { lastProgressUpdate: T2, progress: 5 } } as any);
@@ -186,9 +189,11 @@ describe.each([
     });
     expect(h.list.mock.calls.length).toBeGreaterThan(asked);
     expect(written).toEqual({});
+    expect(get(notListed)).toBe(type);
 
     h.list.mockResolvedValue(listing(NAMES));
     expect(await unifiedSyncService.syncProvider(provider)).toMatchObject({ success: true });
+    expect(get(notListed)).toBeNull();
     expect(written['volume-data.json']).toMatchObject({
       'vol-1': { progress: 5 },
       'vol-2': { progress: 9 }

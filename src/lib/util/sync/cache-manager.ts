@@ -6,6 +6,7 @@ import type {
   PageFolder,
   ProviderType
 } from './provider-interface';
+import { notListed } from './not-listed';
 import { clearRootFileMemo } from './root-file-memo';
 import { clearVolumeDataDeferred } from './reading-session';
 import { clearCloudPositions } from '#lib/positions/positions-cloud.js';
@@ -97,6 +98,7 @@ class CacheManager {
     // re-read. An account scope can repeat across accounts — Local Folder's
     // is the folder's basename — so a stamp seen before must not vouch now.
     clearCloudPositions();
+    notListed.set(null);
 
     this.activeProviderType = provider;
     this.activeCache = cache;
@@ -281,6 +283,7 @@ class CacheManager {
     clearRootFileMemo();
     clearCloudPositions();
     clearVolumeDataDeferred();
+    notListed.set(null);
     this.activeCache = null;
     this.activeProviderType = null;
     this.activeCacheStore.set(null);

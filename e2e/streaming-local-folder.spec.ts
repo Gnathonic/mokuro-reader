@@ -531,7 +531,7 @@ test.describe('a reload that takes the permission away', () => {
     await expect(notice(page, 0)).toContainText('Allow access to your Local Folder again');
     await expect(counter(page, 1, PAGES)).toBeVisible();
     // Nothing may touch the folder before the user allowed it.
-    expect(await diskOf(page)).toEqual({ folders: [], opened: [], written: [] });
+    expect(await diskOf(page)).toEqual({ folders: [], opened: [], written: [], read: [] });
 
     await allowAccess(page).first().click();
     await expectPage(page, 0, 0, 15_000);

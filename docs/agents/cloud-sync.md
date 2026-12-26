@@ -127,6 +127,12 @@ something calls `providerManager.updateStatus()`. A provider that changes its ow
 interop rig's `providerStatus()` reads the store as published, so a flag kept to itself
 fails the rig as the user would miss it.
 
+**A sync that could not list the library says so on the cloud screen**
+(`notListed`, `util/sync/not-listed.ts`): it wrote nothing, and a background
+sync has no other way to tell. The sync sets it, the next one that lists clears
+it, and so do a connect and a sign-out (`cacheManager`). The line keeps its
+height while empty, so nothing below it moves.
+
 **mokuro-bunko specifics** (the WebDAV provider against a bunko server):
 
 - **Write access.** `/login/api/me` decides who may write; any answer from it
