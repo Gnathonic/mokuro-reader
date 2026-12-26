@@ -43,9 +43,9 @@ import { acquireWriteSlot, releaseWriteSlot, _resetWriteSlotForTests } from './w
  *   arriving FROM a sidecar (`upsertFromSeriesFile`) never schedules a write,
  *   so two devices cannot ping-pong the same file.
  * - Preceded by ONE cloud listing refresh per flush (shared by every series in
- *   it), because the write merges and prunes against that listing. While the
- *   library holds a page folder the refresh is of the root and the written
- *   series alone (`ensureFreshCloudListing`).
+ *   it), because the write merges and prunes against that listing. On Local
+ *   Folder, and while the library holds a page folder, the refresh is of the
+ *   root and the written series alone (`ensureFreshCloudListing`).
  * - A volume that is a page folder alone is written along, never a reason to
  *   write: an app that knows archives only prunes it, and the two would rewrite
  *   the file against each other for ever (`docs/agents/series-json.md`).
@@ -325,7 +325,7 @@ export function _resetListingRefreshForTests(): void {
  * most one whole-account fetch.
  *
  * `seriesTitles` are the series the caller writes; `catalog.json` needs none.
- * Only a library that holds a page folder reads them: there the root and those
+ * Only Local Folder and a library that holds a page folder read them: there the root and those
  * series are listed instead of everything (the manager's `refreshListingFor`,
  * which shares its answers between callers for the same TTL). That is no
  * listing of the account, so it does not count as one for `lastListingAt`.
@@ -333,7 +333,7 @@ export function _resetListingRefreshForTests(): void {
 export function ensureFreshCloudListing(seriesTitles: string[] = []): Promise<boolean> {
   if (listingRefresh) return listingRefresh;
   if (lastListingAt && Date.now() - lastListingAt < LISTING_TTL_MS) return Promise.resolve(true);
-  if (cacheManager.getPageFolders().length > 0 && unifiedCloudManager.refreshesSeriesAlone()) {
+  if (unifiedCloudManager.refreshesSeriesAlone()) {
     return withinListingTimeout(
       unifiedCloudManager.refreshListingFor(seriesTitles, { maxAgeMs: LISTING_TTL_MS })
     ).catch((error) => {

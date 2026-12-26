@@ -282,8 +282,8 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - `cloudCopyOf(volume)` is for display and for "can I get this back"; `getCloudFile` and `existsInCloud`
   still mean the archive.
 - `refreshListingFor(series)` lists the root, those series and folders the cache does not know; on Drive
-  it reads the feed, and in a library without page folders it lists everything, as before. By default it
-  asks anew; the metadata writers pass `maxAgeMs` and share answers. False = write nothing. A folder of the
+  it reads the feed, and in a library without page folders it lists everything, as before (Local Folder does
+  not: a whole listing is minutes on a phone). By default it asks anew; the metadata writers pass `maxAgeMs` and share answers. False = write nothing. A folder of the
   root that holds nothing the app lists is remembered (`nothingIn`) and asked again only by name.
 - A listing that was asked for before a change of this device and arrives after it gets that change applied
   again (`listing-mutations.ts`), a scoped one too.

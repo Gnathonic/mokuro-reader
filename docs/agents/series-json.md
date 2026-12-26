@@ -128,8 +128,9 @@ Rules:
   entries out again, and the two would rewrite the files for ever. The cleanup
   keeps `series.json` while the folder holds a page folder.
 - **The listing before a write** (`ensureFreshCloudListing([series])`): the whole
-  library, or Drive's feed. While the library holds a page folder, on other
-  providers: the root and the series written, shared by a burst for 30 s. A
+  library, or Drive's feed. On Local Folder, and on the other providers while the
+  library holds a page folder: the root and the series written, shared by a burst
+  for 30 s (a whole listing on a phone slowed the next import down fourfold). A
   failed listing writes nothing.
 - **Cached** in the `series_index` Dexie table with the cloud file's
   `size`/`modifiedTime`. After every cloud listing, `series-index-sync.ts`

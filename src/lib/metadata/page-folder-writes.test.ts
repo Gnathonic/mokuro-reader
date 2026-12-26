@@ -99,11 +99,11 @@ async function connect(cloud: MemoryCloud): Promise<MemoryCloud> {
   active.status!.set({
     hasAnyAuthenticated: true,
     needsAttention: false,
-    currentProviderType: 'webdav',
-    providers: { webdav: active.provider.getStatus() }
+    currentProviderType: cloud.type,
+    providers: { [cloud.type]: active.provider.getStatus() }
   });
-  cacheManager.registerCache('webdav', webdavCache);
-  cacheManager.setActiveProvider('webdav');
+  cacheManager.registerCache(cloud.type, webdavCache);
+  cacheManager.setActiveProvider(cloud.type);
   await cacheManager.fetchAll();
   cloud.calls = [];
   return cloud;
@@ -217,6 +217,17 @@ describe('one fact edit, both files', () => {
     await edit('S');
     expect(cloud.listings()).toEqual(['listLibrary']);
     expect(cloud.writes()).toEqual(['upload S/series.json', 'upload catalog.json']);
+  });
+
+  it('lists the root and that series of a Local Folder, archives only or not', async () => {
+    const cloud = await connect(new MemoryCloud(ARCHIVES_ONLY, 'filesystem', 'Local Folder'));
+    await install('S', 'Vol 1', 1);
+    // Another device's since the last listing: the file is written for both volumes.
+    cloud.put('S/Vol 2.cbz');
+    await edit('S');
+    expect(cloud.listings()).toEqual(['listRoot', 'listSeriesFolder S']);
+    expect(cloud.writes()).toEqual(['upload S/series.json', 'upload catalog.json']);
+    expect(manager.getCloudVolumesBySeries('S').map(({ path }) => path)).toContain('S/Vol 2.cbz');
   });
 });
 
