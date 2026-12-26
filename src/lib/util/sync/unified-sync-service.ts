@@ -1521,7 +1521,11 @@ class UnifiedSyncService {
       } else if (!cloudProfile) {
         // Only in local - use local version (already migrated)
         merged[profileName] = localProfile;
-      } else if (this.isBogusCloudProfile(rawCloudProfile, now)) {
+      } else if (
+        this.isBogusCloudProfile(rawCloudProfile, now) &&
+        // A built-in profile nobody touched here is no local content to protect.
+        new Date(localProfile.lastUpdated || 0).getTime() > 0
+      ) {
         // FORFEIT-ON-BOGUS: the cloud entry's raw stamp needed clamping, and
         // local content exists — local wins outright regardless of stamps.
         // The upload below then carries the honest local content and its
@@ -1571,6 +1575,12 @@ class UnifiedSyncService {
           } else if (localProfile.deletedOn && !cloudProfile.deletedOn) {
             console.log(`  ☁️ Cloud wins (active vs deleted)`);
             winner = cloudProfile; // Cloud is active, keep it
+          } else if (cloudMostRecent === 0) {
+            // Neither side was ever touched: two builds' defaults. The copy in
+            // the cloud stands, or devices on different builds would each
+            // write their own over it on every sync.
+            console.log(`  ☁️ Cloud wins (both untouched)`);
+            winner = cloudProfile;
           } else {
             // Both same state (both active or both deleted) - prefer local
             console.log(`  💻 Local wins (tie, prefer local)`);

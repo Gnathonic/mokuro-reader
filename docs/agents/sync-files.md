@@ -243,6 +243,15 @@ may wait for the reading session's end, above). Goals sync AFTER
 volume data, because a closed period's snapshot is permanent and must be built
 from the progress that sync just merged.
 
+The built-in profiles (`Mobile`, `Desktop`) a new device starts with are
+stamped at the epoch (`UNTOUCHED_STAMP`, `settings.ts`), never with the time of
+the visit: untouched defaults must lose to every real edit in the merge. Any
+new built-in or automatic write to a profile follows the same rule. When both
+sides are at the epoch the cloud's copy stands, so two builds with different
+defaults don't overwrite each other on every sync. An imported
+profiles file is an edit made at the import (`planProfileImport`), whatever
+stamps it carries.
+
 `series-metadata.json` was retired on 2026-08-23 before it ever shipped. A stale
 copy in an existing cloud folder is inert junk — never listed, never read.
 
