@@ -28,6 +28,7 @@ import { ProviderError } from './provider-interface';
 import { refreshGates } from './identity-gates';
 import type { SyncProvider, ProviderType, CloudFileMetadata } from './provider-interface';
 import { cacheManager } from './cache-manager';
+import { notListed } from './not-listed';
 import { uploadCacheEntry } from './cloud-cache-interface';
 import { noteRootFileUpload, readRootFile } from './root-file-memo';
 import { isHistoryFilePath } from '#lib/reading-history/paths.js';
@@ -347,11 +348,12 @@ class UnifiedSyncService {
         ['volume-data.json', 'profiles.json', GOALS_FILE_NAME].some(
           (name) => !cache?.getAll(name)?.length
         );
-      if (cache?.isLoaded?.() === false || unseen) {
-        throw new Error(`${provider.name} could not be listed`);
-      }
+      const unlisted = cache?.isLoaded?.() === false || unseen;
       // Given up on meanwhile (`withDeadline`): another sync may be running by now.
-      if (Date.now() - began >= SYNC_FLIGHT_DEADLINE_MS) throw new Error('Listed too late');
+      const tooLate = Date.now() - began >= SYNC_FLIGHT_DEADLINE_MS;
+      if (!tooLate) notListed.set(unlisted ? provider.type : null);
+      if (unlisted) throw new Error(`${provider.name} could not be listed`);
+      if (tooLate) throw new Error('Listed too late');
       // What the server keeps per user can change under an open tab (a bunko
       // upgrade or rollback); the per-user files below follow it. Fails quietly.
       await refreshGates(provider);

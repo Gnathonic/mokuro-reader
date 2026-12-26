@@ -108,6 +108,7 @@ import {
   unifiedSyncService,
   type SyncOptions
 } from './unified-sync-service';
+import { notListed } from './not-listed';
 import { _resetEscapesForTests, newestUploaded, watchEscapes } from '#lib/positions/escapes.js';
 import { noteReaderClosed, noteReaderOpened } from '#lib/positions/reader-open.js';
 import {
@@ -2463,9 +2464,13 @@ describe('a sync that begins before the library is listed', () => {
     const late = unifiedSyncService.syncProvider(provider);
     await vi.advanceTimersByTimeAsync(SYNC_FLIGHT_DEADLINE_MS);
     expect(await late).toMatchObject({ success: false });
+    // Nor does it speak for that next sync, which could not list the library.
+    notListed.set('filesystem');
     arrive();
     await vi.advanceTimersByTimeAsync(1000);
     expect(written).toEqual({});
+    expect(get(notListed)).toBe('filesystem');
+    notListed.set(null);
   });
 });
 

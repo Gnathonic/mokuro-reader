@@ -75,6 +75,7 @@ vi.mock('#lib/util/sync/providers/google-drive/auth-backend.js', () => ({
 
 import CloudView from '../CloudView.svelte';
 import { providerManager } from '#lib/util/sync/index.js';
+import { notListed } from '#lib/util/sync/not-listed.js';
 import type { Writable } from 'svelte/store';
 
 const connected = {
@@ -84,15 +85,16 @@ const connected = {
   statusMessage: 'Connected',
   isReadOnly: false
 };
-function connectedTo(type: string) {
+function connectedTo(type: string, status = {}) {
   (providerManager.status as unknown as Writable<unknown>).set({
     currentProviderType: type,
-    providers: { [type]: connected }
+    providers: { [type]: { ...connected, ...status } }
   });
 }
 
 beforeEach(() => {
   connectedTo('google-drive');
+  notListed.set(null);
   mocks.logout.mockClear();
   mocks.showSnackbar.mockClear();
   // The view clears the service worker's download cache on mount.
@@ -205,5 +207,35 @@ describe('Google Drive sign-out on the cloud screen', () => {
     await waitFor(() => expect(mocks.logout).toHaveBeenCalledTimes(1));
     expect(mocks.logout.mock.calls[0][0]).toBeUndefined();
     expect(mocks.showSnackbar).toHaveBeenCalledWith('Logged out of MEGA');
+  });
+});
+
+describe('the note under the provider when the last sync could not list the library', () => {
+  const NOTE = 'Not synced: could not list the cloud library';
+
+  it.each(['google-drive', 'mega', 'webdav', 'onedrive', 'filesystem'] as const)(
+    'stays on %s until a sync lists it again',
+    async (type) => {
+      connectedTo(type);
+      render(CloudView);
+      const line = screen.getByTestId('sync-note');
+      expect(line.textContent?.trim()).toBe('');
+      notListed.set(type);
+      await waitFor(() => expect(line.textContent?.trim()).toBe(NOTE));
+      notListed.set(null);
+      await waitFor(() => expect(line.textContent?.trim()).toBe(''));
+    }
+  );
+
+  it('is not shown for another provider, nor beside "Action Required"', () => {
+    notListed.set('webdav');
+    render(CloudView);
+    expect(screen.queryByText(NOTE)).toBeNull();
+    cleanup();
+    notListed.set('google-drive');
+    connectedTo('google-drive', { needsAttention: true });
+    render(CloudView);
+    expect(screen.getByText('Action Required')).toBeTruthy();
+    expect(screen.queryByText(NOTE)).toBeNull();
   });
 });
