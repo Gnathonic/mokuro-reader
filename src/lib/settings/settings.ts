@@ -423,10 +423,18 @@ export type Profiles = Record<string, Settings>;
 export const BUILT_IN_PROFILES = ['Mobile', 'Desktop'] as const;
 export type BuiltInProfile = (typeof BUILT_IN_PROFILES)[number];
 
+/**
+ * The stamp of a built-in profile nobody has touched. Profiles sync newest
+ * wins, so a new device's defaults must lose to every real edit: stamped with
+ * the time of the first visit, they replaced the account's `Mobile` and
+ * `Desktop` in the cloud, and then on every other device.
+ */
+const UNTOUCHED_STAMP = new Date(0).toISOString();
+
 // Default profiles include both built-in profiles
 const builtInProfiles: Profiles = {
-  Mobile: mobileDefaultSettings,
-  Desktop: desktopDefaultSettings
+  Mobile: { ...mobileDefaultSettings, lastUpdated: UNTOUCHED_STAMP },
+  Desktop: { ...desktopDefaultSettings, lastUpdated: UNTOUCHED_STAMP }
 };
 
 /**
@@ -598,11 +606,49 @@ export function migrateProfiles(profiles: Profiles): Profiles {
   return migrated;
 }
 
+/** `value` has everything `defaults` has; settings since removed don't count. */
+function holdsDefaults(value: unknown, defaults: unknown): boolean {
+  const plain = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v);
+  if (plain(value) && plain(defaults) && Object.keys(defaults).length > 0) {
+    return Object.keys(defaults).every((key) => holdsDefaults(value[key], defaults[key]));
+  }
+  return JSON.stringify(value) === JSON.stringify(defaults);
+}
+
+const UNSTAMPED_KEY = 'profileDefaultsUnstamped';
+
+/**
+ * Builds before `UNTOUCHED_STAMP` stored the built-in profiles on the first
+ * visit, stamped with that moment. One still at its defaults gets the stamp it
+ * would get now. Once per device: from here on a stamped default is a reset
+ * made on purpose. (One made on an older build and never synced looks the same
+ * as an untouched profile and yields to the cloud.)
+ */
+function unstampStoredDefaults(stored: Profiles): Profiles {
+  if (!browser || window.localStorage.getItem(UNSTAMPED_KEY)) return stored;
+  const profiles = { ...stored };
+  // The default swipe distance was 50 before 1.7.3, in both. In one alone it was set.
+  const oldSwipe = BUILT_IN_PROFILES.every((name) => stored[name]?.swipeThreshold === 50);
+  for (const name of BUILT_IN_PROFILES) {
+    const profile = profiles[name];
+    if (!profile) continue;
+    const { lastUpdated: _stamp, ...defaults } = builtInProfiles[name];
+    if (oldSwipe) defaults.swipeThreshold = 50;
+    if (holdsDefaults(profile, defaults)) {
+      profiles[name] = { ...profile, lastUpdated: UNTOUCHED_STAMP };
+    }
+  }
+  if (storedProfiles) window.localStorage.setItem('profiles', JSON.stringify(profiles));
+  window.localStorage.setItem(UNSTAMPED_KEY, '1');
+  return profiles;
+}
+
 // Initialize profiles: merge stored user profiles with built-in profiles
 // Built-in profiles always exist and take precedence to ensure they're never missing
 const storedProfiles = browser ? window.localStorage.getItem('profiles') : undefined;
 const rawUserProfiles: Profiles = storedProfiles && browser ? JSON.parse(storedProfiles) : {};
-const userProfiles = migrateProfiles(rawUserProfiles);
+const userProfiles = unstampStoredDefaults(migrateProfiles(rawUserProfiles));
 
 // Merge: built-ins first (always present), then user profiles (can override built-ins)
 const initialProfiles: Profiles = migrateProfiles({
