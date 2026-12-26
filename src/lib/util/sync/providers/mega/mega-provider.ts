@@ -44,6 +44,7 @@ import {
 import { megaGatewayOption } from '../../cloud-test-hooks';
 import { cancelProviderUploads } from '../../upload-cancellation';
 import { storageFullMessage } from '../../core/storage-full';
+import { linkLateNodes } from '../../core/providers/mega-tree';
 
 /**
  * How long an explicit logout waits for MEGA to end the session server-side
@@ -51,6 +52,11 @@ import { storageFullMessage } from '../../core/storage-full';
  * Local state is cleared either way; this only bounds the wait.
  */
 export const LOGOUT_CLOSE_TIMEOUT_MS = 3000;
+
+/** A tree the server confirmed longer ago is loaded again before a backup starts. */
+const UPLOAD_TREE_MAX_AGE_MS = 5000;
+/** The same while no server-change poll runs (a network that blocks it): every volume would load it. */
+const UPLOAD_TREE_MAX_AGE_NO_POLL_MS = 60_000;
 
 /**
  * End `storage`'s session on MEGA's servers, waiting at most
@@ -300,6 +306,8 @@ export class MegaProvider implements SyncProvider {
    * the whole tree once a second forever.
    */
   private scRecoveryAttempt = 0;
+  /** When the server last answered with a full tree or on the server-change poll. */
+  private treeConfirmedAt = 0;
 
   // Control files (`.mokuro-bunko.json`, `.mokuro-queue.json` at the root, a
   // series folder's `.mokuro-series-queue.json`) are read from the live tree:
@@ -938,6 +946,7 @@ export class MegaProvider implements SyncProvider {
           }
           if (!snapshot) return;
           this.settleSnapshot(storage, response.f, previous.files, knownBefore);
+          this.treeConfirmedAt = Date.now();
           if (response.sn && epoch === this.sessionEpoch) {
             this.startServerChanges(storage, response.sn);
           }
@@ -957,7 +966,7 @@ export class MegaProvider implements SyncProvider {
 
   /**
    * Finish a snapshot megajs just imported, in the same synchronous turn:
-   * - megajs links a node only to a parent imported BEFORE it; link the rest.
+   * - Nodes listed before their parent are linked (`linkLateNodes`).
    * - Nodes this device created while the snapshot was in flight (mkdir and
    *   upload answers, sc packets of the previous poll) are newer than the
    *   snapshot. Graft them over so a folder made a moment ago is not made
@@ -970,14 +979,7 @@ export class MegaProvider implements SyncProvider {
     knownBefore: Set<string>
   ): void {
     const files = storage.files;
-    for (const entry of snapshot) {
-      const node = files[entry?.h];
-      const parent = entry?.p ? files[entry.p] : undefined;
-      if (node && parent && !node.parent && parent.children) {
-        node.parent = parent;
-        parent.children.push(node);
-      }
-    }
+    linkLateNodes(files, snapshot);
 
     const grafts = Object.entries(previousFiles).filter(
       ([handle, node]) =>
@@ -1095,7 +1097,9 @@ export class MegaProvider implements SyncProvider {
     let current = true;
     let lastSn = sn;
     const answered = () => {
-      if (current) this.scRecoveryAttempt = 0;
+      if (!current) return;
+      this.scRecoveryAttempt = 0;
+      this.treeConfirmedAt = Date.now();
     };
     const stop = () => {
       current = false;
@@ -2301,6 +2305,23 @@ export class MegaProvider implements SyncProvider {
     // Create the series folder once here (coalesced by ensureSeriesFolder's mutex) and pass
     // its node id to the upload workers. Workers must NOT mkdir — each worker has its own
     // Storage tree, so parallel mkdir would create duplicate series folders.
+    //
+    // MEGA takes uploads into a binned folder without an error. After a sleep the
+    // tree may still show a folder live that MEGA's own app deleted meanwhile, so
+    // one the server has not confirmed just now is loaded again first.
+    const maxAge = this.stopServerChanges ? UPLOAD_TREE_MAX_AGE_MS : UPLOAD_TREE_MAX_AGE_NO_POLL_MS;
+    if (Date.now() - this.treeConfirmedAt > maxAge) {
+      await this.reinitialize();
+      // It answers an ended session by signing out here, without a throw.
+      if (!this.isAuthenticated()) {
+        throw new ProviderError(
+          'MEGA session expired — please reconnect',
+          'mega',
+          'SESSION_EXPIRED',
+          true
+        );
+      }
+    }
     const mokuroFolder = await this.ensureMokuroFolder();
     const seriesFolder = await this.ensureSeriesFolder(seriesTitle, mokuroFolder);
     const nodeId = seriesFolder?.nodeId ?? seriesFolder?.id;

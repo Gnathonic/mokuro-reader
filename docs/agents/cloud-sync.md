@@ -258,7 +258,13 @@ the `sc` packet arrives, so a rename may take a name just deleted.
   still running. A folder trashed while an upload is on its way fails that
   upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
   "backed up"; MEGA's worker first falls back to the folder's name when its
-  tree already shows the id in the bin. Trashed files still count against the
+  tree already shows the id in the bin. A MEGA page that slept misses a folder
+  deleted meanwhile in MEGA's own app: `prepareUploadTarget` loads the tree
+  again when the server last confirmed it over 5 s ago (60 s while no
+  server-change poll runs). Not covered: the whole library binned during an
+  upload (the run's closing listing shows it as not backed up), and main-thread
+  uploads right after a sleep. Both trees link nodes listed before their parent
+  (`linkLateNodes`), else a binned folder looks live. Trashed files still count against the
   account, and the storage-full wording says so.
 - **Restored from Drive's trash:** when the change feed reports only the
   folder, its files stay missing until the next full listing.

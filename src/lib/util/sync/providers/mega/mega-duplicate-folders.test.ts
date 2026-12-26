@@ -693,4 +693,151 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
     await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
     expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 02.cbz');
   });
+
+  /** Another device (MEGA's own app) bins a folder, and this device hears nothing of it. */
+  async function binUnheard(path: string): Promise<void> {
+    const app = await server.otherDevice();
+    await server.withholdSc(() => app.move(app.node(path).nodeId, server.trashHandle));
+  }
+
+  // A page that slept while MEGA's own app deleted the folder: the server-change
+  // poll is open but nothing came through it, so this device's tree is older.
+  describe('a backup after a sleep in which another device binned the folder', () => {
+    const SLEPT_MS = 20_000;
+    let now: ReturnType<typeof vi.spyOn>;
+
+    async function slept(path: string) {
+      const other = await server.otherDevice();
+      await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+      const provider = await restoredProvider();
+      // Its worker is still running, with a tree from before the sleep.
+      const worker = uploadWorker(provider);
+      await worker.upload('Berserk', 'Berserk 01.cbz', await worker.credentials('Berserk'));
+      await server.flush();
+      await binUnheard(path);
+      const woke = Date.now() + SLEPT_MS;
+      now = vi.spyOn(Date, 'now').mockImplementation(() => woke);
+      server.listChildrenFirst = true;
+      return { provider, worker };
+    }
+
+    afterEach(() => now.mockRestore());
+
+    async function serverPaths(): Promise<string[]> {
+      server.listChildrenFirst = false; // the observer needs its parents first
+      return (await server.tree()).paths();
+    }
+
+    it.each(['mokuro-reader/Ippo', 'mokuro-reader'])(
+      '%s in the bin: the upload lands in a live folder at the first try',
+      async (path) => {
+        const { worker } = await slept(path);
+
+        await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+        const paths = await serverPaths();
+        expect(paths.filter((p) => !p.includes('Berserk'))).toEqual([
+          'mokuro-reader',
+          'mokuro-reader/Ippo',
+          'mokuro-reader/Ippo/Ippo 02.cbz'
+        ]);
+      }
+    );
+
+    it('volumes prepared together load the tree once', async () => {
+      const { provider } = await slept('mokuro-reader/Ippo');
+      const fullLoads = () =>
+        server.requests.filter((r) => r.sid === CLIENT_SID && r.body.a === 'f' && !r.body.n).length;
+      const before = fullLoads();
+
+      await Promise.all(['Ippo', 'Hajime', 'Berserk'].map((s) => provider.prepareUploadTarget(s)));
+
+      expect(fullLoads() - before).toBe(1);
+      expect((await serverPaths()).filter((p) => p === 'mokuro-reader')).toHaveLength(1);
+    });
+  });
+
+  it('a tree the server confirmed a moment ago is not loaded again', async () => {
+    const provider = await restoredProvider();
+    await provider.prepareUploadTarget('Ippo');
+    const before = server.requests.filter((r) => r.body.a === 'f').length;
+
+    await provider.prepareUploadTarget('Ippo');
+
+    expect(server.requests.filter((r) => r.body.a === 'f').length).toBe(before);
+  });
+
+  it('an upload into a library that was binned as a whole meanwhile fails when the server names the whole tree', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
+    const credentials = await worker.credentials('Ippo');
+    await binUnheard('mokuro-reader');
+    server.subtreeFetchReturnsAll = true;
+
+    await expect(worker.upload('Ippo', 'Ippo 02.cbz', credentials)).rejects.toThrow(/Rubbish Bin/);
+  });
+
+  it('a session that ended during the sleep fails as that, not as a missing folder', async () => {
+    const provider = await restoredProvider();
+    const load = vi.spyOn(provider as any, 'loadTree').mockRejectedValue(new Error('ESID (-15)'));
+    (provider as any).treeConfirmedAt = 0;
+
+    await expect(provider.prepareUploadTarget('Ippo')).rejects.toMatchObject({
+      code: 'SESSION_EXPIRED'
+    });
+    load.mockRestore();
+  });
+
+  it('without a server-change poll, a run does not load the tree for each volume', async () => {
+    const provider = await restoredProvider();
+    (provider as any).stopServerChanges();
+    const load = vi.spyOn(provider as any, 'loadTree');
+
+    (provider as any).treeConfirmedAt = Date.now() - 20_000;
+    await provider.prepareUploadTarget('Ippo');
+    expect(load).not.toHaveBeenCalled();
+
+    (provider as any).treeConfirmedAt = Date.now() - 90_000;
+    await provider.prepareUploadTarget('Ippo');
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('a listing that names folders before their parents still shows the worker what is in the bin', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    const credentials = await worker.credentials('Ippo');
+    await provider.deleteSeriesFolder('Ippo');
+    server.listChildrenFirst = true;
+
+    await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+
+    server.listChildrenFirst = false;
+    const paths = (await server.tree()).paths();
+    expect(paths.filter((p) => p === 'mokuro-reader')).toHaveLength(1);
+    expect(paths).toContain('mokuro-reader/Ippo/Ippo 01.cbz');
+  });
+
+  it('a series restored from the bin takes uploads again, not a second folder of its name', async () => {
+    const app = await server.otherDevice();
+    await app.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const ippo = app.node('mokuro-reader/Ippo').nodeId;
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    await app.move(ippo, server.trashHandle);
+    await server.flush();
+    // The worker's tree is loaded while Ippo is in the bin.
+    await worker.upload('Berserk', 'Berserk 01.cbz', await worker.credentials('Berserk'));
+    await app.move(ippo, app.node('mokuro-reader').nodeId);
+    await server.flush();
+
+    await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+    const paths = (await server.tree()).paths().filter((p) => p.startsWith('mokuro-reader/Ippo'));
+    expect(paths).toEqual([
+      'mokuro-reader/Ippo',
+      'mokuro-reader/Ippo/Ippo 01.cbz',
+      'mokuro-reader/Ippo/Ippo 02.cbz'
+    ]);
+  });
 });

@@ -299,6 +299,9 @@ export class FakeMegaServer {
    */
   subtreeFetchReturnsAll = false;
 
+  /** List a full tree children first: MEGA promises no order. */
+  listChildrenFirst = false;
+
   /**
    * While set, every NEW sc long-poll of `sid` fails on arrival (a middlebox
    * rejecting /sc while /cs works); null lets polls through again.
@@ -456,6 +459,7 @@ export class FakeMegaServer {
         }
         // Parents first: megajs links a node only to a parent it has read already.
         const tree = this.descendants('').slice(1);
+        if (this.listChildrenFirst) tree.reverse();
         return {
           f: tree.map((h) => this.nodes.get(h)),
           ok: [],

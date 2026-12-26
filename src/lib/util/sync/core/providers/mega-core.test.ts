@@ -60,6 +60,7 @@ describe('resolveSeriesUploadFolder (no duplicate series folders)', () => {
   function makeStorage(opts: { files?: any; rootChildren?: any[]; reloadAdds?: any } = {}) {
     const storage: any = {
       files: { ...(opts.files ?? {}) },
+      api: { request: vi.fn() },
       root: {
         children: opts.rootChildren ?? [],
         mkdir: vi.fn(async (name: string) => ({

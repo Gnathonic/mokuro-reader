@@ -2,6 +2,7 @@ import { File as MegaFile, Storage } from 'megajs';
 import type { UploadFileResult } from '#lib/util/sync/provider-interface.js';
 import type { CloudProviderCore } from '../cloud-provider-core-types';
 import { requireCredentialString } from '../cloud-provider-core-types';
+import { linkLateNodes } from './mega-tree';
 
 /**
  * The server timestamp of a completed-upload node, as an ISO string — the
@@ -62,7 +63,7 @@ async function getUploadStorage(session: string, gateway?: string): Promise<Stor
       }
     }) as any;
     // fromJSON loads no tree; reload populates storage.root for folder navigation/upload.
-    await storage.reload(true);
+    await loadUploadTree(storage);
     return storage as Storage;
   })();
   uploadStoragePromise = pendingSession;
@@ -109,19 +110,59 @@ function isBinned(storage: any, node: any): boolean {
 }
 
 /**
+ * Load the worker's tree. megajs's reload() skips every node it already knows,
+ * so a folder moved to the bin since would keep its old place: the snapshot
+ * goes into a fresh map. Without one (a failed load) the old tree stays.
+ */
+async function loadUploadTree(storage: any): Promise<void> {
+  const api = storage.api;
+  const request = api.request;
+  api.request = (json: any, done: (error: unknown, response?: any) => void, retry?: number) => {
+    api.request = request;
+    return request.call(
+      api,
+      json,
+      (error: unknown, response?: any) => {
+        const snapshot = !error && Array.isArray(response?.f);
+        if (snapshot) storage.files = {};
+        done(error, response);
+        if (snapshot) linkLateNodes(storage.files, response.f);
+      },
+      retry
+    );
+  };
+  try {
+    await storage.reload(true);
+  } finally {
+    api.request = request;
+  }
+}
+
+/**
  * Whether the SERVER now has `folder` in the Rubbish Bin. The worker's tree
- * cannot say: it is loaded once and follows no server changes. A failed look
- * is not a failed upload.
+ * cannot say: it follows no server changes. The answer always names the
+ * folder's own parent; further up it is followed only as far as it goes, since
+ * asking for the library folder would list the whole library for each file. A
+ * failed look is not a failed upload.
  */
 async function serverHasBinned(storage: any, folder: any): Promise<boolean> {
+  const bin = storage.trash?.nodeId;
+  if (!bin) return false;
   try {
     const response: any = await new Promise((resolve, reject) => {
       storage.api.request({ a: 'f', c: 1, n: folder.nodeId }, (error: unknown, result: unknown) =>
         error ? reject(error) : resolve(result)
       );
     });
-    const own = response?.f?.find((node: any) => node?.h === folder.nodeId);
-    return !!own?.p && own.p === storage.trash?.nodeId;
+    const parents = new Map<string, string>(response?.f?.map((node: any) => [node?.h, node?.p]));
+    // Taken out as it is followed, so a malformed loop ends too.
+    for (let at = folder.nodeId; parents.has(at);) {
+      const parent = parents.get(at)!;
+      if (parent === bin) return true;
+      parents.delete(at);
+      at = parent;
+    }
+    return false;
   } catch (error) {
     console.warn('Worker: could not check where the MEGA upload landed:', error);
     return false;
@@ -146,7 +187,7 @@ export async function resolveSeriesUploadFolder(
   if (seriesFolderNodeId) {
     let folder = storage.files?.[seriesFolderNodeId];
     if (!folder || isBinned(storage, folder)) {
-      await storage.reload(true);
+      await loadUploadTree(storage);
       folder = storage.files?.[seriesFolderNodeId];
     }
     if (folder && !isBinned(storage, folder)) return folder;
