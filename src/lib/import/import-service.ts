@@ -45,6 +45,7 @@ import type {
 } from './types';
 import { isImageExtension, parseFilePath, isSystemFile } from './types';
 import { getImportUiBridge, type MissingFilesInfo } from './import-ui';
+import { showBackgroundNotice } from '#lib/util/error-notice.js';
 import {
   applyStashedLayersFor,
   attachLayerFile,
@@ -122,14 +123,29 @@ function removeFromProgressTracker(id: string): void {
   getImportUiBridge().removeProgress(`import-${id}`);
 }
 
+/** Why nothing was imported although nothing went wrong. */
+type NoFailure = 'cancelled' | 'already here';
+
 /**
- * Mark an import as failed in the progress tracker (keeps visible briefly)
+ * Report an import that brought nothing in: a notice with the reason, and the
+ * progress tracker's row for a moment longer. A volume that is already here
+ * never hides a failure still on screen, and an import the user cancelled is no
+ * news to them.
  */
-function markProgressTrackerError(id: string, error: string): void {
-  getImportUiBridge().updateProgress(`import-${id}`, `Failed: ${error}`, 0);
+function reportImportError(
+  item: ImportQueueItem,
+  error: string | undefined,
+  noFailure?: NoFailure
+): void {
+  const reason = error || 'Unknown error';
+  updateProgressTracker(item.id, `Failed: ${reason}`, 0);
+  if (noFailure === 'already here') showBackgroundNotice(reason);
+  if (!noFailure) {
+    getImportUiBridge().notifyError(`Import failed: ${item.displayTitle} — ${reason}`);
+  }
   // Remove after delay so user can see the error
   setTimeout(() => {
-    removeFromProgressTracker(id);
+    removeFromProgressTracker(item.id);
   }, 5000);
 }
 
@@ -512,6 +528,7 @@ async function processArchiveContents(
 ): Promise<{
   success: boolean;
   error?: string;
+  noFailure?: NoFailure;
   /** Nothing imported because the review skipped everything it held. */
   skipped?: boolean;
   nestedSources?: PairedSource[];
@@ -542,7 +559,7 @@ async function processArchiveContents(
   // Image-only volumes: named in the pre-import review when the archive was
   // listed before it was queued; otherwise reviewed now (#285).
   let confirmedImageOnlyPairings: PairedSource[] = [];
-  const reviewOutcome = { failed: false };
+  const reviewOutcome: { error?: string } = {};
   if (imageOnlyPairings.length > 0) {
     const approved = review
       ? namesFromReview(imageOnlyPairings, plan.innerPaths, review)
@@ -598,10 +615,13 @@ async function processArchiveContents(
   if (allPairings.length === 0 && nestedArchivePaths.length === 0) {
     // Its image-only volumes were all skipped (Skip, Skip all remaining, a
     // cancel, or already in the library): finished as asked, not failed.
-    if (imageOnlyPairings.length > 0 && !reviewOutcome.failed) {
+    if (imageOnlyPairings.length > 0 && !reviewOutcome.error) {
       return { success: true, skipped: true };
     }
-    return { success: false, error: 'No importable volumes found in archive' };
+    return {
+      success: false,
+      error: reviewOutcome.error ?? 'No importable volumes found in archive'
+    };
   }
 
   // PASS 2: one volume at a time — its pages as Files, processed, saved, let go
@@ -609,6 +629,9 @@ async function processArchiveContents(
   const allNestedSources: PairedSource[] = [];
   let successCount = 0;
   let lastError: string | undefined;
+  let noFailure: NoFailure | undefined;
+  /** Volumes (and nested archives) that could not be read or saved — not those skipped as cancelled or already there. */
+  const failed: { title: string; error: string }[] = [];
   const totalVolumes = allPairings.length;
   const reader = await readArchive(archiveFile);
 
@@ -685,6 +708,7 @@ async function processArchiveContents(
 
                 if (!shouldContinue) {
                   lastError = `Import cancelled - ${matchResult.missing.length} missing files`;
+                  noFailure = 'cancelled';
                   return; // Skip this volume, continue with next
                 }
               }
@@ -694,6 +718,7 @@ async function processArchiveContents(
 
             if (await volumeExists(processed.metadata.volumeUuid)) {
               lastError = `Volume "${processed.metadata.volume}" already exists`;
+              noFailure = 'already here';
             } else {
               // Saved before `withArchiveFiles` lets go of what the page Files point at.
               await saveLinkVolume(processed, seriesGuard);
@@ -711,7 +736,10 @@ async function processArchiveContents(
         // can be read, and the import must not end as a finished one because
         // earlier volumes made it.
         if (err instanceof ArchiveUnreadableError) throw err;
-        lastError = err instanceof Error ? err.message : 'Unknown error';
+        failed.push({
+          title: pairing.basePath.split('/').pop() || archiveFile.name,
+          error: (err instanceof Error && err.message) || 'Unknown error'
+        });
         console.error(`[Archive Import] Error processing volume ${i + 1}:`, err);
       }
     }
@@ -733,11 +761,15 @@ async function processArchiveContents(
         throw error;
       }
       const inner = extracted.files.get(path);
+      const filename = path.split('/').pop() || path;
       if (!inner) {
         await extracted.release();
+        failed.push({
+          title: stripArchiveExtension(filename),
+          error: 'It could not be read from the archive.'
+        });
         continue;
       }
-      const filename = path.split('/').pop() || path;
       allNestedSources.push({
         id: generateUUID(),
         mokuroFile: null,
@@ -755,9 +787,19 @@ async function processArchiveContents(
 
   // Success if we imported volumes OR found nested archives to queue
   const hasNestedSources = allNestedSources.length > 0;
+  const success = successCount > 0 || hasNestedSources;
+  // The rest of the archive made it, so the import counts as a success and
+  // nothing further on would mention the volumes that did not.
+  if (success && failed.length > 0) {
+    const more = failed.length > 1 ? ` and ${failed.length - 1} more` : '';
+    getImportUiBridge().notifyError(
+      `Import failed: ${failed[0].title}${more} — ${failed[0].error}`
+    );
+  }
   return {
-    success: successCount > 0 || hasNestedSources,
-    error: successCount === 0 && !hasNestedSources ? lastError : undefined,
+    success,
+    error: success ? undefined : (failed.at(-1)?.error ?? lastError),
+    noFailure: success || failed.length > 0 ? undefined : noFailure,
     nestedSources: hasNestedSources ? allNestedSources : undefined
   };
 }
@@ -826,6 +868,7 @@ async function processSingleVolume(
 ): Promise<{
   success: boolean;
   error?: string;
+  noFailure?: NoFailure;
   skipped?: boolean;
   additionalSources?: PairedSource[];
 }> {
@@ -883,6 +926,7 @@ async function processSingleVolume(
             if (!shouldContinue) {
               return {
                 success: false,
+                noFailure: 'cancelled',
                 error: `Import cancelled - ${matchResult.missing.length} missing files`
               };
             }
@@ -894,6 +938,7 @@ async function processSingleVolume(
           if (await volumeExists(processed.metadata.volumeUuid)) {
             return {
               success: false,
+              noFailure: 'already here',
               error: `Volume "${processed.metadata.volume}" already exists`
             };
           }
@@ -933,6 +978,7 @@ async function processSingleVolume(
       return {
         success: result.success,
         error: result.error,
+        noFailure: result.noFailure,
         skipped: result.skipped,
         additionalSources: inheritBatch(result.nestedSources, source)
       };
@@ -968,6 +1014,7 @@ async function processSingleVolume(
         if (!shouldContinue) {
           return {
             success: false,
+            noFailure: 'cancelled',
             error: `Import cancelled - ${matchResult.missing.length} missing files`
           };
         }
@@ -983,6 +1030,7 @@ async function processSingleVolume(
     if (await volumeExists(processed.metadata.volumeUuid)) {
       return {
         success: false,
+        noFailure: 'already here',
         error: `Volume "${processed.metadata.volume}" already exists`
       };
     }
@@ -1092,7 +1140,7 @@ async function processQueue(): Promise<void> {
               : item
           )
         );
-        markProgressTrackerError(nextItem.id, result.error || 'Unknown error');
+        reportImportError(nextItem, result.error, result.noFailure);
       }
 
       currentImport.set(null);
@@ -1255,7 +1303,7 @@ export async function importArchiveWithOptionalMokuro(
         // No guard, no import: a link's series.json would otherwise be free
         // to land on any series the user has.
         const message = error instanceof Error ? error.message : 'Unknown error';
-        markProgressTrackerError(queueItem.id, `Could not read the library: ${message}`);
+        reportImportError(queueItem, `Could not read the library: ${message}`);
         throw error;
       }
     }
@@ -1292,7 +1340,7 @@ export async function importArchiveWithOptionalMokuro(
       result.success = false;
       result.failed = 1;
       result.errors.push(processResult.error || 'Unknown error');
-      markProgressTrackerError(queueItem.id, processResult.error || 'Unknown error');
+      reportImportError(queueItem, processResult.error, processResult.noFailure);
     }
   } finally {
     // Failed, skipped or thrown: the link's series.json has no series of its
@@ -1502,7 +1550,7 @@ async function runImportFiles(files: File[], options?: ImportOptions): Promise<I
           result.failed = 1;
           result.errors.push(processResult.error || 'Unknown error');
           result.success = false;
-          markProgressTrackerError(queueItem.id, processResult.error || 'Unknown error');
+          reportImportError(queueItem, processResult.error, processResult.noFailure);
         }
       } finally {
         isImporting.set(false);
@@ -1529,7 +1577,7 @@ async function runImportFiles(files: File[], options?: ImportOptions): Promise<I
     return result;
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error';
-    getImportUiBridge().notify(`Import failed: ${message}`);
+    getImportUiBridge().notifyError(`Import failed: ${message}`);
     result.success = false;
     result.errors.push(message);
     return result;
@@ -1595,7 +1643,7 @@ function reportDecisionFailure(error: unknown, tracked: ImportQueueItem[] = []):
     const queued = new Set(get(importQueue).map((item) => item.id));
     for (const item of tracked) if (!queued.has(item.id)) removeFromProgressTracker(item.id);
     const message = error instanceof Error ? error.message : 'Unknown error';
-    getImportUiBridge().notify(`Import failed: ${message}`);
+    getImportUiBridge().notifyError(`Import failed: ${message}`);
   } catch (reportError) {
     console.error('[Import] Could not report the failure:', reportError);
   }
@@ -1635,14 +1683,14 @@ function offerGroups(
 function approvedNames(
   group: ReviewGroup,
   decision: GroupDecision,
-  onFailure?: () => void
+  onFailure?: (reason: string) => void
 ): Map<string, ImportNames> {
   if (decision.action !== 'import') return new Map();
   try {
     return nameGroup(group, decision.naming);
   } catch (error) {
     reportDecisionFailure(error);
-    onFailure?.();
+    onFailure?.((error instanceof Error && error.message) || 'Unknown error');
     return new Map();
   }
 }
@@ -1745,7 +1793,7 @@ async function reviewInQueue(
   archiveFile: File,
   innerPaths: Map<string, string>,
   batch?: number,
-  outcome: { failed: boolean } = { failed: false }
+  outcome: { error?: string } = {}
 ): Promise<Map<string, ImportNames>> {
   const approved = new Map<string, ImportNames>();
   // "Skip all remaining" (or a cancel) already answered for this import.
@@ -1762,7 +1810,7 @@ async function reviewInQueue(
     try {
       offerGroups(groups, (group, decision, undecided) => {
         noteSkipAll(batch, decision);
-        const names = approvedNames(group, decision, () => (outcome.failed = true));
+        const names = approvedNames(group, decision, (reason) => (outcome.error = reason));
         noteApproved(names.values(), decision);
         for (const [id, approvedName] of names) approved.set(id, approvedName);
         // The queue resumes after the last decision, whatever became of it.

@@ -272,7 +272,9 @@ async function inflateBatchInWorker(
   });
   try {
     const usedScratch = await new Promise<boolean>((resolve, reject) => {
-      worker.onerror = (event) => reject(new Error(`Worker error: ${event.message}`));
+      // No message: the worker's script did not load, as in a page still open from before an update.
+      worker.onerror = ({ message }) =>
+        reject(new Error(message ? `Worker error: ${message}` : 'Reload the page and try again.'));
       worker.onmessage = (event: MessageEvent<InflateMessage>) => {
         const message = event.data;
         if (message.type === 'inflate-progress') {

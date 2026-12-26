@@ -1,4 +1,5 @@
 import { progressTrackerStore } from '#lib/util/progress-tracker.js';
+import { showErrorNotice } from '#lib/util/error-notice.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
 import { promptMissingFiles } from '#lib/util/modals.js';
 import { appendReviewGroups, type OnGroupDecision } from './review-session';
@@ -11,6 +12,8 @@ export interface ImportUiBridge {
   updateProgress(processId: string, status: string, progress: number): void;
   removeProgress(processId: string): void;
   notify(message: string): void;
+  /** A failed import: shown longer, as the task list that also names it is usually folded. */
+  notifyError(message: string): void;
   /**
    * Offer image-only volumes for review, one series group per step (#285).
    * Never blocks: `onDecision` is called once per group, whenever the user
@@ -33,6 +36,7 @@ let uiBridge: ImportUiBridge = {
   notify: (message) => {
     showSnackbar(message);
   },
+  notifyError: showErrorNotice,
   reviewImageOnly: (groups, onDecision) => appendReviewGroups(groups, onDecision),
   promptMissing: (info) =>
     new Promise<boolean>((resolve) => {

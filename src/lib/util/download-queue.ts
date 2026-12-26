@@ -1,5 +1,6 @@
 import { writable, get } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { showErrorNotice } from './error-notice';
 import { progressTrackerStore } from './progress-tracker';
 import type { WorkerTask } from './worker-pool';
 import type { VolumeMetadata as WorkerVolumeMetadata } from './worker-pool';
@@ -790,6 +791,7 @@ function handleDownloadError(item: QueueItem, processId: string, errorMessage: s
     progress: 0,
     status: `Error: ${errorMessage}`
   });
+  showErrorNotice(`Download failed: ${item.volumeTitle} — ${errorMessage || 'Unknown error'}`);
   queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
   setTimeout(() => progressTrackerStore.removeProcess(processId), 3000);
 }
