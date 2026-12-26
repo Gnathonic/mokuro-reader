@@ -28,6 +28,7 @@ import { ProviderError } from './provider-interface';
 import { refreshGates } from './identity-gates';
 import type { SyncProvider, ProviderType, CloudFileMetadata } from './provider-interface';
 import { cacheManager } from './cache-manager';
+import { notListed } from './not-listed';
 import { uploadCacheEntry } from './cloud-cache-interface';
 import { noteRootFileUpload, readRootFile } from './root-file-memo';
 import { isHistoryFilePath } from '#lib/reading-history/paths.js';
@@ -326,14 +327,33 @@ class UnifiedSyncService {
         }
       }
 
+      const cache = cacheManager.getCache(provider.type);
+      const began = Date.now();
       // Google Drive's listing moves only when this device lists or writes, and
       // every step below reads it: other devices' root files, their copies,
       // their history. Its change feed brings it current first — one small
       // request when nothing changed (a full listing when the feed cannot
       // answer). The other providers have no feed (MEGA's tree is live).
+      let refreshed = true;
       if (provider.type === 'google-drive') {
-        await cacheManager.getCache(provider.type)?.refreshFromChanges?.();
+        refreshed = (await cache?.refreshFromChanges?.()) !== 'failed';
+      } else if (cache?.isLoaded?.() === false) {
+        await cache.fetch();
       }
+      // A volume can be read before the library is listed. Until it is, a file that another
+      // device wrote looks like none, and this device's copy would go over it.
+      // The same goes for a file the last listing lacks, when this refresh failed.
+      const unseen =
+        !refreshed &&
+        ['volume-data.json', 'profiles.json', GOALS_FILE_NAME].some(
+          (name) => !cache?.getAll(name)?.length
+        );
+      const unlisted = cache?.isLoaded?.() === false || unseen;
+      // Given up on meanwhile (`withDeadline`): another sync may be running by now.
+      const tooLate = Date.now() - began >= SYNC_FLIGHT_DEADLINE_MS;
+      if (!tooLate) notListed.set(unlisted ? provider.type : null);
+      if (unlisted) throw new Error(`${provider.name} could not be listed`);
+      if (tooLate) throw new Error('Listed too late');
       // What the server keeps per user can change under an open tab (a bunko
       // upgrade or rollback); the per-user files below follow it. Fails quietly.
       await refreshGates(provider);

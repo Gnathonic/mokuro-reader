@@ -94,9 +94,13 @@ listing of `history/` alone (`SyncProvider.listFolder` + `importHistory`).
 Providers do this through `readRootFileCopies` and `listFolder` (all five;
 Drive walks reader → `history` → device folders, one `files.list` per level,
 never the account-wide listing). The quick tier is READ-ONLY: every write
-waits for the full sync, the only thing that shows every copy an upload must
-not clobber, and each half merges newest-wins or unions by id, so the full
-sync redoing it changes nothing. Opening a page never stamps a
+waits for the full sync, which begins with a listing where there is none yet
+(`runProviderSync`) and fails without one: a volume can be read, and its page
+turns synced, before the library is listed, and a file another device wrote
+would look like none then and be written over. A failed refresh of Drive's
+listing (`refreshFromChanges` → `'failed'`) also ends the sync when a root file
+is missing from the last one. Each half merges newest-wins or
+unions by id, so the full sync redoing it changes nothing. Opening a page never stamps a
 position, and an adopted position keeps the other device's stamp. Not
 authoritative: history and `volume-data.json` still carry every position.
 mokuro-bunko gets it only when it lists it in `per_user_files`
