@@ -371,6 +371,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   private cacheLoadedStore = writable<boolean>(false);
   private fetchingFlag = false;
   private lastFetchTime: number | null = null;
+  /** How many full listings have arrived. */
+  private arrivedListings = 0;
   private readerFolderId: string | null = null;
   /**
    * Every live `mokuro-reader` folder the last whole-account listing found
@@ -648,6 +650,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
           this.cache.flush();
         }
         this.lastFetchTime = Date.now();
+        this.arrivedListings++;
         this.cacheLoadedStore.set(true);
         shouldDeduplicate = hasDuplicateFolders || readerFolders.length > 1;
       } catch (error) {
@@ -728,6 +731,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    *   cheaper, a failed feed read, the write root gone, or a last full
    *   listing over a day old (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
    *   listing overtook this read (the read is dropped: the listing is newer).
+   * - `'failed'`: it had to list in full, and that listing did not arrive.
    *
    * Never toggles `isFetchingState` or `cacheLoaded` (the status badge and
    * `syncReady()` stay put), never picks the write root, and runs one at a
@@ -749,6 +753,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     // from ITS position once it lands.
     if (this.fetchPromise) await this.fetchPromise;
     const generation = this.cacheGeneration;
+    const arrived = this.arrivedListings;
     if (this.feedUnavailable) {
       if (this.listedJustNow()) return 'unchanged';
       return this.listInFull('the change feed is unavailable');
@@ -770,17 +775,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       resolved = feed ? await this.resolveUnknownParents(feed.changes) : new Map();
     } catch (error) {
       if (isDriveAuthFailure(error)) throw error;
-      if (generation !== this.cacheGeneration) return 'reset';
+      if (generation !== this.cacheGeneration) return this.listedSince(arrived);
       this.noteFeedFailure(error);
       return this.listInFull('the change feed could not be read', error);
     }
     // The account went away meanwhile (sign-out, switch): nothing to apply to.
-    if (generation !== this.cacheGeneration) return 'reset';
+    if (generation !== this.cacheGeneration) return this.listedSince(arrived);
     if (epoch !== this.fetchEpoch) {
       // A full listing started meanwhile: it is newer than this batch, and its
       // own position reads again whatever this batch held.
       if (this.fetchPromise) await this.fetchPromise;
-      return 'reset';
+      return this.listedSince(arrived);
     }
     if (!feed) return this.listInFull(`more than ${MAX_CHANGE_PAGES} pages of changes`);
 
@@ -845,11 +850,17 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * not be applied fails the same way again and lists again: nothing is lost
    * by keeping it.
    */
-  private async listInFull(reason: string, error?: unknown): Promise<'reset'> {
+  private async listInFull(reason: string, error?: unknown): Promise<'reset' | 'failed'> {
     if (error) console.warn(`[DriveCache] Listing in full (${reason}):`, error);
     else console.log(`[DriveCache] Listing in full (${reason})`);
+    const arrived = this.arrivedListings;
     await this.fetchAllFiles();
-    return 'reset';
+    return this.listedSince(arrived);
+  }
+
+  /** `fetchAllFiles` keeps its error to itself: only a listing that arrived is one. */
+  private listedSince(arrived: number): 'reset' | 'failed' {
+    return this.arrivedListings === arrived ? 'failed' : 'reset';
   }
 
   /** Sort one batch into folder effects and file changes, against the folder map. */

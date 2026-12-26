@@ -868,7 +868,7 @@ describe('driveFilesCache change feed (#288)', () => {
       api.listChanges.mockRejectedValueOnce(new Error('offline'));
       api.listFiles.mockRejectedValueOnce(new Error('offline'));
 
-      await expect(driveFilesCache.refreshFromChanges()).resolves.toBe('reset');
+      await expect(driveFilesCache.refreshFromChanges()).resolves.toBe('failed');
       expect(api.listFiles).toHaveBeenCalledTimes(1);
 
       later(FULL_LISTING_REUSE_MS + 1000);
