@@ -51,7 +51,16 @@ vi.mock('megajs', () => {
     }
   }
 
-  return { Storage: MockStorage, File: MockFile };
+  class MockMutableFile {
+    nodeId: string;
+    directory: boolean;
+    constructor(opt: { h: string; t: number }) {
+      this.nodeId = opt.h;
+      this.directory = !!opt.t;
+    }
+  }
+
+  return { Storage: MockStorage, File: MockFile, MutableFile: MockMutableFile };
 });
 
 import { megaCore, isImageUpload, resolveSeriesUploadFolder } from './mega-core';
@@ -92,6 +101,15 @@ describe('resolveSeriesUploadFolder (no duplicate series folders)', () => {
     const result = await resolveSeriesUploadFolder(storage, 'F1', 'S');
     expect(storage.reload).toHaveBeenCalledWith(true);
     expect(result).toBe(folder);
+    expect(storage.root.mkdir).not.toHaveBeenCalled();
+  });
+
+  it('uses the id even when the listing does not show it yet, never another folder of that name', async () => {
+    const old = { nodeId: 'OLD', name: 'S', directory: true };
+    const mokuro = { name: 'mokuro-reader', directory: true, children: [old] };
+    const storage = makeStorage({ files: { OLD: old }, rootChildren: [mokuro] });
+    const result = await resolveSeriesUploadFolder(storage, 'F1', 'S');
+    expect(result).toMatchObject({ nodeId: 'F1', directory: true });
     expect(storage.root.mkdir).not.toHaveBeenCalled();
   });
 

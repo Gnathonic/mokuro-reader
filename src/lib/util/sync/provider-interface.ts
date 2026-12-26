@@ -765,6 +765,12 @@ export interface SyncProvider {
   prepareUploadTarget?(seriesTitle: string): Promise<Record<string, any> | void>;
 
   /**
+   * Optional: after a worker reported its archive uploaded, check that the store
+   * did not put it in the trash. Throws when it did; resolves when it cannot tell.
+   */
+  confirmWorkerUpload?(fileId: string): Promise<void>;
+
+  /**
    * Optional: Return provider-specific credentials needed by download workers.
    */
   getWorkerDownloadCredentials?(fileId: string): Promise<Record<string, any>>;

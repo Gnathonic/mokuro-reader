@@ -10,9 +10,10 @@
  *   `p` (mkdir / upload completion), `u` (upload URL), `g` (download URL),
  *   `d`, `m`, `a`, `ug`,
  *   `uq`, `sml`.
- * - `/sc` is the long-poll: a poll with sequence number X answers with the
- *   next action-packet batch after X, or stays open until one exists. Every
- *   open poll is recorded per session, so a test can count concurrent loops.
+ * - `/sc` answers a poll with sequence number X with the next action-packet
+ *   batch after X, or with a wait URL when there is none; `/wait` stays open
+ *   until there is one. Every open wait is recorded per session, so a test can
+ *   count concurrent loops.
  * - `/ul/<id>/<pos>` takes the encrypted upload chunks and returns the
  *   completion token on the last one; `g` hands out `/dl/<handle>`, which
  *   serves those same encrypted bytes by `<start>-<end>` range.
@@ -56,6 +57,7 @@ export interface CsRequest {
   body: Record<string, any>;
 }
 
+/** An open `/wait` of one session's sc loop. */
 interface Poll {
   sid: string;
   seq: number;
@@ -302,17 +304,40 @@ export class FakeMegaServer {
   /** List a full tree children first: MEGA promises no order. */
   listChildrenFirst = false;
 
+  /** What `f` answers from while the listings lag: the nodes and `sn` of an earlier moment. */
+  private frozen: { nodes: Map<string, ServerNode>; seq: number } | null = null;
+
+  /**
+   * From now on every listing (`f`, of any session) shows the account as it is
+   * at this moment, whatever happens next; its older `sn` makes the poll that
+   * starts from it deliver the rest. Returns the thaw.
+   */
+  freezeListings(): () => void {
+    this.frozen = {
+      nodes: new Map([...this.nodes].map(([h, node]) => [h, { ...node }])),
+      seq: this.seq
+    };
+    return () => (this.frozen = null);
+  }
+
+  /** How long `/sc` takes to answer: long enough, and events come after the next step. */
+  pollLatencyMs = 0;
+
+  /** Sessions whose next `/sc` fails (see `failPolls`). */
+  private failNextPollOf = new Set<string>();
+
   /**
    * While set, every NEW sc long-poll of `sid` fails on arrival (a middlebox
    * rejecting /sc while /cs works); null lets polls through again.
    */
   rejectPollsOf: string | null = null;
 
-  /** Fail a session's open sc long-polls the way a dropped connection does. */
+  /** Drop a session's connection: its open wait ends and the poll after it fails. */
   failPolls(sid = CLIENT_SID): void {
     for (const poll of this.polls) {
       if (poll.settled || poll.sid !== sid) continue;
       poll.settled = true;
+      this.failNextPollOf.add(sid);
       poll.reject(new TypeError('Failed to fetch'));
     }
   }
@@ -352,7 +377,8 @@ export class FakeMegaServer {
     const parsed = new URL(url);
     const path = parsed.pathname;
     if (path === '/cs') return this.handleCs(parsed, opts);
-    if (path === '/sc') return this.handleSc(parsed, opts);
+    if (path === '/sc') return this.handleSc(parsed);
+    if (path === '/wait') return this.handleWait(parsed, opts);
     if (path.startsWith('/ul/')) return this.handleUploadChunk(path, opts);
     if (path.startsWith('/dl/')) return this.handleDownload(path);
     throw new Error(`FakeMegaServer: unexpected URL ${url}`);
@@ -373,10 +399,21 @@ export class FakeMegaServer {
     return response([result]);
   }
 
-  private handleSc(url: URL, opts: any): Promise<any> {
+  private async handleSc(url: URL): Promise<any> {
     const sid = url.searchParams.get('sid') ?? '';
     const seq = Number(String(url.searchParams.get('sn')).replace(/^sn/, ''));
-    if (sid === this.rejectPollsOf) return Promise.reject(new TypeError('Failed to fetch'));
+    if (this.failNextPollOf.delete(sid) || sid === this.rejectPollsOf) {
+      throw new TypeError('Failed to fetch');
+    }
+    if (this.pollLatencyMs) await new Promise((r) => setTimeout(r, this.pollLatencyMs));
+    const next = this.batches.find((b) => b.seq > seq);
+    if (next) return response({ a: next.packets, sn: `sn${next.seq}` });
+    return response({ w: `${GATEWAY}wait?${new URLSearchParams({ sid, sn: String(seq) })}` });
+  }
+
+  private handleWait(url: URL, opts: any): Promise<any> {
+    const sid = url.searchParams.get('sid') ?? '';
+    const seq = Number(url.searchParams.get('sn'));
     return new Promise((resolve, reject) => {
       const poll: Poll = { sid, seq, settled: false, resolve, reject };
       this.polls.push(poll);
@@ -385,16 +422,14 @@ export class FakeMegaServer {
         poll.settled = true;
         reject(abortError());
       });
-      this.answerPoll(poll);
+      this.endWait(poll);
     });
   }
 
-  private answerPoll(poll: Poll): void {
-    if (poll.settled) return;
-    const next = this.batches.find((b) => b.seq > poll.seq);
-    if (!next) return;
+  private endWait(poll: Poll): void {
+    if (poll.settled || !this.batches.some((b) => b.seq > poll.seq)) return;
     poll.settled = true;
-    poll.resolve(response({ a: next.packets, sn: `sn${next.seq}` }));
+    poll.resolve(response(0));
   }
 
   private publish(packets: any[]): void {
@@ -404,7 +439,7 @@ export class FakeMegaServer {
     }
     this.seq += 1;
     this.batches.push({ seq: this.seq, packets: JSON.parse(JSON.stringify(packets)) });
-    for (const poll of this.polls) this.answerPoll(poll);
+    for (const poll of this.polls) this.endWait(poll);
   }
 
   private handleUploadChunk(path: string, opts: any): any {
@@ -435,10 +470,10 @@ export class FakeMegaServer {
     return `N${String(this.nextId++).padStart(7, '0')}`;
   }
 
-  private descendants(handle: string): string[] {
+  private descendants(handle: string, nodes = this.nodes): string[] {
     const out = [handle];
-    for (const node of this.nodes.values()) {
-      if (node.p === handle) out.push(...this.descendants(node.h));
+    for (const node of nodes.values()) {
+      if (node.p === handle) out.push(...this.descendants(node.h, nodes));
     }
     return out;
   }
@@ -453,19 +488,20 @@ export class FakeMegaServer {
       case 'sml':
         return 0;
       case 'f': {
+        const { nodes, seq } = this.frozen ?? { nodes: this.nodes, seq: this.seq };
         if (body.n && !this.subtreeFetchReturnsAll) {
-          if (!this.nodes.has(body.n)) return -9;
-          return { f: this.descendants(body.n).map((h) => this.nodes.get(h)), ok: [] };
+          if (!nodes.has(body.n)) return -9;
+          return { f: this.descendants(body.n, nodes).map((h) => nodes.get(h)), ok: [] };
         }
         // Parents first: megajs links a node only to a parent it has read already.
-        const tree = this.descendants('').slice(1);
+        const tree = this.descendants('', nodes).slice(1);
         if (this.listChildrenFirst) tree.reverse();
         return {
-          f: tree.map((h) => this.nodes.get(h)),
+          f: tree.map((h) => nodes.get(h)),
           ok: [],
           s: [],
           u: [],
-          sn: `sn${this.seq}`
+          sn: `sn${seq}`
         };
       }
       case 'u': {
@@ -476,12 +512,15 @@ export class FakeMegaServer {
         return { p: `${GATEWAY}ul/${id}` };
       }
       case 'p': {
-        if (!this.nodes.has(body.t)) return -9;
+        // A target that is gone is no error: MEGA puts the new node in the
+        // Rubbish Bin and says so only in the node's parent (its SDK's
+        // `getTargetOverride`).
+        const target = this.nodes.has(body.t) ? body.t : this.trashHandle;
         const created: ServerNode[] = [];
         for (const n of body.n) {
           const node: ServerNode = {
             h: this.mint(),
-            p: body.t,
+            p: target,
             u: FAKE_USER,
             t: n.t,
             a: n.a,
