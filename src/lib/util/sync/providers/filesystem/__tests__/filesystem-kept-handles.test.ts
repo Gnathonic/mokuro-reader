@@ -34,7 +34,7 @@ function on(disk: PathDisk) {
   const pick = (root: FileSystemDirectoryHandle | null) =>
     Object.assign(provider, { rootHandle: root, hasStoredHandle: true });
   pick(disk.root());
-  const read = (path: string, opts?: { again?: boolean }) =>
+  const read = (path: string, opts?: { again?: boolean; whole?: boolean }) =>
     provider.pages.readPage(folder(path.split('/').slice(0, 2).join('/')), pageOf(path), opts);
   const names = (path = 'S/V') => provider.pages.listPages(folder(path), { namesOnly: true });
   return { provider, pick, read, names };
@@ -352,6 +352,18 @@ describe('on Android the reader’s calls come before those of the listing', () 
     expect([file.name, file.lastModified]).toEqual(['1.jpg', disk.files.get('S0/V/1.jpg')!.date]);
     await vi.advanceTimersByTimeAsync(3000);
     expect((await listing).files).toHaveLength(60);
+  });
+
+  it.each([
+    [true, undefined, true],
+    [true, false, false],
+    [false, undefined, false],
+    [false, true, true]
+  ])('on Android: %s, asked for whole: %s — copies the bytes: %s', async (android, whole, copy) => {
+    onAndroid(android);
+    const disk = library();
+    await on(disk).read('S0/V/1.jpg', { whole });
+    expect(disk.taken().includes('bytes S0/V/1.jpg')).toBe(copy);
   });
 
   it('nor while the reader that has just looked into a folder comes to its first page', async () => {

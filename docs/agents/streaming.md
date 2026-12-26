@@ -526,6 +526,8 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   `filesystem-core.ts` like a cloud download, and the text and the cover through `readWhole`. The pages do too, but only
   where the provider says that every read waits for the one before (`PageAccess.oneByOne`, from
   `worksCallsOffOneByOne`): on desktop the save copies the files itself, in about half the time.
+  The install says for each page whether it wants a copy (`whole` of `readPage`), and the provider makes it. Two copies
+  of each made an import on a tablet an eighth slower, and copies nobody counts go past `COPIED_BYTES`.
   Ask that flag, never the provider's name.
 - **That save does not notice a page that is written while it copies**, and stores a part of each version. So every page
   is looked at once more after it (`checkSaved` of `saveVolume`; 20 ms for 90 pages), and when one was changed the save

@@ -22,12 +22,13 @@ export async function readWhole(file: Blob): Promise<Blob> {
   return new Blob([await file.arrayBuffer()], { type: file.type });
 }
 
-const readingWhole = (access: PageAccess): PageAccess => ({
+/** Never a second copy of what the provider has read whole already. */
+const reading = (access: PageAccess, whole: boolean): PageAccess => ({
   ...access,
-  readPage: async (...args) => readWhole(await access.readPage(...args))
+  readPage: (folder, page, opts) => access.readPage(folder, page, { ...opts, whole })
 });
 
-/** `whole`: see {@link readWhole}. A page the reader is just loading comes as it loads it. */
+/** `whole`: as {@link readWhole} does. A page the reader is just loading comes as it loads it. */
 export async function fetchPageForInstall(
   folder: PageFolder,
   page: PageFile,
@@ -49,7 +50,7 @@ export async function fetchPageForInstall(
 
   const { pages } = libraryOf(provider);
   const fetching = fetchPage(
-    { scope, folder, page, access: whole ? readingWhole(pages) : pages },
+    { scope, folder, page, access: reading(pages, whole) },
     { level: 'install', rank: asked++ }
   );
   const abort = () => fetching.abort();

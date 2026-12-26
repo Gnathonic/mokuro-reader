@@ -721,13 +721,13 @@ export class FilesystemProvider implements SyncProvider {
   private async readPage(
     { folderId }: PageFolder,
     { id }: PageFile,
-    { signal, onBytes, again }: Parameters<PageAccess['readPage']>[2] = {}
+    { signal, onBytes, again, whole = this.oneByOne }: Parameters<PageAccess['readPage']>[2] = {}
   ): Promise<Blob> {
     throwIfAborted(signal);
     if (again && this.rootHandle) this.keptHandles().forgetWayTo(id);
     const read = async (kept: KeptHandles) => {
       const file = await (await kept.pageAt(folderId, id, onBytes)).getFile();
-      if (!this.oneByOne) return file;
+      if (!whole) return file;
       // Read later, the bytes would come after what the listing asks for meanwhile.
       const { name, type, lastModified } = file;
       return new File([await file.arrayBuffer()], name, { type, lastModified });

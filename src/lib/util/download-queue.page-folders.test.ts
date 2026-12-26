@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { CloudCache } from '#lib/util/sync/cloud-cache-interface.js';
 import {
+  type PageAccess,
   PageAccessError,
   type CloudFileMetadata,
   type PageAccessFailure,
@@ -74,6 +75,8 @@ import { cacheManager } from './sync/cache-manager';
 import { CoalescedCacheStore } from './sync/coalesced-cache-store';
 import { groupPageFolders } from './sync/page-folders';
 import { providerManager } from './sync/provider-manager';
+import { PathDisk } from './sync/providers/filesystem/__tests__/path-disk';
+import { FilesystemProvider } from './sync/providers/filesystem/filesystem-provider';
 
 RETRY_WAITS_MS.fill(0);
 const GB = 2 ** 30;
@@ -123,7 +126,7 @@ let scope = 'webdav:a';
 let bytes: Record<string, Blob | PageAccessFailure>;
 let estimate: { usage: number; quota: number };
 const listPages = vi.fn<(folder: PageFolder) => Promise<PageFile[]>>();
-const readPage = vi.fn<(folder: PageFolder, page: PageFile) => Promise<Blob>>();
+const readPage = vi.fn<PageAccess['readPage']>();
 const downloadFile = vi.fn<(file: CloudFileMetadata) => Promise<Blob>>();
 
 /** `oneByOne`: as Local Folder is on Android. */
@@ -651,7 +654,10 @@ describe('Local Folder', () => {
   }
   beforeEach(() => {
     reads.length = 0;
-    readPage.mockImplementation(async (_, { id }) => picked(id, answer(id)));
+    readPage.mockImplementation(async (_, { id }, opts) => {
+      const from = picked(id, answer(id));
+      return opts?.whole ? new File([await from.arrayBuffer()], id) : from;
+    });
     downloadFile.mockImplementation(async ({ path }) => picked(path, answer(path)));
   });
 
@@ -783,6 +789,26 @@ describe('Local Folder', () => {
     const { volume: got } = await downloadPageFolder(filesystem, local(), () => {}, 100);
     expect(reads.filter((read) => read.endsWith('arrayBuffer')).length).toBe(2);
     expect([...got.imageFiles.values()].map(({ size }) => size)).toEqual([100, 100, 100]);
+  });
+
+  it.each([
+    [undefined, 3],
+    [0, 0]
+  ])('a phone copies each page once, and none past %s bytes', async (room, copies) => {
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 16)', maxTouchPoints: 5 });
+    const phone = new FilesystemProvider();
+    const pages = ['1.jpg', '2.jpg', '3.jpg'];
+    const disk = new PathDisk([]);
+    for (const name of pages)
+      disk.put(`${PATH}/${name}`, new Uint8Array(await answer(name).arrayBuffer()));
+    Object.assign(phone, { rootHandle: disk.root(), hasStoredHandle: true });
+    await use(phone);
+    const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
+    const { volume: got } = await downloadPageFolder(phone, local(), () => {}, room);
+    // Not the reads of a header, which are slices.
+    expect(whole.mock.contexts.filter((blob) => blob instanceof File)).toHaveLength(copies);
+    expect(disk.taken().filter((call) => call.startsWith('bytes'))).toHaveLength(copies);
+    expect([...got.imageFiles.keys()]).toHaveLength(pages.length);
   });
 
   it('copies the rest as well where the browser would store a reference to the file', async () => {

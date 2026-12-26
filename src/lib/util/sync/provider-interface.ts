@@ -567,11 +567,13 @@ export interface PageAccess {
   /**
    * `onBytes`: bytes arrived; resets the caller's stall timer. `again`: what came the last
    * time could not be used, so nothing remembered of where the page is may answer.
+   * `whole` (Local Folder): a copy of the bytes, not the file on the disk, or never one.
+   * Unsaid: a copy where {@link oneByOne}.
    */
   readPage(
     folder: PageFolder,
     page: PageFile,
-    opts?: { signal?: AbortSignal; onBytes?: () => void; again?: boolean }
+    opts?: { signal?: AbortSignal; onBytes?: () => void; again?: boolean; whole?: boolean }
   ): Promise<Blob>;
   /** Called inside a click: `reconnectProvider` (`library-access.ts`) for every provider. */
   reconnect(): void | Promise<void>;
