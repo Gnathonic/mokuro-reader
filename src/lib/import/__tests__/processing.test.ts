@@ -20,6 +20,7 @@ import {
   RUNNER_OUTPUT_SEAL
 } from '#lib/catalog/__fixtures__/seal-vector.js';
 import { blankCoverBytes } from '#lib/catalog/__fixtures__/blank-covers.js';
+import { goneWhen } from './helpers/failing-file';
 
 // Mock thumbnail generation since we can't use canvas in tests
 vi.mock('#lib/catalog/thumbnails.js', () => ({
@@ -679,12 +680,11 @@ describe('raster images only', () => {
 
   it('fails for a page the browser cannot read, which is no missing page', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const pages = images([
-      ['page001.jpg', JPEG],
-      ['page002.jpg', JPEG]
-    ]);
-    const arrayBuffer = () => Promise.reject(new DOMException('full', 'NotReadableError'));
-    Object.defineProperty(pages.get('page002.jpg'), 'slice', { value: () => ({ arrayBuffer }) });
+    const pages = images([['page001.jpg', JPEG]]);
+    pages.set(
+      'page002.jpg',
+      goneWhen(() => true, JPEG, 'page002.jpg')
+    );
     await expect(processVolume(createDecompressedVolume({ imageFiles: pages }))).rejects.toThrow(
       'Could not read all pages, so the volume was not added. Try again.'
     );

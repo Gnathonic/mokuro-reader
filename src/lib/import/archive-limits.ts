@@ -16,6 +16,8 @@
  *
  * The first two are about ONE entry — a damaged page is left out and the rest
  * imports, as always. The last one refuses the archive (`ArchiveRefusedError`).
+ * A file that cannot be READ is neither: it fails the import
+ * (`ArchiveUnreadableError`).
  *
  * Growth, not size: a volume of JPEGs or PNGs barely grows whether it is packed
  * or stored, so a legitimate archive may be as large as it likes. Entries that
@@ -55,6 +57,36 @@ export class ArchiveUnreadableError extends Error {
   }
 }
 
+/** The device is full, and says so: a save can fail of it by other names too. */
+export function isQuotaError(error: unknown): boolean {
+  // Dexie wraps what ended a transaction.
+  const { name, inner } = (error ?? {}) as { name?: string; inner?: { name?: string } };
+  return name === 'QuotaExceededError' || inner?.name === 'QuotaExceededError';
+}
+
+/** Why not one of `entries` of archive `name` can be read, when their headers already say so. */
+export function whyUnreadable(name: string, entries: FileEntry[]): string | null {
+  // Archivers leave empty files alone: they say nothing about the others.
+  const filled = entries.filter((entry) => entry.uncompressedSize > 0);
+  if (filled.length === 0) return null;
+  if (filled.every((entry) => entry.encrypted)) {
+    return `Protected with a password: "${name}" has to be unlocked before it can be imported`;
+  }
+  // Stored, deflate, deflate64: what zip.js reads.
+  if (filled.every((entry) => ![0, 8, 9].includes(entry.compressionMethod))) {
+    return `Unsupported compression: "${name}" has to be packed again as an ordinary ZIP`;
+  }
+  return null;
+}
+
+/** Of `pages`, all that archive `name` has, not one could be unpacked: no volume of nothing. */
+export function noReadablePages(name: string, pages: FileEntry[]): ArchiveRefusedError {
+  return new ArchiveRefusedError(
+    whyUnreadable(name, pages) ??
+      `No readable pages: every page of "${name}" is damaged, or the file is gone`
+  );
+}
+
 /** Bytes of the archive itself: a read that fails, or ends too soon, is the file's fault. */
 export async function readSource(archive: Blob, start: number, end: number): Promise<ArrayBuffer> {
   let bytes: ArrayBuffer;
@@ -67,6 +99,36 @@ export async function readSource(archive: Blob, start: number, end: number): Pro
     throw new ArchiveUnreadableError(new Error('the file ended early'));
   }
   return bytes;
+}
+
+/** `source` as it is, but failing (or ending before `expected` bytes) as `ArchiveUnreadableError`. */
+function sourceStream(
+  source: ReadableStream<Uint8Array>,
+  expected: number
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let seen = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (!done) {
+            seen += value.byteLength;
+            controller.enqueue(value);
+          } else if (seen < expected) {
+            throw new Error('the file ended early');
+          } else {
+            controller.close();
+          }
+        } catch (error) {
+          controller.error(new ArchiveUnreadableError(error));
+        }
+      },
+      cancel: (reason) => reader.cancel(reason)
+    },
+    { highWaterMark: 0 }
+  );
 }
 
 const METHOD_STORE = 0;
@@ -110,11 +172,23 @@ export class ArchiveBlobReader extends BlobReader {
     if (Math.min(length, this.size - offset) > LISTING_BYTES) {
       throw new ArchiveRefusedError('Not a usable archive: its list of files is far too long.');
     }
-    return super.readUint8Array(offset, length);
+    let bytes: Uint8Array;
+    try {
+      bytes = await super.readUint8Array(offset, length);
+    } catch (error) {
+      throw new ArchiveUnreadableError(error);
+    }
+    // A damaged directory can point before the start: that is no read of the file.
+    if (offset >= 0 && bytes.byteLength < Math.min(length, this.size - offset)) {
+      throw new ArchiveUnreadableError(new Error('the file ended early'));
+    }
+    return bytes;
   }
 
   override createReadable(options?: CreateReadableOptions): ReadableStream<Uint8Array> {
-    return super.createReadable(options).pipeThrough(inflaterPieces());
+    const { offset = 0, size = this.size - offset } = options ?? {};
+    const expected = Math.min(size, this.size - offset);
+    return sourceStream(super.createReadable(options), expected).pipeThrough(inflaterPieces());
   }
 }
 

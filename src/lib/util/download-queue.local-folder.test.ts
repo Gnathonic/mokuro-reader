@@ -82,6 +82,7 @@ vi.mock('#lib/metadata/series-backfill.js', () => ({ hasWritableNonServerProvide
 vi.mock('#lib/metadata/series-file-sync.js', () => ({ scheduleSeriesFileWrite: vi.fn() }));
 vi.mock('#lib/metadata/layer-sync.js', () => ({ pullLayersForVolume: vi.fn(async () => 0) }));
 
+import { goneWhen } from '#lib/import/__tests__/helpers/failing-file.js';
 import { ArchiveRefusedError, ArchiveUnreadableError } from '#lib/import/archive-limits.js';
 import { downloadQueue } from './download-queue';
 import { progressTrackerStore } from './progress-tracker';
@@ -269,8 +270,10 @@ describe('an archive from Local Folder', () => {
     expect(said()?.status).toBe('Waiting to try again... (23 s)');
     vi.useRealTimers();
 
+    // The very file the first try was given: one written since then fails to be read.
     const data = await task.prepareData();
     expect(data.credentials.file).toBe(picked);
+    expect(h.provider.downloadFile).toHaveBeenCalledTimes(1);
     expect(data).not.toHaveProperty('scratch');
     // It is all in memory this time.
     expect(task.memoryRequirement).toBe(2.8 * 500 * MiB);
@@ -328,6 +331,31 @@ describe('an archive from Local Folder', () => {
     h.provider.downloadFile.mockRejectedValueOnce(new DOMException('It is gone', 'NotFoundError'));
     await task.onComplete(onDisk, vi.fn());
     expect(said()?.status).toBe('Error: It is gone');
+    expect(h.addTask).toHaveBeenCalledTimes(1);
+    expect(h.saveVolume).not.toHaveBeenCalled();
+  });
+
+  const UNREADABLE = 'Could not read all pages, so the volume was not added. Try again.';
+
+  it('ends when the second try finds the file changed', async () => {
+    const { task, ended } = await failOnce('save', full());
+    await vi.advanceTimersByTimeAsync(1000);
+    await ended;
+    vi.useRealTimers();
+    await task.prepareData();
+    await task.onError({ error: UNREADABLE });
+    expect(said()?.status).toBe(`Error: ${UNREADABLE}`);
+    expect(h.addTask).toHaveBeenCalledTimes(2);
+    expect(get(downloadQueue)).toEqual([]);
+  });
+
+  it('ends when the text beside it cannot be read, without a word about space', async () => {
+    h.listed = [{ provider: 'filesystem', fileId: 'm', path: 'S/Vol 1.mokuro' }];
+    const task = await start();
+    await task.prepareData();
+    h.provider.downloadFile.mockResolvedValueOnce(goneWhen(() => true, '{}', 'Vol 1.mokuro'));
+    await task.onComplete(onDisk, vi.fn());
+    expect(said()?.status).toBe(`Error: ${UNREADABLE}`);
     expect(h.addTask).toHaveBeenCalledTimes(1);
     expect(h.saveVolume).not.toHaveBeenCalled();
   });

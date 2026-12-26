@@ -550,6 +550,11 @@ export interface PageAccess {
   /** How many requests the page limiter may run at once. */
   readonly concurrency: number;
   /**
+   * Every read of a page is slow and waits for the one before (Local Folder on Android):
+   * whoever needs all of a page reads it once, whole.
+   */
+  readonly oneByOne?: boolean;
+  /**
    * `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives.
    * `onBytes`: still at work; only Local Folder tells, whose calls can be slow.
    * `namesOnly`: for a reader. Sizes and dates that cost a call for every page (Local

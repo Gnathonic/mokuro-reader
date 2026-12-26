@@ -216,6 +216,8 @@
     <Spinner size="4" class="me-2" />
     Loading...
   </Button>
+{:else if isBackedUp && volume.missing_pages}
+  <!-- This device's copy has holes: the backup may be the only whole one. -->
 {:else if isBackedUp}
   <Button
     color="red"

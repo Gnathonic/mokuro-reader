@@ -227,18 +227,21 @@ export function dropLinkSeriesFiles(batch: number): void {
  */
 export async function saveLinkVolume(
   processed: ProcessedVolume,
-  guard?: LinkSeriesGuard
+  guard?: LinkSeriesGuard,
+  /** See `saveVolume`. */
+  checkSaved?: () => Promise<void>
 ): Promise<SavedVolumeData> {
-  if (!guard) return saveVolume(processed);
+  if (!guard) return saveVolume(processed, { checkSaved });
   const claimed = protectedSeriesKey(storedTitleSegment(processed.metadata.series));
   let entry = linkSeries.get(guard.batch);
   if (!entry) linkSeries.set(guard.batch, (entry = { checked: new Set(), created: new Set() }));
-  if (entry.checked.has(claimed)) return saveVolume(processed);
+  if (entry.checked.has(claimed)) return saveVolume(processed, { checkSaved });
   // Claimed before the save: a second save under the same key never gets a
   // second, later look that a volume of this very link would answer.
   entry.checked.add(claimed);
   let absent: string | undefined;
   const saved = await saveVolume(processed, {
+    checkSaved,
     // Inside the transaction: `refresh` reads only Dexie tables it spans.
     beforeWrite: async (row) => {
       // The title actually written (a reinstall keeps its stored one).

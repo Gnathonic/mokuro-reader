@@ -48,3 +48,20 @@ export function failingAfter(
   Object.defineProperty(file, 'slice', { value: slice });
   return file;
 }
+
+/** A picked file of which no byte can be read any more once `gone()` says so. */
+export function goneWhen(gone: () => boolean, content: BlobPart, name: string, type = ''): File {
+  const file = new File([content], name, { type });
+  const slice = file.slice.bind(file);
+  const read = file.arrayBuffer.bind(file);
+  const arrayBuffer = async () => {
+    if (gone()) throw new DOMException('The file could not be read', 'NotReadableError');
+    return read();
+  };
+  return Object.defineProperties(file, {
+    arrayBuffer: { value: arrayBuffer },
+    slice: {
+      value: (...range: number[]) => (gone() ? ({ arrayBuffer } as Blob) : slice(...range))
+    }
+  });
+}

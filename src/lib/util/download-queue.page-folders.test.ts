@@ -60,6 +60,7 @@ vi.mock('#lib/import/archive-reader.js', async (original) => ({
 }));
 
 import { db } from '#lib/catalog/db.js';
+import { goneWhen } from '#lib/import/__tests__/helpers/failing-file.js';
 import { removeVolumeFiles, saveVolume } from '#lib/import/database.js';
 import { fakeCacheStorage, FakeLocks, jpeg, png } from '#lib/reader/pages/__fixtures__/fakes.js';
 import { pageCache } from '#lib/reader/pages/page-cache.js';
@@ -125,7 +126,8 @@ const listPages = vi.fn<(folder: PageFolder) => Promise<PageFile[]>>();
 const readPage = vi.fn<(folder: PageFolder, page: PageFile) => Promise<Blob>>();
 const downloadFile = vi.fn<(file: CloudFileMetadata) => Promise<Blob>>();
 
-function providerOf(type: ProviderType): SyncProvider {
+/** `oneByOne`: as Local Folder is on Android. */
+function providerOf(type: ProviderType, oneByOne?: boolean): SyncProvider {
   return {
     type,
     name: type,
@@ -140,11 +142,11 @@ function providerOf(type: ProviderType): SyncProvider {
     }),
     logout: async () => {},
     downloadFile,
-    pages: { concurrency: 2, listPages, readPage, reconnect: vi.fn() }
+    pages: { concurrency: 2, oneByOne, listPages, readPage, reconnect: vi.fn() }
   } as unknown as SyncProvider;
 }
 const webdav = providerOf('webdav');
-const filesystem = providerOf('filesystem');
+const filesystem = providerOf('filesystem', true);
 
 function answer(key: string): Blob {
   const found = bytes[key];
@@ -662,6 +664,106 @@ describe('Local Folder', () => {
       expect.objectContaining({ namesOnly: true })
     );
     expect(kept).not.toHaveBeenCalled();
+  });
+
+  it('copies no page where calls run side by side: the save copies the file itself', async () => {
+    const desktop = providerOf('filesystem');
+    await use(desktop);
+    const { volume: got } = await downloadPageFolder(desktop, local(), () => {});
+    expect(got.imageFiles.size).toBe(3);
+    // The first bytes of each, which say that it is an image.
+    expect(reads.sort()).toEqual(['1.jpg slice', '2.jpg slice', '3.jpg slice']);
+  });
+
+  it('says that a page is gone, not that the device is full, when it fails the save', async () => {
+    await use(providerOf('filesystem'));
+    let gone = false;
+    const second = goneWhen(() => gone, jpeg(100, 2), '2.jpg', 'image/jpeg');
+    readPage.mockImplementation(async (_, { id }) => (id === '2.jpg' ? second : answer(id)));
+    const add = vi.spyOn(db.volume_files, 'add').mockImplementationOnce((() => {
+      gone = true;
+      return Promise.reject(new DOMException('Failed to write blobs (IOError)', 'DataError'));
+    }) as never);
+    await download(local());
+    expect(add).toHaveBeenCalledTimes(1);
+    add.mockRestore();
+    expect(messages()).toEqual([
+      'Vol 1: Could not read all pages, so the volume was not added. Try again.'
+    ]);
+    expect(await installed()).toEqual([]);
+  });
+
+  /** Once the pages are handed to the save, `change` happens; the save itself goes well. */
+  function whileSaved(change: () => void) {
+    const add = db.volume_files.add.bind(db.volume_files);
+    vi.spyOn(db.volume_files, 'add').mockImplementation(((...args: Parameters<typeof add>) => {
+      change();
+      return add(...args);
+    }) as never);
+  }
+
+  it.each([
+    ['window', true],
+    ['private window, which stores copies of the pages', false]
+  ])('takes the save back when a page was written anew during it (%s)', async (_, faithful) => {
+    h.faithful = faithful;
+    await use(providerOf('filesystem'));
+    let anew = false;
+    const second = goneWhen(() => anew, jpeg(100, 2), '2.jpg', 'image/jpeg');
+    readPage.mockImplementation(async (_, { id }) => (id === '2.jpg' ? second : answer(id)));
+    whileSaved(() => (anew = true));
+    await download(local());
+    expect(anew).toBe(true);
+    expect(messages()).toEqual([
+      'Vol 1: Could not read all pages, so the volume was not added. Try again.'
+    ]);
+    for (const table of [db.volumes, db.volume_ocr, db.volume_files]) {
+      expect(await table.count()).toBe(0);
+    }
+    expect(h.pullLayers).not.toHaveBeenCalled();
+
+    // The row that history hangs on, with the cover and the text a stream has.
+    anew = false;
+    const stream = { account_scope: scope, provider: 'filesystem' as const, path: PATH };
+    const cover = new File(['cover'], 'cover.webp', { type: 'image/webp' });
+    await db.volumes.put(row({ volume_uuid: 'streamed', stream, thumbnail: cover, page_count: 7 }));
+    await db.volume_ocr.put({ volume_uuid: 'streamed', pages: [] });
+    const before = [await db.volumes.toArray(), await db.volume_ocr.toArray()];
+    await download(local());
+    expect(messages()).toHaveLength(2);
+    expect([await db.volumes.toArray(), await db.volume_ocr.toArray()]).toEqual(before);
+    expect(await db.volume_files.count()).toBe(0);
+  });
+
+  it('looks at no page of a cloud again: a sign-out may have taken what was kept of it', async () => {
+    await use(webdav);
+    library([]);
+    let gone = false;
+    const first = goneWhen(() => gone, jpeg(100, 1), '1.jpg', 'image/jpeg');
+    readPage.mockImplementation(async (_, { id }) => (id === '1.jpg' ? first : answer(id)));
+    vi.spyOn(pageCache, 'beginInstall').mockResolvedValue(false);
+    whileSaved(() => (gone = true));
+    await download(volume());
+    expect(messages()).toEqual([]);
+    expect(await installed()).toHaveLength(1);
+  });
+
+  it('reads no page again to learn that the device is full', async () => {
+    await use(providerOf('filesystem'));
+    let asked = 0;
+    const counted = () => (asked++, false);
+    readPage.mockImplementation(async (_, { id }) =>
+      goneWhen(counted, answer(id), id, 'image/jpeg')
+    );
+    let before = 0;
+    vi.spyOn(db.volume_files, 'add').mockImplementationOnce((() => {
+      before = asked;
+      return Promise.reject(new DOMException('full', 'QuotaExceededError'));
+    }) as never);
+    await download(local());
+    expect(messages()).toEqual(['Vol 1: Not enough space on this device.']);
+    expect(before).toBeGreaterThan(0);
+    expect(asked).toBe(before);
   });
 
   it('holds no more copies than a small device has room for', async () => {

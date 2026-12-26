@@ -156,6 +156,25 @@ describe('promptSeriesRemoval', () => {
     });
   });
 
+  it('hides the cloud delete while a volume on this device has missing pages', async () => {
+    existsInCloud.mockReturnValue(true);
+    providerStatus.value = {
+      hasAnyAuthenticated: true,
+      currentProviderType: 'google-drive',
+      providers: {}
+    };
+    const holes = volume({ volume_uuid: 'uuid-2', missing_pages: 3 });
+
+    await promptSeriesRemoval([volume(), holes]);
+    expect(promptConfirmation.mock.calls[0][4]).toBeUndefined();
+    await confirm(false, true);
+    expect(deleteSeriesFolder).not.toHaveBeenCalled();
+
+    // Once its pages are off this device the backup is just a backup again.
+    await promptSeriesRemoval([volume(), { ...holes, metadata_only: true }]);
+    expect(promptConfirmation.mock.calls[1][4]).toBeDefined();
+  });
+
   it('hides the cloud delete on a read-only WebDAV provider', async () => {
     existsInCloud.mockReturnValue(true);
     providerStatus.value = {

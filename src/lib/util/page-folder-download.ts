@@ -43,7 +43,7 @@ const LISTING_MS = 60_000;
 /** Pages that fail one after the other: the server has a problem, not the page. */
 const GIVE_UP_AFTER = 5;
 const SPARE_BYTES = 64 * 2 ** 20;
-/** Of a Local Folder's pages: the browser keeps copies in memory and beside its database until the save. */
+/** Of pages read whole: the browser keeps copies in memory and beside its database until the save. */
 const COPIED_BYTES = 512 * 2 ** 20;
 
 /** Its message is what the user reads. */
@@ -58,6 +58,14 @@ export interface DownloadedPageFolder {
   folder: PageFolder;
   /** Complete: every page listed, and every page its text names. */
   volume: DecompressedVolume;
+  /**
+   * The save copies the folder's own files, and another program may write to one meanwhile:
+   * they are to be looked at once more after it. Not on Android, where that is a slow read
+   * per page and all of them are in memory by then, up to `COPIED_BYTES`.
+   */
+  checkSaved: boolean;
+  /** The pages as the folder gave them, where `volume` may hold copies of them. */
+  sources: File[];
   /** Only once the volume is saved: what streaming kept of it goes. Never rejects. */
   endStream(): Promise<void>;
 }
@@ -87,7 +95,8 @@ export async function downloadPageFolder(
   const names = namesOf(pages, text?.parsedMokuro?.pages, label);
   const cover = await readCover(provider, folder);
   await checkSpace(pages, folder, scope);
-  const files = await fetchPages(provider, folder, scope, pages, onProgress, copiedBytes);
+  const sources: File[] = [];
+  const files = await fetchPages(provider, folder, scope, pages, onProgress, copiedBytes, sources);
 
   return {
     folder,
@@ -100,6 +109,8 @@ export async function downloadPageFolder(
       sourceType: 'cloud',
       nestedArchives: []
     },
+    sources,
+    checkSaved: provider.type === 'filesystem' && !libraryOf(provider).pages.oneByOne,
     endStream: async () => {
       if (!scope) return;
       try {
@@ -275,13 +286,14 @@ async function fetchPages(
   scope: string | null,
   pages: readonly PageFile[],
   onProgress: (done: number, total: number) => void,
-  copiedBytes: number
+  copiedBytes: number,
+  sources: File[]
 ): Promise<File[]> {
   const files = new Map<number, File>();
   const stop = new AbortController();
-  const local = provider.type === 'filesystem';
+  const { concurrency, oneByOne } = libraryOf(provider).pages;
   // A file of the picked folder dies with its source where the browser stores a reference.
-  const copies = local && !(await storesBlobsFaithfully());
+  const copies = provider.type === 'filesystem' && !(await storesBlobsFaithfully());
   let copied = 0;
   let next = 0;
   let inARow = 0;
@@ -300,9 +312,11 @@ async function fetchPages(
         if (providerManager.getActiveProvider() !== provider || streamScopeOf(provider) !== scope) {
           return end(failed(provider.type, 'sign-in', undefined));
         }
-        const whole = local && copied < copiedBytes;
+        // Elsewhere the save copies the file itself, in about half the time.
+        const whole = oneByOne === true && copied < copiedBytes;
         const file = await fetchPageForInstall(folder, pages[index], stop.signal, { whole });
         if (whole) copied += file.size;
+        sources.push(file);
         // Good enough to show while reading, but nobody would load it again once installed.
         if (file.size < pages[index].size) throw new Error('The page arrived cut short');
         files.set(
@@ -325,9 +339,7 @@ async function fetchPages(
       }
     }
   };
-  await Promise.all(
-    Array.from({ length: Math.max(1, libraryOf(provider).pages.concurrency) }, work)
-  );
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, work));
 
   if (ended) throw ended;
   const missing = pages.length - files.size;

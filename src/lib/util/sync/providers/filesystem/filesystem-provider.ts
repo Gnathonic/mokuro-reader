@@ -100,6 +100,7 @@ export class FilesystemProvider implements SyncProvider {
 
   readonly pages: PageAccess = {
     concurrency: this.oneByOne ? 1 : PAGE_CONCURRENCY.filesystem,
+    oneByOne: this.oneByOne,
     listPages: (folder, opts) => this.calls.urgent(() => this.listPages(folder, opts)),
     readPage: (folder, page, opts) => this.calls.urgent(() => this.readPage(folder, page, opts)),
     reconnect: () => void reconnectProvider(this)

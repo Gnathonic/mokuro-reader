@@ -30,12 +30,17 @@ import {
   isImageExtension,
   processVolume,
   saveVolume,
-  deleteVolumeCompletely,
   isSystemFile
 } from '#lib/import/index.js';
 import type { DecompressedVolume } from '#lib/import/index.js';
-import { ArchiveRefusedError, ArchiveUnreadableError } from '#lib/import/archive-limits.js';
 import {
+  ArchiveRefusedError,
+  ArchiveUnreadableError,
+  isQuotaError,
+  readSource
+} from '#lib/import/archive-limits.js';
+import {
+  assertReadable,
   readArchive,
   storesBlobsFaithfully,
   type ArchiveReader
@@ -355,15 +360,21 @@ export function getSeriesQueueStatus(seriesTitle: string): SeriesQueueStatus {
 /**
  * Get provider credentials for worker downloads
  * For MEGA, creates a temporary share link instead of passing credentials
- * For Local Folder, whose handles no worker can use, the file itself, unread
+ * For Local Folder, whose handles no worker can use, the file itself, unread: the one an
+ * earlier try was `given`, which cannot be read any more if it was written anew since
  * Implements rate limiting to prevent API congestion
  */
-async function getProviderCredentials(provider: ProviderType, fileId: string): Promise<any> {
+async function getProviderCredentials(
+  provider: ProviderType,
+  fileId: string,
+  given?: Blob
+): Promise<any> {
   const activeProvider = unifiedCloudManager.getActiveProvider();
   if (!activeProvider || activeProvider.type !== provider) {
     throw new Error(`Active provider mismatch for download credentials: expected ${provider}`);
   }
   if (!activeProvider.supportsWorkerDownload) {
+    if (given) return { file: given };
     const listed = unifiedCloudManager.getCloudVolume(fileId);
     if (!listed) throw new Error('Cloud file not found in cache');
     return { file: await activeProvider.downloadFile(listed) };
@@ -400,9 +411,10 @@ async function entriesOfArchiveOnDisk(
     // opens those, and they are no small files to hold in memory.
     else if (/\.mokuro(\.gz)?$/i.test(filename)) small.push(filename);
   }
-  const extracted = await reader.files(pages, { onProgress });
   const entries: DecompressedEntry[] = [];
+  // Before the pages: nothing is held in scratch space yet if this fails.
   for (const [filename, data] of await reader.read(small)) entries.push({ filename, data });
+  const extracted = await reader.files(pages, { onProgress });
   for (const [filename, data] of extracted.files) entries.push({ filename, data });
   return { entries, release: extracted.release };
 }
@@ -542,7 +554,16 @@ export async function processVolumeData(
 async function installVolume(
   decompressedVolume: DecompressedVolume,
   placeholder: VolumeMetadata,
-  { archiveBytes, folder }: { archiveBytes?: number; folder?: PageFolder }
+  {
+    archiveBytes,
+    folder,
+    checkSaved
+  }: {
+    archiveBytes?: number;
+    folder?: PageFolder;
+    /** See `saveVolume`. */
+    checkSaved?: () => Promise<void>;
+  }
 ): Promise<void> {
   // Use unified import system to process the volume
   // This handles missing pages, image-only volumes, placeholder generation, etc.
@@ -616,17 +637,21 @@ async function installVolume(
   ) {
     // A metadata-only row is this volume's history: leave it for `saveVolume`
     // to fill in place (same uuid, same cover). Any other stale row is replaced
-    // wholesale by the save below, so it can go.
-    if (existingVolume && !isMetadataOnly(existingVolume)) {
-      await deleteVolumeCompletely(processedVolume.metadata.volumeUuid);
-    }
+    // wholesale, by the save itself: one that fails leaves the old volume whole.
+    const replaceInstalled = existingVolume !== undefined && !isMetadataOnly(existingVolume);
 
     // Save using unified database function. preserveTitles: the titles here
     // come from the cloud path / legacy .mokuro — sanitizing them would break
     // the stored-title === cloud-path identity for legacy backups (volume
     // reads as un-backed-up, renames miss its files). Legacy titles are
     // sanitized at rename time instead, when the cloud files move with them.
-    saved = await saveVolume(processedVolume, { preserveTitles: true });
+    // Never `replaceInstalled` with `checkSaved`: only a page folder has a check, and one
+    // whose volume is installed does not come here.
+    saved = await saveVolume(processedVolume, {
+      preserveTitles: true,
+      replaceInstalled,
+      checkSaved
+    });
     await dropStrandedMetadataOnlyRow(processedVolume.metadata.volumeUuid);
 
     // How big the archive we just installed was — inside this branch on
@@ -844,7 +869,7 @@ async function downloadSidecarEntries(placeholder: VolumeMetadata): Promise<Deco
   const sidecarEntries: DecompressedEntry[] = [];
   for (const sidecar of selected) {
     const blob = await provider.downloadFile(sidecar);
-    const data = await blob.arrayBuffer();
+    const data = await readSource(blob, 0, blob.size);
     const filename = sidecar.path.split('/').pop() || sidecar.path;
     const cloudSidecar = /\.mokuro(\.gz)?$/i.test(filename)
       ? listedSidecarAttestation(provider.type, sidecar, data.byteLength)
@@ -956,6 +981,7 @@ async function processDownload(item: ArchiveItem, processId: string): Promise<vo
   // Where the browser can import a file-backed archive by reference, the worker
   // leaves the download on disk and nothing is decompressed into memory.
   let scratch: ScratchLease | null = null;
+  let given: Blob | undefined;
   const fileName = item.volumeTitle + '.cbz';
 
   /**
@@ -979,7 +1005,8 @@ async function processDownload(item: ArchiveItem, processId: string): Promise<vo
     // Defer credential fetching until worker is actually ready (prevents race conditions in queue ordering)
     prepareData: async () => {
       // Get provider credentials (for MEGA, this creates a temporary share link)
-      const credentials = await getProviderCredentials(providerType, item.cloudFileId);
+      const credentials = await getProviderCredentials(providerType, item.cloudFileId, given);
+      given = credentials.file;
       scratch = onDisk
         ? await leaseScratchDirectory(`download-${generateUUID()}`).catch(() => null)
         : null;
@@ -1098,7 +1125,15 @@ async function processFolderDownload(
     const downloaded = await downloadPageFolder(provider, item.volumeMetadata, row.pages);
     row.saving();
     storing = true;
-    await installVolume(downloaded.volume, item.volumeMetadata, { folder: downloaded.folder });
+    const checkPages = () => assertReadable(downloaded.sources);
+    await installVolume(downloaded.volume, item.volumeMetadata, {
+      folder: downloaded.folder,
+      checkSaved: downloaded.checkSaved ? checkPages : undefined
+    }).catch(async (error) => {
+      // Where the save copies the files of the folder, one that is gone fails it by any name.
+      if (!isQuotaError(error)) await checkPages();
+      throw error;
+    });
     // Not before: until the save the kept pages are all a next try would have.
     await downloaded.endStream();
     row.done();
@@ -1116,12 +1151,6 @@ async function processFolderDownload(
     checkAndTerminatePool();
     processQueue();
   }
-}
-
-function isQuotaError(error: unknown): boolean {
-  // Dexie wraps what ended a transaction.
-  const { name, inner } = (error ?? {}) as { name?: string; inner?: { name?: string } };
-  return name === 'QuotaExceededError' || inner?.name === 'QuotaExceededError';
 }
 
 const NO_SPACE = 'Not enough space on this device.';

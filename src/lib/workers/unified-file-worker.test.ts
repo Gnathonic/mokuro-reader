@@ -237,6 +237,27 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     }
   ];
 
+  it.each([
+    ['fails', 'NotReadableError'],
+    ['ends early', undefined]
+  ])(
+    'Local Folder: an archive whose reading %s part-way is refused, not handed over in part',
+    async (_, error) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const pages = Array.from({ length: 12 }, (_, i) => ({
+        name: `a/${String(i).padStart(3, '0')}.png`,
+        data: new Uint8Array(5000).fill(i)
+      }));
+      const bytes = zipBytes(pages);
+      expect(await sendFile(failingAfter(bytes, bytes.length / 2, error))).toMatchObject({
+        type: 'error',
+        unreadable: true,
+        error: expect.stringMatching(/^Could not read all pages/)
+      });
+      vi.mocked(console.error).mockRestore();
+    }
+  );
+
   it.each(LANES)('%s: hands over what the archive holds', async (_, unpack) => {
     const bytes = zipBytes([...good, { name: '__MACOSX/a/._001.png', data: text('x') }]);
     const done = await unpack(bytes);
@@ -404,6 +425,24 @@ describe('unified-file-worker unpacking a download in memory', { timeout: 30_000
     expect(done.type).toBe('error');
     expect(done.error).toMatch(/^Unpacks to far too much: "x\.cbz"/);
     expect(inflater).not.toHaveBeenCalled();
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it.each(LANES)('%s: refuses an archive of which no page can be unpacked', async (_, unpack) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const data = new Uint8Array(1000).fill(7);
+    const damaged = { name: 'a/001.png', data, method: 8, declared: 5000 };
+    const words = { type: 'error', error: expect.stringMatching(/^No readable pages: .*"x\.cbz"/) };
+    expect(await unpack(zipBytes([damaged]))).toMatchObject(words);
+    // Its text alone is no volume.
+    expect(await unpack(zipBytes([damaged, { name: 'a.mokuro', data }]))).toMatchObject(words);
+    expect(await unpack(zipBytes([{ ...damaged, encrypted: true }]))).toMatchObject({
+      type: 'error',
+      error: expect.stringMatching(/^Protected with a password: "x\.cbz"/)
+    });
+    // One page that can be, or none in it at all: as ever.
+    expect((await unpack(zipBytes([damaged, ...good.slice(1)]))).entries).toHaveLength(1);
+    expect((await unpack(zipBytes([{ name: 'a.mokuro', data }]))).entries).toHaveLength(1);
     vi.mocked(console.error).mockRestore();
   });
 

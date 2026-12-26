@@ -43,7 +43,8 @@
   import {
     deleteSeriesFromCloudByTitle,
     pageFoldersStayNote,
-    promptSeriesRemoval
+    promptSeriesRemoval,
+    volumesWithMissingPages
   } from '#lib/catalog/series-delete.js';
   import { getCloudFileId } from '#lib/util/cloud-fields.js';
   import {
@@ -471,9 +472,16 @@
       pageFolders.length > 0
         ? ` ${pageFoldersStayNote(pageFolders.length, providerDisplayName)}`
         : '';
-    promptConfirmation(`Delete ${seriesTitle} from ${providerDisplayName}?${stay}`, async () => {
-      await deleteSeriesFromCloudByTitle(seriesTitle, allVolumes ?? []);
-    });
+    const holes = volumesWithMissingPages(allVolumes ?? []).map((vol) => vol.volume_title);
+    const warning = holes.length
+      ? ` Pages are missing on this device in ${holes.join(', ')}: the copy there may be the only whole one.`
+      : '';
+    promptConfirmation(
+      `Delete ${seriesTitle} from ${providerDisplayName}?${stay}${warning}`,
+      async () => {
+        await deleteSeriesFromCloudByTitle(seriesTitle, allVolumes ?? []);
+      }
+    );
   }
 
   // The dialog itself lives in $lib/catalog/series-delete so the catalog's hover +

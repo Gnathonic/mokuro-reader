@@ -69,8 +69,10 @@ import {
 } from './library-series';
 import { generateUUID } from '#lib/util/uuid.js';
 import { requestPersistentStorage } from '#lib/util/upload.js';
+import { worksCallsOffOneByOne } from '#lib/util/sync/providers/filesystem/folder-calls.js';
 import { planVolumeEntries, type VolumeExtractDef } from './archive-extraction';
-import { readArchive, storableFiles } from './archive-reader';
+import { ArchiveUnreadableError, isQuotaError } from './archive-limits';
+import { assertReadable, readArchive, storableFiles } from './archive-reader';
 
 // ============================================
 // QUEUE STORE
@@ -432,8 +434,13 @@ async function listArchive(archiveFile: File, read?: ExtractFilter): Promise<Dec
   return entries;
 }
 
-/** A failure of the storage under a File, not of the volume: worth one more careful try. */
-function isStorageFailure(error: unknown): boolean {
+/**
+ * A failure of the storage under a File, not of the volume: worth one more careful try.
+ * So is a page that cannot be read when `scratch` space holds some of them. The caller
+ * has made sure of the picked file.
+ */
+function isStorageFailure(error: unknown, scratch: boolean): boolean {
+  if (error instanceof ArchiveUnreadableError) return scratch;
   return (
     typeof DOMException !== 'undefined' &&
     error instanceof DOMException &&
@@ -464,7 +471,10 @@ async function withArchiveFiles<T>(
   try {
     return await use(extracted.files);
   } catch (error) {
-    if (!extracted.retryable || !isStorageFailure(error)) throw error;
+    // A File that points into the archive fails wherever it is used, the save
+    // included. Say so when the archive is what is gone.
+    await assertReadable([archiveFile]);
+    if (!extracted.retryable || !isStorageFailure(error, extracted.scratch)) throw error;
     console.warn('[Archive Import] Storing pages from disk failed; copying them instead:', error);
   } finally {
     await extracted.release();
@@ -690,7 +700,7 @@ async function processArchiveContents(
               lastError = `Volume "${processed.metadata.volume}" already exists`;
             } else {
               // Saved before `withArchiveFiles` lets go of what the page Files point at.
-              await saveLinkVolume(processed, seriesGuard);
+              await saveLinkVolume(processed, seriesGuard, () => assertReadable([archiveFile]));
               noteImportedVolume(processed, batch);
               successCount++;
             }
@@ -701,6 +711,10 @@ async function processArchiveContents(
           }
         );
       } catch (err) {
+        // The file itself is gone or changed: neither this volume nor the next
+        // can be read, and the import must not end as a finished one because
+        // earlier volumes made it.
+        if (err instanceof ArchiveUnreadableError) throw err;
         lastError = err instanceof Error ? err.message : 'Unknown error';
         console.error(`[Archive Import] Error processing volume ${i + 1}:`, err);
       }
@@ -714,7 +728,14 @@ async function processArchiveContents(
     onProgress?.('Extracting nested archives...', 95);
     const sizes = new Map(reader.entries.map((entry) => [entry.filename, entry.size]));
     for (const path of nestedArchivePaths) {
-      const extracted = await reader.files([path], { readOnly: true });
+      let extracted: Awaited<ReturnType<typeof reader.files>>;
+      try {
+        extracted = await reader.files([path], { readOnly: true });
+      } catch (error) {
+        // The ones before it will not be queued: let go of what is behind them.
+        for (const nested of allNestedSources) await nested.dispose?.();
+        throw error;
+      }
       const inner = extracted.files.get(path);
       if (!inner) {
         await extracted.release();
@@ -883,7 +904,7 @@ async function processSingleVolume(
 
           onProgress?.('Saving...', 85);
           // Saved before `withArchiveFiles` lets go of what the page Files point at.
-          await saveLinkVolume(processed, source.seriesGuard);
+          await saveLinkVolume(processed, source.seriesGuard, () => assertReadable([archiveFile]));
           noteImportedVolume(processed, source.batch);
           onProgress?.('Complete', 100);
           return { success: true };
@@ -930,7 +951,8 @@ async function processSingleVolume(
       decompressed = directoryToDecompressed(source);
     }
     // Picked files, in the form this browser can be trusted to store (`storableFiles`).
-    decompressed.imageFiles = await storableFiles(decompressed.imageFiles);
+    const picked = decompressed.imageFiles;
+    decompressed.imageFiles = await storableFiles(picked);
 
     // Check for missing files before processing (only for volumes with mokuro files)
     if (decompressed.mokuroFile) {
@@ -973,7 +995,17 @@ async function processSingleVolume(
     onProgress?.('Saving...', 80);
 
     // Save to database
-    await saveLinkVolume(processed, source.seriesGuard);
+    // Not `storableFiles`' copies, which nobody writes to.
+    const checkPages = () => assertReadable(picked.values());
+    try {
+      // Android opens each picked file slowly: no import there pays for one more read per page.
+      const checkSaved = worksCallsOffOneByOne() ? undefined : checkPages;
+      await saveLinkVolume(processed, source.seriesGuard, checkSaved);
+    } catch (error) {
+      // Say so when it is the picked files that are gone, not the browser's storage.
+      if (!isQuotaError(error)) await checkPages();
+      throw error;
+    }
     noteImportedVolume(processed, source.batch);
 
     onProgress?.('Complete', 100);

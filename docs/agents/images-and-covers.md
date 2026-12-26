@@ -14,7 +14,8 @@ from its magic bytes (`toRasterImageFile`, `sniffRasterImageType`), for the
 formats in `IMAGE_MIME_TYPES` — never from a remote `Content-Type` or a file
 extension — and anything else is refused, never stored. `processVolume` types
 every page and the thumbnail sidecar that way (non-raster pages become missing
-pages); deep-link covers and cloud covers go through the same call. On the
+pages; one that cannot be READ fails the whole import, `ArchiveUnreadableError`);
+deep-link covers and cloud covers go through the same call. On the
 way out, thumbnail/cover surfaces and the Anki `{cover}` field go through
 `displayableCoverBlob` (a raster-typed Blob as is, an untyped one — older
 archive imports stored thumbnail sidecars untyped — under a raster label, any

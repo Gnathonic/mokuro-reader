@@ -19,9 +19,11 @@ import {
   ArchiveBlobReader,
   ArchiveBudget,
   ArchiveRefusedError,
+  ArchiveUnreadableError,
   entryByteLimit,
   inMemoryLimit,
   listWithinLimits,
+  noReadablePages,
   readSource
 } from '#lib/import/archive-limits.js';
 import {
@@ -29,6 +31,7 @@ import {
   type ScratchFileWriter,
   type ScratchWriter
 } from '#lib/import/archive-scratch.js';
+import { isImageExtension } from '#lib/import/types.js';
 import { hasCoverSidecarExtension } from '#lib/metadata/cloud-sidecar-stamps.js';
 import { getWorkerCloudProvider } from './cloud-providers';
 import type {
@@ -312,6 +315,8 @@ interface ErrorMessage {
    * device is: the download queue then tries a Local Folder's file without a copy.
    */
   kind?: WorkerFailureKind;
+  /** The archive file itself could not be read (`ArchiveUnreadableError`). */
+  unreadable?: true;
 }
 
 interface DecompressedEntry {
@@ -385,12 +390,15 @@ function isSystemFile(path: string): boolean {
 const EXTRACT_CONCURRENCY = 4;
 
 const isArchivePath = (path: string) => /\.(zip|cbz|cbr|rar|7z)$/i.test(path);
+const isPage = (path: string) => isImageExtension(path.split('.').pop() || '');
 
 /**
  * A download unpacked in memory, under the limits every import has
  * (`import/archive-limits.ts`) and the tighter one of `inMemoryLimit`: one that
  * grows too much is refused, by `name`, before any of it is unpacked; a damaged
- * or lying entry is left out.
+ * or lying entry is left out, unless that leaves none of its pages. An archive
+ * that cannot be read to its end (a Local Folder file that changed meanwhile)
+ * fails as a whole.
  */
 async function decompressCbz(
   name: string,
@@ -420,6 +428,7 @@ async function decompressCbz(
         try {
           return { filename: entry.filename, data: await inflateToBuffer(blob, entry) };
         } catch (err) {
+          if (err instanceof ArchiveUnreadableError) throw err;
           console.error(`Worker: Error extracting ${entry.filename}:`, err);
           return null;
         }
@@ -430,6 +439,10 @@ async function decompressCbz(
   }
 
   await zipReader.close();
+  const pages = toExtract.filter(({ filename }) => isPage(filename));
+  if (pages.length > 0 && !decompressedEntries.some(({ filename }) => isPage(filename))) {
+    throw noReadablePages(name, pages);
+  }
   return decompressedEntries;
 }
 
@@ -682,8 +695,7 @@ ctx.addEventListener('message', async (event) => {
       // re-derive from the extracted entries.
       const archiveSize = archive.size;
 
-      // An entry that cannot be read is left out as damaged. Not when the file is gone, or
-      // was cut short: its start can still be read then.
+      // The browser notices only at a read that the file was written anew: hence one at the end.
       const entries = await decompressCbz(fileName, archive, (done, total) =>
         onProgress(done, total, 'unpacking')
       ).finally(() => readSource(archive, Math.max(0, archive.size - 1), archive.size));
@@ -1173,6 +1185,7 @@ ctx.addEventListener('message', async (event) => {
     };
     const kind = workerFailureKind(error);
     if (kind) errorMessage.kind = kind;
+    if (error instanceof ArchiveUnreadableError) errorMessage.unreadable = true;
     ctx.postMessage(errorMessage);
   }
 });

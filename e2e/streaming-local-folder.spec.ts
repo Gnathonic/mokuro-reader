@@ -124,10 +124,10 @@ const readsOf = (slowness = 0) => `(() => {
     }
   });
   Plain.prototype.constructor = window.File;
-  const { put } = IDBObjectStore.prototype;
-  IDBObjectStore.prototype.put = function (value, ...key) {
+  const { add } = IDBObjectStore.prototype;
+  IDBObjectStore.prototype.add = function (value, ...key) {
     if (this.name === 'volume_files') Object.values(value.files).forEach(note);
-    return put.call(this, value, ...key);
+    return add.call(this, value, ...key);
   };
 })();`;
 
@@ -514,9 +514,10 @@ const slowWorker = (context: BrowserContext, slowness: number, first = '') =>
 const FULL_DISK = 'FileSystemSyncAccessHandle.prototype.write = () => 4294967288;';
 
 /** The test's own context is a private one, without scratch space. */
-const normalWindow = (info: TestInfo, baseURL: string | undefined) =>
+const normalWindow = (info: TestInfo, baseURL: string | undefined, hasTouch = false) =>
   chromium.launchPersistentContext(info.outputPath('profile'), {
     baseURL,
+    hasTouch,
     executablePath: process.env.E2E_CHROMIUM || undefined
   });
 
@@ -547,20 +548,23 @@ async function followRow(page: Page) {
 
 /**
  * A slow folder, taken into the app: what the user is told, and how often each file is read.
- * `longest`: the part that takes the time, and how far it brings the bar.
+ * `longest`: the part that takes the time, and how far it brings the bar. A touch screen on
+ * Linux is taken for Android (`worksCallsOffOneByOne`).
  */
 for (const { kind, where, longest, upTo } of [
   { kind: 'an archive', where: 'normal', longest: 'Reading file', upTo: 30 },
   // No scratch space there: the archive is unpacked from the file itself.
   { kind: 'an archive', where: 'private', longest: 'Unpacking', upTo: 75 },
-  { kind: 'a page folder', where: 'normal', longest: 'Reading', upTo: 75 }
+  { kind: 'a page folder', where: 'normal', longest: 'Reading', upTo: 75 },
+  { kind: 'a page folder', where: 'touch', longest: 'Reading', upTo: 75 }
 ]) {
   test(`${kind} in a ${where} window: the row says what happens as it happens`, async ({
     context: privateWindow,
     baseURL
   }, info) => {
     test.setTimeout(120_000);
-    const context = where === 'private' ? privateWindow : await normalWindow(info, baseURL);
+    const context =
+      where === 'private' ? privateWindow : await normalWindow(info, baseURL, where === 'touch');
     const isArchive = kind === 'an archive';
     const library = new WebDavStub();
     (isArchive ? archived : exploded)(library, SERIES, 'Vol 1', { pages: PAGES });
@@ -580,9 +584,13 @@ for (const { kind, where, longest, upTo } of [
     await expect.poll(async () => (await row()).said.at(-1)).toEqual(['Download complete', 100]);
 
     const { read } = await diskOf(page);
-    if (!isArchive) expect(timesOpened(read)).toEqual(Array(PAGES).fill(1));
+    if (where === 'touch') expect(timesOpened(read)).toEqual(Array(PAGES).fill(1));
+    // Is it an image (asked twice), the save, and once more after it. The first is the cover too.
+    else if (!isArchive) {
+      expect(timesOpened(read)).toEqual([5, ...Array(PAGES - 1).fill(4)]);
+    }
     // Whole, and one byte once more at the end: is it still the same file?
-    else if (where === 'normal') expect(countOf(read, 'Vol 1.cbz')).toBe(2);
+    else if (isArchive && where === 'normal') expect(countOf(read, 'Vol 1.cbz')).toBe(2);
 
     const { said, shown } = await row();
     const parts = said.map(([status]) => status.split('...')[0]);
@@ -678,6 +686,88 @@ test('an archive that changes while it is read is not installed with pages missi
 
   await card.click();
   await expect.poll(() => installed(page), { timeout: 60_000 }).toBe(PAGES);
+});
+
+/** What is stored of Vol 1, with the bytes of its cover. */
+const stored = (page: Page) =>
+  page.evaluate(async (uuid) => {
+    const { db } = await import('/src/lib/catalog/db.ts');
+    const { thumbnail, ...row } = (await db.volumes.get(uuid))!;
+    const cover = thumbnail && [...new Uint8Array(await thumbnail.arrayBuffer())].join();
+    const files = Object.keys((await db.volume_files.get(uuid))?.files ?? {}).length;
+    return { row, cover, ocr: await db.volume_ocr.get(uuid), files };
+  }, UUID);
+
+test('a page that is written while the volume is saved takes the save back', async ({
+  baseURL
+}, info) => {
+  // A private window has every page in memory by then.
+  const context = await normalWindow(info, baseURL);
+  const library = new WebDavStub();
+  exploded(library, SERIES, 'Vol 1', { pages: PAGES, cover: true });
+  const page = await openApp(context);
+  await put(page, library);
+  await connect(page);
+  await openSeries(page, SERIES);
+  await volumeLink(page, 'Vol 1').click();
+  await expectPage(page, 0);
+  // A volume that was read has its cover in its row.
+  await page.keyboard.press('PageDown');
+  await expectPage(page, 1);
+  await goHash(page, '#/catalog');
+  await openSeries(page, SERIES);
+  await atRest(page);
+  await expect.poll(async () => (await stored(page)).cover).toBeTruthy();
+  const before = await stored(page);
+  expect(before).toMatchObject({ row: { metadata_only: true, stream: {} }, files: 0 });
+
+  // The browser has copied everything by the end of the transaction. Whatever reads a file from
+  // the save on waits until another program has written page 6 anew after that.
+  await page.evaluate(
+    ([series, name]) => {
+      const { createWritable } = (window as unknown as { rawDisk: RawDisk }).rawDisk;
+      const writeAnew = async () => {
+        let folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('library');
+        for (const below of [series, 'Vol 1']) folder = await folder.getDirectoryHandle(below);
+        const writable = await createWritable.call(await folder.getFileHandle(name));
+        await writable.write('other');
+        await writable.close();
+      };
+      let done: Promise<void> | undefined;
+      const { add } = IDBObjectStore.prototype;
+      IDBObjectStore.prototype.add = function (...args) {
+        if (this.name === 'volume_files') {
+          done ??= new Promise((end) =>
+            this.transaction.addEventListener('complete', () => end(writeAnew()))
+          );
+        }
+        return add.apply(this, args);
+      };
+      const { arrayBuffer } = Blob.prototype;
+      Blob.prototype.arrayBuffer = async function () {
+        await done;
+        return arrayBuffer.call(this);
+      };
+    },
+    [SERIES, pageName(5)]
+  );
+  const row = await followRow(page);
+  const said = async () => (await row()).said.at(-1)?.[0];
+  await pickInMenu(page, UUID, 'Download for offline');
+  await expect.poll(said, { timeout: 30_000 }).toMatch(/^(Error: |Download complete)/);
+  expect(await said()).toBe(
+    'Error: Could not read all pages, so the volume was not added. Try again.'
+  );
+  // Also on the disk, not only for this page.
+  await page.reload();
+  await listed(page);
+  expect(await stored(page)).toEqual(before);
+
+  await put(page, library);
+  await openSeries(page, SERIES);
+  await pickInMenu(page, UUID, 'Download for offline');
+  await expect.poll(() => installed(page), { timeout: 60_000 }).toBe(PAGES);
+  await context.close();
 });
 
 /** What the page folder uses: everything of that name but the archive. */

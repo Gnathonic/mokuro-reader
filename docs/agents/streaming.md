@@ -104,7 +104,7 @@ cannot see their images once the first query leaves them out.
   and no date, which `sameVersion` takes for the same page: no version was told, and the sizes stored earlier stay. An
   upload, a "complete" check and an export need the real ones: never `namesOnly` there. The other providers have sizes
   in their listing and ignore it. That there is no room for an install is then told by the save, and a page that
-  another program cuts short during the install is stored as it is.
+  another program has cut short by the time it is opened is stored as it is.
 - `KeptHandles` (`filesystem/kept-handles.ts`) keeps series and volume folders and the pages of the last 4 page folders,
   per root handle: every sign-in and folder change brings another root, so nothing is carried over. A page is then
   one `getFile()`. A handle that fails is looked up once more from the root (`viaKept`), and that answer counts. What the
@@ -312,8 +312,8 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - `commitStreamOpen` answers `installed: true` when an install came first: nothing was written, open that
   copy. It takes over the row of the same title, so there is never a stranded row to drop after it.
 - Before the commit the account is compared again: after a sign-out nothing is put back.
-- `saveVolume`, `removeVolumeFiles` and `deleteVolumeCompletely` end a stream themselves (marker, and
-  `dropStreamedPages`). Do not call it after them.
+- `saveVolume` (one that replaces an installed volume too), `removeVolumeFiles` and `deleteVolumeCompletely` end a
+  stream themselves (marker, and `dropStreamedPages`). Do not call it after them.
 
 **The page source and the page cache** (`reader/pages/**`; import from its `index.ts`).
 
@@ -491,18 +491,34 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - Images are stored under the name of the page that `matchPages` gives them, because the import's own match
   is another one and could pair them otherwise than the stream did.
 - An install from a page folder writes nothing to the cloud: no sidecar, no `series.json`, no description.
-- **An install from Local Folder reads each file ONCE, whole.** To Android every read is another open, of a slice and of a
+- **An install from Local Folder reads each file ONCE.** To Android every read is another open, of a slice and of a
   stored file-backed Blob too: an archive read page by page took 400. So an archive goes through the worker's
-  `filesystem-core.ts` like a cloud download, and a page, the text and the cover through `readWhole`.
-  Where there is no scratch space (private window) an archive is unpacked from the file itself. So it is, once and
+  `filesystem-core.ts` like a cloud download, and the text and the cover through `readWhole`. The pages do too, but only
+  where the provider says that every read waits for the one before (`PageAccess.oneByOne`, from
+  `worksCallsOffOneByOne`): on desktop the save copies the files itself, in about half the time.
+  Ask that flag, never the provider's name.
+- **That save does not notice a page that is written while it copies**, and stores a part of each version. So every page
+  is looked at once more after it (`checkSaved` of `saveVolume`; 20 ms for 90 pages), and when one was changed the save
+  is taken back: the volume's row is what it was, or none. An import of a picked folder does the same, and one of a
+  picked archive looks at the archive, once for each volume in it. What is looked at is the file itself, not a copy that a private window
+  stores in its place. The look goes by the date the browser saw when it was given the file; Firefox notices only one
+  that became shorter. Neither a download nor a folder's import does it on Android, where each look is a slow read: a download has its pages in memory there, except those past
+  `COPIED_BYTES`, and an import keeps that gap.
+- Where there is no scratch space (private window) an archive is unpacked from the file itself. So it is, once and
   after everything was let go of, when there was no room for the copy or anything failed in unpacking or saving:
   a full disk has a dozen names (`NotReadableError`, `UnknownError`, ...), so none is asked for. The queue does it,
-  not the worker, because the archive is in memory then, and counted as that.
+  not the worker, because the archive is in memory then, and counted as that. The second try gets the very File of
+  the first: one written anew since then fails to be read, instead of becoming another volume.
 - **On a full disk `FileSystemSyncAccessHandle.write` throws nothing in Chrome**: it returns its error code as an
   unsigned number (4294967288). Only 1 to as many bytes as were given are bytes written (`archive-scratch.ts`).
-- **A Local Folder's file that cannot be read, or was written anew meanwhile, fails the install**
-  (`ArchiveUnreadableError`); it never counts as a missing page. The browser goes by the file's date, but only when it
-  opens the file: hence the one byte read at the end.
+- **An archive that cannot be read, or was written anew meanwhile, fails the install or import**, and so does a page
+  folder's page or text that is gone before the save (`ArchiveUnreadableError` in `archive-limits.ts`, the one class
+  for it, with the words the user reads). It never counts as a missing page and is not tried again. In an import, only a
+  page lost in the app's own scratch copy is, once the picked file has proved to be readable; a download follows the
+  rule above. The browser goes by the file's date, but only when it opens the file: hence the one byte read at the end.
+  A full device says so itself: no page is read again to find out why that save failed.
+- A damaged entry is left out and the rest installs. An archive of which no page at all can be unpacked is refused
+  (`noReadablePages`), by the reader on disk and by the worker in memory alike.
 - What the row of a download says goes through `downloadRow` (`util/download-progress.ts`), and only once it happens.
   It is drawn at most 4 times a second, and nothing on it is animated in every frame: that costs an install from a
   page folder half its speed on Android.
@@ -523,7 +539,9 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   (`isInCloudAsPages`). A volume or series with page folders alone has no delete. Every question before a
   delete says what stays (`folderStaysNote`, `pageFoldersStayNote`), and a refusal that is known already
   (`archiveDeleteRefusal`, `seriesRenameRefusal`) is said instead of the question. These are for the user;
-  the cloud manager decides.
+  the cloud manager decides. The cloud copy of an installed volume with `missing_pages` may be the only whole one:
+  no control of the volume, and no removal from the device, offers to delete it (`offersCloudDelete`); the series page's
+  own cloud delete names such volumes in its question (`volumesWithMissingPages`).
 - The line of kept pages (`KeptPages.svelte`) keeps its height while empty, and never widens its row or card.
 - No "not here" badge (`DownloadBadge`) on a volume that a pick opens: its own button is the download.
 - "Refresh file list" learns from the listing's emission whether it worked, on Drive from the time of the last

@@ -143,7 +143,13 @@ and flags the `volumes` row `metadata_only`. The row keeps the thumbnail and,
 crucially, the `volume_uuid` the read history is keyed by, so stats, progress
 and the catalog cover survive; a re-download or re-import fills the same row
 (`saveVolume` clears the flag). `deleteVolumeCompletely` is the real delete,
-used when the user also asks to forget the stats. Placeholders therefore exist
+used when the user also asks to forget the stats. It is a transaction of its own
+and lets go of streamed pages after it, so never call it inside another one: a
+download that takes the place of an installed volume passes `replaceInstalled` to
+`saveVolume`, which deletes the old rows in the save's own transaction. A save that
+fails leaves the old volume whole. One of pages that are files somebody else may write to
+passes `checkSaved` (`streaming.md`): when that throws, the stored volume goes again and the
+row it filled is put back as it was, with its text and cover. Placeholders therefore exist
 only for volumes this device has NEVER installed — a metadata-only row shadows
 the placeholder its cloud file would produce, and the catalog join decorates it
 with that file's id/provider so it can be downloaded again.
