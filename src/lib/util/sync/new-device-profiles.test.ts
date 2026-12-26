@@ -26,7 +26,7 @@ async function loadDevice() {
       const meta = { provider: 'webdav', fileId: 'p', path: 'profiles.json', size: 1 };
       vi.spyOn(cacheManager, 'getCache').mockReturnValue({
         get: (name: string) => (name === 'profiles.json' && cloud.file ? meta : null),
-        getAll: () => [],
+        getAll: (name: string) => (name === 'profiles.json' && cloud.file ? [meta] : []),
         add: vi.fn()
       } as never);
       const provider = {
