@@ -1076,6 +1076,25 @@ describe('a failed upload is never silent (Addendum B)', () => {
     );
   });
 
+  it('a file the store put in the trash is a failure, though the worker reported it uploaded', async () => {
+    const confirmWorkerUpload = vi.fn().mockRejectedValue(new Error('in the Rubbish Bin'));
+    getActiveProvider.mockReturnValue({ ...(provider as object), confirmWorkerUpload });
+    queueVolumeForBackup(
+      volume({ volume_uuid: 'binned-uuid' }),
+      { ...(provider as object), confirmWorkerUpload } as never,
+      { includeSidecars: false, embedSidecarsInArchive: false }
+    );
+    await vi.waitFor(() => expect(capturedTasks).toHaveLength(1));
+
+    await capturedTasks[0].onComplete({ type: 'complete', fileId: 'id', size: 1 }, vi.fn());
+
+    expect(confirmWorkerUpload).toHaveBeenCalledWith('id');
+    expect(recordUploadFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ volume_uuid: 'binned-uuid', reason: 'in the Rubbish Bin' })
+    );
+    expect(bridge.notify).not.toHaveBeenCalledWith('Backed up Volume 9 successfully');
+  });
+
   it('says the LOCAL copy is damaged when the server says the bytes arrived intact but bad', async () => {
     const task = await queued('damaged-uuid');
     const detail =

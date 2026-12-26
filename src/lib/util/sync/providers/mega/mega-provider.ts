@@ -44,6 +44,7 @@ import {
 import { megaGatewayOption } from '../../cloud-test-hooks';
 import { cancelProviderUploads } from '../../upload-cancellation';
 import { storageFullMessage } from '../../core/storage-full';
+import { linkLateNodes } from '../../core/providers/mega-tree';
 
 /**
  * How long an explicit logout waits for MEGA to end the session server-side
@@ -51,6 +52,14 @@ import { storageFullMessage } from '../../core/storage-full';
  * Local state is cleared either way; this only bounds the wait.
  */
 export const LOGOUT_CLOSE_TIMEOUT_MS = 3000;
+
+/** A tree the server confirmed longer ago is loaded again before a backup starts. */
+const UPLOAD_TREE_MAX_AGE_MS = 5000;
+/** The same while no server-change poll runs (a network that blocks it): every volume would load it. */
+const UPLOAD_TREE_MAX_AGE_NO_POLL_MS = 60_000;
+/** How long a backup waits for the events its tree may have missed. */
+const CAUGHT_UP_TIMEOUT_MS = 3000;
+const CONFIRM_STEP_MS = 100;
 
 /**
  * End `storage`'s session on MEGA's servers, waiting at most
@@ -200,6 +209,13 @@ function seriesFolderNameOf(folder: any): string | null {
 const SC_RECOVERY_ATTEMPTS = 6;
 
 /**
+ * MEGA takes a new node for a folder that is gone without an error and puts it
+ * in the Rubbish Bin. "not found", as every operation on a stale tree fails:
+ * `retryWithCacheRefresh` loads the tree and tries again.
+ */
+const LANDED_IN_BIN = 'MEGA put it in the Rubbish Bin: the folder it was meant for was not found';
+
+/**
  * Smart retry wrapper for MEGA operations that may fail due to stale cache
  * When two devices sync back and forth, file IDs change but local cache is stale
  * This wrapper detects ENOENT errors, refreshes the cache, and retries once
@@ -300,6 +316,15 @@ export class MegaProvider implements SyncProvider {
    * the whole tree once a second forever.
    */
   private scRecoveryAttempt = 0;
+  /** When the server last answered with a full tree or on the server-change poll. */
+  private treeConfirmedAt = 0;
+  /**
+   * Settles once the running server-change poll has nothing more to deliver, or
+   * ends: a listing may be older than its events, so the tree is only current then.
+   */
+  private caughtUp: Promise<void> = Promise.resolve();
+  /** The poll let that wait run out (a network that holds it): not waited for until it answers. */
+  private pollSilent = false;
 
   // Control files (`.mokuro-bunko.json`, `.mokuro-queue.json` at the root, a
   // series folder's `.mokuro-series-queue.json`) are read from the live tree:
@@ -938,6 +963,7 @@ export class MegaProvider implements SyncProvider {
           }
           if (!snapshot) return;
           this.settleSnapshot(storage, response.f, previous.files, knownBefore);
+          this.treeConfirmedAt = Date.now();
           if (response.sn && epoch === this.sessionEpoch) {
             this.startServerChanges(storage, response.sn);
           }
@@ -957,7 +983,7 @@ export class MegaProvider implements SyncProvider {
 
   /**
    * Finish a snapshot megajs just imported, in the same synchronous turn:
-   * - megajs links a node only to a parent imported BEFORE it; link the rest.
+   * - Nodes listed before their parent are linked (`linkLateNodes`).
    * - Nodes this device created while the snapshot was in flight (mkdir and
    *   upload answers, sc packets of the previous poll) are newer than the
    *   snapshot. Graft them over so a folder made a moment ago is not made
@@ -970,14 +996,7 @@ export class MegaProvider implements SyncProvider {
     knownBefore: Set<string>
   ): void {
     const files = storage.files;
-    for (const entry of snapshot) {
-      const node = files[entry?.h];
-      const parent = entry?.p ? files[entry.p] : undefined;
-      if (node && parent && !node.parent && parent.children) {
-        node.parent = parent;
-        parent.children.push(node);
-      }
-    }
+    linkLateNodes(files, snapshot);
 
     const grafts = Object.entries(previousFiles).filter(
       ([handle, node]) =>
@@ -1095,10 +1114,16 @@ export class MegaProvider implements SyncProvider {
     let current = true;
     let lastSn = sn;
     const answered = () => {
-      if (current) this.scRecoveryAttempt = 0;
+      if (!current) return;
+      this.scRecoveryAttempt = 0;
+      this.pollSilent = false;
+      this.treeConfirmedAt = Date.now();
     };
+    let settleCaughtUp!: () => void;
+    this.caughtUp = new Promise((resolve) => (settleCaughtUp = resolve));
     const stop = () => {
       current = false;
+      settleCaughtUp();
       poll.sn?.abort?.(); // megajs keeps the open request's AbortController there
       if (this.stopServerChanges === stop) this.stopServerChanges = null;
     };
@@ -1114,6 +1139,7 @@ export class MegaProvider implements SyncProvider {
     poll.wait = function (...args: unknown[]) {
       if (!current) return;
       answered();
+      settleCaughtUp(); // MEGA answers "wait" only when there is nothing to tell
       megajsApi.wait.apply(this, args);
     };
     poll.emit = (event: string, ...args: unknown[]) => {
@@ -1607,6 +1633,7 @@ export class MegaProvider implements SyncProvider {
       // Wrap upload in retry logic to handle stale cache
       const uploading = retryWithCacheRefresh(
         async () => {
+          await this.whenCaughtUp();
           const mokuroFolder = await this.ensureMokuroFolder();
 
           // Parse path: "SeriesTitle/VolumeTitle.cbz"
@@ -1655,6 +1682,9 @@ export class MegaProvider implements SyncProvider {
               (error: Error | null, file: any) => {
                 if (error) {
                   reject(error);
+                } else if (!this.isLiveNode(file)) {
+                  // Before the old copies go (below): this one replaces nothing.
+                  reject(new Error(LANDED_IN_BIN));
                 } else {
                   const fileId = file?.nodeId || file?.id || '';
                   if (onProgress) {
@@ -2301,10 +2331,73 @@ export class MegaProvider implements SyncProvider {
     // Create the series folder once here (coalesced by ensureSeriesFolder's mutex) and pass
     // its node id to the upload workers. Workers must NOT mkdir — each worker has its own
     // Storage tree, so parallel mkdir would create duplicate series folders.
-    const mokuroFolder = await this.ensureMokuroFolder();
-    const seriesFolder = await this.ensureSeriesFolder(seriesTitle, mokuroFolder);
+    //
+    // MEGA takes uploads into a binned folder without an error. After a sleep the
+    // tree may still show a folder live that MEGA's own app deleted meanwhile, so
+    // one the server has not confirmed just now is loaded again first.
+    const polls = this.stopServerChanges && !this.pollSilent;
+    const maxAge = polls ? UPLOAD_TREE_MAX_AGE_MS : UPLOAD_TREE_MAX_AGE_NO_POLL_MS;
+    if (Date.now() - this.treeConfirmedAt > maxAge) {
+      await this.reinitialize();
+      // It answers an ended session by signing out here, without a throw.
+      if (!this.isAuthenticated()) {
+        throw new ProviderError(
+          'MEGA session expired — please reconnect',
+          'mega',
+          'SESSION_EXPIRED',
+          true
+        );
+      }
+    }
+    let seriesFolder = await this.seriesFolderNow(seriesTitle);
+    if (!this.isLiveNode(this.current(seriesFolder))) {
+      // Made in a library folder that is gone: MEGA put it in the bin.
+      await this.reinitialize();
+      seriesFolder = await this.seriesFolderNow(seriesTitle);
+      if (!this.isLiveNode(this.current(seriesFolder))) throw new Error(LANDED_IN_BIN);
+    }
     const nodeId = seriesFolder?.nodeId ?? seriesFolder?.id;
     return nodeId ? { megaSeriesFolderNodeId: nodeId } : {};
+  }
+
+  /** The series folder by a tree that has caught up with the server, made if missing. */
+  private async seriesFolderNow(seriesTitle: string): Promise<any> {
+    await this.whenCaughtUp();
+    return this.ensureSeriesFolder(seriesTitle, await this.ensureMokuroFolder());
+  }
+
+  /** Wait for the events the tree may have missed; a reload meanwhile starts a new wait. */
+  private async whenCaughtUp(): Promise<void> {
+    if (this.pollSilent) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        this.pollSilent = true;
+        resolve();
+      }, CAUGHT_UP_TIMEOUT_MS);
+    });
+    try {
+      let waited: Promise<void>;
+      do {
+        waited = this.caughtUp;
+        await this.raceLogout(Promise.race([waited, timeout]));
+      } while (!this.pollSilent && waited !== this.caughtUp);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The worker asks a listing where its file landed, and a listing may be older
+   * than the move of the folder to the bin. This tree follows the events, which
+   * come in order: once it has the file, it knows of a folder binned before it.
+   */
+  async confirmWorkerUpload(fileId: string): Promise<void> {
+    for (let waited = 0; !this.storage?.files?.[fileId]; waited += CONFIRM_STEP_MS) {
+      if (!this.stopServerChanges || this.pollSilent || waited >= CAUGHT_UP_TIMEOUT_MS) return;
+      await new Promise((resolve) => setTimeout(resolve, CONFIRM_STEP_MS));
+    }
+    if (!this.isLiveNode(this.storage.files[fileId])) throw new Error(LANDED_IN_BIN);
   }
 
   async getWorkerDownloadCredentials(fileId: string): Promise<Record<string, any>> {

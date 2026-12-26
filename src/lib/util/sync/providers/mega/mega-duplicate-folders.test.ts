@@ -6,6 +6,7 @@ vi.mock('../../cache-manager', () => ({
   cacheManager: { clearAll: vi.fn(), registerCache: vi.fn() }
 }));
 
+import { Storage } from 'megajs';
 import { MegaProvider } from './mega-provider';
 import { folderDeduplicator } from '../../folder-deduplicator';
 import { CLIENT_SID, FakeMegaServer } from './mega-fake-server';
@@ -17,6 +18,8 @@ import { getUploadWorkerCredentials } from '../../../upload-worker-credentials';
 // long-poll, reload and tree import all run; only the HTTP is fake. Every
 // assertion is about what ends up on the server or in the listing — what the
 // user sees in MEGA and in the reader — not about how the provider gets there.
+
+const realReload = (Storage.prototype as any).reload;
 
 let server: FakeMegaServer;
 let providers: MegaProvider[] = [];
@@ -257,6 +260,7 @@ describe('T5 (V4): one unexpected server-change packet does not freeze the tree'
     // recovered from the start of the backoff again.
     server.rejectPollsOf = null;
     await provider.listCloudVolumes(false);
+    await server.flush();
     expect(server.openPolls()).toBe(1);
     await (await server.otherDevice()).put('mokuro-reader/Ippo/Ippo 02.cbz');
     await server.flush();
@@ -692,5 +696,384 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
     // The retry asks for the folder again and lands.
     await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
     expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 02.cbz');
+  });
+
+  /** Another device (MEGA's own app) bins a folder, and this device hears nothing of it. */
+  async function binUnheard(path: string): Promise<void> {
+    const app = await server.otherDevice();
+    await server.withholdSc(() => app.move(app.node(path).nodeId, server.trashHandle));
+  }
+
+  // A page that slept while MEGA's own app deleted the folder: the server-change
+  // poll is open but nothing came through it, so this device's tree is older.
+  describe('a backup after a sleep in which another device binned the folder', () => {
+    const SLEPT_MS = 20_000;
+    let now: ReturnType<typeof vi.spyOn>;
+
+    async function slept(path: string) {
+      const other = await server.otherDevice();
+      await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+      const provider = await restoredProvider();
+      // Its worker is still running, with a tree from before the sleep.
+      const worker = uploadWorker(provider);
+      await worker.upload('Berserk', 'Berserk 01.cbz', await worker.credentials('Berserk'));
+      await server.flush();
+      await binUnheard(path);
+      const woke = Date.now() + SLEPT_MS;
+      now = vi.spyOn(Date, 'now').mockImplementation(() => woke);
+      server.listChildrenFirst = true;
+      return { provider, worker };
+    }
+
+    afterEach(() => now.mockRestore());
+
+    async function serverPaths(): Promise<string[]> {
+      server.listChildrenFirst = false; // the observer needs its parents first
+      return (await server.tree()).paths();
+    }
+
+    it.each(['mokuro-reader/Ippo', 'mokuro-reader'])(
+      '%s in the bin: the upload lands in a live folder at the first try',
+      async (path) => {
+        const { worker } = await slept(path);
+
+        const credentials: Record<string, any> = await worker.credentials('Ippo');
+        await worker.upload('Ippo', 'Ippo 02.cbz', credentials);
+
+        const paths = await serverPaths();
+        const given = (await server.tree()).byHandle(credentials.megaSeriesFolderNodeId);
+        expect(given?.path).toBe('mokuro-reader/Ippo');
+        expect(paths.filter((p) => !p.includes('Berserk'))).toEqual([
+          'mokuro-reader',
+          'mokuro-reader/Ippo',
+          'mokuro-reader/Ippo/Ippo 02.cbz'
+        ]);
+      }
+    );
+
+    it('volumes prepared together load the tree once', async () => {
+      const { provider } = await slept('mokuro-reader/Ippo');
+      const fullLoads = () =>
+        server.requests.filter((r) => r.sid === CLIENT_SID && r.body.a === 'f' && !r.body.n).length;
+      const before = fullLoads();
+
+      await Promise.all(['Ippo', 'Hajime', 'Berserk'].map((s) => provider.prepareUploadTarget(s)));
+
+      expect(fullLoads() - before).toBe(1);
+      expect((await serverPaths()).filter((p) => p === 'mokuro-reader')).toHaveLength(1);
+    });
+  });
+
+  it('a tree the server confirmed a moment ago is not loaded again', async () => {
+    const provider = await restoredProvider();
+    await provider.prepareUploadTarget('Ippo');
+    const before = server.requests.filter((r) => r.body.a === 'f').length;
+
+    await provider.prepareUploadTarget('Ippo');
+
+    expect(server.requests.filter((r) => r.body.a === 'f').length).toBe(before);
+  });
+
+  it('a tree the poll confirmed a moment ago is not loaded again', async () => {
+    const provider = await restoredProvider();
+    await server.flush();
+    (provider as any).treeConfirmedAt = 0;
+    await (await server.otherDevice()).put('mokuro-reader/Ippo/Ippo 01.cbz');
+    await server.flush();
+    const load = vi.spyOn(provider as any, 'loadTree');
+
+    await provider.prepareUploadTarget('Ippo');
+
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('an upload into a library that was binned as a whole meanwhile fails when the server names the whole tree', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
+    const credentials = await worker.credentials('Ippo');
+    await binUnheard('mokuro-reader');
+    server.subtreeFetchReturnsAll = true;
+
+    await expect(worker.upload('Ippo', 'Ippo 02.cbz', credentials)).rejects.toThrow(/Rubbish Bin/);
+  });
+
+  it('a session that ended during the sleep fails as that, not as a missing folder', async () => {
+    const provider = await restoredProvider();
+    const load = vi.spyOn(provider as any, 'loadTree').mockRejectedValue(new Error('ESID (-15)'));
+    (provider as any).treeConfirmedAt = 0;
+
+    await expect(provider.prepareUploadTarget('Ippo')).rejects.toMatchObject({
+      code: 'SESSION_EXPIRED'
+    });
+    load.mockRestore();
+  });
+
+  it('without a server-change poll, a run does not load the tree for each volume', async () => {
+    const provider = await restoredProvider();
+    (provider as any).stopServerChanges();
+    const load = vi.spyOn(provider as any, 'loadTree');
+
+    (provider as any).treeConfirmedAt = Date.now() - 20_000;
+    await provider.prepareUploadTarget('Ippo');
+    expect(load).not.toHaveBeenCalled();
+
+    (provider as any).treeConfirmedAt = Date.now() - 90_000;
+    await provider.prepareUploadTarget('Ippo');
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('a listing that names folders before their parents still shows the worker what is in the bin', async () => {
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    const credentials = await worker.credentials('Ippo');
+    await provider.deleteSeriesFolder('Ippo');
+    server.listChildrenFirst = true;
+
+    await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+
+    server.listChildrenFirst = false;
+    const paths = (await server.tree()).paths();
+    expect(paths.filter((p) => p === 'mokuro-reader')).toHaveLength(1);
+    expect(paths).toContain('mokuro-reader/Ippo/Ippo 01.cbz');
+  });
+
+  it('a series restored from the bin takes uploads again, not a second folder of its name', async () => {
+    const app = await server.otherDevice();
+    await app.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const ippo = app.node('mokuro-reader/Ippo').nodeId;
+    const provider = await restoredProvider();
+    const worker = uploadWorker(provider);
+    await app.move(ippo, server.trashHandle);
+    await server.flush();
+    // The worker's tree is loaded while Ippo is in the bin.
+    await worker.upload('Berserk', 'Berserk 01.cbz', await worker.credentials('Berserk'));
+    await app.move(ippo, app.node('mokuro-reader').nodeId);
+    await server.flush();
+
+    await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+    const paths = (await server.tree()).paths().filter((p) => p.startsWith('mokuro-reader/Ippo'));
+    expect(paths).toEqual([
+      'mokuro-reader/Ippo',
+      'mokuro-reader/Ippo/Ippo 01.cbz',
+      'mokuro-reader/Ippo/Ippo 02.cbz'
+    ]);
+  });
+
+  // MEGA's listing may be older than its events: a folder made a moment ago is
+  // missing, and one binned a moment ago still shows at its old place.
+  describe('while the listing lags behind', () => {
+    /** `Ippo` was deleted in MEGA's own app, and listings do not show that yet. */
+    async function binnedButListed(provider?: MegaProvider): Promise<() => void> {
+      const app = await server.otherDevice();
+      await app.put('mokuro-reader/Ippo/Ippo 01.cbz');
+      await server.flush();
+      const thaw = server.freezeListings();
+      await app.move(app.node('mokuro-reader/Ippo').nodeId, server.trashHandle);
+      if (provider) await server.flush();
+      server.pollLatencyMs = 50;
+      return thaw;
+    }
+
+    async function expectLive(): Promise<void> {
+      expect((await server.tree()).paths()).toEqual([
+        'mokuro-reader',
+        'mokuro-reader/Ippo',
+        'mokuro-reader/Ippo/Ippo 02.cbz'
+      ]);
+      expect(await binned('Ippo')).toEqual(['Ippo 01.cbz']);
+    }
+
+    it('the worker uploads into the folder it was given, not the old one of that name', async () => {
+      const provider = await restoredProvider();
+      const thaw = await binnedButListed(provider);
+      const worker = uploadWorker(provider);
+
+      await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+      thaw();
+      await expectLive();
+    });
+
+    it('a page loaded just now waits for the events its listing missed', async () => {
+      const thaw = await binnedButListed();
+      const provider = await restoredProvider();
+      const worker = uploadWorker(provider);
+
+      await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+      thaw();
+      await expectLive();
+    });
+
+    it('a page that slept reloads its tree and still knows what it knew before', async () => {
+      const provider = await restoredProvider();
+      const thaw = await binnedButListed(provider);
+      const worker = uploadWorker(provider);
+      (provider as any).treeConfirmedAt = 0;
+
+      await worker.upload('Ippo', 'Ippo 02.cbz', await worker.credentials('Ippo'));
+
+      thaw();
+      await expectLive();
+    });
+
+    it('a tree loaded again during that wait is waited for too', async () => {
+      const provider = await restoredProvider();
+      const thaw = await binnedButListed(provider);
+      const worker = uploadWorker(provider);
+      (provider as any).treeConfirmedAt = 0;
+
+      const preparing = worker.credentials('Ippo');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      await provider.listCloudVolumes(false);
+      const started = Date.now();
+      const credentials = await preparing;
+      expect(Date.now() - started).toBeLessThan(1000);
+      await worker.upload('Ippo', 'Ippo 02.cbz', credentials);
+
+      thaw();
+      await expectLive();
+    });
+
+    it('a file the page uploads itself goes to a live folder', async () => {
+      const thaw = await binnedButListed();
+      const provider = await restoredProvider();
+
+      await provider.uploadFile('Ippo/Ippo 02.cbz', bytes());
+
+      thaw();
+      await expectLive();
+    });
+
+    it('a folder binned during its upload: the page knows, the listing does not', async () => {
+      const provider = await restoredProvider();
+      const worker = uploadWorker(provider);
+      const credentials = await worker.credentials('Ippo');
+      const landed = await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+      await provider.confirmWorkerUpload(landed.fileId);
+      const thaw = server.freezeListings();
+      await provider.deleteSeriesFolder('Ippo');
+      server.pollLatencyMs = 50;
+
+      const lost = await worker.upload('Ippo', 'Ippo 02.cbz', credentials);
+
+      await expect(provider.confirmWorkerUpload(lost.fileId)).rejects.toThrow(/Rubbish Bin/);
+      thaw();
+    });
+
+    it('a file for a shared library carries its share key', async () => {
+      const provider = await restoredProvider();
+      const thaw = server.freezeListings();
+      const worker = uploadWorker(provider);
+      await provider.prepareUploadTarget('Berserk');
+      thaw();
+      const refreeze = server.freezeListings(); // has the library, not the new series
+      const library = (await server.tree()).find('mokuro-reader')[0].handle;
+      const reload = vi
+        .spyOn(Storage.prototype as any, 'reload')
+        .mockImplementation(async function (this: any, ...args: any[]) {
+          await realReload.apply(this, args);
+          this.shareKeys = { [library]: Buffer.alloc(16) };
+        } as any);
+
+      await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
+
+      reload.mockRestore();
+      refreeze();
+      const put = server.requests.filter((r) => r.body.a === 'p').at(-1)!;
+      expect(put.body.cr?.[0]).toEqual([library]);
+    });
+
+    it('a server-change poll that never answers does not hold up a backup for good', async () => {
+      const provider = await restoredProvider();
+      const poll = vi.spyOn(server as any, 'handleSc').mockReturnValue(new Promise(() => {}));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        (provider as any).treeConfirmedAt = 0;
+        const target = provider.prepareUploadTarget('Ippo');
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await target).toHaveProperty('megaSeriesFolderNodeId');
+        // Nor does each volume after it wait, or load the tree, again.
+        const load = vi.spyOn(provider as any, 'loadTree');
+        (provider as any).treeConfirmedAt = Date.now() - 20_000;
+        expect(await provider.prepareUploadTarget('Hajime')).toHaveProperty(
+          'megaSeriesFolderNodeId'
+        );
+        expect(load).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        poll.mockRestore();
+      }
+    });
+  });
+
+  // MEGA takes an upload or a new folder for a folder that is gone for good, and
+  // puts it in the Rubbish Bin.
+  describe('a folder deleted for good while this device has not heard of it', () => {
+    async function deleteUnheard(path: string): Promise<void> {
+      const app = await server.otherDevice();
+      await server.withholdSc(() => app.delete(app.node(path).nodeId));
+    }
+
+    it('an upload into it fails, never reported as backed up, and the retry lands', async () => {
+      const provider = await restoredProvider();
+      const worker = uploadWorker(provider);
+      const credentials = await worker.credentials('Ippo');
+      await provider.deleteSeriesFolder('Ippo');
+      const [gone] = (await server.freshStorage()).trash.children;
+      await (await server.otherDevice()).delete(gone.nodeId);
+      await server.flush();
+
+      await expect(worker.upload('Ippo', 'Ippo 01.cbz', credentials)).rejects.toThrow(
+        /Rubbish Bin/
+      );
+
+      await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
+      expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 01.cbz');
+    });
+
+    it('a series folder made in the deleted library is made again in a live one', async () => {
+      const provider = await restoredProvider();
+      const worker = uploadWorker(provider);
+      await provider.prepareUploadTarget('Berserk');
+      await deleteUnheard('mokuro-reader');
+
+      const credentials: Record<string, any> = await worker.credentials('Ippo');
+      const given = (await server.tree()).byHandle(credentials.megaSeriesFolderNodeId);
+      expect(given?.path).toBe('mokuro-reader/Ippo');
+
+      await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+
+      expect((await server.tree()).paths()).toEqual([
+        'mokuro-reader',
+        'mokuro-reader/Ippo',
+        'mokuro-reader/Ippo/Ippo 01.cbz'
+      ]);
+    });
+
+    it('a series folder that lands in the bin twice is an error', async () => {
+      const provider = await restoredProvider();
+      await provider.prepareUploadTarget('Berserk');
+      vi.spyOn(provider as any, 'isLiveNode').mockReturnValue(false);
+
+      await expect(provider.prepareUploadTarget('Berserk')).rejects.toThrow(/Rubbish Bin/);
+      vi.restoreAllMocks();
+    });
+
+    it('a file the page uploads itself is sent again to a live library', async () => {
+      const provider = await restoredProvider();
+      await provider.uploadFile('volume-data.json', bytes('old'));
+      await server.flush();
+      await deleteUnheard('mokuro-reader');
+
+      await provider.uploadFile('volume-data.json', bytes('new'));
+
+      expect((await server.tree()).paths()).toEqual([
+        'mokuro-reader',
+        'mokuro-reader/volume-data.json'
+      ]);
+    });
   });
 });
