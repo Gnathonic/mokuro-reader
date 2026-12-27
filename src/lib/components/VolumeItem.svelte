@@ -577,15 +577,10 @@
         }
       },
       undefined,
-      // A new storage key on purpose: the box used to mean "also delete the
-      // stats" on top of a full delete, and now decides whether the row, cover
-      // and history survive at all. A saved "yes" must not silently keep
-      // answering the new question.
       alreadyRemoved
         ? undefined
         : {
             label: 'Also forget stats, progress and cover?',
-            storageKey: 'forgetVolumePreference',
             defaultValue: false
           },
       // Don't show cloud delete option in read-only mode, or when the server's
@@ -594,7 +589,6 @@
       offerCloudDelete
         ? {
             label: `Also delete from ${providerDisplayName}?`,
-            storageKey: 'deleteCloudPreference',
             defaultValue: false
           }
         : undefined
