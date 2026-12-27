@@ -13,6 +13,7 @@ import { mainMakerOfFile } from '#lib/reader/edit/ocr-label.js';
 import { deleteLayersOfVolume, layerTables } from '#lib/catalog/layer-store.js';
 import { requestPersistentStorage } from '#lib/util/upload.js';
 import { sanitizeTitleSegment } from '#lib/util/sanitize-title.js';
+import { namingNoSpace } from './archive-scratch';
 import type { ProcessedVolume } from './types';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
@@ -182,7 +183,7 @@ export async function saveVolume(
     ...(beforeWrite ? [db.series_metadata, db.series_index] : []),
     ...(replaceInstalled ? layerTables(db) : [])
   ];
-  await db.transaction('rw', tables, async () => {
+  const saving = db.transaction('rw', tables, async () => {
     if (replaceInstalled) {
       const old = await db.volumes.get(canonicalVolumeUuid);
       if (old && isVolumeInstalled(old)) await deleteVolumeCompletely(canonicalVolumeUuid);
@@ -258,6 +259,11 @@ export async function saveVolume(
       files: sortedFiles
     });
   });
+  try {
+    await saving;
+  } catch (error) {
+    throw namingNoSpace(error); // from here: Dexie would wrap what its own promise throws
+  }
 
   // Import-time thumbnail generation can fail for some files.
   // Trigger best-effort background recovery so UI placeholders resolve

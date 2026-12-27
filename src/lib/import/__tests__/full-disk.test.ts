@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InflateGate, inflateEntries } from '#lib/import/archive-inflate.js';
-import { createScratchWriter } from '#lib/import/archive-scratch.js';
+import { createScratchWriter, namingNoSpace } from '#lib/import/archive-scratch.js';
 import { ArchiveBlobReader } from '#lib/import/archive-limits.js';
 import { ZipReader } from '@zip.js/zip.js';
+import Dexie from 'dexie';
 import { CHROME_NO_SPACE, fullDisk, type Answer } from './helpers/full-disk';
 import { zipBytes } from './helpers/raw-zip';
 
@@ -42,6 +43,25 @@ describe('writing a scratch file', () => {
       'Not enough space on this device, so the volume was not added.'
     );
   });
+});
+
+describe('a full database', () => {
+  const full = new DOMException('', 'QuotaExceededError');
+
+  it.each([
+    ['on the write', new Dexie.QuotaExceededError(full)],
+    ['on the commit', new Dexie.AbortError(full)]
+  ])('is told as a full device when it fails %s', (_, error) => {
+    expect(namingNoSpace(error)).toMatchObject({
+      message: 'Not enough space on this device, so the volume was not added.',
+      cause: error
+    });
+  });
+
+  it.each([new Dexie.AbortError(), new Error('QuotaExceededError'), 'text', undefined])(
+    'leaves any other error as it is: %s',
+    (error) => expect(namingNoSpace(error)).toBe(error)
+  );
 });
 
 it.each<[string, Answer[]]>([
