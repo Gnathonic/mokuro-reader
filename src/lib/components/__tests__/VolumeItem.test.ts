@@ -397,10 +397,13 @@ describe('VolumeItem hover + Delete', () => {
         cleanup();
         return vi.mocked(promptConfirmation).mock.calls[0];
       };
-      expect((await options({}))[4]).toMatchObject({ storageKey: 'deleteCloudPreference' });
+      // Exactly this: with a `storageKey` the box would start as it was last left.
+      expect((await options({}))[4]).toEqual({
+        label: 'Also delete from cloud?',
+        defaultValue: false
+      });
       const [, confirm, , , cloudOption] = await options({ missing_pages: 3 });
       expect(cloudOption).toBeUndefined();
-      // A remembered "yes" from another volume must not reach it either.
       await (confirm as (forget: boolean, cloud: boolean) => Promise<void>)(false, true).catch(
         () => undefined
       );

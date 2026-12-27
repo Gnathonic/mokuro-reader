@@ -101,21 +101,21 @@ describe('ConfirmationPopup', () => {
   });
 
   it('a remembered checkbox still loads and saves its answer', async () => {
-    localStorage.setItem('deleteCloudPreference', 'true');
+    localStorage.setItem('forgetVolumePreference', 'true');
     const onConfirm = vi.fn();
     const view = await open(() =>
       promptConfirmation('Remove?', onConfirm, undefined, {
-        label: 'Also delete from WebDAV?',
-        storageKey: 'deleteCloudPreference',
+        label: 'Also forget stats?',
+        storageKey: 'forgetVolumePreference',
         defaultValue: false
       })
     );
-    const box = view.getByLabelText('Also delete from WebDAV?') as HTMLInputElement;
+    const box = view.getByLabelText('Also forget stats?') as HTMLInputElement;
     expect(box.checked).toBe(true);
     await fireEvent.click(box);
     await fireEvent.click(view.getByRole('button', { name: 'Yes' }));
     expect(onConfirm).toHaveBeenCalledWith(false, false);
-    expect(localStorage.getItem('deleteCloudPreference')).toBe('false');
+    expect(localStorage.getItem('forgetVolumePreference')).toBe('false');
   });
 
   it('No calls onCancel once, and never onConfirm', async () => {
