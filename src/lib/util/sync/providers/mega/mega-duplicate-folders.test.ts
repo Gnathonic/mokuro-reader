@@ -671,15 +671,20 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
     expect(await binned('Ippo')).toEqual(['Ippo 01.cbz']);
   });
 
-  it('an upload whose folder was binned before it started goes to a live folder', async () => {
+  it('an upload whose folder was binned before it started fails, and the retry goes to a live folder', async () => {
     const provider = await restoredProvider();
     const worker = uploadWorker(provider);
     const credentials = await worker.credentials('Ippo');
     await provider.deleteSeriesFolder('Ippo');
 
-    await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+    await expect(worker.upload('Ippo', 'Ippo 01.cbz', credentials)).rejects.toThrow(/Rubbish Bin/);
+    await worker.upload('Ippo', 'Ippo 01.cbz', await worker.credentials('Ippo'));
 
-    expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo/Ippo 01.cbz');
+    expect((await server.tree()).paths()).toEqual([
+      'mokuro-reader',
+      'mokuro-reader/Ippo',
+      'mokuro-reader/Ippo/Ippo 01.cbz'
+    ]);
     expect(await binned('Ippo')).toEqual([]);
   });
 
@@ -830,12 +835,12 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
     await provider.deleteSeriesFolder('Ippo');
     server.listChildrenFirst = true;
 
-    await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
+    // Refused before a byte is sent, so nothing of it is in the bin.
+    await expect(worker.upload('Ippo', 'Ippo 01.cbz', credentials)).rejects.toThrow(/Rubbish Bin/);
 
     server.listChildrenFirst = false;
-    const paths = (await server.tree()).paths();
-    expect(paths.filter((p) => p === 'mokuro-reader')).toHaveLength(1);
-    expect(paths).toContain('mokuro-reader/Ippo/Ippo 01.cbz');
+    expect(await binned('Ippo')).toEqual([]);
+    expect((await server.tree()).paths()).toEqual(['mokuro-reader']);
   });
 
   it('a series restored from the bin takes uploads again, not a second folder of its name', async () => {
@@ -947,22 +952,6 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
       await expectLive();
     });
 
-    it('a folder binned during its upload: the page knows, the listing does not', async () => {
-      const provider = await restoredProvider();
-      const worker = uploadWorker(provider);
-      const credentials = await worker.credentials('Ippo');
-      const landed = await worker.upload('Ippo', 'Ippo 01.cbz', credentials);
-      await provider.confirmWorkerUpload(landed.fileId);
-      const thaw = server.freezeListings();
-      await provider.deleteSeriesFolder('Ippo');
-      server.pollLatencyMs = 50;
-
-      const lost = await worker.upload('Ippo', 'Ippo 02.cbz', credentials);
-
-      await expect(provider.confirmWorkerUpload(lost.fileId)).rejects.toThrow(/Rubbish Bin/);
-      thaw();
-    });
-
     it('a file for a shared library carries its share key', async () => {
       const provider = await restoredProvider();
       const thaw = server.freezeListings();
@@ -986,26 +975,23 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
       expect(put.body.cr?.[0]).toEqual([library]);
     });
 
-    it('a server-change poll that never answers does not hold up a backup for good', async () => {
+    it('a page that slept, and MEGA does not say what changed: no backup into a guess', async () => {
       const provider = await restoredProvider();
-      const poll = vi.spyOn(server as any, 'handleSc').mockReturnValue(new Promise(() => {}));
+      await provider.prepareUploadTarget('Ippo');
+      server.refuseDrive = true;
+      const feed = vi.spyOn(server as any, 'handleSc').mockReturnValue(new Promise(() => {}));
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         (provider as any).treeConfirmedAt = 0;
-        const target = provider.prepareUploadTarget('Ippo');
+        const target = expect(provider.prepareUploadTarget('Ippo')).rejects.toThrow(/try again/);
         await vi.advanceTimersByTimeAsync(10_000);
-        expect(await target).toHaveProperty('megaSeriesFolderNodeId');
-        // Nor does each volume after it wait, or load the tree, again.
-        const load = vi.spyOn(provider as any, 'loadTree');
-        (provider as any).treeConfirmedAt = Date.now() - 20_000;
-        expect(await provider.prepareUploadTarget('Hajime')).toHaveProperty(
-          'megaSeriesFolderNodeId'
-        );
-        expect(load).not.toHaveBeenCalled();
+        await target;
       } finally {
         vi.useRealTimers();
-        poll.mockRestore();
+        feed.mockRestore();
       }
+      expect(provider.isAuthenticated()).toBe(true);
+      expect((await server.tree()).count('mokuro-reader')).toBe(1);
     });
   });
 
@@ -1075,5 +1061,473 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
         'mokuro-reader/volume-data.json'
       ]);
     });
+  });
+});
+
+// Measured on real MEGA: a browser's full listing is a saved copy that can be
+// older than the library itself. The events since its `sn` are the rest of it.
+describe('the full listing is a saved copy from before', () => {
+  const madeFolders = () =>
+    server.requests.filter((r) => r.sid === CLIENT_SID && r.body.a === 'p' && r.body.n[0].t === 1)
+      .length;
+  const roots = async () => (await server.tree()).count('mokuro-reader');
+
+  it('the library was made: loading the tree again and again makes no other one', async () => {
+    server.freezeListings();
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+
+    for (let i = 0; i < 3; i++) {
+      expect((await provider.listCloudVolumes(false)).map((f) => f.path)).toEqual([
+        'Ippo/Ippo 01.cbz'
+      ]);
+    }
+    await provider.uploadFile('Ippo/Ippo 02.cbz', bytes());
+
+    expect(madeFolders()).toBe(2); // the library and Ippo
+    expect(await roots()).toBe(1);
+  });
+
+  it('a page opened later finds the library, its volumes and its newest progress file at once', async () => {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const old = await other.put('mokuro-reader/volume-data.json', '{"old":1}');
+    server.freezeListings();
+    await other.delete(old);
+    await other.put('mokuro-reader/volume-data.json', '{"new":1}');
+    await other.put('mokuro-reader/Berserk/Berserk 01.cbz');
+    await other.move(other.node('mokuro-reader/Ippo').nodeId, server.trashHandle);
+
+    const provider = await restoredProvider();
+
+    const files = await provider.listCloudVolumes(true);
+    expect(files.map((f) => f.path).sort()).toEqual(['Berserk/Berserk 01.cbz', 'volume-data.json']);
+    const progress = files.find((f) => f.path === 'volume-data.json')!;
+    expect(await (await provider.downloadFile(progress)).text()).toBe('{"new":1}');
+    expect(madeFolders()).toBe(0);
+  });
+
+  it('MEGA answers "try again" first: the tree waits for the events', async () => {
+    server.freezeListings();
+    await (await server.otherDevice()).put('mokuro-reader/Ippo/Ippo 01.cbz');
+    server.busyPolls = 2;
+
+    const provider = await restoredProvider();
+
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+    expect(await roots()).toBe(1);
+    // Asked again, not given up on for the far heavier listing of the whole drive.
+    expect(server.requests.filter((req) => req.body.part)).toEqual([]);
+  });
+
+  it('nobody sees the old tree while the events are on their way', async () => {
+    server.freezeListings();
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    server.pollLatencyMs = 50;
+
+    const listing = provider.listCloudVolumes(false);
+    let done = false;
+    void listing.then(() => (done = true));
+    while (!done) {
+      expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    expect(await roots()).toBe(1);
+  });
+
+  it('a series made during a load stays, also when the feed does not tell of it yet', async () => {
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    await server.flush();
+    const held = server.holdNextFullLoad();
+    const loading = provider.listCloudVolumes(false);
+    await held.arrived;
+    const tell = await server.withholdSc(async () => {
+      await provider.uploadFile('Berserk/Berserk 01.cbz', bytes());
+    });
+    held.release();
+
+    expect((await loading).map((f) => f.path).sort()).toEqual([
+      'Berserk/Berserk 01.cbz',
+      'Ippo/Ippo 01.cbz'
+    ]);
+    await provider.uploadFile('Berserk/Berserk 02.cbz', bytes());
+    tell();
+    await server.flush();
+    expect((await server.tree()).count('mokuro-reader/Berserk')).toBe(1);
+  });
+
+  it('one poll runs after a load, from where the events ended', async () => {
+    server.freezeListings();
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    await server.flush();
+    const savedAt = server.polledFrom[0];
+    const before = server.polledFrom.filter((seq) => seq === savedAt).length;
+    await provider.listCloudVolumes(false);
+    await server.flush();
+
+    // The load read them once; the poll does not read them all again.
+    expect(server.polledFrom.filter((seq) => seq === savedAt)).toHaveLength(before + 1);
+    expect(server.openPolls()).toBe(1);
+    await (await server.otherDevice()).put('mokuro-reader/Ippo/Ippo 02.cbz');
+    await server.flush();
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz', 'Ippo/Ippo 02.cbz']);
+  });
+
+  it('the worker loads the tree once, not again for each file of a new series', async () => {
+    server.freezeListings();
+    const provider = await restoredProvider();
+    const target = await provider.prepareUploadTarget('Ippo');
+    const session = JSON.stringify({ ...server.sessionBlob(), sid: 'upload-worker-saved-copy' });
+    for (const name of ['1', '2', '3']) {
+      await megaCore.uploadFile({
+        seriesTitle: 'Ippo',
+        filename: `Ippo 0${name}.cbz`,
+        blob: new Blob(['payload']),
+        credentials: { megaSession: session, ...target }
+      });
+    }
+    const loads = server.requests.filter(
+      (r) => r.sid === 'upload-worker-saved-copy' && r.body.a === 'f' && !r.body.n
+    );
+    expect(loads).toHaveLength(1);
+    expect((await server.tree()).paths()).toHaveLength(5);
+  });
+});
+
+describe('a saved copy, and the event feed or the network fails', () => {
+  /** What `/sc` answers in place of events or `w`: a bare error code. */
+  const scError = (code = -4) => ({
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    json: async () => code
+  });
+
+  function uploadFrom(sid: string, name: string, credentials: Record<string, any>) {
+    return megaCore.uploadFile({
+      seriesTitle: 'Ippo',
+      filename: name,
+      blob: new Blob(['payload']),
+      credentials: { megaSession: JSON.stringify({ ...server.sessionBlob(), sid }), ...credentials }
+    });
+  }
+
+  const brokenFeeds: [string, () => unknown][] = [
+    ['cannot be reached', () => (server.rejectPollsOf = CLIENT_SID)],
+    [
+      'never answers',
+      () => vi.spyOn(server as any, 'handleSc').mockReturnValue(new Promise(() => {}))
+    ],
+    ['stays busy', () => (server.busyPolls = 1000)],
+    [
+      'says "too many" (-6)',
+      () => vi.spyOn(server as any, 'handleSc').mockResolvedValue(scError(-6))
+    ]
+  ];
+
+  async function listWithoutEvents(provider: MegaProvider): Promise<string[]> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const listing = provider.listCloudVolumes(false);
+      await vi.advanceTimersByTimeAsync(30_000);
+      return (await listing).map((f) => f.path).sort();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  }
+
+  it.each(brokenFeeds)('the event feed %s: the whole drive is asked for', async (_, breakFeed) => {
+    server.freezeListings();
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    await server.flush();
+    const other = await server.otherDevice();
+    // Unheard, and in no saved copy: only a current answer has it.
+    await server.withholdSc(async () => {
+      await other.put('mokuro-reader/Akira/Akira 01.cbz');
+    });
+    breakFeed();
+
+    expect(await listWithoutEvents(provider)).toEqual(['Akira/Akira 01.cbz', 'Ippo/Ippo 01.cbz']);
+    expect((await server.tree()).count('mokuro-reader')).toBe(1);
+  });
+
+  it.each(brokenFeeds)(
+    'the event feed %s, and the drive is refused too: the good tree stays',
+    async (_, breakFeed) => {
+      server.freezeListings();
+      const provider = await restoredProvider();
+      await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+      await server.flush();
+      breakFeed();
+      server.refuseDrive = true;
+
+      expect(await listWithoutEvents(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+    }
+  );
+
+  it('a drive listed without its keys is no tree: no name in it can be read', async () => {
+    server.freezeListings();
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    await server.flush();
+    server.rejectPollsOf = CLIENT_SID;
+    const dispatch = (server as any).dispatch.bind(server);
+    vi.spyOn(server as any, 'dispatch').mockImplementation((req: any) =>
+      dispatch({ ...req, body: { ...req.body, part: undefined } })
+    );
+
+    expect(await listWithoutEvents(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+  });
+
+  /** MEGA has too much to tell about everything before now, each time it is asked. */
+  function tooManySince(): void {
+    const handleSc = (server as any).handleSc.bind(server);
+    const now = (server as any).seq;
+    vi.spyOn(server as any, 'handleSc').mockImplementation((url: any) =>
+      Number(url.searchParams.get('sn').slice(2)) < now
+        ? Promise.resolve(scError(-6))
+        : handleSc(url)
+    );
+  }
+
+  it('after "too many" the changes are followed from the new listing on', async () => {
+    const other = await server.otherDevice();
+    server.freezeListings();
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    await server.flush();
+    tooManySince();
+    await provider.listCloudVolumes(false);
+    await server.flush();
+    expect(server.openPolls()).toBe(1);
+    expect(server.requests.filter((req) => req.body.part)).toHaveLength(1);
+
+    await other.put('mokuro-reader/Ippo/Ippo 02.cbz');
+    await server.flush();
+
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz', 'Ippo/Ippo 02.cbz']);
+    vi.restoreAllMocks();
+  });
+
+  it('a page opened after "too many" can bin a series, and sees it restored', async () => {
+    const other = await server.otherDevice();
+    server.freezeListings();
+    await other.put('mokuro-reader/Akira/Akira 01.cbz');
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const library = other.node('mokuro-reader').nodeId;
+    const akira = other.node('mokuro-reader/Akira').nodeId;
+    await other.move(akira, server.trashHandle);
+    tooManySince();
+    const provider = await restoredProvider();
+    await server.flush();
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+
+    await provider.deleteSeriesFolder('Ippo');
+    await other.move(akira, library);
+    await server.flush();
+
+    expect(await listed(provider)).toEqual(['Akira/Akira 01.cbz']);
+    expect((await server.tree()).paths()).toEqual([
+      'mokuro-reader',
+      'mokuro-reader/Akira',
+      'mokuro-reader/Akira/Akira 01.cbz'
+    ]);
+    vi.restoreAllMocks();
+  });
+
+  it('a page opened while the feed is down finds the library there is, and makes no other', async () => {
+    const other = await server.otherDevice();
+    server.freezeListings();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    server.rejectPollsOf = CLIENT_SID;
+    const provider = await restoredProvider();
+
+    await provider.uploadFile('Ippo/Ippo 02.cbz', bytes());
+
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz', 'Ippo/Ippo 02.cbz']);
+    expect((await server.tree()).count('mokuro-reader')).toBe(1);
+  });
+
+  it('a page opened while neither can be had stays signed in on the device and makes nothing', async () => {
+    server.rejectPollsOf = CLIENT_SID;
+    server.refuseDrive = true;
+    localStorage.setItem('mega_session', JSON.stringify(server.sessionBlob()));
+    const provider = new MegaProvider();
+    providers.push(provider);
+    await provider.whenReady();
+
+    expect(provider.isAuthenticated()).toBe(false);
+    expect(localStorage.getItem('mega_session')).not.toBeNull();
+    expect((await server.tree()).paths()).toEqual([]);
+  });
+
+  it('a session that ended is reported as that by the event feed too', async () => {
+    const provider = await restoredProvider();
+    vi.spyOn(server as any, 'handleSc').mockResolvedValue(scError(-15));
+
+    await (provider as any).reinitialize();
+
+    vi.restoreAllMocks();
+    expect(provider.isAuthenticated()).toBe(false);
+  });
+
+  it('a library binned while nobody told this device: neither the worker nor the page calls it a backup', async () => {
+    const provider = await restoredProvider();
+    const credentials = (await provider.prepareUploadTarget('Ippo')) as Record<string, any>;
+    server.freezeListings();
+    const app = await server.otherDevice();
+    await server.withholdSc(() => app.move(app.node('mokuro-reader').nodeId, server.trashHandle));
+
+    await expect(uploadFrom('upload-worker-binned', 'Ippo 01.cbz', credentials)).rejects.toThrow(
+      /Rubbish Bin/
+    );
+  });
+
+  it('no answer on where an upload landed: it is not held up for good, and the old copy stays', async () => {
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes('old'));
+    await server.flush();
+    const { api } = (provider as any).storage;
+    const request = api.request.bind(api);
+    vi.spyOn(api, 'request').mockImplementation((asked: any, cb: any) => {
+      if (!(asked.a === 'f' && asked.n)) request(asked, cb);
+    });
+    let done = false;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const uploading = provider
+        .uploadFile('Ippo/Ippo 01.cbz', bytes('new'))
+        .then(() => (done = true));
+      for (let i = 0; i < 60 && !done; i++) await vi.advanceTimersByTimeAsync(1000);
+      expect(done).toBe(true);
+      await uploading;
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+    expect((await server.tree()).count('mokuro-reader/Ippo/Ippo 01.cbz')).toBe(2);
+  });
+
+  it('a progress file written right after a sleep replaces nothing from the bin, and goes to a live library', async () => {
+    const provider = await restoredProvider();
+    await provider.uploadFile('volume-data.json', bytes('old'));
+    await server.flush();
+    const app = await server.otherDevice();
+    const library = app.node('mokuro-reader').nodeId;
+    const tell = await server.withholdSc(() => app.move(library, server.trashHandle));
+    const uploading = provider.uploadFile('volume-data.json', bytes('new'));
+    setTimeout(tell, 500);
+
+    await uploading;
+
+    expect((await server.tree()).paths()).toEqual([
+      'mokuro-reader',
+      'mokuro-reader/volume-data.json'
+    ]);
+    const { trash } = await server.freshStorage();
+    expect(trash.children[0].children.map((c: any) => c.name)).toEqual([
+      'volume-data.json',
+      'volume-data.json'
+    ]);
+  });
+
+  it.each(['mokuro-reader/Ippo', 'mokuro-reader'])(
+    '%s was in the bin when the copy was saved: workers still use the restored one',
+    async (path) => {
+      const other = await server.otherDevice();
+      await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+      const node = other.node(path);
+      const [handle, parent] = [node.nodeId, node.parent.nodeId];
+      await other.move(handle, server.trashHandle);
+      server.freezeListings();
+      await other.move(handle, parent);
+      const provider = await restoredProvider();
+      const credentials = (await provider.prepareUploadTarget('Ippo')) as Record<string, any>;
+
+      await Promise.all(
+        [2, 3].map((n) => uploadFrom(`upload-worker-${path}-${n}`, `Ippo 0${n}.cbz`, credentials))
+      );
+
+      expect((await server.tree()).paths()).toEqual([
+        'mokuro-reader',
+        'mokuro-reader/Ippo',
+        'mokuro-reader/Ippo/Ippo 01.cbz',
+        'mokuro-reader/Ippo/Ippo 02.cbz',
+        'mokuro-reader/Ippo/Ippo 03.cbz'
+      ]);
+    }
+  );
+
+  it('events that cannot be applied fail the load, and the old tree stays', async () => {
+    const provider = await restoredProvider();
+    await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+    server.freezeListings();
+    vi.spyOn(provider as any, 'applyServerChanges').mockImplementation(() => {
+      throw new Error('cannot apply');
+    });
+    await server.withholdSc(async () => {});
+    server.pushPackets([{ a: 'ua' }]);
+
+    await expect((provider as any).refreshTree()).rejects.toThrow('cannot apply');
+
+    vi.restoreAllMocks();
+    expect(await listed(provider)).toEqual(['Ippo/Ippo 01.cbz']);
+  });
+});
+
+describe('a merge bins a folder only when the server shows that it is empty', () => {
+  async function twoLibraries() {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    const duplicate = await other.mkdir('', 'mokuro-reader');
+    const provider = await restoredProvider();
+    return { duplicate, other, ops: provider.getFolderOperations() };
+  }
+
+  it('an answer that does not name the folder is no proof', async () => {
+    const { duplicate, ops } = await twoLibraries();
+    const dispatch = (server as any).dispatch.bind(server);
+    vi.spyOn(server as any, 'dispatch').mockImplementation((req: any) =>
+      req.body.a === 'f' && req.body.n ? { f: [], ok: [] } : dispatch(req)
+    );
+
+    await expect(ops.deleteFolder(duplicate)).rejects.toThrow(/did not list/);
+
+    vi.restoreAllMocks();
+    expect((await server.tree()).count('mokuro-reader')).toBe(2);
+  });
+
+  it('a volume that lands between the check and the move brings the folder back', async () => {
+    const { duplicate, other, ops } = await twoLibraries();
+    const held = server.hold((r) => r.body.a === 'f' && r.body.n === duplicate);
+    const removing = ops.deleteFolder(duplicate);
+    await held.arrived;
+    await other.upload(duplicate, 'Ippo 02.cbz');
+    held.release();
+
+    expect(await removing).toBe(false);
+
+    expect((await server.tree()).byHandle(duplicate)?.path).toBe('mokuro-reader');
+    expect((await server.tree()).paths()).toContain('mokuro-reader/Ippo 02.cbz');
+  });
+
+  it('no answer to the second look: the folder comes back', async () => {
+    const { duplicate, ops } = await twoLibraries();
+    const dispatch = (server as any).dispatch.bind(server);
+    let looks = 0;
+    vi.spyOn(server as any, 'dispatch').mockImplementation((req: any) =>
+      req.body.a === 'f' && req.body.n === duplicate && ++looks === 2 ? -18 : dispatch(req)
+    );
+
+    expect(await ops.deleteFolder(duplicate)).toBe(false);
+
+    vi.restoreAllMocks();
+    expect((await server.tree()).count('mokuro-reader')).toBe(2);
   });
 });

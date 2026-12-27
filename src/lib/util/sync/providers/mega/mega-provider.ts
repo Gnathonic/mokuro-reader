@@ -44,7 +44,7 @@ import {
 import { megaGatewayOption } from '../../cloud-test-hooks';
 import { cancelProviderUploads } from '../../upload-cancellation';
 import { storageFullMessage } from '../../core/storage-full';
-import { linkLateNodes } from '../../core/providers/mega-tree';
+import { linkLateNodes, serverHasBinned } from '../../core/providers/mega-tree';
 
 /**
  * How long an explicit logout waits for MEGA to end the session server-side
@@ -57,9 +57,10 @@ export const LOGOUT_CLOSE_TIMEOUT_MS = 3000;
 const UPLOAD_TREE_MAX_AGE_MS = 5000;
 /** The same while no server-change poll runs (a network that blocks it): every volume would load it. */
 const UPLOAD_TREE_MAX_AGE_NO_POLL_MS = 60_000;
-/** How long a backup waits for the events its tree may have missed. */
-const CAUGHT_UP_TIMEOUT_MS = 3000;
-const CONFIRM_STEP_MS = 100;
+/** How long a load waits for one answer with the events its listing missed. */
+const EVENTS_TIMEOUT_MS = 10_000;
+/** "Try again" (-3) answers in a row before a load fails: waits of 0.25 s, doubled up to 4 s. */
+const EVENTS_BUSY_TRIES = 8;
 
 /**
  * End `storage`'s session on MEGA's servers, waiting at most
@@ -318,13 +319,6 @@ export class MegaProvider implements SyncProvider {
   private scRecoveryAttempt = 0;
   /** When the server last answered with a full tree or on the server-change poll. */
   private treeConfirmedAt = 0;
-  /**
-   * Settles once the running server-change poll has nothing more to deliver, or
-   * ends: a listing may be older than its events, so the tree is only current then.
-   */
-  private caughtUp: Promise<void> = Promise.resolve();
-  /** The poll let that wait run out (a network that holds it): not waited for until it answers. */
-  private pollSilent = false;
 
   // Control files (`.mokuro-bunko.json`, `.mokuro-queue.json` at the root, a
   // series folder's `.mokuro-series-queue.json`) are read from the live tree:
@@ -907,7 +901,8 @@ export class MegaProvider implements SyncProvider {
   }
 
   /**
-   * Load the whole tree from one `{a:'f'}` snapshot and swap it in at once.
+   * Load the whole tree from one `{a:'f'}` snapshot and the events since it
+   * (`eventsSince`), and swap it in at once.
    *
    * megajs's reload() imports ADDITIVELY (_importFile skips known handles)
    * and its sc delete handler only unlinks a node, so a node deleted while
@@ -923,8 +918,9 @@ export class MegaProvider implements SyncProvider {
     const api = storage.api;
     const epoch = this.sessionEpoch;
     const knownBefore = new Set(Object.keys(storage.files || {}));
-    let importFailed!: (error: unknown) => void;
-    const failed = new Promise<never>((_, reject) => (importFailed = reject));
+    let fail!: (error: unknown) => void;
+    const failed = new Promise<never>((_, reject) => (fail = reject));
+    let importError: unknown;
 
     // Intercept the one request reload() issues; megajs's -3 retries re-send
     // it with the callback given here.
@@ -944,29 +940,34 @@ export class MegaProvider implements SyncProvider {
         api,
         json,
         (error: Error | null, response?: any) => {
-          const snapshot = !error && Array.isArray(response?.f);
-          const previous = {
-            files: storage.files,
-            root: storage.root,
-            trash: storage.trash,
-            inbox: storage.inbox
-          };
-          if (snapshot) storage.files = {};
-          try {
-            megajsCallback(error, response); // megajs imports the snapshot
-          } catch (importError) {
-            // megajs calls this from a bare promise reaction: a throw would
-            // leave reload() pending forever. Keep the old tree, fail the load.
-            if (snapshot) Object.assign(storage, previous);
-            importFailed(importError);
-            return;
-          }
-          if (!snapshot) return;
-          this.settleSnapshot(storage, response.f, previous.files, knownBefore);
-          this.treeConfirmedAt = Date.now();
-          if (response.sn && epoch === this.sessionEpoch) {
-            this.startServerChanges(storage, response.sn);
-          }
+          if (error || !Array.isArray(response?.f)) return megajsCallback(error, response);
+          const current = this.eventsSince(api, response.sn).then(
+            (events) => ({ listing: response, ...events }),
+            (reason) => this.driveNow(api, response, reason)
+          );
+          void current.then(({ listing, batches, sn }) => {
+            const previous = {
+              files: storage.files,
+              root: storage.root,
+              trash: storage.trash,
+              inbox: storage.inbox
+            };
+            storage.files = {};
+            try {
+              megajsCallback(error, listing); // megajs imports the snapshot
+              linkLateNodes(storage.files, listing.f);
+              for (const batch of batches) api.emit('sc', batch);
+            } catch (error) {
+              // Keep the old tree, fail the load. megajs may have settled
+              // reload() already, or never will: hence both ways.
+              Object.assign(storage, previous);
+              fail((importError = error));
+              return;
+            }
+            this.graftNewerNodes(storage, previous.files, knownBefore);
+            this.treeConfirmedAt = Date.now();
+            if (sn && epoch === this.sessionEpoch) this.startServerChanges(storage, sn);
+          }, fail);
         },
         retry
       );
@@ -979,24 +980,105 @@ export class MegaProvider implements SyncProvider {
     }
     this.guardServerChanges(storage);
     await this.raceLogout(Promise.race([reloaded, failed]));
+    if (importError) throw importError;
   }
 
   /**
-   * Finish a snapshot megajs just imported, in the same synchronous turn:
-   * - Nodes listed before their parent are linked (`linkLateNodes`).
-   * - Nodes this device created while the snapshot was in flight (mkdir and
-   *   upload answers, sc packets of the previous poll) are newer than the
-   *   snapshot. Graft them over so a folder made a moment ago is not made
-   *   again; the new poll replays their packets, which find them known.
+   * What happened since a listing's `sn`, from the server-change feed. MEGA gives
+   * browsers a SAVED COPY of the full listing, seen over 40 minutes old: folders
+   * made since are missing from it and deleted ones still there. Only copy and
+   * events together are the tree (`driveNow` when the events cannot be had).
    */
-  private settleSnapshot(
+  private async eventsSince(
+    api: any,
+    since: string | undefined
+  ): Promise<{ batches: any[][]; sn: string | undefined }> {
+    const batches: any[][] = [];
+    let sn = since;
+    for (let busy = 0; sn;) {
+      const answer = await this.askForEvents(api, sn);
+      if (answer?.w) break; // nothing more to tell
+      if (answer === -3 && busy < EVENTS_BUSY_TRIES) {
+        const wait = Math.min(250 * 2 ** busy++, 4000);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        continue;
+      }
+      if (!answer?.sn) {
+        const code = answer === -15 ? 'ESID (-15)' : JSON.stringify(answer);
+        throw new Error(`MEGA did not say what changed since its listing: ${code}`);
+      }
+      batches.push(answer.a ?? []);
+      sn = answer.sn;
+      busy = 0;
+    }
+    return { batches, sn };
+  }
+
+  /**
+   * The whole drive as it is now, when the events cannot be had: the feed is
+   * blocked, or answers "too many" (-6), which it would for the same copy every
+   * time. Asked for by its id with `part` the drive is no saved copy, and `r`
+   * brings all of it with its keys (measured on MEGA, 2026-12-26: without `part`
+   * it is the copy again, without `r` one level without names). The bin comes
+   * without its contents: what is in no tree is not live. When this fails too the
+   * load fails, and the tree there was stays.
+   */
+  private async driveNow(
+    api: any,
+    copy: any,
+    reason: unknown
+  ): Promise<{ listing: any; batches: any[][]; sn: string | undefined }> {
+    if (isSessionExpiredError(reason)) throw reason;
+    console.warn('[MEGA] no events since the listing; asking for the whole drive:', reason);
+    const drive = copy.f.find((node: any) => node?.t === 2)?.h;
+    const now: any = await new Promise((resolve, reject) => {
+      api.request({ a: 'f', c: 1, r: 1, part: 1, n: drive }, (error: unknown, answer: unknown) =>
+        error ? reject(error) : resolve(answer)
+      );
+    });
+    const nodes: any[] = Array.isArray(now?.f) ? now.f : [];
+    if (!nodes.some((node) => node?.h === drive) || nodes.some((node) => node?.t < 2 && !node.k)) {
+      throw new Error('MEGA did not list the whole drive');
+    }
+    const inboxAndBin = copy.f.filter((node: any) => node?.t === 3 || node?.t === 4);
+    const ok = [...(copy.ok ?? []), ...(now.ok ?? [])];
+    return { listing: { ...copy, f: [...nodes, ...inboxAndBin], ok }, batches: [], sn: now.sn };
+  }
+
+  private async askForEvents(api: any, sn: string): Promise<any> {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('MEGA did not answer what changed since its listing'));
+        abort.abort();
+      }, EVENTS_TIMEOUT_MS);
+    });
+    const query = new URLSearchParams({ sn, ssl: '1', sid: api.sid });
+    const asked = async () =>
+      (
+        await api.fetch(`${api.gateway}sc?${query}`, { method: 'POST', signal: abort.signal })
+      ).json();
+    try {
+      return await Promise.race([asked(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Nodes this device created while the load was in flight (mkdir and upload
+   * answers, sc packets of the previous poll) are newer than what it brought.
+   * Graft them over so a folder made a moment ago is not made again; the new
+   * poll replays their packets, which find them known. Runs in the same
+   * synchronous turn as the import.
+   */
+  private graftNewerNodes(
     storage: any,
-    snapshot: any[],
     previousFiles: Record<string, any>,
     knownBefore: Set<string>
   ): void {
     const files = storage.files;
-    linkLateNodes(files, snapshot);
 
     const grafts = Object.entries(previousFiles).filter(
       ([handle, node]) =>
@@ -1045,7 +1127,7 @@ export class MegaProvider implements SyncProvider {
    * it; a node created, then deleted), so nothing is judged against the tree
    * as it was before the batch. megajs's own order is kept: `t` and `u`
    * apply in sequence, entry by entry; `d` waits for the end of the batch,
-   * and a later `t` for a node it already knows cancels it (a move).
+   * and a later `t` for the same node cancels it (a move).
    */
   private applyServerChanges(
     storage: any,
@@ -1068,8 +1150,10 @@ export class MegaProvider implements SyncProvider {
       for (const entry of packet.t.f) {
         const files = storage.files;
         const node = files[entry?.h];
+        // A `t` after a `d` is a move, also of a node this tree did not know (from
+        // the bin, after a load without it).
+        deletes.delete(entry?.h);
         if (node) {
-          deletes.delete(entry.h); // megajs: a known node's `t` cancels its `d`
           if (!entry.p) continue; // a top-level node: nothing to link
           const parent = files[entry.p];
           if (!parent?.children) {
@@ -1116,14 +1200,10 @@ export class MegaProvider implements SyncProvider {
     const answered = () => {
       if (!current) return;
       this.scRecoveryAttempt = 0;
-      this.pollSilent = false;
       this.treeConfirmedAt = Date.now();
     };
-    let settleCaughtUp!: () => void;
-    this.caughtUp = new Promise((resolve) => (settleCaughtUp = resolve));
     const stop = () => {
       current = false;
-      settleCaughtUp();
       poll.sn?.abort?.(); // megajs keeps the open request's AbortController there
       if (this.stopServerChanges === stop) this.stopServerChanges = null;
     };
@@ -1139,7 +1219,6 @@ export class MegaProvider implements SyncProvider {
     poll.wait = function (...args: unknown[]) {
       if (!current) return;
       answered();
-      settleCaughtUp(); // MEGA answers "wait" only when there is nothing to tell
       megajsApi.wait.apply(this, args);
     };
     poll.emit = (event: string, ...args: unknown[]) => {
@@ -1633,7 +1712,6 @@ export class MegaProvider implements SyncProvider {
       // Wrap upload in retry logic to handle stale cache
       const uploading = retryWithCacheRefresh(
         async () => {
-          await this.whenCaughtUp();
           const mokuroFolder = await this.ensureMokuroFolder();
 
           // Parse path: "SeriesTitle/VolumeTitle.cbz"
@@ -1717,6 +1795,11 @@ export class MegaProvider implements SyncProvider {
               });
             }
           });
+          // Before the old copies go: a new one in the bin replaces nothing.
+          const binned = await serverHasBinned(this.storage, targetFolder);
+          if (binned) throw new Error(LANDED_IN_BIN);
+          // No answer: a second copy does no harm, losing the old one might.
+          if (binned === undefined) return uploadResult;
           // Do NOT remove the old copies from storage.files manually — the sc
           // stream delivers the delete and megajs applies it. A copy can also be
           // a ghost — deleted server-side but never evicted from storage.files
@@ -2199,6 +2282,10 @@ export class MegaProvider implements SyncProvider {
       })
     );
     const nodes: any[] = Array.isArray(response?.f) ? response.f : [];
+    // No word about the folder is no proof that it is empty.
+    if (!nodes.some((n: any) => n?.h === folderId)) {
+      throw new Error(`MEGA did not list folder ${folderId}`);
+    }
     const parentOf = new Map<string, string | undefined>(nodes.map((n: any) => [n?.h, n?.p]));
     const inside = (handle: string): boolean => {
       const seen = new Set<string>();
@@ -2237,7 +2324,7 @@ export class MegaProvider implements SyncProvider {
         return;
       }
 
-      await this.moveToRubbishBin(target);
+      if (!(await this.binEmptyFolder(target))) return;
       console.log(`✅ Pruned empty series folder '${normalized}' from MEGA`);
     } catch (error) {
       // Best-effort: an orphaned empty directory is harmless.
@@ -2335,9 +2422,9 @@ export class MegaProvider implements SyncProvider {
     // MEGA takes uploads into a binned folder without an error. After a sleep the
     // tree may still show a folder live that MEGA's own app deleted meanwhile, so
     // one the server has not confirmed just now is loaded again first.
-    const polls = this.stopServerChanges && !this.pollSilent;
-    const maxAge = polls ? UPLOAD_TREE_MAX_AGE_MS : UPLOAD_TREE_MAX_AGE_NO_POLL_MS;
-    if (Date.now() - this.treeConfirmedAt > maxAge) {
+    const maxAge = this.stopServerChanges ? UPLOAD_TREE_MAX_AGE_MS : UPLOAD_TREE_MAX_AGE_NO_POLL_MS;
+    const tooOld = () => Date.now() - this.treeConfirmedAt > maxAge;
+    if (tooOld()) {
       await this.reinitialize();
       // It answers an ended session by signing out here, without a throw.
       if (!this.isAuthenticated()) {
@@ -2348,6 +2435,8 @@ export class MegaProvider implements SyncProvider {
           true
         );
       }
+      // It goes on with the old tree when MEGA does not answer; a backup must not.
+      if (tooOld()) throw new Error('MEGA does not answer right now. Please try again later');
     }
     let seriesFolder = await this.seriesFolderNow(seriesTitle);
     if (!this.isLiveNode(this.current(seriesFolder))) {
@@ -2360,44 +2449,8 @@ export class MegaProvider implements SyncProvider {
     return nodeId ? { megaSeriesFolderNodeId: nodeId } : {};
   }
 
-  /** The series folder by a tree that has caught up with the server, made if missing. */
   private async seriesFolderNow(seriesTitle: string): Promise<any> {
-    await this.whenCaughtUp();
     return this.ensureSeriesFolder(seriesTitle, await this.ensureMokuroFolder());
-  }
-
-  /** Wait for the events the tree may have missed; a reload meanwhile starts a new wait. */
-  private async whenCaughtUp(): Promise<void> {
-    if (this.pollSilent) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(() => {
-        this.pollSilent = true;
-        resolve();
-      }, CAUGHT_UP_TIMEOUT_MS);
-    });
-    try {
-      let waited: Promise<void>;
-      do {
-        waited = this.caughtUp;
-        await this.raceLogout(Promise.race([waited, timeout]));
-      } while (!this.pollSilent && waited !== this.caughtUp);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * The worker asks a listing where its file landed, and a listing may be older
-   * than the move of the folder to the bin. This tree follows the events, which
-   * come in order: once it has the file, it knows of a folder binned before it.
-   */
-  async confirmWorkerUpload(fileId: string): Promise<void> {
-    for (let waited = 0; !this.storage?.files?.[fileId]; waited += CONFIRM_STEP_MS) {
-      if (!this.stopServerChanges || this.pollSilent || waited >= CAUGHT_UP_TIMEOUT_MS) return;
-      await new Promise((resolve) => setTimeout(resolve, CONFIRM_STEP_MS));
-    }
-    if (!this.isLiveNode(this.storage.files[fileId])) throw new Error(LANDED_IN_BIN);
   }
 
   async getWorkerDownloadCredentials(fileId: string): Promise<Record<string, any>> {
@@ -2516,6 +2569,26 @@ export class MegaProvider implements SyncProvider {
     await stateSynced;
   }
 
+  /**
+   * Bin a folder the server just showed to be empty. An upload may land in
+   * between, and its device would call it backed up: the folder comes back then,
+   * and also when the server does not say. False when it did.
+   */
+  private async binEmptyFolder(folder: any): Promise<boolean> {
+    const parent = folder.parent;
+    await this.moveToRubbishBin(folder);
+    const filled = await this.serverFolderContentCount(folder.nodeId).catch(() => true);
+    if (!parent || !filled) return true;
+    console.warn(
+      `[MEGA] folder ${folder.nodeId} may have been filled while it was removed; put back`
+    );
+    const node = this.current(folder);
+    const stateSynced = this.waitForNodeEvent(node, 'move');
+    await this.raceLogout(node.moveTo(this.current(parent)));
+    await stateSynced;
+    return false;
+  }
+
   /** A `mokuro-reader` folder, or anything inside one. */
   private isInLibrary(node: any): boolean {
     for (let current = node; current; current = current.parent) {
@@ -2626,10 +2699,8 @@ export class MegaProvider implements SyncProvider {
           await this.refreshTree();
           return false;
         }
-        // The Rubbish Bin, never a permanent delete, as Drive and Bunko do: an
-        // upload that landed after the count above is still recoverable there.
-        await this.moveToRubbishBin(folder);
-        return true;
+        // The Rubbish Bin, never a permanent delete, as Drive and Bunko do.
+        return this.binEmptyFolder(folder);
       },
 
       trashFile: async (fileId): Promise<void> => {

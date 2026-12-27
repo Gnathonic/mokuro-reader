@@ -95,21 +95,13 @@ describe('resolveSeriesUploadFolder (no duplicate series folders)', () => {
     expect(storage.root.mkdir).not.toHaveBeenCalled();
   });
 
-  it('reloads once to find a folder created after the cached tree, never mkdir', async () => {
-    const folder = { nodeId: 'F1', name: 'S', directory: true };
-    const storage = makeStorage({ files: {}, reloadAdds: { F1: folder } });
-    const result = await resolveSeriesUploadFolder(storage, 'F1', 'S');
-    expect(storage.reload).toHaveBeenCalledWith(true);
-    expect(result).toBe(folder);
-    expect(storage.root.mkdir).not.toHaveBeenCalled();
-  });
-
   it('uses the id even when the listing does not show it yet, never another folder of that name', async () => {
     const old = { nodeId: 'OLD', name: 'S', directory: true };
     const mokuro = { name: 'mokuro-reader', directory: true, children: [old] };
     const storage = makeStorage({ files: { OLD: old }, rootChildren: [mokuro] });
     const result = await resolveSeriesUploadFolder(storage, 'F1', 'S');
     expect(result).toMatchObject({ nodeId: 'F1', directory: true });
+    expect(storage.reload).not.toHaveBeenCalled();
     expect(storage.root.mkdir).not.toHaveBeenCalled();
   });
 

@@ -2,7 +2,7 @@ import { File as MegaFile, MutableFile, Storage } from 'megajs';
 import type { UploadFileResult } from '#lib/util/sync/provider-interface.js';
 import type { CloudProviderCore } from '../cloud-provider-core-types';
 import { requireCredentialString } from '../cloud-provider-core-types';
-import { linkLateNodes } from './mega-tree';
+import { linkLateNodes, serverHasBinned } from './mega-tree';
 
 /**
  * The server timestamp of a completed-upload node, as an ISO string — the
@@ -139,47 +139,16 @@ async function loadUploadTree(storage: any): Promise<void> {
 }
 
 /**
- * Whether the SERVER now has `folder` in the Rubbish Bin. The worker's tree
- * cannot say: it follows no server changes. The answer always names the
- * folder's own parent; further up it is followed only as far as it goes, since
- * asking for the library folder would list the whole library for each file. A
- * failed look is not a failed upload, and a listing may be older than the move:
- * the page has the last word (`confirmWorkerUpload`).
- */
-async function serverHasBinned(storage: any, folder: any): Promise<boolean> {
-  const bin = storage.trash?.nodeId;
-  if (!bin) return false;
-  try {
-    const response: any = await new Promise((resolve, reject) => {
-      storage.api.request({ a: 'f', c: 1, n: folder.nodeId }, (error: unknown, result: unknown) =>
-        error ? reject(error) : resolve(result)
-      );
-    });
-    const parents = new Map<string, string>(response?.f?.map((node: any) => [node?.h, node?.p]));
-    // Taken out as it is followed, so a malformed loop ends too.
-    for (let at = folder.nodeId; parents.has(at);) {
-      const parent = parents.get(at)!;
-      if (parent === bin) return true;
-      parents.delete(at);
-      at = parent;
-    }
-    return false;
-  } catch (error) {
-    console.warn('Worker: could not check where the MEGA upload landed:', error);
-    return false;
-  }
-}
-
-/**
  * Resolve the series folder to upload into.
  *
  * The main thread's prepareUploadTarget() creates the folder once (coalesced by a mutex)
  * and passes its node id here. Parallel upload workers must NEVER mkdir the series folder:
  * each worker has its own Storage tree, so concurrent mkdir creates duplicate series
- * folders. We resolve the folder by id, reloading once if our cached tree predates its
- * creation. MEGA's listing can be older than the folder; the id is used all the same,
- * since a search by name in such a listing finds the binned folder it replaced. By name
- * only when no id was supplied, or the listing shows the folder in the Rubbish Bin.
+ * folders. We use the id also when our tree lacks it, or shows it in the bin and the server
+ * does not: MEGA gives browsers a saved copy of the full listing, so loading it again would
+ * not help, and a search by name in it finds the binned folder this one replaced, or makes
+ * another. When the server has it in the Rubbish Bin the upload fails, and the retry gets a
+ * folder from the page, whose tree is current. By name only when no id was supplied.
  */
 export async function resolveSeriesUploadFolder(
   storage: any,
@@ -188,22 +157,20 @@ export async function resolveSeriesUploadFolder(
 ): Promise<any> {
   if (seriesFolderNodeId) {
     let folder = storage.files?.[seriesFolderNodeId];
-    if (!folder || isBinned(storage, folder)) {
-      await loadUploadTree(storage);
-      folder = storage.files?.[seriesFolderNodeId];
+    const binned = !!folder && isBinned(storage, folder);
+    if (folder && !binned) return folder;
+    if (folder && (await serverHasBinned(storage, folder))) {
+      throw new Error(`the folder '${seriesTitle}' is in the Rubbish Bin`);
     }
-    if (!folder) {
-      folder = new (MutableFile as any)({ h: seriesFolderNodeId, t: 1 }, storage);
-      // megajs reads the keys of a shared library up the parents.
-      folder.parent = storage.root?.children?.find(
-        (child: any) => child.name === 'mokuro-reader' && child.directory
-      );
-      return folder;
-    }
-    if (!isBinned(storage, folder)) return folder;
+    folder = new (MutableFile as any)({ h: seriesFolderNodeId, t: 1 }, storage);
+    // megajs reads the keys of a shared library up the parents.
+    folder.parent = storage.root?.children?.find(
+      (child: any) => child.name === 'mokuro-reader' && child.directory
+    );
+    return folder;
   }
 
-  // Fallback (no id, or its folder is in the bin): find by name, create if missing.
+  // No id: find by name, create if missing.
   let mokuroFolder = storage.root?.children?.find(
     (child: any) => child.name === 'mokuro-reader' && child.directory
   );
@@ -448,7 +415,12 @@ export const megaCore: CloudProviderCore = {
       // The series was deleted or renamed meanwhile: MEGA still took the file, into the bin
       // (with the folder, or on its own when the folder is gone: its parent says so).
       // Never report that as a backup; a retry asks for the folder again.
-      if (isBinned(storage, uploadedFile) || (await serverHasBinned(storage, seriesFolder))) {
+      // Only its own parent counts here: further up, this tree is the saved copy.
+      const trash = storage.trash;
+      if (
+        (trash && uploadedFile.parent === trash) ||
+        (await serverHasBinned(storage, seriesFolder))
+      ) {
         throw new Error(`the folder '${seriesTitle}' was moved to the Rubbish Bin meanwhile`);
       }
 

@@ -6,7 +6,7 @@
  * _importFile/sc handling all run against it — only the network is fake.
  *
  * - `/cs` takes megajs's JSON array body and dispatches on `a`:
- *   `f` (full tree incl. `sn`; with `n` a subtree listing, no `sn`),
+ *   `f` (full tree incl. `sn`; with `n` one folder and its children),
  *   `p` (mkdir / upload completion), `u` (upload URL), `g` (download URL),
  *   `d`, `m`, `a`, `ug`,
  *   `uq`, `sml`.
@@ -157,6 +157,9 @@ export class FakeMegaServer {
   /** Every /cs request, in arrival order. */
   readonly requests: CsRequest[] = [];
 
+  /** The sequence number each `/sc` request asked from, in arrival order. */
+  readonly polledFrom: number[] = [];
+
   private batches: { seq: number; packets: any[] }[] = [];
   private seq = 1;
   private polls: Poll[] = [];
@@ -304,13 +307,19 @@ export class FakeMegaServer {
   /** List a full tree children first: MEGA promises no order. */
   listChildrenFirst = false;
 
-  /** What `f` answers from while the listings lag: the nodes and `sn` of an earlier moment. */
+  /** The whole drive, asked for by its id (`part`), is refused. */
+  refuseDrive = false;
+
+  /** The saved copy browsers get for a full `f`: the nodes and `sn` of an earlier moment. */
   private frozen: { nodes: Map<string, ServerNode>; seq: number } | null = null;
 
   /**
-   * From now on every listing (`f`, of any session) shows the account as it is
-   * at this moment, whatever happens next; its older `sn` makes the poll that
-   * starts from it deliver the rest. Returns the thaw.
+   * From now on the reader's full listings (`f` without `n`) show the account as
+   * it is at this moment, whatever happens next; the older `sn` makes the poll
+   * that starts from it deliver the rest. Measured on real MEGA (2026-12-26): a
+   * browser gets one saved copy, unchanged for over 40 minutes, while a listing
+   * of one folder (`n`) is current, and so is a full one for a client that is no
+   * browser (here: the observers). Returns the thaw.
    */
   freezeListings(): () => void {
     this.frozen = {
@@ -322,6 +331,9 @@ export class FakeMegaServer {
 
   /** How long `/sc` takes to answer: long enough, and events come after the next step. */
   pollLatencyMs = 0;
+
+  /** How many more `/sc` requests get "try again" (-3), as real MEGA answers often. */
+  busyPolls = 0;
 
   /** Sessions whose next `/sc` fails (see `failPolls`). */
   private failNextPollOf = new Set<string>();
@@ -402,10 +414,15 @@ export class FakeMegaServer {
   private async handleSc(url: URL): Promise<any> {
     const sid = url.searchParams.get('sid') ?? '';
     const seq = Number(String(url.searchParams.get('sn')).replace(/^sn/, ''));
+    this.polledFrom.push(seq);
     if (this.failNextPollOf.delete(sid) || sid === this.rejectPollsOf) {
       throw new TypeError('Failed to fetch');
     }
     if (this.pollLatencyMs) await new Promise((r) => setTimeout(r, this.pollLatencyMs));
+    if (this.busyPolls > 0) {
+      this.busyPolls -= 1;
+      return response(-3);
+    }
     const next = this.batches.find((b) => b.seq > seq);
     if (next) return response({ a: next.packets, sn: `sn${next.seq}` });
     return response({ w: `${GATEWAY}wait?${new URLSearchParams({ sid, sn: String(seq) })}` });
@@ -488,11 +505,19 @@ export class FakeMegaServer {
       case 'sml':
         return 0;
       case 'f': {
-        const { nodes, seq } = this.frozen ?? { nodes: this.nodes, seq: this.seq };
         if (body.n && !this.subtreeFetchReturnsAll) {
-          if (!nodes.has(body.n)) return -9;
-          return { f: this.descendants(body.n, nodes).map((h) => nodes.get(h)), ok: [] };
+          if (!this.nodes.has(body.n)) return -9;
+          if (body.r && body.part) {
+            if (this.refuseDrive) return -4;
+            const all = this.descendants(body.n).map((h) => this.nodes.get(h));
+            return { f: all, ok: [], sn: `sn${this.seq}` };
+          }
+          // The folder and what is directly in it, without keys (so no names).
+          const near = [...this.nodes.values()].filter((n) => n.h === body.n || n.p === body.n);
+          return { f: near.map((n) => ({ ...n, k: '' })), ok: [], sn: `sn${this.seq}` };
         }
+        const saved = req.sid === OTHER_SID ? null : this.frozen;
+        const { nodes, seq } = saved ?? { nodes: this.nodes, seq: this.seq };
         // Parents first: megajs links a node only to a parent it has read already.
         const tree = this.descendants('', nodes).slice(1);
         if (this.listChildrenFirst) tree.reverse();
@@ -556,7 +581,8 @@ export class FakeMegaServer {
         node.p = body.t;
         this.publish([
           { a: 'd', n: node.h, m: 1 },
-          { a: 't', t: { f: [node] } }
+          // Real MEGA names everything in a moved folder too.
+          { a: 't', t: { f: this.descendants(node.h).map((h) => this.nodes.get(h)) } }
         ]);
         return 0;
       }

@@ -1100,7 +1100,6 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
           if (!uploadedFileId) {
             throw new Error('Backup worker did not return cloud file ID');
           }
-          await provider!.confirmWorkerUpload?.(uploadedFileId);
 
           const { cacheManager } = await import('./sync/cache-manager');
           const cache = cacheManager.getCache(provider!.type);
