@@ -258,7 +258,7 @@
     seriesUpdateKey = seriesUpdate?.seriesKey;
     promptConfirmationWith({
       ...details,
-      // Not remembered (no storageKey): every link is asked afresh, unticked.
+      // Every link is asked afresh, unticked.
       ...(seriesUpdate
         ? { checkboxOption: { label: seriesUpdate.label, defaultValue: false } }
         : {}),

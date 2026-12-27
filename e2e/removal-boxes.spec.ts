@@ -3,8 +3,8 @@ import { device, ROOT } from './helpers/positions';
 import { WebDavStub } from './helpers/webdav-stub';
 
 /**
- * "Also delete from <cloud>?" in the removal dialogs starts empty every time: a
- * tick for one volume must not take the cloud copy of the next one along.
+ * The boxes in the removal dialogs start empty every time: a tick for one volume
+ * must not take the cloud copy, or the stats, of the next one along.
  */
 
 const SERIES = [
@@ -64,6 +64,7 @@ async function askToRemove(page: Page, volume: string) {
 
 const popup = (page: Page) => page.getByTestId('confirmation-popup');
 const cloudBox = (page: Page) => popup(page).getByLabel(/^Also delete from /);
+const statsBox = (page: Page) => popup(page).getByLabel(/^Also forget stats/);
 const yes = (page: Page) => popup(page).getByRole('button', { name: 'Yes', exact: true }).click();
 
 const pagesOnDevice = (page: Page, uuid: string) =>
@@ -72,7 +73,7 @@ const pagesOnDevice = (page: Page, uuid: string) =>
     return (await db.volume_files.get(uuid)) !== undefined;
   }, uuid);
 
-test('a ticked "Also delete from" does not tick the next one', async ({ browser }) => {
+test('ticked boxes do not tick the next ones', async ({ browser }) => {
   const stub = new WebDavStub();
   const page = await device(browser, stub);
   await install(page, stub);
@@ -81,7 +82,9 @@ test('a ticked "Also delete from" does not tick the next one', async ({ browser 
   // Asked for: the cloud copy goes too.
   await askToRemove(page, 'Vol 1');
   await expect(cloudBox(page)).not.toBeChecked();
+  await expect(statsBox(page)).not.toBeChecked();
   await cloudBox(page).check();
+  await statsBox(page).check();
   await yes(page);
   await expect.poll(() => stub.files.has(archive('Series A', 'Vol 1'))).toBe(false);
 
@@ -89,6 +92,7 @@ test('a ticked "Also delete from" does not tick the next one', async ({ browser 
   await openSeries(page, 'e2e-box-a');
   await askToRemove(page, 'Vol 2');
   await expect(cloudBox(page)).not.toBeChecked();
+  await expect(statsBox(page)).not.toBeChecked();
   await yes(page);
   await expect.poll(() => pagesOnDevice(page, 'e2e-box-a-Vol-2')).toBe(false);
 
@@ -97,9 +101,16 @@ test('a ticked "Also delete from" does not tick the next one', async ({ browser 
   await page.getByRole('button', { name: 'Remove manga' }).click();
   await expect(popup(page)).toContainText('Remove this manga from this device?');
   await expect(cloudBox(page)).not.toBeChecked();
+  await expect(statsBox(page)).not.toBeChecked();
   await yes(page);
   await expect.poll(() => pagesOnDevice(page, 'e2e-box-b-Vol-1')).toBe(false);
 
+  // Kept: the rows of the two that were only removed, not the one to forget.
+  const rows = await page.evaluate(async () => {
+    const { db } = await import('/src/lib/catalog/db.ts');
+    return (await db.volumes.toCollection().primaryKeys()).sort();
+  });
+  expect(rows).toEqual(['e2e-box-a-Vol-2', 'e2e-box-b-Vol-1']);
   expect(stub.files.has(archive('Series A', 'Vol 2'))).toBe(true);
   expect(stub.files.has(archive('Series B', 'Vol 1'))).toBe(true);
   expect(stub.log.filter((l) => l.method === 'DELETE' && l.path.endsWith('.cbz'))).toHaveLength(1);
@@ -108,15 +119,20 @@ test('a ticked "Also delete from" does not tick the next one', async ({ browser 
 test('a "yes" an older version saved ticks nothing', async ({ browser }) => {
   const stub = new WebDavStub();
   const page = await device(browser, stub);
-  await page.evaluate(() => localStorage.setItem('deleteCloudPreference', 'true'));
+  await page.evaluate(() => {
+    localStorage.setItem('deleteCloudPreference', 'true');
+    localStorage.setItem('forgetVolumePreference', 'true');
+  });
   await install(page, stub);
 
   await openSeries(page, 'e2e-box-a');
   await askToRemove(page, 'Vol 1');
   await expect(cloudBox(page)).not.toBeChecked();
+  await expect(statsBox(page)).not.toBeChecked();
   await popup(page).getByRole('button', { name: 'No', exact: true }).click();
 
   await openSeries(page, 'e2e-box-b');
   await page.getByRole('button', { name: 'Remove manga' }).click();
   await expect(cloudBox(page)).not.toBeChecked();
+  await expect(statsBox(page)).not.toBeChecked();
 });

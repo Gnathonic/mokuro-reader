@@ -104,7 +104,6 @@ describe('promptSeriesRemoval', () => {
     );
     expect(checkbox).toEqual({
       label: 'Also forget stats, progress and covers?',
-      storageKey: 'forgetVolumePreference',
       defaultValue: false
     });
   });
