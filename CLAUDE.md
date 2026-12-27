@@ -396,7 +396,11 @@ git worktree add ../mokuro-reader-worktrees/<branch-name> <branch-name>
 
 **Don't auto-push during active development**: If `npm run dev` or `npm run preview` is running, the user is actively iterating on changes. Only commit locally and wait for explicit instruction to push. This keeps the commit history clean and allows for squashing/amending before pushing.
 
-**Branch workflow**: Development happens on `develop`. Merge into `main` for releases.
+**Branch workflow**: Development happens on `develop`. `main` only takes releases, and they come
+from `develop`: hotfixes too, never from a branch of their own. If `develop` holds something that
+isn't ready, ask the maintainer before choosing another way. A pull request to `main` from anywhere
+else is closed automatically (`.github/workflows/pr-target-close.yml`; only Dependabot's security
+updates are exempt).
 
 ## Known Issues and Considerations
 

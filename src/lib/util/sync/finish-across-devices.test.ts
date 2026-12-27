@@ -24,6 +24,7 @@ import {
   markVolumeAsUnread,
   reopenGrownVolume,
   updateProgress,
+  updateVolumeSetting,
   volumesWithTrash
 } from '#lib/settings/volume-data.js';
 import type { PageTotal } from '#lib/catalog/volume-state.js';
@@ -56,7 +57,12 @@ const adopt = (record: Copy, from: VolumeData, completed?: boolean) =>
 const unread = (record: Copy, minute: number) => on(record, minute, () => markVolumeAsUnread('v'));
 /** What an older client leaves of a record: every field but the new ones. */
 const older = (record: VolumeData) =>
-  new VolumeData({ ...record, finishClearedAt: undefined, finishedPages: undefined } as object);
+  new VolumeData({
+    ...record,
+    finishClearedAt: undefined,
+    finishedPages: undefined,
+    beforeMark: undefined
+  } as object);
 
 const bytes = (record: VolumeData) => JSON.stringify(record);
 const mergeInto = (local: VolumeData, cloud: VolumeData): VolumeData =>
@@ -395,12 +401,14 @@ describe('a finish of a folder that was still being filled', () => {
 });
 
 describe('two or three devices settle on one record', () => {
-  /** Devices that sync through one file. */
-  function fleet(devices: Copy[]) {
+  /** Devices that sync through one file; those in `old` run an older client. */
+  function fleet(devices: Copy[], old: number[] = []) {
     let cloud: Copy;
     let uploads = 0;
     const sync = (i: number) => {
-      const [local, seen] = [devices[i], cloud];
+      const [local, seen] = [devices[i], cloud].map((copy) =>
+        copy && old.includes(i) ? older(copy) : copy
+      );
       devices[i] = local && seen ? mergeInto(local, seen) : (local ?? seen);
       if (devices[i] && (!seen || bytes(devices[i]!) !== bytes(seen))) {
         cloud = devices[i];
@@ -412,7 +420,11 @@ describe('two or three devices settle on one record', () => {
       uploads = 0;
       devices.forEach((_, i) => sync(i));
       expect(uploads).toBe(0);
-      for (const copy of devices) expect(copy).toEqual(devices[0]);
+      for (const copy of devices) {
+        expect(old.length ? older(copy!) : copy).toEqual(
+          old.length ? older(devices[0]!) : devices[0]
+        );
+      }
       return devices[0];
     };
     return { sync, settle };
@@ -456,6 +468,44 @@ describe('two or three devices settle on one record', () => {
     }
   });
 
+  const marks: [string, () => void][] = [
+    ['read', () => markVolumeAsComplete('v', PAGES, 2000)],
+    ['unread', () => markVolumeAsUnread('v')]
+  ];
+
+  // A setting moves no stamp, so only the content orders the two copies, and an
+  // older client sees no `beforeMark` in it.
+  it.each(
+    marks.flatMap(([name, mark]) =>
+      [true, false].flatMap((rightToLeft) =>
+        [[], [0], [1]].map((old) => ({ name, mark, rightToLeft, old }))
+      )
+    )
+  )(
+    'after Mark as $name and rightToLeft=$rightToLeft elsewhere, older clients: $old',
+    ({ mark, rightToLeft, old }) => {
+      const before = on(synced, 15, () => updateVolumeSetting('v', 'rightToLeft', !rightToLeft));
+      const marked = on(before, 20, mark);
+      const elsewhere = on(old.includes(1) ? older(marked) : marked, 30, () =>
+        updateVolumeSetting('v', 'rightToLeft', rightToLeft)
+      );
+      fleet([old.includes(0) ? older(marked) : marked, elsewhere], old).settle();
+    }
+  );
+
+  it('after Mark as read of a volume that an older client finished before', () => {
+    const marked = on(synced, 32, () => markVolumeAsComplete('v', PAGES, 2000));
+    const elsewhere = older(adopt(finished, marked));
+    expect(elsewhere.lastProgressUpdate).toBe(marked.lastProgressUpdate);
+    fleet([marked, elsewhere], [1]).settle();
+  });
+
+  it('that keeps the page it stood on before a mark, where nothing else differs', () => {
+    const marked = on(synced, 20, () => markVolumeAsUnread('v'));
+    expect(marked.beforeMark).toBeDefined();
+    expect(merge(marked, older(marked)).beforeMark).toEqual(marked.beforeMark);
+  });
+
   function random(seed: number) {
     let state = seed;
     return (n: number) => {
@@ -474,7 +524,12 @@ describe('two or three devices settle on one record', () => {
     const taking = [
       () => markVolumeAsUnread('v'),
       () => archiveAndResetVolumes(['v']),
-      () => deleteVolume('v')
+      () => deleteVolume('v'),
+      () => markVolumeAsComplete('v', PAGES, 2000),
+      // The app changes a setting only in an open volume.
+      () => {
+        if (!get(volumesWithTrash).v.deletedOn) updateVolumeSetting('v', 'rightToLeft', !!pick(2));
+      }
     ];
     for (let step = 1; step <= 14; step++) {
       // Slower than a finish settles, unless finishes may be taken back.
@@ -497,7 +552,7 @@ describe('two or three devices settle on one record', () => {
             jumpToPosition('v', progress, chars, atEnd, readAt, total);
           }
         });
-      } else if (act >= 8 && devices[i]) devices[i] = on(devices[i], minute, taking[pick(3)]);
+      } else if (act >= 8 && devices[i]) devices[i] = on(devices[i], minute, taking[pick(5)]);
       ended ||= devices.some((record) => record?.completed);
       if (devices[i]?.progress && pick(2)) pushed = devices[i];
     }

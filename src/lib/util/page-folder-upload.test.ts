@@ -69,6 +69,7 @@ import {
   readTree,
   seedFile
 } from '#lib/util/sync/providers/filesystem/__tests__/fake-directory.js';
+import { isUploadUnfinished } from '#lib/util/sync/unfinished-uploads.js';
 import { FilesystemProvider } from '#lib/util/sync/providers/filesystem/filesystem-provider.js';
 import {
   cancelProviderUploads,
@@ -530,6 +531,22 @@ describe('failures', () => {
     };
     return provider;
   }
+
+  // MEGA puts a cover for a binned series into a new one, and gives no error.
+  it('the series goes to the bin before the cover arrives: not backed up, and it says so', async () => {
+    const cloud = new MemoryCloud([], 'mega', 'MEGA');
+    const provider = connectable(cloud, (path) => {
+      if (path === 'S/Vol 1.webp') cloud.move('S', 'Binned');
+    });
+    await connect(cloud, provider);
+    await backUpWithTime(await install(THREE));
+    expect(cloud.paths()).toContain('S/Vol 1.webp');
+    expect(ui.notify).not.toHaveBeenCalledWith(expect.stringMatching(/^Backed up/));
+    expect(ui.notifyError).toHaveBeenCalledWith(
+      'Page folder of Vol 1 not finished: 3 pages are not in the folder any more. Back it up again.'
+    );
+    expect(isUploadUnfinished(provider, 'S/Vol 1')).toBe(true);
+  });
 
   it.each([
     ['one page', (cloud: MemoryCloud) => cloud.remove('S/Vol 1/001.jpg'), '1 page is'],

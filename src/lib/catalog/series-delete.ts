@@ -230,6 +230,9 @@ async function raisePrompt(
   // dialog becomes the forget action, with no checkbox to leave unticked.
   const allAlreadyRemoved = rows.every(isMetadataOnly);
 
+  const offerCloudDelete =
+    cloud.hasCloudBackups && !cloud.isReadOnlyMode && cloud.canDeleteFromServer;
+
   async function confirmDelete(forget = false, deleteCloud = false) {
     const deleteStats = forget || allAlreadyRemoved;
     const seriesUuid = rows[0].series_uuid;
@@ -251,37 +254,32 @@ async function raisePrompt(
       })
     );
 
-    if (deleteCloud && cloud.hasAnyProvider) {
+    if (deleteCloud && offerCloudDelete && cloud.hasAnyProvider) {
       await deleteSeriesFromCloudByTitle(rows[0].series_title, rows);
     }
 
     options.onRemoved?.();
   }
 
-  const offersCloudDelete =
-    cloud.hasCloudBackups && !cloud.isReadOnlyMode && cloud.canDeleteFromServer;
   const question = allAlreadyRemoved
     ? 'Forget this manga? Its stats, progress and covers will be deleted.'
     : 'Remove this manga from this device? Stats, progress and covers are kept.';
 
   promptConfirmation(
-    offersCloudDelete && cloud.pageFolders > 0
+    offerCloudDelete && cloud.pageFolders > 0
       ? `${question} ${pageFoldersStayNote(cloud.pageFolders, cloud.providerDisplayName)}`
       : question,
     confirmDelete,
     undefined,
-    // New storage key on purpose — see VolumeItem: the box's meaning changed.
     allAlreadyRemoved
       ? undefined
       : {
           label: 'Also forget stats, progress and covers?',
-          storageKey: 'forgetVolumePreference',
           defaultValue: false
         },
-    offersCloudDelete
+    offerCloudDelete
       ? {
           label: `Also delete from ${cloud.providerDisplayName}?`,
-          storageKey: 'deleteCloudPreference',
           defaultValue: false
         }
       : undefined

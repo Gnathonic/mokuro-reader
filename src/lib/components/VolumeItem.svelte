@@ -580,12 +580,12 @@
     // permission rules would refuse this account (uploader on a series it
     // doesn't own — the per-file DELETEs would just 403), or refuse to take an
     // archive from beside its page folder.
-    const offersCloudDelete =
+    const offerCloudDelete =
       hasCloudBackup &&
       !isReadOnlyMode &&
       canDeleteSeriesOnServer(volume.series_title).allowed &&
       !archiveDeleteRefusal(pageFolder);
-    const stays = offersCloudDelete || streams ? folderStaysNote(pageFolder) : '';
+    const stays = offerCloudDelete || streams ? folderStaysNote(pageFolder) : '';
 
     promptConfirmation(
       (alreadyRemoved
@@ -595,7 +595,7 @@
         // Delete from cloud if checkbox checked (archive + sidecars). Before the
         // local rows go: the cloud delete only takes the OCR layer files this
         // device's layer rows vouch for, and the local removal drops those rows.
-        if (deleteCloud && hasCloudBackup && cloudFile) {
+        if (deleteCloud && offerCloudDelete && cloudFile) {
           try {
             const deleted = await unifiedCloudManager.deleteManagedVolume(
               volume.series_title,
@@ -635,21 +635,18 @@
         }
       },
       undefined,
-      // A new storage key on purpose: the box used to mean "also delete the
-      // stats" on top of a full delete, and now decides whether the row, cover
-      // and history survive at all. A saved "yes" must not silently keep
-      // answering the new question.
       alreadyRemoved
         ? undefined
         : {
             label: 'Also forget stats, progress and cover?',
-            storageKey: 'forgetVolumePreference',
             defaultValue: false
           },
-      offersCloudDelete
+      // Don't show cloud delete option in read-only mode, or when the server's
+      // permission rules would refuse this account (uploader on a series it
+      // doesn't own — the per-file DELETEs would just 403).
+      offerCloudDelete
         ? {
             label: `Also delete from ${providerDisplayName}?`,
-            storageKey: 'deleteCloudPreference',
             defaultValue: false
           }
         : undefined

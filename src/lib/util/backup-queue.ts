@@ -55,7 +55,7 @@ import { cacheManager } from './sync/cache-manager';
 import { uploadCacheEntry } from './sync/cloud-cache-interface';
 import { libraryOf } from './sync/library-access';
 import { assertSignedInAs, isBackedUpAsPages, uploadMissingSidecars } from './page-folder-upload';
-import { pageFolderRefusal, pageFolderTitle } from './sync/page-folder-guard';
+import { pageFolderOfVolume, pageFolderRefusal, pageFolderTitle } from './sync/page-folder-guard';
 
 export interface SidecarOptions {
   includeSidecars: boolean;
@@ -685,6 +685,8 @@ function handleBackupError(
  * bytes nobody asked for.
  */
 const seriesNeedingIndexWrite = new Set<string>();
+/** Those of volumes the cloud turned out to have already: our listing does not show them yet. */
+const seriesToListAgain = new Set<string>();
 
 /**
  * Did this run put anything IN the cloud? `finishBackupRun` also ends
@@ -732,6 +734,41 @@ function skipBackedUpItem(item: BackupQueueItem, processId: string, reason: stri
   dropItem(item, processId);
 }
 
+/**
+ * Whether the cloud has `item`'s archive, asked of its folder itself: the listing we hold
+ * can be old, or have failed. A copy with missing pages must not replace that archive,
+ * which may be whole. In a Local Folder an empty file is what a failed write left; a
+ * WebDAV size of 0 can also be a server that names none. Throws when the folder cannot be
+ * read: no backup then.
+ */
+async function inCloud(provider: SyncProvider, item: BackupQueueItem): Promise<boolean> {
+  const archive = normalizeVolumeTitleKey(`${item.seriesTitle}/${item.volumeTitle}.cbz`);
+  const files = (await provider.listFolder?.(item.seriesTitle)) ?? [];
+  return files.some(
+    (file) =>
+      normalizeVolumeTitleKey(file.path) === archive &&
+      (file.size > 0 || provider.type !== 'filesystem')
+  );
+}
+
+/**
+ * The same of a page folder with every page this copy has: a device takes the archive where
+ * both are, and would get the one with missing pages. Another device may have made it since
+ * the listing, or be in the middle of it: so its pages are asked for.
+ */
+async function inCloudAsPages(provider: SyncProvider, item: BackupQueueItem): Promise<boolean> {
+  if (!cacheManager.getCache(provider.type)?.listing) return false;
+  await unifiedCloudManager.lookForPageFolders(provider, item.seriesTitle, 0);
+  const volume = { ...item.volumeMetadata, series_title: item.seriesTitle };
+  if (!isBackedUpAsPages(volume, provider)) return false;
+  const series = unifiedCloudManager.resolveCloudFolderTitle(item.seriesTitle);
+  const folder = pageFolderOfVolume(pageFoldersOf(provider, series), volume.volume_title);
+  if (!folder) return false;
+  const { holdsPagesOf } = await import('./sync/page-folder-complete');
+  return holdsPagesOf(provider, folder, volume);
+}
+
+/** Drop an item that has nothing to send. The listing at the end of the run shows its backup. */
 function dropItem(item: BackupQueueItem, processId: string): void {
   queueStore.update((q) =>
     q.filter((i) => !(i.volumeUuid === item.volumeUuid && i.provider === item.provider))
@@ -792,7 +829,8 @@ export async function finishBackupRun(): Promise<void> {
     unifiedCloudManager.refreshesSeriesAlone()
   ) {
     // Not stamped fresh as a whole: the metadata writers share these answers.
-    if (!(await unifiedCloudManager.refreshListingFor([...seriesNeedingIndexWrite]))) {
+    const series = new Set([...seriesNeedingIndexWrite, ...seriesToListAgain]);
+    if (!(await unifiedCloudManager.refreshListingFor([...series]))) {
       // Stale: write nothing from it. What this run owes stays for the next one.
       console.warn('[Backup Queue] The listing could not be refreshed; no metadata written');
       return;
@@ -803,6 +841,7 @@ export async function finishBackupRun(): Promise<void> {
     // it makes them reuse it, instead of every run paying for a second one.
     markListingFresh();
   }
+  seriesToListAgain.clear();
   await writeSeriesIndexesForRun();
   // The run may have created or removed whole series folders, which is exactly
   // what the root catalog lists. One write for the whole run — and none at all
@@ -876,6 +915,7 @@ export function cancelBackupsForProvider(
   if (!isPseudoProvider(provider)) {
     // The run's pending metadata writes are for the account being left.
     seriesNeedingIndexWrite.clear();
+    seriesToListAgain.clear();
     uploadedThisRun = false;
     closedSeriesSkippedThisRun.clear();
     if (processingStarted) skipRunEnd = true;
@@ -999,6 +1039,8 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
     });
   // The listing's session when the upload began (`noteUploadedArchive`).
   let session: object | undefined;
+  // Set by `prepareData` when the cloud has the archive already; the same way out.
+  let keptInCloud = false;
 
   try {
     // Create worker task with lazy data loading
@@ -1013,6 +1055,17 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         getBackupUiBridge().updateProgress(processId, 'Preparing...', 5);
         await migrateLegacyBrowserOcr();
         if (provider) session = cacheManager.getCache(provider.type)?.listing?.session();
+        const keepCloudCopy = async () => {
+          if (isExport || !item.volumeMetadata.missing_pages) return;
+          keptInCloud = (await inCloud(provider!, item)) || (await inCloudAsPages(provider!, item));
+          if (keptInCloud) throw new Error('The cloud has this volume already');
+        };
+        let includeSidecars = item.sidecarOptions.includeSidecars;
+        if (needsMainThreadUpload) {
+          // First the text that a page folder may lack: with it, that is the backup.
+          includeSidecars = await sendsSidecars();
+          await keepCloudCopy();
+        }
 
         // Export-for-download (pseudo-provider) and main-thread-upload providers
         // both use the worker's "null provider" compress-only mode. For the
@@ -1044,7 +1097,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
               isExport &&
               item.sidecarOptions.includeSidecars &&
               item.sidecarOptions.embedSidecarsInArchive,
-            includeSidecars: isExport ? item.sidecarOptions.includeSidecars : await sendsSidecars()
+            includeSidecars
           };
         }
 
@@ -1061,9 +1114,11 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         // The pool has already rejected a cancelled task; this only keeps its
         // late `prepareData` from asking a logged-out provider for credentials.
         stopIfCancelled();
-        const includeSidecars = await sendsSidecars();
+        includeSidecars = await sendsSidecars();
         stopIfCancelled();
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);
+        // After the credentials: MEGA brings an old tree up to date for them.
+        await keepCloudCopy();
 
         return {
           mode: 'compress-from-db',
@@ -1359,6 +1414,15 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         }
         if (backedUpMeanwhile) {
           skipBackedUpItem(item, processId, data.error);
+          await checkAndTerminatePool();
+          return;
+        }
+        if (keptInCloud) {
+          // A failure from before is settled: there is a backup, and no Retry for it.
+          clearUploadFailure(item.volumeUuid);
+          getBackupUiBridge().notify(`Not uploaded: ${item.volumeTitle} is already backed up`);
+          seriesToListAgain.add(item.seriesTitle);
+          dropItem(item, processId);
           await checkAndTerminatePool();
           return;
         }

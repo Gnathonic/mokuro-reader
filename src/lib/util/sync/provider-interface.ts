@@ -546,8 +546,15 @@ export type PageAccessFailure =
 export interface PageAccess {
   /** How many requests the page limiter may run at once. */
   readonly concurrency: number;
-  /** `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives. */
-  listPages(folder: PageFolder, opts?: { signal?: AbortSignal }): Promise<PageFile[]>;
+  /**
+   * `pagesOf` what is inside; may be empty. Rejects with `nested` for a folder of archives.
+   * `confirm`: something is deleted, or called backed up, by the answer. A provider that
+   * keeps its list in hand (MEGA) then asks the server whether the folder is still there.
+   */
+  listPages(
+    folder: PageFolder,
+    opts?: { signal?: AbortSignal; confirm?: boolean }
+  ): Promise<PageFile[]>;
   /** `onBytes`: bytes arrived; resets the caller's stall timer. */
   readPage(
     folder: PageFolder,

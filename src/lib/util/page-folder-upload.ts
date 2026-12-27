@@ -347,6 +347,7 @@ class PageFolderUpload {
           // The `.mokuro` says that every page is there, and only the listing knows.
           if (unseen.length > 0) throw new PagesGone(unseen.length);
           const withText = await this.finish(row, place);
+          await this.expectStillThere(place, pages.size);
           noteUpload(this.job.provider, place.path, false);
           return withText;
         }
@@ -394,6 +395,16 @@ class PageFolderUpload {
     return hasText || !row.mokuro_version || hasMokuroBeside(stem, series, place.files);
   }
 
+  /**
+   * MEGA sends a cover again whose series lies in the bin, and makes the series anew for
+   * it: right for an archive, but the pages stay in the bin. The tree is a new one by then.
+   */
+  private async expectStillThere({ folder }: Place, pages: number): Promise<void> {
+    if (this.job.provider.type !== 'mega' || !folder) return;
+    const now = await this.findPlace();
+    if (now.folder?.folderId !== folder.folderId) throw new PagesGone(pages);
+  }
+
   private stopIfUnwanted(): void {
     const { job } = this;
     throwIfAborted(job.stop.signal);
@@ -435,7 +446,10 @@ class PageFolderUpload {
   private async listPages(folder: PageFolder): Promise<PageFile[]> {
     const { provider, stop } = this.job;
     try {
-      return await libraryOf(provider).pages.listPages(folder, { signal: stop.signal });
+      return await libraryOf(provider).pages.listPages(folder, {
+        signal: stop.signal,
+        confirm: true
+      });
     } catch (error) {
       if (!(error instanceof PageAccessError) || error.reason !== 'nested') throw error;
       await noteNestedFolder(streamScopeOf(provider), folder);

@@ -535,6 +535,7 @@ describe('MegaProvider.prepareUploadTarget()', () => {
     const provider = new MegaProvider();
     await provider.whenReady();
     (provider as any).storage = { files: {} };
+    (provider as any).treeConfirmedAt = Date.now();
     (provider as any).ensureMokuroFolder = vi.fn(async () => ({ nodeId: 'MOKURO' }));
     (provider as any).ensureSeriesFolder = vi.fn(async () => ({ nodeId: 'SERIES1' }));
 
@@ -988,6 +989,10 @@ describe('MegaProvider listing — nodes MEGA no longer shows', () => {
     const provider = new MegaProvider();
     await provider.whenReady();
     await provider.login({ email: 'a@b.c', password: 'secret' });
+    // A listing by id: the node itself, with the parent the server has it in.
+    (provider as any).storage.api.request = vi.fn((asked: any, cb: (e: null, r: any) => void) =>
+      cb(null, { f: [{ h: asked.n, p: tree.files[asked.n]?.parent?.nodeId }] })
+    );
     return provider;
   }
 

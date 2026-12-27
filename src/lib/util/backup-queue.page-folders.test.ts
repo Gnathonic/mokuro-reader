@@ -63,11 +63,13 @@ const ui = vi.hoisted(() => ({
 }));
 vi.mock('#lib/util/backup-ui.js', () => ({ getBackupUiBridge: () => ui }));
 
+import { db } from '#lib/catalog/db.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { MemoryCloud } from '#lib/util/sync/__fixtures__/memory-cloud.js';
 import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { webdavCache } from '#lib/util/sync/providers/webdav/webdav-cache.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+import { noteUpload } from '#lib/util/sync/unfinished-uploads.js';
 import {
   cancelBackupsForProvider,
   finishBackupRun,
@@ -175,6 +177,97 @@ describe('"Backup to cloud" beside a page folder', () => {
     const message = await workerMessage('Vol 1');
     expect(message.includeSidecars).toBe(false);
     expect(cloud.writes()).toEqual(['upload S/Vol 1.webp', 'upload S/Vol 1.mokuro']);
+  });
+
+  /** This device has pages 1, 2 and 4 of 5. */
+  describe('a volume with missing pages', () => {
+    const PAGES = ['001.jpg', '002.jpg', '003.jpg', '004.jpg', '005.jpg'];
+    const pagesOf = (...names: string[]) => names.map((name) => `S/Vol 1/${name}`);
+    const BESIDE = ['S/Vol 1.mokuro', 'S/Vol 1.jpg'];
+    const row = volume('Vol 1', {
+      page_count: 5,
+      missing_pages: 2,
+      missing_page_paths: ['003.jpg', '005.jpg']
+    });
+
+    beforeEach(async () => {
+      await db.volumes.put(row);
+      await db.volume_ocr.put({
+        volume_uuid: row.volume_uuid,
+        pages: PAGES.map((img_path) => ({ img_path, blocks: [] }))
+      } as never);
+      // Installed is one with files; a File cannot be stored here, and none is read.
+      await db.volume_files.put({ volume_uuid: row.volume_uuid, files: {} } as never);
+    });
+    afterEach(() => Promise.all(db.tables.map((table) => table.clear())));
+
+    const press = async () => {
+      queueVolumeForBackup(row);
+      await vi.waitFor(() => expect(pool.tasks).toHaveLength(1));
+      const [task] = pool.tasks;
+      const error: Error | null = await task.prepareData().then(
+        () => null,
+        (e: Error) => e
+      );
+      if (error) await task.onError({ error: error.message });
+      return error;
+    };
+
+    describe.each([true, false])('worker upload: %s', (supportsWorkerUpload) => {
+      it.each([
+        ['every page of the volume', PAGES],
+        ['those this device has', ['001.jpg', '002.jpg', '004.jpg']]
+      ])('is not sent beside %s, that another device sent since', async (_what, names) => {
+        const cloud = new MemoryCloud(['S/Vol 9/001.jpg']);
+        await connect(cloud, supportsWorkerUpload);
+        const there = [...pagesOf(...names), ...BESIDE];
+        for (const path of there) cloud.put(path);
+        await cloud.keeps(there, async () => expect(await press()).not.toBeNull());
+        expect(cloud.writes()).toEqual([]);
+        expect(ui.notify).toHaveBeenCalledWith('Not uploaded: Vol 1 is already backed up');
+        expect(ui.notifyError).not.toHaveBeenCalled();
+        expect(get(uploadFailures)).toEqual({});
+        expect(isVolumeInBackupQueue('uuid-Vol 1')).toBe(false);
+      });
+
+      it('sends whole pages the text they lack, and is not needed then', async () => {
+        const cloud = new MemoryCloud([...pagesOf(...PAGES), 'S/Vol 1.jpg']);
+        await connect(cloud, supportsWorkerUpload);
+        expect(await press()).not.toBeNull();
+        expect(cloud.writes()).toEqual(['upload S/Vol 1.mokuro']);
+      });
+
+      // Another device stopped in the middle, and only that one knows.
+      it.each([
+        ['without the text', ['S/Vol 1.jpg']],
+        ['with the text', BESIDE]
+      ])('is sent beside a page folder that lacks a page it has, %s', async (_what, beside) => {
+        await connect(
+          new MemoryCloud([...pagesOf('001.jpg', '002.jpg'), ...beside]),
+          supportsWorkerUpload
+        );
+        expect(await press()).toBeNull();
+        expect(ui.notify).not.toHaveBeenCalled();
+      });
+
+      it('is sent beside pages whose upload this device did not finish', async () => {
+        await connect(new MemoryCloud([...pagesOf(...PAGES), ...BESIDE]), supportsWorkerUpload);
+        noteUpload(active.provider!, 'S/Vol 1', true);
+        expect(await press()).toBeNull();
+        noteUpload(active.provider!, 'S/Vol 1', false);
+      });
+    });
+
+    it('is shown as backed up after the run, when its archive came after the last look', async () => {
+      const cloud = new MemoryCloud(['S/Vol 9/001.jpg']);
+      await connect(cloud);
+      // The answer that the sidecar check uses again.
+      await unifiedCloudManager.refreshListingFor(['S']);
+      cloud.put('S/Vol 1.cbz');
+      expect(await press()).not.toBeNull();
+      await vi.waitFor(() => expect(unifiedCloudManager.existsInCloud('S', 'Vol 1')).toBe(true));
+      expect(cloud.writes()).toEqual([]);
+    });
   });
 
   const NOW_S = "The series is 'S' in WebDAV now. Nothing was uploaded. Back it up again.";

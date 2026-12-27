@@ -722,15 +722,16 @@ class UnifiedCloudManager implements LibraryManager {
    * Before a cover or a `.mokuro` goes up: another device may have made a page
    * folder of that name since the listing, and its text would be replaced, in a
    * library that shows others as in one without any. One request per series, at most
-   * every 30 seconds. Answers the series when no cache took it; throws when it
+   * every 30 seconds, or `maxAgeMs`. Answers the series when no cache took it; throws when it
    * cannot be listed: then nothing may go up.
    */
   async lookForPageFolders(
     provider: SyncProvider,
-    seriesTitle: string
+    seriesTitle: string,
+    maxAgeMs = SIDECAR_LISTING_MAX_AGE_MS
   ): Promise<SeriesListing | null> {
     try {
-      return await this.listingRefresh.look(provider, seriesTitle, SIDECAR_LISTING_MAX_AGE_MS);
+      return await this.listingRefresh.look(provider, seriesTitle, maxAgeMs);
     } catch (error) {
       console.warn(`[cloud] could not check '${seriesTitle}' before an upload:`, error);
       throw pageFolderRefusal.notChecked(provider, 'uploaded');

@@ -7,10 +7,10 @@ import { getSeriesIndex } from '#lib/metadata/series-index.js';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 import { matchPages } from '#lib/reader/pages/match-pages.js';
 import { withStallTimer } from '#lib/reader/pages/page-fetch.js';
-import type { Page } from '#lib/types/index.js';
+import type { Page, VolumeMetadata } from '#lib/types/index.js';
 import { libraryOf } from './library-access';
 import { pageFolderRefusal, pageFolderTitle } from './page-folder-guard';
-import type { CloudFileMetadata, PageFolder, SyncProvider } from './provider-interface';
+import type { CloudFileMetadata, PageFile, PageFolder, SyncProvider } from './provider-interface';
 import { isUploadUnfinished } from './unfinished-uploads';
 
 type NamedPage = Pick<Page, 'img_path'>;
@@ -43,10 +43,8 @@ export async function holdsEveryPage(
   volumeUuid?: string
 ): Promise<'yes' | 'no' | 'unknown'> {
   if (isUploadUnfinished(provider, folder.path)) return 'no';
-  const pages = await withStallTimer(provider.type, undefined, LISTING_MS, (signal) =>
-    libraryOf(provider).pages.listPages(folder, { signal })
-  );
-  if (pages.length === 0 || pages.some((page) => page.size === 0)) return 'no';
+  const pages = await listWholePages(provider, folder);
+  if (!pages) return 'no';
   const bytes = pages.reduce((sum, page) => sum + page.size, 0);
   if (bytes < archive.size * LEAST_SHARE) return 'no';
 
@@ -67,6 +65,34 @@ export async function holdsEveryPage(
   );
   if (entry && entry.page_count > pages.length) return 'no';
   return local || entry?.page_count ? 'yes' : 'unknown';
+}
+
+/**
+ * Does it hold every page this device has of the volume? For a copy with missing pages,
+ * which is worth less than such a folder. Rejects when the folder did not arrive.
+ */
+export async function holdsPagesOf(
+  provider: SyncProvider,
+  folder: PageFolder,
+  { volume_uuid, missing_page_paths }: Pick<VolumeMetadata, 'volume_uuid' | 'missing_page_paths'>
+): Promise<boolean> {
+  if (isUploadUnfinished(provider, folder.path)) return false;
+  const absent = new Set(missing_page_paths ?? []);
+  const own = (await installedPages(volume_uuid))?.filter((page) => !absent.has(page.img_path));
+  if (!own?.length) return false;
+  const pages = await listWholePages(provider, folder);
+  return !!pages && matchPages(pages, own).missing.length === 0;
+}
+
+/** Null when a page is empty: it was cut off. Or when there is none. */
+async function listWholePages(
+  provider: SyncProvider,
+  folder: PageFolder
+): Promise<PageFile[] | null> {
+  const pages = await withStallTimer(provider.type, undefined, LISTING_MS, (signal) =>
+    libraryOf(provider).pages.listPages(folder, { signal, confirm: true })
+  );
+  return pages.length === 0 || pages.some((page) => page.size === 0) ? null : pages;
 }
 
 /** The pages the volume's `.mokuro` names; null without one. */
