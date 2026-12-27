@@ -148,3 +148,19 @@ it('sends no worker over the files of a page folder that came after the listing'
   // One look at the series is enough for both.
   expect(cloud.listings()).toEqual(['listSeriesFolder S']);
 });
+
+it('nor of one that the tree in hand lacks, as in a MEGA tab that slept', async () => {
+  const cloud = await connect(new MemoryCloud(['S/Vol 1.cbz', 'S/Vol 2.cbz']));
+  Object.assign(active.provider!, {
+    supportsWorkerUpload: true,
+    uploadConcurrencyLimit: 4,
+    confirmListings: async () => {
+      for (const path of ['S/Vol 1/001.jpg', 'S/Vol 1.mokuro', 'S/Vol 1.webp']) cloud.put(path);
+    }
+  });
+  for (const volume of ['Vol 1', 'Vol 2']) await install(volume);
+  sent.length = 0;
+  ['Vol 1', 'Vol 2'].forEach(queueSidecarBackfillForVolume);
+  await _drainForTests();
+  expect(sent.map(({ sidecarStem }) => sidecarStem)).toEqual(['Vol 2']);
+});

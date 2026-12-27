@@ -915,6 +915,12 @@ export interface SyncProvider extends Partial<LibraryProvider> {
   notePutVerified?(): void;
 
   /**
+   * A provider that lists from what it holds in hand (MEGA): get that up to date, unless the
+   * server confirmed it just now. Before a worker's upload is decided by such a listing.
+   */
+  confirmListings?(): Promise<void>;
+
+  /**
    * Optional: Ensure upload target (e.g., series folder) exists before worker upload starts.
    * Returns provider-specific fields that should be merged into worker credentials.
    * `parentId` (Google Drive): the folder is one in that folder, not a series.

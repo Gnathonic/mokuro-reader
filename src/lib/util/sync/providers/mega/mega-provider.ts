@@ -1680,7 +1680,7 @@ export class MegaProvider implements SyncProvider {
   private async confirmFolder(folderId: string): Promise<void> {
     if (!this.isTreeUnconfirmed()) return;
     const binned = await serverHasBinned(this.storage, this.storage.files?.[folderId]);
-    if (binned !== false) await this.confirmTree();
+    if (binned !== false) await this.confirmListings();
   }
 
   private async readPage(
@@ -2596,7 +2596,7 @@ export class MegaProvider implements SyncProvider {
   }
 
   /** Load a tree again that the server has not confirmed just now. Rejects when it stays old. */
-  private async confirmTree(): Promise<void> {
+  async confirmListings(): Promise<void> {
     if (!this.isTreeUnconfirmed()) return;
     await this.reinitialize();
     // It answers an ended session by signing out here, without a throw.
@@ -2622,7 +2622,7 @@ export class MegaProvider implements SyncProvider {
     // MEGA takes uploads into a binned folder without an error. After a sleep the
     // tree may still show a folder live that MEGA's own app deleted meanwhile, so
     // one the server has not confirmed just now is loaded again first.
-    await this.confirmTree();
+    await this.confirmListings();
     let seriesFolder = await this.seriesFolderNow(seriesTitle);
     if (!this.isLiveNode(this.current(seriesFolder))) {
       // Made in a library folder that is gone: MEGA put it in the bin.

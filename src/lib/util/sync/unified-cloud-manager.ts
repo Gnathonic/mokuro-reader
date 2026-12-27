@@ -13,7 +13,7 @@ import {
 import { unifiedSyncService, type SyncOptions, type SyncResult } from './unified-sync-service';
 import { cacheManager } from './cache-manager';
 import type { CloudCopy, LibraryManager } from './library-access';
-import { ListingRefresh, listSeriesNow, SIDECAR_LISTING_MAX_AGE_MS } from './listing-refresh';
+import { ListingRefresh, listSeriesNow, sidecarListingMaxAge } from './listing-refresh';
 import {
   filesNotIn,
   isRefusal,
@@ -728,7 +728,7 @@ class UnifiedCloudManager implements LibraryManager {
   async lookForPageFolders(
     provider: SyncProvider,
     seriesTitle: string,
-    maxAgeMs = SIDECAR_LISTING_MAX_AGE_MS
+    maxAgeMs = sidecarListingMaxAge(provider)
   ): Promise<SeriesListing | null> {
     try {
       return await this.listingRefresh.look(provider, seriesTitle, maxAgeMs);

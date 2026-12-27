@@ -819,6 +819,7 @@ async function backfillOneViaWorker(volumeUuid: string, provider: SyncProvider):
 
     // The worker uploads past the cloud manager, which looks before each sidecar: another
     // device may have made a page folder of this name since the listing, with its own.
+    await provider.confirmListings?.();
     await unifiedCloudManager.lookForPageFolders(provider, listed.folderTitle);
     const gap = remainingGap(volume, key);
     if (!gap) return;

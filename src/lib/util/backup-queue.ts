@@ -2,7 +2,7 @@ import { writable, get } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { WorkerTask } from './worker-pool';
 import { getBackupUiBridge } from './backup-ui';
-import { SIDECAR_LISTING_MAX_AGE_MS } from './sync/listing-refresh';
+import { sidecarListingMaxAge } from './sync/listing-refresh';
 import { unifiedCloudManager } from './sync/unified-cloud-manager';
 import type {
   BackupProviderType,
@@ -410,7 +410,7 @@ async function workerSendsSidecars(
     });
     return sharing.map(seriesOf);
   };
-  let sharing = await foldersSharing(SIDECAR_LISTING_MAX_AGE_MS);
+  let sharing = await foldersSharing(sidecarListingMaxAge(provider));
   if (sharing.length > 0 && !sharing.includes(series)) {
     // The root itself is asked: in the list a receipt of an upload may stand for a folder `s`.
     const root = await libraryOf(provider)
@@ -1114,6 +1114,7 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         // The pool has already rejected a cancelled task; this only keeps its
         // late `prepareData` from asking a logged-out provider for credentials.
         stopIfCancelled();
+        await provider!.confirmListings?.();
         includeSidecars = await sendsSidecars();
         stopIfCancelled();
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);

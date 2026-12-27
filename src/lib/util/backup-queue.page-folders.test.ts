@@ -171,6 +171,21 @@ describe('"Backup to cloud" beside a page folder', () => {
     expect(message.includeSidecars).toBe(false);
   });
 
+  // MEGA lists from its tree, which a tab that slept has to load again.
+  it.each([[['S/Vol 9/001.jpg']], [['S/Vol 9.cbz']]])(
+    'sees one that the tree in hand lacks (known: %j)',
+    async (known) => {
+      const cloud = new MemoryCloud(known);
+      await connect(cloud);
+      active.provider!.confirmListings = async () => {
+        for (const path of FOLDER) cloud.put(path);
+      };
+      const message = await workerMessage('Vol 1');
+      expect(message.includeSidecars).toBe(false);
+      expect(cloud.writes()).toEqual([]);
+    }
+  );
+
   it('does not write the text of "Vol 1.5" as a layer of "Vol 1"', async () => {
     const cloud = new MemoryCloud(['S/Vol 1.5/001.jpg', 'S/Vol 1.5.mokuro']);
     await connect(cloud);

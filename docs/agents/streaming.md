@@ -247,7 +247,8 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   folder has or uses, whatever `overwrite` says: that answer was about a backup (`assertNoPageFolderAt`, asked with the
   other checks before the first write of a volume or a series).
 - Before a cover or `.mokuro` goes up, `lookForPageFolders` lists that series, whatever page folders are known
-  already: another device may have made this one since. At most every 30 s; a listing that young is enough. The sidecar
+  already: another device may have made this one since. At most every 30 s; a listing that young is enough. On MEGA it
+  costs no request and is made anew, and before a worker is sent the tree itself is confirmed (`confirmListings`). The sidecar
   backfill does it before each task for the upload worker, and then asks once more what is missing.
   A look that got no answer is none: nothing goes up, and the next upload asks again.
 - An upload sends a sidecar beside a page folder only when none of its kind is listed. Only the layers of

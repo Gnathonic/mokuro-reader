@@ -16,6 +16,9 @@ import type { CloudFileMetadata, SeriesListing, SyncProvider } from './provider-
 const CONCURRENT_LISTINGS = 4;
 /** How old a listing may be that says whose the sidecars of a series are. */
 export const SIDECAR_LISTING_MAX_AGE_MS = 30_000;
+/** One that costs no request is made anew: what it is made from may have been renewed since. */
+export const sidecarListingMaxAge = (provider: SyncProvider) =>
+  provider.confirmListings ? 0 : SIDECAR_LISTING_MAX_AGE_MS;
 /** No series folder has an empty name. */
 const ROOT = '';
 
