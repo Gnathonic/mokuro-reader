@@ -155,6 +155,7 @@ vi.mock('#lib/catalog/server-ocr-queue.js', () => ({ watchUploadedVolume, watchC
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { downloadFileBlob } from './volume-sidecars';
 import { cancelProviderUploads } from './sync/upload-cancellation';
+import { getUploadWorkerCredentials } from './upload-worker-credentials';
 import {
   backupQueue,
   backupQueueSettled,
@@ -1209,6 +1210,7 @@ describe('a failed upload is never silent (Addendum B)', () => {
 
 describe('a copy with missing pages', () => {
   const listFolder = vi.fn();
+  const file = (name: string, size = 9) => ({ path: `Series/${name}`, size });
   beforeEach(() => {
     capturedTasks.length = 0;
     vi.clearAllMocks();
@@ -1217,8 +1219,9 @@ describe('a copy with missing pages', () => {
 
   /** Back up `Series/Vol 1` and prepare its upload; answers with the error that stopped it. */
   async function prepare(missing_pages: number | undefined, supportsWorkerUpload = true) {
+    const type = supportsWorkerUpload ? 'webdav' : 'filesystem';
     const provider = {
-      type: 'webdav',
+      type,
       uploadConcurrencyLimit: 1,
       supportsWorkerUpload,
       listFolder,
@@ -1243,11 +1246,13 @@ describe('a copy with missing pages', () => {
   it.each([true, false])(
     'never replaces an archive the cloud has, listed or not (worker upload: %s)',
     async (worker) => {
-      listFolder.mockResolvedValue([{ path: 'Series/Vol 10.cbz' }, { path: 'Series/VOL 1.cbz' }]);
+      listFolder.mockResolvedValue([file('Vol 10.cbz'), file('VOL 1.cbz')]);
       expect(await prepare(3, worker)).not.toBeNull();
       expect(listFolder).toHaveBeenCalledWith('Series');
       expect(backupQueue.isVolumeInBackupQueue('holes')).toBe(false);
-      // It is backed up: nothing failed, and there is nothing to say.
+      // It is backed up: nothing failed, and a failure from before is over.
+      expect(bridge.notify).toHaveBeenCalledWith('Not uploaded: Vol 1 is already backed up');
+      expect(clearUploadFailure).toHaveBeenCalledWith('holes');
       expect(recordUploadFailure).not.toHaveBeenCalled();
       expect(bridge.notifyError).not.toHaveBeenCalled();
     }
@@ -1260,8 +1265,23 @@ describe('a copy with missing pages', () => {
   });
 
   it('is backed up when the cloud has none', async () => {
-    listFolder.mockResolvedValue([{ path: 'Series/Vol 10.cbz' }, { path: 'Series/Vol 1.webp' }]);
+    listFolder.mockResolvedValue([file('Vol 10.cbz'), file('Vol 1.webp')]);
     expect(await prepare(3)).toBeNull();
+  });
+
+  it('is backed up over the empty file a failed write left', async () => {
+    listFolder.mockResolvedValue([file('Vol 1.cbz', 0)]);
+    expect(await prepare(3, false)).toBeNull();
+    // A WebDAV server may leave the size out: that is no empty file.
+    capturedTasks.length = 0;
+    expect(await prepare(3)).not.toBeNull();
+  });
+
+  it('asks once MEGA has brought its tree up to date', async () => {
+    listFolder.mockImplementation(async () =>
+      vi.mocked(getUploadWorkerCredentials).mock.calls.length ? [file('Vol 1.cbz')] : []
+    );
+    expect(await prepare(3)).not.toBeNull();
   });
 
   it('a whole one costs no look', async () => {
