@@ -1,13 +1,11 @@
 import { writable } from 'svelte/store';
 
+/**
+ * A box in a confirmation. It opens at `defaultValue` every time, never as it was
+ * last left: each one guards something lost for good, or not the user's own wish.
+ */
 type CheckboxOption = {
   label: string;
-  /**
-   * Where the box's last answer is remembered. Without one the box is not
-   * remembered: it opens at `defaultValue` every time — for a choice that must
-   * be made afresh each time (a link asking to change something already here).
-   */
-  storageKey?: string;
   defaultValue: boolean;
 };
 

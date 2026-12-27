@@ -73,7 +73,7 @@ describe('ConfirmationPopup', () => {
     expect(view.getByRole('button', { name: 'Yes' }).hasAttribute('data-autofocus')).toBe(false);
   });
 
-  it('an unremembered checkbox starts at its default every time and is never stored', async () => {
+  it('a checkbox starts at its default every time and is never stored', async () => {
     const setItem = vi.spyOn(localStorage, 'setItem');
     const onConfirm = vi.fn();
     const show = () =>
@@ -98,24 +98,6 @@ describe('ConfirmationPopup', () => {
         (view.getByLabelText('Let this link update the series info') as HTMLInputElement).checked
       ).toBe(false)
     );
-  });
-
-  it('a remembered checkbox still loads and saves its answer', async () => {
-    localStorage.setItem('deleteCloudPreference', 'true');
-    const onConfirm = vi.fn();
-    const view = await open(() =>
-      promptConfirmation('Remove?', onConfirm, undefined, {
-        label: 'Also delete from WebDAV?',
-        storageKey: 'deleteCloudPreference',
-        defaultValue: false
-      })
-    );
-    const box = view.getByLabelText('Also delete from WebDAV?') as HTMLInputElement;
-    expect(box.checked).toBe(true);
-    await fireEvent.click(box);
-    await fireEvent.click(view.getByRole('button', { name: 'Yes' }));
-    expect(onConfirm).toHaveBeenCalledWith(false, false);
-    expect(localStorage.getItem('deleteCloudPreference')).toBe('false');
   });
 
   it('No calls onCancel once, and never onConfirm', async () => {
