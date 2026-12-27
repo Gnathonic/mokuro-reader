@@ -259,9 +259,11 @@ export async function saveVolume(
       files: sortedFiles
     });
   });
-  await saving.catch((error) => {
-    throw namingNoSpace(error);
-  });
+  try {
+    await saving;
+  } catch (error) {
+    throw namingNoSpace(error); // from here: Dexie would wrap what its own promise throws
+  }
 
   // Import-time thumbnail generation can fail for some files.
   // Trigger best-effort background recovery so UI placeholders resolve
