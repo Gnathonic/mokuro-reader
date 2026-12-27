@@ -250,10 +250,10 @@ async function raisePrompt(
           storageKey: 'forgetVolumePreference',
           defaultValue: false
         },
+    // No `storageKey`: never ticked beforehand — see VolumeItem.
     offerCloudDelete
       ? {
           label: `Also delete from ${cloud.providerDisplayName}?`,
-          storageKey: 'deleteCloudPreference',
           defaultValue: false
         }
       : undefined

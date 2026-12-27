@@ -591,10 +591,11 @@
       // Don't show cloud delete option in read-only mode, or when the server's
       // permission rules would refuse this account (uploader on a series it
       // doesn't own — the per-file DELETEs would just 403).
+      // No `storageKey`: remembered, one tick would take the cloud copy of every
+      // later removal along.
       offerCloudDelete
         ? {
             label: `Also delete from ${providerDisplayName}?`,
-            storageKey: 'deleteCloudPreference',
             defaultValue: false
           }
         : undefined

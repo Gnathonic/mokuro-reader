@@ -151,7 +151,6 @@ describe('promptSeriesRemoval', () => {
     const [, , , , cloudCheckbox] = promptConfirmation.mock.calls[0];
     expect(cloudCheckbox).toEqual({
       label: 'Also delete from Drive?',
-      storageKey: 'deleteCloudPreference',
       defaultValue: false
     });
   });
