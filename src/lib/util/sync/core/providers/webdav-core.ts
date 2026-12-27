@@ -81,6 +81,8 @@ export const webdavCore: CloudProviderCore = {
     const chunks: Uint8Array[] = [];
     let receivedLength = 0;
     let expectedTotal = 0;
+    // Whether the last body came to its own end, rather than breaking off.
+    let bodyEnded = false;
     let lastProgressUpdate = 0;
     let lastError: Error | null = null;
     let errorRetries = 0;
@@ -163,8 +165,14 @@ export const webdavCore: CloudProviderCore = {
         }
 
         if (!response.ok) {
-          // 416 can happen when range start == size (already complete)
-          if (response.status === 416 && expectedTotal > 0 && receivedLength >= expectedTotal) {
+          // 416: the file has nothing after what we hold. It is whole, then, also when a
+          // size was named that is larger: that of the packed file (Nextcloud).
+          if (
+            response.status === 416 &&
+            receivedLength > 0 &&
+            (bodyEnded || (expectedTotal > 0 && receivedLength >= expectedTotal))
+          ) {
+            expectedTotal = receivedLength;
             break;
           }
 
@@ -211,8 +219,10 @@ export const webdavCore: CloudProviderCore = {
           throw new Error('Response body is not readable');
         }
 
+        bodyEnded = false;
         while (true) {
           const { done, value } = await reader.read();
+          bodyEnded = done;
           if (done) break;
           if (!value) continue;
 
