@@ -220,12 +220,20 @@ export class NoSpaceError extends Error {
   }
 }
 
-/** Run a call on a scratch file, naming a full disk by {@link NoSpaceError}. */
+/** What to throw for `error`: a full disk is named by {@link NoSpaceError}, all else is as it was. */
+export function namingNoSpace(error: unknown): unknown {
+  // Dexie wraps the database's error: as its own of that name, or inside the abort it caused.
+  const { name, inner } = (error ?? {}) as { name?: string; inner?: { name?: string } | null };
+  const full = name === 'QuotaExceededError' || inner?.name === 'QuotaExceededError';
+  return full && !(error instanceof NoSpaceError) ? new NoSpaceError(error) : error;
+}
+
+/** Run a call on a scratch file, naming a full disk. */
 function withSpace<T>(call: () => T): T {
   try {
     return call();
   } catch (error) {
-    throw (error as Error | null)?.name === 'QuotaExceededError' ? new NoSpaceError(error) : error;
+    throw namingNoSpace(error);
   }
 }
 
