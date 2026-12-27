@@ -510,12 +510,8 @@
     // Check if volume is backed up to cloud
     const hasCloudBackup = hasAuthenticatedProvider && isBackedUp;
 
-    // Nor for a volume with missing pages: the backup may be the only whole copy.
     const offerCloudDelete =
-      hasCloudBackup &&
-      !isReadOnlyMode &&
-      !(missingPages && !isNotInstalled) &&
-      canDeleteSeriesOnServer(volume.series_title).allowed;
+      hasCloudBackup && !isReadOnlyMode && canDeleteSeriesOnServer(volume.series_title).allowed;
 
     // Get provider display name
     const providerDisplayName =
@@ -655,10 +651,6 @@
     const target = deletableCloudFile;
     if (!target || isReadOnlyMode) {
       showSnackbar('Volume is not backed up to cloud');
-      return;
-    }
-    if (missingPages && !isNotInstalled) {
-      showSnackbar(`${volName} has missing pages here, so its cloud copy is kept`);
       return;
     }
     const permitted = canDeleteSeriesOnServer(volume.series_title);
@@ -1047,8 +1039,6 @@
                 Loading cloud status...
               </span>
             </DropdownItem>
-          {:else if isBackedUp && missingPages}
-            <!-- This device's copy has holes: the backup may be the only whole one. -->
           {:else if isBackedUp}
             <DropdownItem onclick={onBackupClicked} class="flex w-full items-center">
               <TrashBinSolid class="me-2 h-5 w-5 flex-shrink-0 text-red-500" />

@@ -37,6 +37,7 @@ vi.mock('#lib/util/modals.js', () => ({
 import { db } from '#lib/catalog/db.js';
 import { importFiles, importQueue, isImporting } from '../import-service';
 import { readArchive } from '../archive-reader';
+import { keepRasterImages } from '../processing';
 import { saveVolume } from '../database';
 import type { ProcessedVolume } from '../types';
 import { failingAfter } from './helpers/failing-file';
@@ -153,6 +154,16 @@ describe('an archive that stops being readable', () => {
       MESSAGE
     ]);
     expect(await saved()).toEqual([]);
+  });
+
+  it('takes a page that was deleted for unreadable, though it looks empty', async () => {
+    const pages = (file: File) => keepRasterImages(new Map([['3.png', file]]));
+    const empty = new File([], '3.png', { type: 'image/png' });
+    expect((await pages(empty)).images.get('3.png')).toBe(empty);
+    Object.defineProperty(empty, 'arrayBuffer', {
+      value: () => Promise.reject(new DOMException('gone', 'NotFoundError'))
+    });
+    await expect(pages(empty)).rejects.toThrow(MESSAGE);
   });
 
   it('is not remembered: the same archive, readable again, imports', async () => {
