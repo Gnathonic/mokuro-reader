@@ -31,6 +31,7 @@ import {
   type ListedControlNode
 } from '../../control-file-read';
 import { withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
+import { SERIES_FILE_NAME } from '#lib/metadata/series-file.js';
 import { isHistoryFileName, isHistoryFilePath } from '#lib/reading-history/paths.js';
 import type { FolderOperations, FolderInfo, FolderItem } from '../../folder-deduplicator';
 import {
@@ -1721,7 +1722,12 @@ export class MegaProvider implements SyncProvider {
 
           // Find or create series folder if path includes subfolder
           let targetFolder = mokuroFolder;
-          if (seriesFolderName) {
+          if (fileName === SERIES_FILE_NAME) {
+            // The index belongs to a folder of volumes. Without one, another device has
+            // deleted the series: made anew, the folder would bring it back, empty.
+            targetFolder = await this.findFolderByPath(seriesFolderName, mokuroFolder);
+            if (!targetFolder) throw new Error(`Series folder '${seriesFolderName}' not found`);
+          } else if (seriesFolderName) {
             targetFolder = await this.ensureSeriesFolder(seriesFolderName, mokuroFolder);
           }
 
