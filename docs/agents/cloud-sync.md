@@ -276,7 +276,9 @@ the `sc` packet arrives, so a rename may take a name just deleted.
   worker's tree IS the old copy: it uploads into the id it was given even when
   its tree lacks it, or shows it in the bin and `serverHasBinned` does not, never
   into a folder of that name; one the server has in the bin fails the upload, and
-  the retry gets a folder from the page, whose tree is current. A merge or prune bins a folder only when a listing
+  the retry gets a folder from the page, whose tree is current. `series.json` never
+  makes a folder: a retry would bring back, empty, a series another device just
+  deleted. A merge or prune bins a folder only when a listing
   of that folder names it and nothing in it, and puts it back when an upload
   landed in between (`binEmptyFolder`). A page that slept misses a folder deleted
   meanwhile in MEGA's own app: `prepareUploadTarget` loads the tree again when the

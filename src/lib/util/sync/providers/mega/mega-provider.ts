@@ -31,6 +31,7 @@ import {
   type ListedControlNode
 } from '../../control-file-read';
 import { withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
+import { SERIES_FILE_NAME } from '#lib/metadata/series-file.js';
 import { isHistoryFileName, isHistoryFilePath } from '#lib/reading-history/paths.js';
 import type { FolderOperations, FolderInfo, FolderItem } from '../../folder-deduplicator';
 import {
@@ -1327,13 +1328,17 @@ export class MegaProvider implements SyncProvider {
    * as often as not.
    */
   private findMokuroFolder(): any | null {
+    return this.mokuroFolders()[0] ?? null;
+  }
+
+  /** Every live `mokuro-reader` folder, in that order. A listing shows the series of them all. */
+  private mokuroFolders(): any[] {
     const root = this.storage.root;
     const atRoot = (f: any) => (root && f.parent === root ? 0 : 1);
     const candidates = Object.values(this.storage.files || {}).filter(
       (f: any) => f.name === MOKURO_FOLDER && f.directory && this.isLiveNode(f)
     );
-    candidates.sort((a: any, b: any) => atRoot(a) - atRoot(b) || compareByAge(a, b));
-    return candidates[0] ?? null;
+    return candidates.sort((a: any, b: any) => atRoot(a) - atRoot(b) || compareByAge(a, b));
   }
 
   /** The node object the current tree holds for `node` (a full load replaces them all). */
@@ -1379,6 +1384,13 @@ export class MegaProvider implements SyncProvider {
     const children = await this.childrenOfNode(folder);
     const matches = children.filter((f: any) => f.name === name && f.directory);
     return matches.sort(compareByAge)[0] ?? null;
+  }
+
+  private async hasSeriesFolder(folderPath: string): Promise<boolean> {
+    for (const library of this.mokuroFolders()) {
+      if (await this.findFolderByPath(folderPath, library)) return true;
+    }
+    return false;
   }
 
   private createFolder(name: string): Promise<any> {
@@ -1721,6 +1733,11 @@ export class MegaProvider implements SyncProvider {
 
           // Find or create series folder if path includes subfolder
           let targetFolder = mokuroFolder;
+          // The index belongs to a folder of volumes, in whichever library folder. Without
+          // one, another device has deleted the series: made anew, it would come back empty.
+          if (fileName === SERIES_FILE_NAME && !(await this.hasSeriesFolder(seriesFolderName))) {
+            throw new Error(`Series folder '${seriesFolderName}' not found`);
+          }
           if (seriesFolderName) {
             targetFolder = await this.ensureSeriesFolder(seriesFolderName, mokuroFolder);
           }

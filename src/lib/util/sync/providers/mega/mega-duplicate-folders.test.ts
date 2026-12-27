@@ -997,6 +997,71 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
 
   // MEGA takes an upload or a new folder for a folder that is gone for good, and
   // puts it in the Rubbish Bin.
+  describe("another device deletes a series, and this one writes the series' files", () => {
+    async function deleted(how: 'to the bin' | 'for good', heard: boolean): Promise<MegaProvider> {
+      const app = await server.otherDevice();
+      await app.put('mokuro-reader/Ippo/Ippo 01.cbz');
+      await app.put('mokuro-reader/Berserk/Berserk 01.cbz');
+      const provider = await restoredProvider();
+      const { nodeId } = app.node('mokuro-reader/Ippo');
+      const remove = () =>
+        how === 'for good' ? app.delete(nodeId) : app.move(nodeId, server.trashHandle);
+      await (heard ? remove() : server.withholdSc(remove));
+      await server.flush();
+      return provider;
+    }
+    const REST = ['mokuro-reader', 'mokuro-reader/Berserk', 'mokuro-reader/Berserk/Berserk 01.cbz'];
+
+    it.each([
+      ['to the bin', false],
+      ['to the bin', true],
+      ['for good', false],
+      ['for good', true]
+    ] as const)(
+      'its series.json does not bring the folder back (%s, heard: %s)',
+      async (how, heard) => {
+        const provider = await deleted(how, heard);
+
+        await expect(provider.uploadFile('Ippo/series.json', bytes())).rejects.toThrow(/not found/);
+
+        expect((await server.tree()).paths()).toEqual(REST);
+      }
+    );
+
+    it('a volume does: somebody backed it up', async () => {
+      const provider = await deleted('to the bin', false);
+
+      await provider.uploadFile('Ippo/Ippo 01.cbz', bytes());
+
+      expect((await server.tree()).paths()).toEqual([
+        ...REST,
+        'mokuro-reader/Ippo',
+        'mokuro-reader/Ippo/Ippo 01.cbz'
+      ]);
+    });
+
+    it('a series in another library folder still gets its series.json, once', async () => {
+      const provider = await deleted('to the bin', false);
+      const app = await server.otherDevice();
+      await app.put('Backup/mokuro-reader/Vinland/Vinland 01.cbz');
+      await server.flush();
+      const loads = vi.spyOn(provider as any, 'reinitialize');
+
+      await provider.uploadFile('Vinland/series.json', bytes());
+
+      expect(loads).not.toHaveBeenCalled();
+      expect(await listed(provider)).toContain('Vinland/series.json');
+    });
+
+    it('a series that is there takes its series.json', async () => {
+      const provider = await deleted('to the bin', false);
+
+      await provider.uploadFile('Berserk/series.json', bytes());
+
+      expect((await server.tree()).paths()).toContain('mokuro-reader/Berserk/series.json');
+    });
+  });
+
   describe('a folder deleted for good while this device has not heard of it', () => {
     async function deleteUnheard(path: string): Promise<void> {
       const app = await server.otherDevice();
