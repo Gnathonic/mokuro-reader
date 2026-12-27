@@ -1040,6 +1040,19 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
       ]);
     });
 
+    it('a series in another library folder still gets its series.json, once', async () => {
+      const provider = await deleted('to the bin', false);
+      const app = await server.otherDevice();
+      await app.put('Backup/mokuro-reader/Vinland/Vinland 01.cbz');
+      await server.flush();
+      const loads = vi.spyOn(provider as any, 'reinitialize');
+
+      await provider.uploadFile('Vinland/series.json', bytes());
+
+      expect(loads).not.toHaveBeenCalled();
+      expect(await listed(provider)).toContain('Vinland/series.json');
+    });
+
     it('a series that is there takes its series.json', async () => {
       const provider = await deleted('to the bin', false);
 
