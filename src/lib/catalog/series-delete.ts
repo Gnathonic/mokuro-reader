@@ -242,15 +242,12 @@ async function raisePrompt(
       : 'Remove this manga from this device? Stats, progress and covers are kept.',
     confirmDelete,
     undefined,
-    // New storage key on purpose — see VolumeItem: the box's meaning changed.
     allAlreadyRemoved
       ? undefined
       : {
           label: 'Also forget stats, progress and covers?',
-          storageKey: 'forgetVolumePreference',
           defaultValue: false
         },
-    // No `storageKey`: never ticked beforehand — see VolumeItem.
     offerCloudDelete
       ? {
           label: `Also delete from ${cloud.providerDisplayName}?`,

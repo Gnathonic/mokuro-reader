@@ -397,7 +397,6 @@ describe('VolumeItem hover + Delete', () => {
         cleanup();
         return vi.mocked(promptConfirmation).mock.calls[0];
       };
-      // Exactly this: with a `storageKey` the box would start as it was last left.
       expect((await options({}))[4]).toEqual({
         label: 'Also delete from cloud?',
         defaultValue: false
