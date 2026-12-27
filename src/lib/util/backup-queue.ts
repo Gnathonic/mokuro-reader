@@ -585,6 +585,25 @@ function skipClosedSeriesItem(item: BackupQueueItem, processId: string): void {
     );
   }
   console.info(`[Backup] skipped ${item.volumeTitle}: another account owns ${item.seriesTitle}`);
+  dropItem(item, processId);
+}
+
+/**
+ * Whether the cloud has `item`'s archive NOW, asked of its folder itself: the listing we
+ * hold can be old, or have failed. A copy with missing pages must not replace that
+ * archive, which may be whole. Throws when the folder cannot be read: no backup then.
+ */
+async function inCloud(provider: SyncProvider, item: BackupQueueItem): Promise<boolean> {
+  const key = normalizeVolumeTitleKey(item.volumeTitle);
+  const files = (await provider.listFolder?.(item.seriesTitle)) ?? [];
+  return files.some((file) => {
+    const name = file.path.slice(file.path.lastIndexOf('/') + 1);
+    return /\.cbz$/i.test(name) && normalizeVolumeTitleKey(name.replace(/\.cbz$/i, '')) === key;
+  });
+}
+
+/** Drop an item that has nothing to send. The listing at the end of the run shows its backup. */
+function dropItem(item: BackupQueueItem, processId: string): void {
   queueStore.update((q) =>
     q.filter((i) => !(i.volumeUuid === item.volumeUuid && i.provider === item.provider))
   );
@@ -816,6 +835,8 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
   // pool: its throw reaches `onError` (the pool's contract), which must drop
   // the item instead of recording an upload failure.
   let closedWhileWaiting = false;
+  // Set by `prepareData` when the cloud has the archive already; the same way out.
+  let keptInCloud = false;
 
   try {
     // Create worker task with lazy data loading
@@ -829,6 +850,10 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
       prepareData: async () => {
         getBackupUiBridge().updateProgress(processId, 'Preparing...', 5);
         await migrateLegacyBrowserOcr();
+        if (!isExport && item.volumeMetadata.missing_pages && (await inCloud(provider!, item))) {
+          keptInCloud = true;
+          throw new Error('The cloud has this volume already');
+        }
 
         // Export-for-download (pseudo-provider) and main-thread-upload providers
         // both use the worker's "null provider" compress-only mode. For the
@@ -1197,6 +1222,11 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         }
         if (closedWhileWaiting) {
           skipClosedSeriesItem(item, processId);
+          await checkAndTerminatePool();
+          return;
+        }
+        if (keptInCloud) {
+          dropItem(item, processId);
           await checkAndTerminatePool();
           return;
         }

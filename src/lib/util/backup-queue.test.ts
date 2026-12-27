@@ -1207,6 +1207,69 @@ describe('a failed upload is never silent (Addendum B)', () => {
   });
 });
 
+describe('a copy with missing pages', () => {
+  const listFolder = vi.fn();
+  beforeEach(() => {
+    capturedTasks.length = 0;
+    vi.clearAllMocks();
+  });
+  afterEach(() => void getActiveProvider.mockReturnValue(null));
+
+  /** Back up `Series/Vol 1` and prepare its upload; answers with the error that stopped it. */
+  async function prepare(missing_pages: number | undefined, supportsWorkerUpload = true) {
+    const provider = {
+      type: 'webdav',
+      uploadConcurrencyLimit: 1,
+      supportsWorkerUpload,
+      listFolder,
+      getWorkerUploadCredentials: async () => ({}),
+      getStatus: () => ({ isReadOnly: false })
+    };
+    getActiveProvider.mockReturnValue(provider);
+    const row = { volume_uuid: 'holes', series_title: 'Series', volume_title: 'Vol 1' };
+    queueVolumeForBackup(
+      { ...row, series_uuid: 's', page_count: 9, missing_pages } as VolumeMetadata,
+      provider as never
+    );
+    await vi.waitFor(() => expect(capturedTasks).toHaveLength(1));
+    const error: Error | null = await capturedTasks[0].prepareData().then(
+      () => null,
+      (e: Error) => e
+    );
+    await capturedTasks[0].onError({ type: 'error', error: error?.message ?? 'end of the test' });
+    return error;
+  }
+
+  it.each([true, false])(
+    'never replaces an archive the cloud has, listed or not (worker upload: %s)',
+    async (worker) => {
+      listFolder.mockResolvedValue([{ path: 'Series/Vol 10.cbz' }, { path: 'Series/VOL 1.cbz' }]);
+      expect(await prepare(3, worker)).not.toBeNull();
+      expect(listFolder).toHaveBeenCalledWith('Series');
+      expect(backupQueue.isVolumeInBackupQueue('holes')).toBe(false);
+      // It is backed up: nothing failed, and there is nothing to say.
+      expect(recordUploadFailure).not.toHaveBeenCalled();
+      expect(bridge.notifyError).not.toHaveBeenCalled();
+    }
+  );
+
+  it('is not sent while the folder cannot be read, and that is a failed backup', async () => {
+    listFolder.mockRejectedValue(new Error('offline'));
+    expect((await prepare(3))?.message).toBe('offline');
+    expect(recordUploadFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('is backed up when the cloud has none', async () => {
+    listFolder.mockResolvedValue([{ path: 'Series/Vol 10.cbz' }, { path: 'Series/Vol 1.webp' }]);
+    expect(await prepare(3)).toBeNull();
+  });
+
+  it('a whole one costs no look', async () => {
+    expect(await prepare(undefined)).toBeNull();
+    expect(listFolder).not.toHaveBeenCalled();
+  });
+});
+
 /**
  * bunko 0.8 records series owners: an uploader may add nothing to a series
  * another account owns. Backing such a volume up would be refused file by

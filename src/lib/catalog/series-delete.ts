@@ -13,7 +13,7 @@
 import { promptConfirmation } from '#lib/util/modals.js';
 import { showSnackbar } from '#lib/util/snackbar.js';
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
-import { isMetadataOnly, isVolumeInstalled } from './volume-state';
+import { isMetadataOnly } from './volume-state';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
 /**
@@ -186,11 +186,6 @@ export async function promptSeriesRemoval(
   }
 }
 
-/** The volumes on this device that were saved with placeholders for pages they lack. */
-export function volumesWithMissingPages(volumes: VolumeMetadata[]): VolumeMetadata[] {
-  return volumes.filter((vol) => vol.missing_pages && isVolumeInstalled(vol));
-}
-
 async function raisePrompt(
   rows: VolumeMetadata[],
   options: SeriesRemovalOptions
@@ -201,12 +196,8 @@ async function raisePrompt(
   // dialog becomes the forget action, with no checkbox to leave unticked.
   const allAlreadyRemoved = rows.every(isMetadataOnly);
 
-  // Not offered while a volume here has missing pages: its backup may be the only whole copy.
   const offerCloudDelete =
-    cloud.hasCloudBackups &&
-    !cloud.isReadOnlyMode &&
-    cloud.canDeleteFromServer &&
-    volumesWithMissingPages(rows).length === 0;
+    cloud.hasCloudBackups && !cloud.isReadOnlyMode && cloud.canDeleteFromServer;
 
   async function confirmDelete(forget = false, deleteCloud = false) {
     const deleteStats = forget || allAlreadyRemoved;

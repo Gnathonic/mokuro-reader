@@ -1,4 +1,4 @@
-import { statSync, truncateSync, utimesSync } from 'node:fs';
+import { rmSync, statSync, truncateSync, utimesSync } from 'node:fs';
 import { MiB, expect, fixture, test, type ImportApp } from './support/app';
 import { copyFixture, type BuiltFixture, type FixtureSpec } from './support/volumes';
 
@@ -11,10 +11,11 @@ import { copyFixture, type BuiltFixture, type FixtureSpec } from './support/volu
 
 const MESSAGE = /Could not read all pages, so the volume was not added/;
 
-/** When the file changes: at the worker's first page, or once `reads` pages were looked at. */
-type Moment = 'first-page-unpacked' | { reads: number };
+/** When the file changes: once picked, at the worker's first page, or once `reads` pages were looked at. */
+type Moment = 'picked' | 'first-page-unpacked' | { reads: number };
 
 async function changeAt(app: ImportApp, moment: Moment, change: () => void): Promise<void> {
+  if (moment === 'picked') return change();
   await app.page.exposeFunction('changeSource', change);
   await app.page.evaluate((at) => {
     const page = window as unknown as { changeSource(): Promise<void>; changed?: boolean };
@@ -60,7 +61,8 @@ const CHANGES: Record<string, (path: string) => void> = {
   touched: (path) => {
     const later = new Date(Date.now() + 60_000);
     utimesSync(path, later, later);
-  }
+  },
+  deleted: (path) => rmSync(path)
 };
 
 const packed = { method: 'deflate', pages: 48, pageBytes: 1.5 * MiB } as const;
@@ -100,6 +102,11 @@ const CASES: { spec: FixtureSpec; moment: Moment; change: keyof typeof CHANGES }
     spec: { name: 'changed-folder', shape: 'folder', pages: 12 },
     moment: { reads: 13 },
     change: 'cut short'
+  },
+  {
+    spec: { name: 'changed-folder', shape: 'folder', pages: 12 },
+    moment: 'picked',
+    change: 'deleted'
   }
 ];
 

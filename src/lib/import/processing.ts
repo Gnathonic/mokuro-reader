@@ -588,16 +588,18 @@ export async function keepRasterImages(
 ): Promise<{ images: Map<string, File>; rejected: string[] }> {
   const entries = await Promise.all(
     Array.from(imageFiles, async ([path, file]): Promise<[string, File | null]> => {
-      if (file.size === 0) {
-        const type = rasterTypeForName(file.name) ?? rasterTypeForName(path) ?? 'image/png';
-        return [
-          path,
-          file.type === type
-            ? file
-            : new File([file], file.name, { type, lastModified: file.lastModified })
-        ];
-      }
       try {
+        if (file.size === 0) {
+          // A file that is gone looks empty too; reading it tells.
+          await file.arrayBuffer();
+          const type = rasterTypeForName(file.name) ?? rasterTypeForName(path) ?? 'image/png';
+          return [
+            path,
+            file.type === type
+              ? file
+              : new File([file], file.name, { type, lastModified: file.lastModified })
+          ];
+        }
         const image = await toRasterImageFile(file, file.name);
         // Not an image, or a file cut short meanwhile: then its end is gone too.
         if (!image) await readSource(file, file.size - 1, file.size);
