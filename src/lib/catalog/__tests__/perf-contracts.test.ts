@@ -117,6 +117,8 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
     }),
     resolveCloudFolderTitle: (title: string) => title,
     getCloudVolumesBySeries: () => [] as unknown[],
+    // Every archive a card asks about is still listed.
+    cloudVolumeTitlesFor: () => new Set(Array.from({ length: 50 }, (_, i) => `Volume ${i}`)),
     getAllCloudVolumes: () => cloudListing.files
   }
 }));
