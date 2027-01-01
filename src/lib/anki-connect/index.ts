@@ -19,7 +19,12 @@ import { isMobilePlatform } from '#lib/util/platform.js';
 import { displayableCoverBlob } from '#lib/util/raster-image.js';
 import { canvasDataUrlNow } from '#lib/util/canvas-encode.js';
 import { get } from 'svelte/store';
-import { escapeFieldText, placeholderNonce, tagSafeTitle } from './field-html';
+import {
+  escapeFieldText,
+  fieldHtmlToPreviewText,
+  placeholderNonce,
+  tagSafeTitle
+} from './field-html';
 import { effectiveAnkiUrl, isAnkiUrlTrusted, unconfirmedAnkiUrlMessage } from './url-trust';
 
 export * from './cropper';
@@ -1033,6 +1038,7 @@ export async function updateLastCard(
   // For fields with {image}/{cover}, we resolve without them (AnkiConnect will insert the pictures)
   const fields: Record<string, any> = {};
   const allPictureFields = [...new Set([...imageFields, ...coverFields])];
+  const coverBase64 = metadata?.coverImage?.split(';base64,')[1];
 
   for (const mapping of fieldMappings) {
     if (!mapping.template) continue;
@@ -1055,6 +1061,17 @@ export async function updateLastCard(
         fieldName: mapping.fieldName
       }
     );
+
+    // A field with nothing to show but a cover that is not available keeps what it
+    // has: no picture would replace what an empty value erases
+    if (
+      !coverBase64 &&
+      coverFields.includes(mapping.fieldName) &&
+      !imageFields.includes(mapping.fieldName) &&
+      !fieldHtmlToPreviewText(resolved ?? '')
+    ) {
+      continue;
+    }
 
     // For picture fields: if template resolves to empty (e.g., just "{image}" or "{cover}"),
     // we must explicitly clear the field first so the new image replaces rather than appends
@@ -1082,15 +1099,12 @@ export async function updateLastCard(
       });
     }
 
-    if (coverFields.length > 0 && metadata?.coverImage) {
-      const coverBase64 = metadata.coverImage.split(';base64,')[1];
-      if (coverBase64) {
-        pictures.push({
-          filename: generateImageFilename(metadata, undefined, true),
-          data: coverBase64,
-          fields: coverFields
-        });
-      }
+    if (coverFields.length > 0 && coverBase64) {
+      pictures.push({
+        filename: generateImageFilename(metadata, undefined, true),
+        data: coverBase64,
+        fields: coverFields
+      });
     }
 
     if (pictures.length > 0) {
