@@ -106,8 +106,12 @@ async function goHash(page: Page, hash: string) {
   await page.waitForTimeout(900);
 }
 
-const YEAR = new Date().getFullYear();
-const inThisYear = (month: number) => new Date(YEAR, month, 15, 12).toISOString();
+// A date the goal counts on any day of the year: `month` twelfths of the way from
+// 1 January to now. A real calendar month would still lie ahead early in the year,
+// and the app does not count a completion dated in the future.
+const YEAR_START = new Date(new Date().getFullYear(), 0, 1).getTime();
+const inThisYear = (month: number) =>
+  new Date(YEAR_START + ((Date.now() - YEAR_START) * month) / 12).toISOString();
 
 test.describe('progress tracker', () => {
   test('visiting the tracker does not rescale the rest of the app', async ({ page }) => {
