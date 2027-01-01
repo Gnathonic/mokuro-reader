@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.12.4] - 2027-01-01
+
+After updating, reload any other open tab.
+
+### Changed
+
+- Deleted series now go to the trash of Google Drive and MEGA. They use space until you empty it.
+- Boxes in delete dialogs always start unticked
+- A failed import or download now says why
+
+### Fixed
+
+- Connecting a new device no longer resets your Mobile and Desktop settings
+- Syncing no longer overwrites your cloud data when the cloud library hasn't loaded
+- Uploads to MEGA no longer end up in the Rubbish Bin
+- MEGA no longer fills up with extra "mokuro-reader" folders
+- Imports no longer add volumes with pages missing when a file can't be read or the device is full
+- Backing up a volume with missing pages no longer replaces a copy that is already in the cloud
+- Finished volumes stay finished when devices sync (#304, @kos-mos-cow-bunkle)
+- Stats and the completed list count the same finished volumes as the progress tracker
+- "Unread first" no longer puts finished volumes ahead of unread ones
+- Continuous scrolling finishes a volume on its last two pages, like the other modes
+- Editing a volume's page no longer skews its characters read (#224)
+- Black covers made by some Firefox-based browsers are replaced (#422, @BalderSKY)
+- Anki pictures and cropped covers no longer come out black in those browsers (#422)
+- A slow page image no longer appears on another page, and failed ones load again
+- In most cases, files in subfolders are no longer mistaken for a volume's own
+- Changing only upper or lower case in a volume's name no longer fails or loses its text files in the cloud
+- Escape in the OCR editor no longer leaves the reader
+
 ## [1.12.3] - 2026-12-23
 
 ### Fixed

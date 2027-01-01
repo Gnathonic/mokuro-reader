@@ -6,13 +6,14 @@
  * MEGA's (`mega, megajs`), over real megajs and a fake server.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CloudFileMetadata, UploadFileResult } from './provider-interface';
+import type { CloudFileMetadata, SyncProvider, UploadFileResult } from './provider-interface';
 import { ProviderError } from './provider-interface';
 import type { CacheAddMetadata, CloudCache } from './cloud-cache-interface';
 import { CoalescedCacheStore } from './coalesced-cache-store';
 import { addMutations, removeMutations } from './listing-mutations';
 import { FakeDirHandle, readTree, seedFile } from './providers/filesystem/__tests__/fake-directory';
 import { FakeMegaServer } from './providers/mega/mega-fake-server';
+import { sha256Hex } from '#lib/catalog/mokuro-hash.js';
 
 /** The provider and listing cache the manager works on; `library()` sets them. */
 const active = vi.hoisted(() => ({
@@ -22,10 +23,11 @@ const active = vi.hoisted(() => ({
 }));
 const activeCache = () => active.cache as CloudCache<CloudFileMetadata>;
 
-/** This device's volume `v` and any others; each has a synced `gcv` layer, but for `layerless`. */
+/** This device's volume `v` and any others; each has the synced `layers`, but for `layerless`. */
 const device = vi.hoisted(() => ({
   row: {} as Record<string, unknown>,
   others: [] as Record<string, unknown>[],
+  layers: ['gcv'],
   layerless: '' as unknown,
   /** `v` has no OCR, so no main. */
   imageOnly: false
@@ -77,9 +79,11 @@ vi.mock('#lib/catalog/volumes-by-series.js', () => ({
 }));
 vi.mock('#lib/catalog/layer-store.js', () => ({
   getLayerMeta: async (_db: unknown, uuid: string, layerId: string) =>
-    layerId === 'gcv' && uuid !== device.layerless
+    device.layers.includes(layerId) && uuid !== device.layerless
       ? { cloud: { provider: (active.provider as { type: string }).type } }
-      : undefined
+      : undefined,
+  putLayerWithPages: async (_db: unknown, layer: { layer_id: string }) =>
+    void device.layers.push(layer.layer_id)
 }));
 vi.mock('#lib/metadata/series-file-sync.js', () => ({
   reconcileMissingMetadataFiles: vi.fn(async () => {}),
@@ -98,12 +102,14 @@ vi.mock('#lib/util/sync/cloud-spelling-adoption.js', () => ({
 }));
 vi.mock('#lib/metadata/layer-sync.js', () => ({ syncLayersFromListing: vi.fn() }));
 
+/** The OCR of a volume of one page. */
+const pages = '"pages":[{"img_width":1,"blocks":[]}]';
 /** The main this device regenerates for the volume under the title `title`. */
 const fresh = (title: string, uuid = 'v') =>
-  `{"volume":"${title}","volume_uuid":"${uuid}","ocr":"this device"}`;
+  `{"volume":"${title}","volume_uuid":"${uuid}","ocr":"this device",${pages}}`;
 /** The main another device uploaded for the volume. */
 const cloudMain = (title: string, uuid = 'v') =>
-  `{"volume":"${title}","volume_uuid":"${uuid}","ocr":"the cloud"}`;
+  `{"volume":"${title}","volume_uuid":"${uuid}","ocr":"the cloud",${pages}}`;
 
 const KINDS = [
   'google-drive',
@@ -376,6 +382,23 @@ function downloads(): string[] {
   return paths;
 }
 
+/** Do the `n`th write from now (0 = the next), but lose its answer. */
+function loseAnswer(n: number) {
+  let left = n;
+  active.provider = new Proxy(active.provider as object, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return async (...args: unknown[]) => {
+        const result = await value.apply(target, args);
+        const isWrite = ['uploadFile', 'renameFile', 'deleteFile'].includes(String(key));
+        if (isWrite && left-- === 0) throw new Error('502 Bad Gateway');
+        return result;
+      };
+    }
+  });
+}
+
 /** A volume's files as a backup leaves them, each with content of its own. */
 function volume(title: string, main = cloudMain(title)) {
   return {
@@ -389,10 +412,12 @@ function volume(title: string, main = cloudMain(title)) {
 beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
-  device.row = { volume_uuid: 'v', series_title: 'S', volume_title: 'Vol 1' };
+  device.row = { volume_uuid: 'v', series_title: 'S', volume_title: 'Vol 1', page_count: 1 };
   device.others = [];
+  device.layers = ['gcv'];
   device.layerless = '';
   device.imageOnly = false;
+  localStorage.clear();
 });
 
 describe('renaming a volume to another spelling of its own name', () => {
@@ -1091,14 +1116,15 @@ describe.each(KINDS)('two volumes here fold like the one in the cloud (%s)', (ki
     expect(await lib.contents()).toEqual(volume('Vol 5', fresh('Vol 5')));
   });
 
-  it('a name only one volume here folds like is its own, whatever main is there', async () => {
+  it('a name only one volume here folds like is its own when no main says otherwise', async () => {
     device.others = [{ volume_uuid: 'v2', series_title: 'S', volume_title: 'Vol 2' }];
-    const lib = await library(kind, volume('VOL 1', cloudMain('VOL 1', 'of the server')));
-    const downloaded = downloads();
-    await rename('Vol 5');
-    expect(await lib.contents()).toEqual(volume('Vol 5', fresh('Vol 5')));
-    // Only to see that it names no other volume here.
-    expect(downloaded).toEqual(['S/VOL 1.mokuro']);
+    const { 'S/VOL 1.mokuro': _, ...rest } = volume('VOL 1');
+    for (const files of [rest, { ...rest, 'S/VOL 1.mokuro': 'not json' }]) {
+      const lib = await library(kind, files);
+      device.row.volume_title = 'Vol 1';
+      await rename('Vol 5');
+      expect(await lib.contents()).toEqual(volume('Vol 5', fresh('Vol 5')));
+    }
   });
 
   it('nor for one of that title in a series spelled like the folder', async () => {
@@ -1679,6 +1705,225 @@ describe.each(KINDS)('whose backup stands at the new name (%s)', (kind) => {
   });
 });
 
+/** `Vol 1.5.mokuro` is the main of `Vol 1.5`, or without its archive layer `5` of `Vol 1`. */
+describe.each(KINDS.flatMap((kind) => ['5', 'tr-en'].map((id) => ({ kind, id }))))(
+  'the titles Vol 1 and Vol 1.$id ($kind)',
+  ({ kind, id }) => {
+    const longer = `Vol 1.${id}`;
+    /** A layer file the reader pushed while the volume was called `title`. */
+    const layerOf = (title: string) =>
+      `{"volume":"${title}","volume_uuid":"v","ocr":"a layer",${pages}}`;
+    const cutShort = async (lib: Library, to: string, n: number) => {
+      lib.failWrite(n);
+      await expect(rename(to)).rejects.toThrow('502');
+    };
+    /** What layer sync does with the volume's layers, for real. */
+    const syncLayers = async () => {
+      await active.list();
+      const { pullLayersForVolume } = await vi.importActual<
+        typeof import('#lib/metadata/layer-sync.js')
+      >('#lib/metadata/layer-sync.js');
+      await pullLayersForVolume('v', (active.provider as SyncProvider).type);
+    };
+    // The PUT, a move of the layer, the cover and the archive, the delete of the old main.
+    const WRITES = [0, 1, 2, 3, 4];
+
+    it('downloads nothing for a rename when no file has the new name', async () => {
+      const lib = await library(kind, volume('Vol 1'));
+      const read = downloads();
+      await rename(longer);
+      expect(read).toEqual([]);
+      expect(await lib.contents()).toEqual(volume(longer, fresh(longer)));
+    });
+
+    describe('a rename from one to the other, cut short', () => {
+      it.each(WRITES)('leaves no main for a layer, write %i failing', async (n) => {
+        const lib = await library(kind, volume('Vol 1'));
+        await cutShort(lib, longer, n);
+        await syncLayers();
+        expect(device.layers).toEqual(['gcv']);
+        await rename(longer);
+        expect(await lib.contents()).toEqual(volume(longer, fresh(longer)));
+      });
+
+      it.each(WRITES)('nor when the main is a newer one of a server, write %i', async (n) => {
+        Object.assign(device.row, { ocr_edited_at: 'then', updated_ocr_sha256: 'x' });
+        const lib = await library(kind, volume('Vol 1', cloudMain('Vol 1', 'server')));
+        await cutShort(lib, longer, n);
+        await syncLayers();
+        expect(device.layers).toEqual(['gcv']);
+        await rename(longer);
+        const retitled = { ...JSON.parse(cloudMain(longer, 'server')), title: 'S' };
+        expect(await lib.contents()).toEqual(volume(longer, JSON.stringify(retitled)));
+      });
+
+      it.each(WRITES)('goes on where the new main is a layer already, write %i', async (n) => {
+        const lib = await library(kind, volume('Vol 1'));
+        await cutShort(lib, longer, n);
+        device.layers.push(id);
+        await rename(longer);
+        expect(await lib.contents()).toEqual(volume(longer, fresh(longer)));
+      });
+
+      it.each(WRITES)('goes on the other way round too, write %i', async (n) => {
+        device.row.volume_title = longer;
+        const lib = await library(kind, volume(longer));
+        await cutShort(lib, 'Vol 1', n);
+        await rename('Vol 1');
+        expect(await lib.contents()).toEqual(volume('Vol 1', fresh('Vol 1')));
+      });
+    });
+
+    describe('a rename is refused with nothing changed, overwrite or not,', () => {
+      const expectRefused = async (files: Record<string, string>, to: string, file: string) => {
+        const lib = await library(kind, files);
+        for (const overwrite of [false, true]) {
+          await expect(rename(to, { overwrite })).rejects.toMatchObject({
+            code: 'DUPLICATE_FILES',
+            message: expect.stringContaining(`'${file}'`)
+          });
+          expect(await lib.contents()).toEqual(files);
+        }
+      };
+
+      it.each(['this device knows', 'only another device knows'])(
+        'when a layer that %s has the name of the new main',
+        async (known) => {
+          if (known === 'this device knows') device.layers.push(id);
+          const files = { ...volume('Vol 1'), [`S/${longer}.mokuro`]: layerOf('Vol 1') };
+          await expectRefused(files, longer, `${longer}.mokuro`);
+        }
+      );
+
+      it('when the file there cannot be read', async () => {
+        const files = { ...volume('Vol 1'), [`S/${longer}.mokuro`]: 'not json' };
+        await expectRefused(files, longer, `${longer}.mokuro`);
+      });
+
+      it('when this device has the file there as a layer, though it names itself', async () => {
+        device.layers.push(id);
+        const files = { ...volume('Vol 1'), [`S/${longer}.mokuro`]: cloudMain(longer, 'a-tool') };
+        await expectRefused(files, longer, `${longer}.mokuro`);
+      });
+
+      it.each([
+        [longer, 'Vol 1'],
+        [longer, 'Vol 3'],
+        ['Vol 3', longer]
+      ])('when a layer has the id at the end of a title: %s to %s', async (from, to) => {
+        device.row.volume_title = from;
+        device.layers.push(id);
+        const layer = `${from}.${id}.mokuro`;
+        await expectRefused({ ...volume(from), [`S/${layer}`]: layerOf(from) }, to, layer);
+      });
+    });
+
+    it('a file at the new name that cannot be downloaded stops the rename', async () => {
+      const files = { ...volume('Vol 1'), [`S/${longer}.mokuro`]: layerOf('Vol 1') };
+      const lib = await library(kind, files);
+      const { provider } = active;
+      active.provider = new Proxy(provider as object, {
+        get(target, key) {
+          const value = Reflect.get(target, key, target);
+          if (key === 'downloadFile') return () => Promise.reject(new Error('offline'));
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+      });
+      await expect(rename(longer, { overwrite: true })).rejects.toThrow('offline');
+      expect(await lib.contents()).toEqual(files);
+    });
+
+    it('a layer with the id at the end of the title moves with its series', async () => {
+      device.row.volume_title = longer;
+      device.layers.push(id);
+      const layer = { [`S/${longer}.${id}.mokuro`]: layerOf(longer) };
+      const lib = await library(kind, { ...volume(longer), ...layer });
+      const { unifiedCloudManager } = await import('./unified-cloud-manager');
+      await expect(
+        unifiedCloudManager.renameSeries('S', 'New', [{ volumeUuid: 'v', volumeTitle: longer }])
+      ).resolves.toMatchObject({ failures: [] });
+      expect(await lib.contents()).toEqual(
+        inFolder('New', { ...volume(longer, fresh(longer)), ...layer })
+      );
+    });
+
+    // The overwrite first removes the cover and the archive there, but not the main.
+    it.each([0, 1, 2, 3, 4, 5, 6])(
+      'an overwrite of a volume at the new name, cut short at write %i, goes on',
+      async (n) => {
+        const other = { ...another(longer), [`S/${longer}.mokuro`]: cloudMain(longer, 'w') };
+        for (const isHere of [true, false]) {
+          device.others = isHere
+            ? [{ volume_uuid: 'w', series_title: 'S', volume_title: longer }]
+            : [];
+          const lib = await library(kind, { ...volume('Vol 1'), ...other });
+          lib.failWrite(n);
+          await expect(rename(longer, { overwrite: true })).rejects.toThrow('502');
+          await syncLayers();
+          expect(device.layers).toEqual(['gcv']);
+          await rename(longer, { overwrite: true });
+          expect(await lib.contents()).toEqual(volume(longer, fresh(longer)));
+        }
+      }
+    );
+
+    it('the main of another volume here is replaced, not moved along as a layer', async () => {
+      device.others = [{ volume_uuid: 'w', series_title: 'S', volume_title: longer }];
+      device.layers.push(id);
+      const main = { [`S/${longer}.mokuro`]: cloudMain(longer, 'w') };
+      const lib = await library(kind, { ...volume('Vol 1'), ...main });
+      await rename(longer);
+      expect(await lib.contents()).toEqual(volume(longer, fresh(longer)));
+    });
+
+    it('a whole volume at the new name asks, and stays when Vol 1 goes elsewhere', async () => {
+      device.others = [{ volume_uuid: 'w', series_title: 'S', volume_title: longer }];
+      device.layers.push(id);
+      const other = volume(longer, cloudMain(longer, 'w'));
+      const lib = await library(kind, { ...volume('Vol 1'), ...other });
+      await expect(rename(longer)).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+      expect(await lib.contents()).toEqual({ ...volume('Vol 1'), ...other });
+      await rename('Vol 3');
+      expect(await lib.contents()).toEqual({ ...volume('Vol 3', fresh('Vol 3')), ...other });
+    });
+  }
+);
+
+/** The user cannot delete the pre-edit snapshot, so only names that meet may stop a rename. */
+describe.each(KINDS)('an edited volume and a title that ends in .original (%s)', (kind) => {
+  beforeEach(() => void device.layers.push('original'));
+  const edited = (title: string) => ({
+    ...volume(title),
+    [`S/${title}.original.mokuro`]: 'the text before the edit'
+  });
+
+  it.each([
+    ['Vol 1.original', 'Vol 3'],
+    ['Vol 1.original', 'Vol 3.original'],
+    ['Vol 3', 'Vol 1.original']
+  ])('%s to %s moves the snapshot along', async (from, to) => {
+    device.row.volume_title = from;
+    const lib = await library(kind, edited(from));
+    await rename(to);
+    expect(await lib.contents()).toEqual({ ...edited(to), [`S/${to}.mokuro`]: fresh(to) });
+  });
+
+  it.each([
+    ['Vol 1.original', 'Vol 1'],
+    ['Vol 1', 'Vol 1.original']
+  ])('%s to %s is refused with nothing changed, and asks for another title', async (from, to) => {
+    device.row.volume_title = from;
+    const lib = await library(kind, edited(from));
+    for (const overwrite of [false, true]) {
+      await expect(rename(to, { overwrite })).rejects.toMatchObject({
+        code: 'DUPLICATE_FILES',
+        message: expect.stringMatching(/'\.original'\. Choose another title\.$/)
+      });
+      expect(await lib.contents()).toEqual(edited(from));
+    }
+  });
+});
+
 describe('a Local Folder that copied a file but could not remove the old one', () => {
   /** The next removal of a file named like `suffix` fails: it is locked. */
   function lockOnce(suffix: string) {
@@ -1858,22 +2103,6 @@ describe.each(KINDS)('what still works beside volumes with almost one name (%s)'
     const { [main]: _, ...rest } = files;
     return rest;
   };
-  /** Do the `n`th write from now (0 = the next), but lose its answer. */
-  const loseAnswer = (n: number) => {
-    let left = n;
-    active.provider = new Proxy(active.provider as object, {
-      get(target, key) {
-        const value = Reflect.get(target, key, target);
-        if (typeof value !== 'function') return value;
-        return async (...args: unknown[]) => {
-          const result = await value.apply(target, args);
-          const isWrite = ['uploadFile', 'renameFile', 'deleteFile'].includes(String(key));
-          if (isWrite && left-- === 0) throw new Error('502 Bad Gateway');
-          return result;
-        };
-      }
-    });
-  };
 
   it('a series in another case whose folder stays, one volume of two without a backup', async () => {
     device.row.series_title = 'one piece';
@@ -2027,3 +2256,392 @@ it.each(['google-drive', 'mega'] as Kind[])(
     expect(await lib.contents()).toEqual(files);
   }
 );
+
+/** A backup whose main has the uuid of no volume on this device. */
+const foreign = (title: string, titleInside = title) =>
+  volume(title, cloudMain(titleInside, 'of no volume here'));
+
+describe.each(KINDS)('a backup of no volume here whose name folds alike (%s)', (kind) => {
+  const manager = async () => (await import('./unified-cloud-manager')).unifiedCloudManager;
+  const remove = async () =>
+    (await manager()).deleteManagedVolume('S', String(device.row.volume_title), 'v');
+  /** The OCR upgrade has filed a newer main of a server for the volume, edited here. */
+  const EDITED = { ocr_edited_at: 'then', updated_ocr_sha256: 'x' };
+
+  // `Vol 1` has no backup of its own.
+  describe.each(['vol 1', 'Vol  1'])('%s, the only one there', (name) => {
+    it.each(
+      ['Vol 5', name, 'vOL 1'].flatMap((to) =>
+        [false, true].map((overwrite) => ({ to, overwrite }))
+      )
+    )('a rename to $to is refused, overwrite: $overwrite', async ({ to, overwrite }) => {
+      const lib = await library(kind, foreign(name));
+      await expect(rename(to, { overwrite })).rejects.toMatchObject({
+        code: 'UNCLEAR_OWNER',
+        message: expect.stringContaining(`'S/${name}'`)
+      });
+      expect(await lib.contents()).toEqual(foreign(name));
+    });
+
+    it('so is one of an edited volume', async () => {
+      Object.assign(device.row, EDITED);
+      const lib = await library(kind, foreign(name));
+      for (const to of ['Vol 5', name, 'vOL 1']) {
+        await expect(rename(to)).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      }
+      expect(await lib.contents()).toEqual(foreign(name));
+    });
+
+    it('and a move to another series, under any name', async () => {
+      Object.assign(device.row, EDITED);
+      const lib = await library(kind, foreign(name));
+      for (const to of ['Vol 1', name]) {
+        await expect(
+          (await manager()).renameVolume('S', 'Vol 1', 'T', to, 'v')
+        ).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      }
+      expect(await lib.contents()).toEqual(foreign(name));
+    });
+
+    // Another device gave its volume that name, on a store that ignores case.
+    it('and one to the title in its main', async () => {
+      const lib = await library(kind, foreign(name, 'vOL 1'));
+      await expect(rename('vOL 1')).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      expect(await lib.contents()).toEqual(foreign(name, 'vOL 1'));
+    });
+
+    // An earlier version wrote it before it was cut short.
+    it('and one to a name where only a main of the volume stands', async () => {
+      const files = { ...foreign(name), 'S/Vol 5.mokuro': fresh('Vol 5') };
+      const lib = await library(kind, files);
+      await expect(rename('Vol 5')).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      expect(await lib.contents()).toEqual(files);
+    });
+
+    it('its series is refused whole', async () => {
+      device.others = [{ volume_uuid: 'v2', series_title: 'S', volume_title: 'Vol 2' }];
+      const files = { ...foreign(name), ...twin('Vol 2') };
+      const lib = await library(kind, files);
+      await expect(
+        (await manager()).renameSeries('S', 'New', [
+          { volumeUuid: 'v2', volumeTitle: 'Vol 2' },
+          { volumeUuid: 'v', volumeTitle: 'Vol 1' }
+        ])
+      ).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      expect(await lib.contents()).toEqual(files);
+    });
+
+    // The volume rows take the new case, the cloud's one folder keeps its own.
+    it('but not when only the case of the series changes, for its folder stays', async () => {
+      const lib = await library(kind, foreign(name));
+      const volumes = [{ volumeUuid: 'v', volumeTitle: 'Vol 1' }];
+      await expect((await manager()).renameSeries('S', 's', volumes)).resolves.toMatchObject({
+        renamedVolumeUuids: ['v']
+      });
+      expect(await lib.contents()).toEqual(foreign(name));
+    });
+
+    it('a delete takes nothing', async () => {
+      const lib = await library(kind, foreign(name));
+      await expect(remove()).resolves.toBe(0);
+      expect(await lib.contents()).toEqual(foreign(name));
+    });
+
+    it('nor is its main taken when no archive is there yet', async () => {
+      const main = { [`S/${name}.mokuro`]: cloudMain(name, 'of no volume here') };
+      const lib = await library(kind, main);
+      await expect(rename('Vol 5')).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      await expect(remove()).resolves.toBe(0);
+      expect(await lib.contents()).toEqual(main);
+    });
+  });
+
+  it.each(['Vol  1', ...(CASE_SENSITIVE.includes(kind) ? ['vol 1'] : [])])(
+    'beside its own backup %s is left alone, with an archive or without',
+    async (name) => {
+      const { [`S/${name}.cbz`]: _, ...rest } = foreign(name);
+      for (const others of [foreign(name), rest]) {
+        device.row.volume_title = 'Vol 1';
+        const files = { ...volume('Vol 1'), ...others };
+        let lib = await library(kind, files);
+        // The layer of a `vol 1` without an archive reads as one of `Vol 1`: refused.
+        if (name === 'vol 1' && others === rest) {
+          await expect(rename('Vol 5')).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+          expect(await lib.contents()).toEqual(files);
+        } else {
+          await rename('Vol 5');
+          expect(await lib.contents()).toEqual({ ...others, ...volume('Vol 5', fresh('Vol 5')) });
+        }
+        device.row.volume_title = 'Vol 1';
+        lib = await library(kind, files);
+        await expect(remove()).resolves.toBe(4);
+        expect(await lib.contents()).toEqual(others);
+      }
+    }
+  );
+
+  it.runIf(CASE_SENSITIVE.includes(kind))(
+    'nor does a yes replace a second backup of the volume while its layer is in doubt',
+    async () => {
+      const { 'S/vol 1.cbz': _, ...rest } = foreign('vol 1');
+      const files = { ...volume('Vol 1'), ...rest, ...volume('Vol 5') };
+      const lib = await library(kind, files);
+      await expect(rename('Vol 5', { overwrite: true })).rejects.toMatchObject({
+        code: 'UNCLEAR_OWNER'
+      });
+      expect(await lib.contents()).toEqual(files);
+    }
+  );
+
+  // Every write but the last leaves the old main, which the next try finds first.
+  it.each(
+    ['Vol 5', 'vol 1'].flatMap((to) =>
+      [0, 1, 2, 3, 4].flatMap((n) => ['fails', 'loses its answer'].map((cut) => ({ to, n, cut })))
+    )
+  )(
+    'beside it a rename to $to whose write $n $cut is finished by the next try',
+    async ({ to, n, cut }) => {
+      const lib = await library(kind, { ...volume('Vol 1'), ...foreign('Vol  1') });
+      const { provider } = active;
+      if (cut === 'fails') lib.failWrite(n);
+      else loseAnswer(n);
+      await rename(to).catch((error) => expect(error.message).toContain('502'));
+      active.provider = provider;
+      await rename(to);
+      const spelled = to === 'vol 1' && !RESPELLS.includes(kind) ? 'Vol 1' : to;
+      expect(await lib.contents()).toEqual({ ...foreign('Vol  1'), ...volume(spelled, fresh(to)) });
+    }
+  );
+
+  describe('the main has the uuid of a server, but the backup is its own', () => {
+    /** Rename and delete `Vol 1`, whose backup is `files`. */
+    const isOwn = async (files: Record<string, string>) => {
+      const title = device.row.volume_title;
+      let lib = await library(kind, files);
+      await rename('Vol 5');
+      expect(await lib.contents()).toEqual(volume('Vol 5', fresh('Vol 5')));
+      device.row.volume_title = title;
+      lib = await library(kind, files);
+      await expect(remove()).resolves.toBe(4);
+      expect(await lib.contents()).toEqual({});
+    };
+
+    it('by its exact name', () => isOwn(foreign('Vol 1', 'another title')));
+
+    it('by that name in another unicode form', async () => {
+      const [composed, decomposed] = ['NFC', 'NFD'].map((form) => '\u304c 1'.normalize(form));
+      device.row.volume_title = composed;
+      await isOwn(foreign(decomposed, 'another title'));
+      device.row.volume_title = composed;
+      await isOwn(foreign(decomposed));
+    });
+
+    // A store that ignores case keeps the name of a file that is renamed to another case.
+    it('by the title in the main, which a change of case wrote', async () => {
+      Object.assign(device.row, EDITED);
+      let lib = await library(kind, foreign('Vol 1'));
+      await rename('vol 1');
+      device.row.volume_title = 'vol 1';
+      await rename('Vol 5');
+      const kept = JSON.parse(cloudMain('Vol 1', 'of no volume here'));
+      expect(await lib.contents()).toEqual(
+        volume('Vol 5', JSON.stringify({ ...kept, volume: 'Vol 5', title: 'S' }))
+      );
+      lib = await library(kind, foreign('Vol 1', 'vol 1'));
+      device.row.volume_title = 'vol 1';
+      await expect(remove()).resolves.toBe(4);
+      expect(await lib.contents()).toEqual({});
+    });
+
+    it.each([0, 1, 2, 3, 4])(
+      'by the new title there, once a change of case has written it (write %i fails)',
+      async (n) => {
+        Object.assign(device.row, EDITED, { volume_title: 'vol 1' });
+        const lib = await library(kind, foreign('Vol 1', 'vol 1'));
+        lib.failWrite(n);
+        await rename('VOL 1').catch((error) => expect(error.message).toContain('502'));
+        await rename('VOL 1');
+        const kept = JSON.parse(cloudMain('VOL 1', 'of no volume here'));
+        const spelled = RESPELLS.includes(kind) ? 'VOL 1' : 'Vol 1';
+        expect(await lib.contents()).toEqual(
+          volume(spelled, JSON.stringify({ ...kept, title: 'S' }))
+        );
+      }
+    );
+
+    // The tab was closed before the row had the new title.
+    it.each(['vol 1', 'Vol  1'])('by the hash of its main, once it stands at %s', async (to) => {
+      Object.assign(device.row, EDITED);
+      const lib = await library(kind, foreign('Vol 1'));
+      await rename(to);
+      const done = await lib.contents();
+      expect(Object.keys(done)).toHaveLength(4);
+      await rename(to);
+      expect(await lib.contents()).toEqual(done);
+    });
+  });
+
+  // Its archive has moved, its main has not: under neither name are they whole.
+  it.runIf(kind === 'onedrive')('nor is it taken when the volume has half moved', async () => {
+    const lib = await library(kind, { ...volume('vol 1'), ...foreign('Vol  1') });
+    lib.failWrite(4);
+    await expect(rename('VOL 1')).rejects.toThrow('502');
+    const half = await lib.contents();
+    expect(half).toMatchObject({ 'S/VOL 1.cbz': 'the archive', 'S/vol 1.mokuro': fresh('VOL 1') });
+    await expect(rename('VOL 1')).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+    expect(await lib.contents()).toEqual(half);
+  });
+
+  // Only the case of the series changes, so no file moves: whose each one is, is not asked.
+  describe('a series whose folder stays is renamed', () => {
+    const inBoth = (titles: string[], files: Record<string, string>) => async () => {
+      device.row.volume_title = titles[0];
+      device.others = [{ volume_uuid: 'v2', series_title: 'S', volume_title: titles[1] }];
+      const lib = await library(kind, files);
+      const result = await (
+        await manager()
+      ).renameSeries('S', 's', [
+        { volumeUuid: 'v', volumeTitle: titles[0] },
+        { volumeUuid: 'v2', volumeTitle: titles[1] }
+      ]);
+      expect(result).toMatchObject({ renamedVolumeUuids: ['v', 'v2'], failures: [] });
+      expect(await lib.contents()).toEqual(files);
+    };
+
+    it('with a volume that folds like another and has no backup', () =>
+      inBoth(['Vol 1', 'vol 1'], volume('Vol 1'))());
+
+    it('with one that is the other in another unicode form', () => {
+      const [composed, decomposed] = ['NFC', 'NFD'].map((form) => '\u304c 1'.normalize(form));
+      return inBoth([composed, decomposed], volume(composed))();
+    });
+
+    it.runIf(CASE_SENSITIVE.includes(kind))('with one whose backup differs in spaces', () =>
+      inBoth(['Vol 1', 'vol 1'], {
+        ...volume('Vol 1'),
+        ...volume('Vol  1', cloudMain('Vol  1', 'v2'))
+      })()
+    );
+  });
+
+  describe("a rename that was cut short, of an edited volume whose main has a server's uuid", () => {
+    /** The main as a rename to `title` writes it, and files its hash. */
+    const written = (title: string) =>
+      JSON.stringify({ ...JSON.parse(cloudMain(title, 'of no volume here')), title: 'S' });
+    /** Rename to `to`, but lose the answer to write `n`, then once more. */
+    const renameTwice = async (to: string, n: number) => {
+      const { provider } = active;
+      loseAnswer(n);
+      await rename(to).catch((error) => expect(error.message).toContain('502'));
+      active.provider = provider;
+      await rename(to);
+    };
+
+    // The files of `Vol 1` after a change of case on a store that keeps their name.
+    it('is renamed back to the name its files have, though the answer was lost', async () => {
+      const main = written('vol 1');
+      Object.assign(device.row, EDITED, {
+        volume_title: 'vol 1',
+        updated_ocr_sha256: await sha256Hex(new Blob([main]))
+      });
+      const lib = await library(kind, volume('Vol 1', main));
+      await renameTwice('Vol 1', 0);
+      expect(await lib.contents()).toEqual(volume('Vol 1', written('Vol 1')));
+    });
+
+    it.each(['vol 1', 'Vol  1'])(
+      'has only a main, whose move to %s was not confirmed',
+      async (to) => {
+        Object.assign(device.row, EDITED);
+        const lib = await library(kind, {
+          'S/Vol 1.mokuro': cloudMain('Vol 1', 'of no volume here')
+        });
+        await renameTwice(to, 1);
+        const spelled = to === 'vol 1' && !RESPELLS.includes(kind) ? 'Vol 1' : to;
+        expect(await lib.contents()).toEqual({ [`S/${spelled}.mokuro`]: written(to) });
+      }
+    );
+
+    // Unedited, its uuid is in the main it wrote.
+    it
+      .runIf(CASE_SENSITIVE.includes(kind))
+      .each(
+        ['a rename', 'a delete'].flatMap((next) =>
+          [true, false].map((edited) => ({ next, edited }))
+        )
+      )(
+      'has moved only a main and a layer: $next takes that layer along, edited: $edited',
+      async ({ next, edited }) => {
+        if (edited) Object.assign(device.row, EDITED);
+        const of = edited ? foreign : volume;
+        const main = edited ? written : fresh;
+        const older = { 'S/vol 1.mokuro': of('vol 1')['S/vol 1.mokuro'] };
+        const lib = await library(kind, { ...of('Vol 1'), ...older });
+        lib.failWrite(2);
+        await expect(rename('vol 1')).rejects.toThrow('502');
+        if (next === 'a delete') await remove();
+        else await rename('Vol 5');
+        expect(await lib.contents()).toEqual({
+          'S/vol 1.mokuro': main('vol 1'),
+          ...(next === 'a delete' ? {} : volume('Vol 5', main('Vol 5')))
+        });
+      }
+    );
+
+    it('has moved all but the old main: a third name is refused, the same one ends it', async () => {
+      Object.assign(device.row, EDITED);
+      const lib = await library(kind, foreign('Vol 1'));
+      lib.failWrite(4);
+      await expect(rename('Vol  1')).rejects.toThrow('502');
+      const half = await lib.contents();
+      await expect(rename('Vol 5')).rejects.toMatchObject({ code: 'UNCLEAR_OWNER' });
+      expect(await lib.contents()).toEqual(half);
+      await rename('Vol  1');
+      expect(await lib.contents()).toEqual(volume('Vol  1', written('Vol  1')));
+    });
+
+    // The row still has the old title, for the tab was closed.
+    it.each([true, false])(
+      'has moved beside a lone cover: the same rename again ends, overwrite: %s',
+      async (overwrite) => {
+        Object.assign(device.row, EDITED);
+        const cover = { 'S/Vol  1.webp': 'cover of another volume' };
+        const lib = await library(kind, { ...foreign('Vol 1'), ...cover });
+        await rename('vol 1');
+        const done = await lib.contents();
+        await rename('vol 1', { overwrite });
+        expect(await lib.contents()).toEqual(done);
+      }
+    );
+  });
+
+  // Without an archive of the volume, the layers of the look-alike read as its own.
+  it.each([
+    ['Vol 5', {}],
+    ['Vol 5', { 'S/Vol 5.mokuro': cloudMain('Vol 5', 'elsewhere') }],
+    ['Vol   1', { 'S/Vol   1.mokuro': cloudMain('Vol   1', 'elsewhere') }]
+  ])('files without an archive beside it: a rename to %s is refused (%j)', async (to, there) => {
+    const { 'S/Vol 1.cbz': _, 'S/Vol 1.gcv.mokuro': __, ...own } = volume('Vol 1');
+    const others = { ...foreign('Vol  1'), ...there };
+    const lib = await library(kind, { ...own, ...others });
+    for (const overwrite of [false, true]) {
+      await expect(rename(to, { overwrite })).rejects.toMatchObject({
+        code: 'UNCLEAR_OWNER',
+        message: expect.stringContaining("'S/Vol  1.gcv.mokuro'")
+      });
+    }
+    expect(await lib.contents()).toEqual({ ...own, ...others });
+    await expect(remove()).resolves.toBe(2);
+    expect(await lib.contents()).toEqual(others);
+  });
+
+  it('a lone cover beside it: a yes to replace it takes no more than before', async () => {
+    const files = { 'S/Vol 1.webp': 'cover', ...foreign('Vol  1') };
+    const lib = await library(kind, files);
+    await expect(rename('Vol  1')).rejects.toMatchObject({ code: 'TARGET_EXISTS' });
+    expect(await lib.contents()).toEqual(files);
+    await rename('Vol  1', { overwrite: true });
+    const { 'S/Vol  1.cbz': _, ...rest } = volume('Vol  1', fresh('Vol  1'));
+    expect(await lib.contents()).toEqual(rest);
+  });
+});

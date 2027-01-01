@@ -388,6 +388,60 @@ describe('webdavCore.downloadFile and a 503 that names its wait (Retry-After)', 
   });
 });
 
+describe('webdavCore.downloadFile and a size that is not the size of the bytes', () => {
+  const whole = '{"small":"file"}';
+  const none = () => new Response(null, { status: 416 });
+  const packed = (body: BodyInit = whole) =>
+    new Response(body, { headers: { 'Content-Length': String(whole.length + 11) } });
+  const cutOff = () => {
+    let sent = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent) return controller.error(new TypeError('network error'));
+        sent = true;
+        controller.enqueue(new TextEncoder().encode(whole));
+      }
+    });
+    return packed(stream);
+  };
+
+  /** Download with these answers to the GETs; the ranges asked for, and the text or the error. */
+  async function download(...answers: (() => Response)[]) {
+    const ranges: (string | null)[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      if (init.method === 'HEAD') return packed(null as never);
+      ranges.push(new Headers(init.headers).get('Range'));
+      return answers.shift()!();
+    });
+    const result = webdavCore.downloadFile({ fileId: '/a.json', credentials }).then(
+      (buffer) => new TextDecoder().decode(buffer),
+      (error: Error) => error
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    return { ranges, result: await result };
+  }
+  afterEach(() => vi.unstubAllGlobals());
+
+  // Nextcloud packs a small file, and names the packed size.
+  it('takes a file that packing made larger, once the server says there is no more', async () => {
+    const { result, ranges } = await download(packed, none);
+    expect(result).toBe(whole);
+    expect(ranges).toEqual([null, `bytes=${whole.length}-`]);
+  });
+
+  it('still fetches the rest of a file that did end early', async () => {
+    const rest = () =>
+      new Response('more', { status: 206, headers: { 'Content-Range': 'bytes 16-19/20' } });
+    expect((await download(packed, rest)).result).toBe(`${whole}more`);
+  });
+
+  it('takes no part of a broken transfer for the whole', async () => {
+    expect((await download(cutOff, none)).result).toMatchObject({
+      message: expect.stringContaining('416')
+    });
+  });
+});
+
 describe('webdavCore.uploadFile and a 503 that names its wait (Retry-After)', () => {
   it('an archive PUT waits the server-named time instead of its step delay', async () => {
     uploadFileWithClient
