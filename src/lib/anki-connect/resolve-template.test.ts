@@ -23,7 +23,6 @@ vi.mock('#lib/settings/index.js', () => ({
 }));
 
 vi.mock('#lib/util/index.js', () => ({ showSnackbar: vi.fn() }));
-vi.mock('#lib/util/platform.js', () => ({ isMobilePlatform: () => false }));
 
 import {
   createCard,

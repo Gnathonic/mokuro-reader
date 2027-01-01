@@ -14,6 +14,7 @@
     resolveDynamicTags,
     tagSafeTitle,
     getModelConfig,
+    isAndroidMode,
     type CreateCardOptions,
     type UpdateCardOptions
   } from '#lib/anki-connect/index.js';
@@ -27,7 +28,6 @@
   import { ChevronRightOutline } from 'flowbite-svelte-icons';
   import { slide } from 'svelte/transition';
   import AnkiTemplateField from '#lib/components/Reader/AnkiTemplateField.svelte';
-  import { isMobilePlatform } from '#lib/util/platform.js';
   import { onMount } from 'svelte';
   import ImageCropper from '#lib/components/ImageCropper.svelte';
   import { roundCropData, type CropRect } from '#lib/util/crop-geometry.js';
@@ -169,6 +169,21 @@
   let selectedModel = $derived(
     $cropperStore?.modelName ? $cropperStore.modelName : $settings.ankiConnectSettings.selectedModel
   );
+
+  // True when the tags being edited go onto an existing card
+  let tagsForUpdate = $derived(
+    mode === 'update' ||
+      (mode === 'configure' && $settings.ankiConnectSettings.cardMode === 'update')
+  );
+
+  // Only a note, never a lock: the stored connection may be another device's
+  // (profiles sync), and the update itself reports tags that were not added.
+  let tagsHint = $derived.by(() => {
+    void $settings; // isAndroidMode() reads the store without subscribing
+    return tagsForUpdate && isAndroidMode()
+      ? 'Spaces separate tags. AnkiConnect Android cannot add tags to an existing card.'
+      : 'Spaces separate tags';
+  });
 
   // Quick capture toggle (per-model setting)
   let quickCapture = $state(false);
@@ -876,8 +891,7 @@
                 bind:template={editableTags}
                 resolvedValue={mode === 'configure' ? '' : resolveTagsPreview(editableTags)}
                 templateButtons={[
-                  ...(mode === 'update' ||
-                  (mode === 'configure' && $settings.ankiConnectSettings.cardMode === 'update')
+                  ...(tagsForUpdate
                     ? [{ template: '{existing}', description: "Card's existing tags" }]
                     : []),
                   ...DYNAMIC_TAGS.map((t) => ({ template: t.tag, description: t.description }))
@@ -886,9 +900,7 @@
                 configureMode={mode === 'configure'}
                 isModified={isTagsModified()}
                 willUpdate={tagsWillUpdate()}
-                disabled={mode === 'update' && isMobilePlatform()}
-                disabledReason="Not supported by AnkiConnect Android"
-                hint="Spaces separate tags"
+                hint={tagsHint}
                 spaceBeforeInsert={true}
               />
             </div>
