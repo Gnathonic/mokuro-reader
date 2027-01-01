@@ -94,9 +94,13 @@ listing of `history/` alone (`SyncProvider.listFolder` + `importHistory`).
 Providers do this through `readRootFileCopies` and `listFolder` (all five;
 Drive walks reader → `history` → device folders, one `files.list` per level,
 never the account-wide listing). The quick tier is READ-ONLY: every write
-waits for the full sync, the only thing that shows every copy an upload must
-not clobber, and each half merges newest-wins or unions by id, so the full
-sync redoing it changes nothing. Opening a page never stamps a
+waits for the full sync, which begins with a listing where there is none yet
+(`runProviderSync`) and fails without one: a volume can be read, and its page
+turns synced, before the library is listed, and a file another device wrote
+would look like none then and be written over. A failed refresh of Drive's
+listing (`refreshFromChanges` → `'failed'`) also ends the sync when a root file
+is missing from the last one. Each half merges newest-wins or
+unions by id, so the full sync redoing it changes nothing. Opening a page never stamps a
 position, and an adopted position keeps the other device's stamp. Not
 authoritative: history and `volume-data.json` still carry every position.
 mokuro-bunko gets it only when it lists it in `per_user_files`
@@ -273,6 +277,15 @@ unconditionally, the same way `volume-data.json` always has (whose UPLOAD alone
 may wait for the reading session's end, above). Goals sync AFTER
 volume data, because a closed period's snapshot is permanent and must be built
 from the progress that sync just merged.
+
+The built-in profiles (`Mobile`, `Desktop`) a new device starts with are
+stamped at the epoch (`UNTOUCHED_STAMP`, `settings.ts`), never with the time of
+the visit: untouched defaults must lose to every real edit in the merge. Any
+new built-in or automatic write to a profile follows the same rule. When both
+sides are at the epoch the cloud's copy stands, so two builds with different
+defaults don't overwrite each other on every sync. An imported
+profiles file is an edit made at the import (`planProfileImport`), whatever
+stamps it carries.
 
 `series-metadata.json` was retired on 2026-08-23 before it ever shipped. A stale
 copy in an existing cloud folder is inert junk — never listed, never read.

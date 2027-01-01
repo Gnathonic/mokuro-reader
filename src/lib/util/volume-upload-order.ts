@@ -63,6 +63,11 @@ export function isLayerFileRefusal(error: unknown): boolean {
   return code === 'PERMISSION_DENIED';
 }
 
+/** The upload deleted an older archive first (`UploadFileResult.replacedByDelete`). */
+function wasReplacedByDelete(archive: unknown): boolean {
+  return (archive as { replacedByDelete?: unknown } | null | undefined)?.replacedByDelete === true;
+}
+
 /**
  * Primary sidecar, the other layers, the cover, the archive, then the layers
  * anchored on it (and a primary whose title names one,
@@ -73,6 +78,10 @@ export function isLayerFileRefusal(error: unknown): boolean {
  * any failed layer is left out. `layers` is what this upload sent, which the
  * caller stamps synced; a layer left out stays unstamped, and the next
  * listing's layer sync pushes it (or remembers the refusal).
+ *
+ * When the server's older archive had to be deleted first, everything sent
+ * before the archive goes up once more after it: mokuro-bunko deletes a
+ * volume's sidecars with its archive.
  */
 export async function uploadVolumeFiles<A, S>(
   sidecars: VolumeSidecarBlobResult | undefined,
@@ -124,6 +133,16 @@ export async function uploadVolumeFiles<A, S>(
   }
 
   const archive = await upload.archive();
+  if (wasReplacedByDelete(archive)) {
+    // The old archive's delete may have taken what was just sent. Same rules as
+    // above, but a layer is after the archive now: a failed one is left out, unstamped.
+    if (sidecars?.mokuro && !primaryLast) await sendPrimary(sidecars.mokuro);
+    if (sidecars?.thumbnail) {
+      await upload.sidecar(sidecars.thumbnail);
+      hooks.onSidecar?.();
+    }
+    retryAfterArchive.unshift(...sent.splice(0));
+  }
   // Still required: its failure fails the backup, archive up or not.
   if (sidecars?.mokuro && primaryLast) await sendPrimary(sidecars.mokuro);
 

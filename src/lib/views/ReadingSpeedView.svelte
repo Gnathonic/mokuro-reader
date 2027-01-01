@@ -1107,7 +1107,7 @@
     </Card>
   {:else if hasReadingData && $personalizedReadingSpeed.confidence === 'none' && $volumeSpeedData.length === 0}
     <!-- Collecting Data Message - Has page turns but not enough time yet -->
-    {@const minutesNeeded = 30 - $stats.totalTimeMinutes}
+    {@const minutesNeeded = Math.ceil(30 - $stats.totalTimeMinutes)}
     <Card class="mb-6 py-8 text-center">
       <ClockSolid size="lg" class="mx-auto mb-3 text-gray-500" />
       <h2 class="mb-2 text-lg font-semibold text-gray-300">Collecting Reading Data...</h2>
@@ -1294,7 +1294,7 @@
                         : 'text-green-500'} flex items-center gap-1"
                     >
                       <ArrowUpOutline size="xs" />
-                      +{Math.round(series.speedImprovement)}%
+                      <span>+{Math.round(series.speedImprovement)}%</span>
                     </span>
                   {:else if series.speedImprovement < 0}
                     <span
@@ -1303,7 +1303,7 @@
                         : 'text-red-500'} flex items-center gap-1"
                     >
                       <ArrowDownOutline size="xs" />
-                      {Math.round(series.speedImprovement)}%
+                      <span>{Math.round(series.speedImprovement)}%</span>
                     </span>
                   {:else}
                     <span class="text-gray-500">-</span>
