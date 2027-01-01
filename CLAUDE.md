@@ -69,6 +69,7 @@ Each entry: the file, then the code it governs, then what it holds.
 - `docs/agents/database.md`: `src/lib/catalog/db*.ts`, `layer-store.ts`, `volume-state.ts`, any Dexie table. Schema versions and tables, layers as two rows, volume states.
 - `docs/agents/mokuro-format.md`: reading or writing a `.mokuro` file. File format, provenance blocks, seal v1.
 - `docs/agents/ocr-layers.md`: `src/lib/reader/edit/**`, `components/Reader/{Edit,Layers}`, `metadata/layer-sync.ts`, layer sidecars, backups and renames of a volume. Edit layer, layer ids, what stays local, series owners, Publish, OCR names, sidecar names, rename order.
+- `docs/agents/browser-ocr.md`: `src/lib/browser-ocr/**`, `workers/browser-ocr-worker.ts`, `LocalOcrSettings.svelte`. How a page is read, runtimes per backend, how Auto measures and chooses, memory rules.
 - `docs/agents/cloud-bunko.md`: `catalog/cloud-bunko-marker.ts`, `server-ocr-queue.ts`, `series-queue*.ts`, control files. Marker and lease, queue file v2, scoped pulls, watches.
 - `docs/agents/ocr-upgrades.md`: `catalog/ocr-upgrade-pass.ts`, `cloud-ocr-upgrade.ts`, `mokuro_sha256`. When a cloud `.mokuro` replaces the installed OCR.
 - `docs/agents/series-json.md`: `src/lib/metadata/series-file*.ts`, `series-index-sync.ts`, shelf alignment. Format, index rules, merge, when it is written.

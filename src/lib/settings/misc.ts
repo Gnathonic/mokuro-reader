@@ -35,7 +35,7 @@ export type MiscSettings = {
   browserOcrAutoResume: BrowserOcrAutoRun;
   /** Whether to automatically queue local OCR when importing image-only volumes. */
   browserOcrOnImport: boolean;
-  /** Preferred execution backend for in-browser OCR (`auto` tries WebGPU then CPU). */
+  /** Preferred execution backend for in-browser OCR (`auto` measures both on this device). */
   browserOcrBackend: BrowserOcrBackendPreference;
   /** Worker pool size override for in-browser OCR (`0` = automatic). */
   browserOcrWorkers: number;

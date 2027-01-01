@@ -36,9 +36,17 @@ import { BROWSER_OCR_LAYER_ID, layerNameForId } from '#lib/reader/edit/layer-nam
 import { upsertLayerPages } from '#lib/reader/edit/layers.js';
 import { miscSettings } from '#lib/settings/misc.js';
 import type { Block, Page } from '#lib/types/index.js';
-import { BrowserOcrEngine, isMobileOrTablet, type EngineEvents } from './engine';
+import {
+  BrowserOcrEngine,
+  isAppleMobile,
+  isLowMemoryDevice,
+  isMobileOrTablet,
+  poolLimits,
+  type EngineEvents
+} from './engine';
 import type { BrowserOcrBackend } from './protocol';
 import { pickNextPage } from './queue-order';
+import { PoolTuner } from './tuner';
 import {
   emitBrowserOcrPage,
   getActiveReadingVolume,
@@ -324,6 +332,15 @@ export class BrowserOcrScheduler {
     return total;
   }
 
+  /** Pages no worker has taken yet. */
+  private waitingPages(): number {
+    let total = 0;
+    for (const job of this.jobs.values()) {
+      if (!job.aborted && !job.gone) total += job.remaining.size;
+    }
+    return total;
+  }
+
   private hasRunnableJobs(): boolean {
     for (const job of this.jobs.values()) {
       if (!job.aborted && !job.gone && job.remaining.size > 0) return true;
@@ -549,11 +566,25 @@ export class BrowserOcrScheduler {
     const prefs = get(miscSettings);
     const allowWebGpu = prefs.browserOcrBackend !== 'wasm';
     const concurrency = prefs.browserOcrWorkers > 0 ? prefs.browserOcrWorkers : undefined;
+    // Whatever the settings leave on Auto is measured. iPhone and iPad have one
+    // set-up that fits their memory, so there is nothing to choose.
+    const auto = prefs.browserOcrBackend === 'auto' || concurrency === undefined;
+    const tuner =
+      auto && !isAppleMobile()
+        ? new PoolTuner({
+            limits: poolLimits(),
+            fixedWorkers: concurrency,
+            only: prefs.browserOcrBackend === 'auto' ? undefined : prefs.browserOcrBackend,
+            oneBackendAtATime: isLowMemoryDevice()
+          })
+        : undefined;
     return new BrowserOcrEngine(
       events,
       undefined,
       () => allowWebGpu && typeof navigator !== 'undefined' && 'gpu' in navigator,
-      concurrency
+      concurrency,
+      undefined,
+      tuner
     );
   }
 
@@ -674,7 +705,8 @@ export class BrowserOcrScheduler {
             {
               onStart: handleStart,
               onPage: handlePage,
-              onError: handleError
+              onError: handleError,
+              pagesLeft: () => this.waitingPages()
             },
             Math.max(1, this.totalRemaining())
           );
