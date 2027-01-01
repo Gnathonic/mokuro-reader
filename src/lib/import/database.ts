@@ -13,6 +13,7 @@ import { mainMakerOfFile } from '#lib/reader/edit/ocr-label.js';
 import { deleteLayersOfVolume, layerTables } from '#lib/catalog/layer-store.js';
 import { requestPersistentStorage } from '#lib/util/upload.js';
 import { sanitizeTitleSegment } from '#lib/util/sanitize-title.js';
+import { namingNoSpace } from './archive-scratch';
 import type { ProcessedVolume } from './types';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
@@ -103,6 +104,11 @@ export async function saveVolume(
   volume: ProcessedVolume,
   options?: {
     preserveTitles?: boolean;
+    /**
+     * Take the place of an installed volume with this uuid, layers included. In
+     * the save's own transaction, so a save that fails leaves the old one whole.
+     */
+    replaceInstalled?: boolean;
     beforeWrite?: (row: VolumeMetadata) => Promise<void>;
   }
 ): Promise<SavedVolumeData> {
@@ -169,10 +175,20 @@ export async function saveVolume(
   // Write to all 3 tables atomically. A `beforeWrite` check reads the series
   // tables too, so they join the transaction only then.
   const beforeWrite = options?.beforeWrite;
-  const tables = beforeWrite
-    ? [db.volumes, db.volume_ocr, db.volume_files, db.series_metadata, db.series_index]
-    : [db.volumes, db.volume_ocr, db.volume_files];
-  await db.transaction('rw', tables, async () => {
+  const replaceInstalled = options?.replaceInstalled === true;
+  const tables = [
+    db.volumes,
+    db.volume_ocr,
+    db.volume_files,
+    ...(beforeWrite ? [db.series_metadata, db.series_index] : []),
+    ...(replaceInstalled ? layerTables(db) : [])
+  ];
+  const saving = db.transaction('rw', tables, async () => {
+    if (replaceInstalled) {
+      const old = await db.volumes.get(canonicalVolumeUuid);
+      if (old && isVolumeInstalled(old)) await deleteVolumeCompletely(canonicalVolumeUuid);
+    }
+
     const [existingVolume, existingOcr, existingFiles] = await Promise.all([
       db.volumes.get(canonicalVolumeUuid),
       db.volume_ocr.get(canonicalVolumeUuid),
@@ -243,6 +259,11 @@ export async function saveVolume(
       files: sortedFiles
     });
   });
+  try {
+    await saving;
+  } catch (error) {
+    throw namingNoSpace(error); // from here: Dexie would wrap what its own promise throws
+  }
 
   // Import-time thumbnail generation can fail for some files.
   // Trigger best-effort background recovery so UI placeholders resolve
@@ -291,9 +312,8 @@ export async function removeVolumeFiles(volumeUuid: string): Promise<void> {
  *
  * Removes all data for a volume from every table that holds any (the three
  * volume tables and both layer tables) atomically — the row included, so nothing is left to attach history to. Used by the delete
- * confirmations when the user also asked to forget the stats, and by the
- * download queue's replace-before-resave (which writes a fresh row straight
- * afterwards).
+ * confirmations when the user also asked to forget the stats, and by a save that
+ * replaces an installed volume (`saveVolume`, `replaceInstalled`).
  *
  * @param volumeUuid - The volume UUID to delete
  */

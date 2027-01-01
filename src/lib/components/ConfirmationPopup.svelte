@@ -3,7 +3,6 @@
   import { Button, Modal, Checkbox } from 'flowbite-svelte';
   import { ExclamationCircleOutline } from 'flowbite-svelte-icons';
   import { onMount } from 'svelte';
-  import { browser } from '$app/env';
 
   let open = $state(false);
   let checkboxValue = $state(false);
@@ -15,25 +14,6 @@
   let answered = false;
   let shown: object | undefined;
 
-  function initialValue(option: { storageKey?: string; defaultValue: boolean }): boolean {
-    if (!browser || !option.storageKey) return option.defaultValue;
-    try {
-      const saved = localStorage.getItem(option.storageKey);
-      return saved !== null ? saved === 'true' : option.defaultValue;
-    } catch {
-      return option.defaultValue;
-    }
-  }
-
-  function remember(option: { storageKey?: string } | undefined, value: boolean) {
-    if (!browser || !option?.storageKey) return;
-    try {
-      localStorage.setItem(option.storageKey, value.toString());
-    } catch {
-      // A preference that cannot be saved is asked again next time.
-    }
-  }
-
   onMount(() => {
     return confirmationPopupStore.subscribe((value) => {
       if (value) {
@@ -41,9 +21,8 @@
         if (value.open && value !== shown) {
           shown = value;
           answered = false;
-          // The user's previous answer when the box is remembered, else its default.
-          if (value.checkboxOption) checkboxValue = initialValue(value.checkboxOption);
-          if (value.checkboxOption2) checkboxValue2 = initialValue(value.checkboxOption2);
+          if (value.checkboxOption) checkboxValue = value.checkboxOption.defaultValue;
+          if (value.checkboxOption2) checkboxValue2 = value.checkboxOption2.defaultValue;
         }
       }
     });
@@ -65,9 +44,6 @@
   function handleConfirm() {
     answered = true;
     const popup = $confirmationPopupStore;
-    remember(popup?.checkboxOption, checkboxValue);
-    remember(popup?.checkboxOption2, checkboxValue2);
-
     popup?.onConfirm?.(checkboxValue, checkboxValue2);
 
     // Always close the modal after confirmation. The STORE has to be flipped too, not just
