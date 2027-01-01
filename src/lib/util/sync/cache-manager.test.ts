@@ -1,6 +1,7 @@
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cacheManager } from './cache-manager';
+import { notListed } from './not-listed';
 import type { CloudCache } from './cloud-cache-interface';
 import type { CloudFileMetadata, ProviderType } from './provider-interface';
 import { clearRootFileMemo, noteRootFileUpload, rootFileMemoSize } from './root-file-memo';
@@ -129,5 +130,15 @@ describe('cacheManager and the per-session sync state', () => {
 
     cacheManager.setActiveProvider('filesystem');
     expect(cloudPositionStamp(folder, 'v')).toBeUndefined();
+  });
+
+  it('a connect and a sign-out drop the note that the last sync could not list the library', () => {
+    notListed.set('filesystem');
+    cacheManager.setActiveProvider('filesystem');
+    expect(get(notListed)).toBeNull();
+
+    notListed.set('filesystem');
+    cacheManager.clearAll();
+    expect(get(notListed)).toBeNull();
   });
 });
