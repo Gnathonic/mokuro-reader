@@ -83,6 +83,15 @@ const ocr = await db.volume_ocr.get(volume_uuid);
 const files = await db.volume_files.get(volume_uuid);
 ```
 
+**A Blob read from a row must not be written back, in WebKit.** Any change to a row writes
+all of it, `update` too. WebKit deletes the old row's file while the new Blob still reads from
+it: until a reload, often until the browser is quit, that Blob cannot be read, and every write
+of the row fails with all else in its transaction (WebKit bugs 235687, 240216). `volumes` rows
+are covered in one place: the `ownedCovers` middleware (`src/lib/catalog/owned-cover.ts`) stores
+a copy of the cover on every write, on engines that need it, so callers do nothing. It does not
+cover `volume_files`: page images are too much to copy, so add nothing that rewrites or moves
+those rows (the repair of old image-only downloads in `catalog/index.ts` is the one there is).
+
 **Layers are two rows, reached through one module.** IndexedDB only ever reads
 whole rows, and a layer's pages are a whole volume of OCR, so a layer is a small
 `volume_ocr_layers` row plus a `volume_ocr_layer_pages` row under the same key.

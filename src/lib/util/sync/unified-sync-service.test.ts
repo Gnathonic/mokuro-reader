@@ -108,6 +108,7 @@ import {
   unifiedSyncService,
   type SyncOptions
 } from './unified-sync-service';
+import { notListed } from './not-listed';
 import { _resetEscapesForTests, newestUploaded, watchEscapes } from '#lib/positions/escapes.js';
 import { noteReaderClosed, noteReaderOpened } from '#lib/positions/reader-open.js';
 import {
@@ -2359,6 +2360,117 @@ describe('the Google Drive change feed opens every sync (#288)', () => {
     } finally {
       spies.forEach((spy) => spy.mockRestore());
     }
+  });
+});
+
+describe('a sync that begins before the library is listed', () => {
+  const T1 = '2026-08-19T00:00:00.000Z';
+  const T2 = '2026-08-20T00:00:00.000Z';
+  const goal = (periodKey: string, lastUpdated: string) => ({
+    goalType: 'year',
+    periodKey,
+    targetVolumes: 5,
+    createdAt: T1,
+    lastUpdated
+  });
+  /** Another device added a profile and a goal since. */
+  const CLOUD: Record<string, unknown> = {
+    'profiles.json': { Desktop: { lastUpdated: T1 }, Tablet: { lastUpdated: T2 } },
+    'goals.json': { version: 1, targets: { 'year:2027': goal('2027', T2) } }
+  };
+  const files = Object.keys(CLOUD).map((path) => ({ ...fileMeta(path), path }));
+
+  /** `arrive(false)`: the listing ends, and brought nothing. */
+  function listingUnderWay() {
+    let loaded = false;
+    let arrive!: (listed?: boolean) => void;
+    const listing = new Promise<void>((resolve) => {
+      arrive = (listed = true) => {
+        loaded = listed;
+        resolve();
+      };
+    });
+    const at = (path: string) => (loaded ? files.filter((file) => file.path === path) : []);
+    const cache = {
+      getAll: at,
+      get: (path: string) => at(path)[0] ?? null,
+      getAllFiles: () => (loaded ? files : []),
+      isLoaded: () => loaded,
+      isFetching: () => !loaded,
+      add: vi.fn(),
+      fetch: vi.fn(() => listing)
+    };
+    getCache.mockReturnValue(cache);
+    return { cache, arrive };
+  }
+
+  const written: Record<string, any> = {};
+  const provider = {
+    type: 'filesystem',
+    name: 'Local Folder',
+    isAuthenticated: () => true,
+    downloadFile: vi.fn(async (file: CloudFileMetadata) => jsonBlob(CLOUD[file.path])),
+    uploadFile: vi.fn(async (path: string, blob: Blob) => {
+      written[path] = JSON.parse(await blob.text());
+      return { fileId: path };
+    })
+  } as unknown as SyncProvider;
+
+  beforeEach(() => {
+    for (const path of Object.keys(written)) delete written[path];
+    setLocalVolumes({ 'vol-1': { lastProgressUpdate: T2, progress: 5 } });
+    profilesWithTrash.set({ Desktop: { lastUpdated: T1 }, Phone: { lastUpdated: T2 } } as any);
+    setGoalSections({ 'year:2026': goal('2026', T2) as any }, {});
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    getCache.mockReset();
+    setLocalVolumes({});
+    profilesWithTrash.set({});
+    setGoalSections({}, {});
+  });
+
+  it('writes nothing until it can see what other devices wrote, and keeps that', async () => {
+    const { cache, arrive } = listingUnderWay();
+    const sync = unifiedSyncService.syncProvider(provider);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(written).toEqual({});
+    expect(cache.fetch).toHaveBeenCalledTimes(1);
+
+    arrive();
+    expect(await sync).toMatchObject({ success: true });
+    expect(Object.keys(written['profiles.json']).sort()).toEqual(['Desktop', 'Phone', 'Tablet']);
+    expect(Object.keys(written['goals.json'].targets).sort()).toEqual(['year:2026', 'year:2027']);
+    expect(written['volume-data.json']).toHaveProperty('vol-1');
+    expect(get(profilesWithTrash)).toHaveProperty('Tablet');
+  });
+
+  it.each(['filesystem', 'google-drive'])('fails on %s when no listing comes', async (type) => {
+    const { cache, arrive } = listingUnderWay();
+    arrive(false);
+    // The feed lists in full where nothing is listed yet.
+    const refreshFromChanges = vi.fn(async () => 'failed');
+    getCache.mockReturnValue({ ...cache, refreshFromChanges });
+    const result = await unifiedSyncService.syncProvider({ ...provider, type } as SyncProvider);
+    expect(result).toMatchObject({ success: false, error: 'Local Folder could not be listed' });
+    expect(written).toEqual({});
+    expect(cache.fetch.mock.calls.length + refreshFromChanges.mock.calls.length).toBe(1);
+  });
+
+  it('does not go on beside the next sync when the listing took longer than it may', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { arrive } = listingUnderWay();
+    const late = unifiedSyncService.syncProvider(provider);
+    await vi.advanceTimersByTimeAsync(SYNC_FLIGHT_DEADLINE_MS);
+    expect(await late).toMatchObject({ success: false });
+    // Nor does it speak for that next sync, which could not list the library.
+    notListed.set('filesystem');
+    arrive();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(written).toEqual({});
+    expect(get(notListed)).toBe('filesystem');
+    notListed.set(null);
   });
 });
 

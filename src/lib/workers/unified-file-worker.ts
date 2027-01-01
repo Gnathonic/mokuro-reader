@@ -17,6 +17,7 @@ import {
 } from '#lib/import/archive-inflate.js';
 import {
   ArchiveBlobReader,
+  ArchiveUnreadableError,
   ArchiveBudget,
   ArchiveRefusedError,
   entryByteLimit,
@@ -328,6 +329,8 @@ interface ErrorMessage {
    * failure the user has to act on (`storage-full.ts`).
    */
   kind?: WorkerFailureKind;
+  /** The archive file itself could not be read (`ArchiveUnreadableError`). */
+  unreadable?: true;
 }
 
 interface DecompressedEntry {
@@ -438,7 +441,8 @@ const isArchivePath = (path: string) => /\.(zip|cbz|cbr|rar|7z)$/i.test(path);
  * A download unpacked in memory, under the limits every import has
  * (`import/archive-limits.ts`) and the tighter one of `inMemoryLimit`: one that
  * grows too much is refused, by `name`, before any of it is unpacked; a damaged
- * or lying entry is left out.
+ * or lying entry is left out. An archive that cannot be read to its end (a
+ * Local Folder file that changed meanwhile) fails as a whole.
  */
 async function decompressCbz(
   name: string,
@@ -502,6 +506,7 @@ async function decompressCbz(
           try {
             return { filename, data: await inflateToBuffer(blob, entry) };
           } catch (err) {
+            if (err instanceof ArchiveUnreadableError) throw err;
             console.error(`Worker: Error extracting ${filename}:`, err);
             return null;
           }
@@ -1278,6 +1283,7 @@ ctx.addEventListener('message', async (event) => {
     };
     const kind = workerFailureKind(error);
     if (kind) errorMessage.kind = kind;
+    if (error instanceof ArchiveUnreadableError) errorMessage.unreadable = true;
     ctx.postMessage(errorMessage);
   }
 });

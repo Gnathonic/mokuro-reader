@@ -94,7 +94,7 @@
       {#each links as l (l.provider)}
         <a href={l.url} target="_blank" rel="noopener noreferrer" class="inline-flex">
           <Badge color="blue" class="cursor-pointer">
-            <ArrowUpRightFromSquareOutline class="me-1 h-3 w-3" />{l.label}
+            <ArrowUpRightFromSquareOutline class="me-1 h-3 w-3" /><span>{l.label}</span>
           </Badge>
         </a>
       {/each}
