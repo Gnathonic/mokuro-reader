@@ -104,7 +104,6 @@ describe('promptSeriesRemoval', () => {
     );
     expect(checkbox).toEqual({
       label: 'Also forget stats, progress and covers?',
-      storageKey: 'forgetVolumePreference',
       defaultValue: false
     });
   });
@@ -151,7 +150,6 @@ describe('promptSeriesRemoval', () => {
     const [, , , , cloudCheckbox] = promptConfirmation.mock.calls[0];
     expect(cloudCheckbox).toEqual({
       label: 'Also delete from Drive?',
-      storageKey: 'deleteCloudPreference',
       defaultValue: false
     });
   });

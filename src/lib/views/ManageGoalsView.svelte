@@ -135,7 +135,7 @@
     <h1 class="text-3xl font-bold">Manage Goals</h1>
     <Button size="sm" color="alternative" onclick={() => nav.toProgressTracker()}>
       <ArrowLeftOutline class="mr-2 h-3.5 w-3.5" />
-      Back to Progress
+      <span>Back to Progress</span>
     </Button>
   </div>
 

@@ -1294,7 +1294,7 @@
                         : 'text-green-500'} flex items-center gap-1"
                     >
                       <ArrowUpOutline size="xs" />
-                      +{Math.round(series.speedImprovement)}%
+                      <span>+{Math.round(series.speedImprovement)}%</span>
                     </span>
                   {:else if series.speedImprovement < 0}
                     <span
@@ -1303,7 +1303,7 @@
                         : 'text-red-500'} flex items-center gap-1"
                     >
                       <ArrowDownOutline size="xs" />
-                      {Math.round(series.speedImprovement)}%
+                      <span>{Math.round(series.speedImprovement)}%</span>
                     </span>
                   {:else}
                     <span class="text-gray-500">-</span>

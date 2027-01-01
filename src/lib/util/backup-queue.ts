@@ -585,6 +585,28 @@ function skipClosedSeriesItem(item: BackupQueueItem, processId: string): void {
     );
   }
   console.info(`[Backup] skipped ${item.volumeTitle}: another account owns ${item.seriesTitle}`);
+  dropItem(item, processId);
+}
+
+/**
+ * Whether the cloud has `item`'s archive, asked of its folder itself: the listing we hold
+ * can be old, or have failed. A copy with missing pages must not replace that archive,
+ * which may be whole. In a Local Folder an empty file is what a failed write left; a
+ * WebDAV size of 0 can also be a server that names none. Throws when the folder cannot be
+ * read: no backup then.
+ */
+async function inCloud(provider: SyncProvider, item: BackupQueueItem): Promise<boolean> {
+  const archive = normalizeVolumeTitleKey(`${item.seriesTitle}/${item.volumeTitle}.cbz`);
+  const files = (await provider.listFolder?.(item.seriesTitle)) ?? [];
+  return files.some(
+    (file) =>
+      normalizeVolumeTitleKey(file.path) === archive &&
+      (file.size > 0 || provider.type !== 'filesystem')
+  );
+}
+
+/** Drop an item that has nothing to send. The listing at the end of the run shows its backup. */
+function dropItem(item: BackupQueueItem, processId: string): void {
   queueStore.update((q) =>
     q.filter((i) => !(i.volumeUuid === item.volumeUuid && i.provider === item.provider))
   );
@@ -816,6 +838,8 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
   // pool: its throw reaches `onError` (the pool's contract), which must drop
   // the item instead of recording an upload failure.
   let closedWhileWaiting = false;
+  // Set by `prepareData` when the cloud has the archive already; the same way out.
+  let keptInCloud = false;
 
   try {
     // Create worker task with lazy data loading
@@ -829,6 +853,12 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
       prepareData: async () => {
         getBackupUiBridge().updateProgress(processId, 'Preparing...', 5);
         await migrateLegacyBrowserOcr();
+        const keepCloudCopy = async () => {
+          if (isExport || !item.volumeMetadata.missing_pages) return;
+          keptInCloud = await inCloud(provider!, item);
+          if (keptInCloud) throw new Error('The cloud has this volume already');
+        };
+        if (needsMainThreadUpload) await keepCloudCopy();
 
         // Export-for-download (pseudo-provider) and main-thread-upload providers
         // both use the worker's "null provider" compress-only mode. For the
@@ -878,6 +908,8 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         // late `prepareData` from asking a logged-out provider for credentials.
         if (cancelledSinceStart()) throw new Error('Upload cancelled');
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);
+        // After the credentials: MEGA brings an old tree up to date for them.
+        await keepCloudCopy();
 
         return {
           mode: 'compress-from-db',
@@ -1197,6 +1229,14 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         }
         if (closedWhileWaiting) {
           skipClosedSeriesItem(item, processId);
+          await checkAndTerminatePool();
+          return;
+        }
+        if (keptInCloud) {
+          // A failure from before is settled: there is a backup, and no Retry for it.
+          clearUploadFailure(item.volumeUuid);
+          getBackupUiBridge().notify(`Not uploaded: ${item.volumeTitle} is already backed up`);
+          dropItem(item, processId);
           await checkAndTerminatePool();
           return;
         }
