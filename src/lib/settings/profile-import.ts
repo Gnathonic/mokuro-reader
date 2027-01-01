@@ -7,7 +7,7 @@ import { isAnkiUrlTrusted } from '#lib/anki-connect/url-trust.js';
 import { migrateProfiles, type Profiles, type Settings } from './settings';
 
 export interface ProfileImportPlan {
-  /** The file's profiles, migrated to the current shape: what an import writes. */
+  /** The file's profiles, migrated to the current shape and stamped: what an import writes. */
   profiles: Profiles;
   /** Names of existing (live) profiles the import would replace with different settings. */
   overwrites: string[];
@@ -60,6 +60,16 @@ function sameSettings(a: Settings, b: Settings): boolean {
  */
 export function planProfileImport(imported: Profiles, existing: Profiles): ProfileImportPlan {
   const profiles = migrateProfiles(imported);
+  // An import is an edit made now: with the file's own stamps, the next sync
+  // would put the cloud's newer copy back. Profiles it does not change keep
+  // theirs, and so do the file's tombstones.
+  const now = new Date().toISOString();
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (profile.deletedOn) continue;
+    const current = existing[name];
+    const same = !!current && !current.deletedOn && sameSettings(current, profile);
+    profiles[name] = { ...profile, lastUpdated: same ? current.lastUpdated : now };
+  }
   const overwrites = Object.keys(profiles).filter((name) => {
     const current = existing[name];
     return !!current && !current.deletedOn && !sameSettings(current, profiles[name]);

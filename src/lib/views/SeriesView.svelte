@@ -774,7 +774,7 @@
             </h4>
             <Button size="xs" color="red" onclick={cleanCloudDuplicates}>
               <TrashBinSolid class="me-1 h-3 w-3" />
-              Clean Duplicates
+              <span>Clean Duplicates</span>
             </Button>
           </div>
         {/if}
@@ -794,7 +794,7 @@
             {#if hasAnyProvider}
               <Button size="xs" color="blue" onclick={downloadAllPlaceholders}>
                 <DownloadSolid class="me-1 h-3 w-3" />
-                Download all
+                <span>Download all</span>
               </Button>
             {/if}
           </div>
@@ -835,7 +835,7 @@
             {#if hasAnyProvider}
               <Button size="xs" color="blue" onclick={downloadAllPlaceholders}>
                 <DownloadSolid class="me-1 h-3 w-3" />
-                Download all
+                <span>Download all</span>
               </Button>
             {/if}
           </div>

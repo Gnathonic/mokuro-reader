@@ -123,6 +123,12 @@ something calls `providerManager.updateStatus()`. A provider that changes its ow
 interop rig's `providerStatus()` reads the store as published, so a flag kept to itself
 fails the rig as the user would miss it.
 
+**A sync that could not list the library says so on the cloud screen**
+(`notListed`, `util/sync/not-listed.ts`): it wrote nothing, and a background
+sync has no other way to tell. The sync sets it, the next one that lists clears
+it, and so do a connect and a sign-out (`cacheManager`). The line keeps its
+height while empty, so nothing below it moves.
+
 **mokuro-bunko specifics** (the WebDAV provider against a bunko server):
 
 - **Write access.** `/login/api/me` decides who may write; any answer from it
@@ -205,6 +211,12 @@ rename does with it: `ocr-layers.md`.
 (`sameNode`); a megajs node has no `id`. `deleteFile` unlinks the node at once, not when
 the `sc` packet arrives, so a rename may take a name just deleted.
 
+**A megajs stream says only by its `error` event that it gave up** on a chunk (nine tries,
+about eight minutes): the callback of `upload()` never comes, so every upload listens for
+the event, or a rename or sync waits for ever. `uploadAttribute` hides its stream, so the
+worker waits for a thumbnail one minute at most. A file that cannot be read while it is
+sent fails the upload too.
+
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 
 - **Write root.** Of several `mokuro-reader` folders, one directly in My Drive /
@@ -251,8 +263,37 @@ the `sc` packet arrives, so a rename may take a name just deleted.
   resolved for: `prepareSeriesUploadTarget` shares only a preparation that is
   still running. A folder trashed while an upload is on its way fails that
   upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
-  "backed up"; MEGA's worker first falls back to the folder's name when its
-  tree already shows the id in the bin. Trashed files still count against the
+  "backed up". **MEGA takes an upload or a new folder
+  for a folder that is GONE too**, and puts it in the bin: only the new node's
+  parent says so, so check that parent (`isBinned`, `LANDED_IN_BIN`), never just
+  for an error. **A browser's full MEGA listing (`f` without `n`) is a SAVED
+  COPY** (measured 2026-12-26: over 40 minutes old, triggered by the browser's
+  User-Agent, so a Node script gets a current one and shows nothing wrong). Never
+  read it alone: `loadTree` swaps in copy AND events since its `sn` in one step
+  (`eventsSince`), else the library looks absent, a second one is made, and the
+  merge bins folders that uploads are on their way to. When the events cannot be had (feed blocked, or "too many", -6, which the
+  same copy gets every time) `driveNow` asks for the whole drive by its id with
+  `r: 1, part: 1`: current, with keys. Without `part` that is the saved copy
+  again, without `r` ONE LEVEL (the folder and what is directly in it) and no
+  keys, so no names: refused as a tree. When that fails too the load fails and
+  the old tree stays. One level is enough for "is it empty" and for walking up the
+  parents, which is what `serverHasBinned` does, up to the drive: after the
+  worker's upload and after the page's own, before the old copies go. The
+  worker's tree IS the old copy: it uploads into the id it was given even when
+  its tree lacks it, or shows it in the bin and `serverHasBinned` does not, never
+  into a folder of that name; one the server has in the bin fails the upload, and
+  the retry gets a folder from the page, whose tree is current. `series.json` never
+  makes a folder: a retry would bring back, empty, a series another device just
+  deleted. A merge or prune bins a folder only when a listing
+  of that folder names it and nothing in it, and puts it back when an upload
+  landed in between (`binEmptyFolder`). A page that slept misses a folder deleted
+  meanwhile in MEGA's own app: `prepareUploadTarget` loads the tree again when the
+  server last confirmed it over 5 s ago (60 s while no server-change poll runs),
+  and refuses the backup when that load fails. Not covered: a folder binned AFTER
+  an upload was checked (it went with its folder, as the person asked), and a
+  check MEGA did not answer (`undefined`: the upload counts, but the old copies
+  stay). Both trees link nodes listed before their parent
+  (`linkLateNodes`), else a binned folder looks live. Trashed files still count against the
   account, and the storage-full wording says so.
 - **Restored from Drive's trash:** when the change feed reports only the
   folder, its files stay missing until the next full listing.

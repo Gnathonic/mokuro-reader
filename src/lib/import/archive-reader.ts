@@ -34,6 +34,7 @@
  * makes over it (`readArchive` caches per Blob).
  */
 import { ZipReader, type Entry, type FileEntry } from '@zip.js/zip.js';
+import { engineStoresBlobsFaithfully } from '#lib/util/blob-storage.js';
 import { OCR_FILE_BYTES } from '#lib/util/bounded-inflate.js';
 import { generateUUID } from '#lib/util/uuid.js';
 import {
@@ -48,10 +49,12 @@ import {
   ArchiveBlobReader,
   ArchiveBudget,
   ArchiveRefusedError,
+  ArchiveUnreadableError,
   entryByteLimit,
   isSizePossible,
   listWithinLimits,
   nestedKey,
+  readSource,
   smallFilesLimit,
   type ArchiveOrigin
 } from './archive-limits';
@@ -71,7 +74,7 @@ export interface ArchiveEntry {
 }
 
 export interface ArchiveFiles {
-  /** Entry path → a File of its bytes. An entry that could not be read is absent. */
+  /** Entry path → a File of its bytes. A damaged entry is absent. */
   files: Map<string, File>;
   /**
    * True when the Files lean on something the browser could let down — a
@@ -138,16 +141,6 @@ export async function storesBlobsFaithfully(): Promise<boolean> {
   return engineStoresBlobsFaithfully() && (await storedBlobsOutliveSources());
 }
 
-function engineStoresBlobsFaithfully(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent ?? '';
-  // Every browser on iOS is WebKit, whatever it calls itself — but none of them
-  // say "Chrome/" or "Firefox/" (they are CriOS, FxiOS, EdgiOS).
-  if (/\b(iPhone|iPad|iPod)\b/.test(ua)) return false;
-  // "Chrome/", "HeadlessChrome/", "Chromium/": no word boundary before it.
-  return /Chrom(e|ium)\/\d/.test(ua) || /\bFirefox\/\d/.test(ua);
-}
-
 /** Picked files read at once when they must be copied: each is whole in memory while it is. */
 const OWN_CONCURRENCY = 4;
 
@@ -168,7 +161,7 @@ export async function storableFiles(files: Map<string, File>): Promise<Map<strin
   const lane = async () => {
     while (next < entries.length) {
       const [path, file] = entries[next++];
-      const bytes = await file.arrayBuffer();
+      const bytes = await readSource(file, 0, file.size);
       owned.set(
         path,
         new File([bytes], file.name, { type: file.type, lastModified: file.lastModified })
@@ -180,6 +173,11 @@ export async function storableFiles(files: Map<string, File>): Promise<Map<strin
   await Promise.all(Array.from({ length: Math.min(OWN_CONCURRENCY, entries.length) }, lane));
   // In the order they were given: a Map's order is the pages' order in places.
   return new Map(entries.map(([path]) => [path, owned.get(path)!]));
+}
+
+/** Throws `ArchiveUnreadableError` when one of `files` can no longer be read to its end. */
+export async function assertReadable(files: Iterable<File>): Promise<void> {
+  for (const file of files) await readSource(file, Math.max(0, file.size - 1), file.size);
 }
 
 /**
@@ -237,6 +235,7 @@ async function inflateInline(
       const bytes = await inflateToBuffer(archive, entry);
       files.set(entry.filename, pageFile([bytes], entry.filename));
     } catch (error) {
+      if (error instanceof ArchiveUnreadableError) throw error;
       console.error(`Error extracting ${entry.filename}:`, error);
     }
     entryDone();
@@ -264,7 +263,9 @@ async function inflateBatchInWorker(
   });
   try {
     const usedScratch = await new Promise<boolean>((resolve, reject) => {
-      worker.onerror = (event) => reject(new Error(`Worker error: ${event.message}`));
+      // No message: the worker's script did not load, as in a page still open from before an update.
+      worker.onerror = ({ message }) =>
+        reject(new Error(message ? `Worker error: ${message}` : 'Reload the page and try again.'));
       worker.onmessage = (event: MessageEvent<InflateMessage>) => {
         const message = event.data;
         if (message.type === 'inflate-progress') {
@@ -288,7 +289,11 @@ async function inflateBatchInWorker(
             resolve(true);
           }, reject);
         } else if (message.type === 'error') {
-          reject(new Error(message.error || 'Archive extraction failed'));
+          reject(
+            message.unreadable
+              ? new ArchiveUnreadableError(message.error)
+              : new Error(message.error || 'Archive extraction failed')
+          );
         }
       };
       const request: InflateRequest & { mode: 'inflate-entries' } = {
@@ -420,8 +425,9 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
       isArchivePath
     );
   } catch (error) {
-    // The browser's own errors (a file gone from the disk) keep their type.
-    if (error instanceof ArchiveRefusedError || error instanceof DOMException) throw error;
+    if (error instanceof ArchiveRefusedError || error instanceof ArchiveUnreadableError) {
+      throw error;
+    }
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Damaged or not a ZIP archive: "${name}" could not be opened (${reason})`, {
       cause: error
@@ -462,6 +468,7 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
         try {
           out.set(entry.filename, await inflateToBuffer(archive, entry));
         } catch (error) {
+          if (error instanceof ArchiveUnreadableError) throw error;
           console.error(`Error reading ${entry.filename}:`, error);
         }
       }

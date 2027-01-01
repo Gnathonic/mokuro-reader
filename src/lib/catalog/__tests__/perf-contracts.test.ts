@@ -54,6 +54,11 @@ vi.mock('#lib/catalog/db.js', async () => {
   return { db: new CatalogDexieV3('mokuro_v3_perf_contracts_test') };
 });
 
+// Counted as Chromium and Firefox run it. On WebKit every write of a cover adds
+// keyed reads that find nothing, which keep its transaction alive while the
+// cover is copied (`owned-cover.ts`): how many depends on time, not on the code.
+vi.mock('#lib/util/blob-storage.js', () => ({ engineStoresBlobsFaithfully: () => true }));
+
 const {
   cloudFiles,
   cloudListing,
