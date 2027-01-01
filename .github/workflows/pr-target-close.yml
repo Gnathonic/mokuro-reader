@@ -1,0 +1,89 @@
+name: PR Target Close
+
+# Closes every open pull request to main that doesn't come from this
+# repository's develop, with one comment that says where it should go.
+#
+# This job can write, so it takes NOTHING from the pull request that woke it:
+# no checkout, no artifacts, no event fields. A run only means "look now"; what
+# is open, and where it comes from, is read from GitHub's API. GitHub takes both
+# triggers from the default branch (main) only, so a pull request cannot change
+# this file for its own run, and an edit here counts once it reaches main.
+#
+# workflow_run is the quick way: it follows PR Target Guard within a minute, and
+# also fires for an outsider's guard run that is held for approval (GitHub ends
+# such a run at once, as `action_required`). The schedule is the safety net for
+# pull requests without a guard run, such as one with merge conflicts; GitHub
+# may start it hours late.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] uses nothing from the triggering run
+    workflows: [PR Target Guard]
+    types: [completed]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One at a time, or two runs could both comment. A waiting run that is replaced
+# by a newer one loses nothing: each run looks at every open pull request.
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  close-wrong-target:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ !github.event.repository.fork }}
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Close pull requests that should go to develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Dependabot's security updates always go to the default branch and
+          # cannot be sent elsewhere, so they stay open (as in PR Target Guard).
+          wrong='.state == "open" and .base.ref == "main"
+            and ((.head.ref == "develop" and .head.repo.full_name == env.REPO) | not)
+            and .user.login != "dependabot[bot]"'
+          marker='<!-- pr-target-close -->'
+
+          # A closed pull request cannot change its base, so the way on is a new
+          # one from the same branch. The branch name is the contributor's text:
+          # it only ever appears percent-encoded inside this link.
+          comment='
+            def enc: split("/") | map(@uri) | join("/");
+            "\($marker)\nThanks for helping make this project better!\n\n"
+            + "Pull requests go to the `develop` branch. `main` only takes releases, and those come from `develop`, so this pull request was closed automatically.\n\n"
+            + if .head.repo == null then
+                "The fork it came from is gone. If you still have the commits, please push them again and open a pull request with `develop` as the base."
+              else
+                "Your commits are still on your branch. GitHub doesn’t let a closed pull request change its target, so please open a new one from the same branch with `develop` as the base: [open it against develop](https://github.com/\(env.REPO)/compare/develop...\(.head.user.login | enc):\(.head.ref | enc)?expand=1)."
+              end'
+
+          close() {
+            local pull said
+            # Read it again: it may have been re-targeted since the list was made.
+            pull=$(gh api "repos/$REPO/pulls/$1") || return 1
+            if ! jq -e "$wrong" <<<"$pull" >/dev/null; then echo "#$1: nothing to do any more"; return 0; fi
+            # Comment first, so none is ever closed without a reason; once per
+            # pull request, also when it is reopened and closed again.
+            said=$(gh api --paginate "repos/$REPO/issues/$1/comments?per_page=100" |
+              jq -s --arg marker "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith($marker)))] | length') || return 1
+            if [ "$said" = 0 ]; then
+              jq --arg marker "$marker" "{body: ($comment)}" <<<"$pull" |
+                gh api "repos/$REPO/issues/$1/comments" --input - >/dev/null || return 1
+            fi
+            gh api -X PATCH "repos/$REPO/pulls/$1" -f state=closed >/dev/null || return 1
+            echo "#$1: closed"
+          }
+
+          numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" | jq -r ".[] | select($wrong) | .number")
+          failed=0
+          for number in $numbers; do
+            close "$number" || { echo "::error::Could not close #$number"; failed=1; }
+          done
+          exit "$failed"

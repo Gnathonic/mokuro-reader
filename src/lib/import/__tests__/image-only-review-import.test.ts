@@ -411,7 +411,7 @@ describe('a decision the import cannot act on', () => {
     await waitForQueue();
     error.mockRestore();
 
-    expect(showSnackbar).toHaveBeenCalledWith('Import failed: tracker gone');
+    expect(showSnackbar).toHaveBeenCalledWith('Import failed: tracker gone', 10_000);
     const added = vi
       .mocked(progressTrackerStore.addProcess)
       .mock.calls.map(([p]) => p)
@@ -439,9 +439,16 @@ describe('a decision the import cannot act on', () => {
     await waitForQueue();
     error.mockRestore();
 
-    expect(showSnackbar).toHaveBeenCalledWith(expect.stringMatching(/^Import failed: /));
     expect(get(isImporting)).toBe(false);
-    expect(get(importQueue).map((i) => i.status)).toEqual(['error']);
+    const [item] = get(importQueue);
+    expect(item.status).toBe('error');
+    // The reason itself, not that the archive held nothing to import.
+    expect(item.errorMessage).toMatch(/\S/);
+    expect(item.errorMessage).not.toContain('No importable volumes');
+    expect(vi.mocked(showSnackbar).mock.lastCall).toEqual([
+      `Import failed: ${item.displayTitle} — ${item.errorMessage}`,
+      10_000
+    ]);
     expect(await rows()).toEqual([]);
   });
 });

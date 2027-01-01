@@ -135,7 +135,9 @@ export class WorkerPool {
       if (task && task.onError) {
         console.error(`Worker pool: Calling onError for task ${taskId}`, error.message);
         const onError = task.onError;
-        this.settle(task, () => onError({ type: 'error', fileId: taskId, error: error.message }));
+        // No message: the worker's script did not load, as in a page still open from before an update.
+        const reason = error.message || 'Reload the page and try again.';
+        this.settle(task, () => onError({ type: 'error', fileId: taskId, error: reason }));
       } else {
         console.warn(`Worker pool: No onError handler for task ${taskId}`);
       }
