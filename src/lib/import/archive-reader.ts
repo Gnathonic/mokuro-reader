@@ -48,10 +48,12 @@ import {
   ArchiveBlobReader,
   ArchiveBudget,
   ArchiveRefusedError,
+  ArchiveUnreadableError,
   entryByteLimit,
   isSizePossible,
   listWithinLimits,
   nestedKey,
+  readSource,
   smallFilesLimit,
   type ArchiveOrigin
 } from './archive-limits';
@@ -71,7 +73,7 @@ export interface ArchiveEntry {
 }
 
 export interface ArchiveFiles {
-  /** Entry path → a File of its bytes. An entry that could not be read is absent. */
+  /** Entry path → a File of its bytes. A damaged entry is absent. */
   files: Map<string, File>;
   /**
    * True when the Files lean on something the browser could let down — a
@@ -168,7 +170,7 @@ export async function storableFiles(files: Map<string, File>): Promise<Map<strin
   const lane = async () => {
     while (next < entries.length) {
       const [path, file] = entries[next++];
-      const bytes = await file.arrayBuffer();
+      const bytes = await readSource(file, 0, file.size);
       owned.set(
         path,
         new File([bytes], file.name, { type: file.type, lastModified: file.lastModified })
@@ -180,6 +182,11 @@ export async function storableFiles(files: Map<string, File>): Promise<Map<strin
   await Promise.all(Array.from({ length: Math.min(OWN_CONCURRENCY, entries.length) }, lane));
   // In the order they were given: a Map's order is the pages' order in places.
   return new Map(entries.map(([path]) => [path, owned.get(path)!]));
+}
+
+/** Throws `ArchiveUnreadableError` when one of `files` can no longer be read to its end. */
+export async function assertReadable(files: Iterable<File>): Promise<void> {
+  for (const file of files) await readSource(file, Math.max(0, file.size - 1), file.size);
 }
 
 /**
@@ -237,6 +244,7 @@ async function inflateInline(
       const bytes = await inflateToBuffer(archive, entry);
       files.set(entry.filename, pageFile([bytes], entry.filename));
     } catch (error) {
+      if (error instanceof ArchiveUnreadableError) throw error;
       console.error(`Error extracting ${entry.filename}:`, error);
     }
     entryDone();
@@ -264,7 +272,9 @@ async function inflateBatchInWorker(
   });
   try {
     const usedScratch = await new Promise<boolean>((resolve, reject) => {
-      worker.onerror = (event) => reject(new Error(`Worker error: ${event.message}`));
+      // No message: the worker's script did not load, as in a page still open from before an update.
+      worker.onerror = ({ message }) =>
+        reject(new Error(message ? `Worker error: ${message}` : 'Reload the page and try again.'));
       worker.onmessage = (event: MessageEvent<InflateMessage>) => {
         const message = event.data;
         if (message.type === 'inflate-progress') {
@@ -288,7 +298,11 @@ async function inflateBatchInWorker(
             resolve(true);
           }, reject);
         } else if (message.type === 'error') {
-          reject(new Error(message.error || 'Archive extraction failed'));
+          reject(
+            message.unreadable
+              ? new ArchiveUnreadableError(message.error)
+              : new Error(message.error || 'Archive extraction failed')
+          );
         }
       };
       const request: InflateRequest & { mode: 'inflate-entries' } = {
@@ -420,8 +434,9 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
       isArchivePath
     );
   } catch (error) {
-    // The browser's own errors (a file gone from the disk) keep their type.
-    if (error instanceof ArchiveRefusedError || error instanceof DOMException) throw error;
+    if (error instanceof ArchiveRefusedError || error instanceof ArchiveUnreadableError) {
+      throw error;
+    }
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Damaged or not a ZIP archive: "${name}" could not be opened (${reason})`, {
       cause: error
@@ -462,6 +477,7 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
         try {
           out.set(entry.filename, await inflateToBuffer(archive, entry));
         } catch (error) {
+          if (error instanceof ArchiveUnreadableError) throw error;
           console.error(`Error reading ${entry.filename}:`, error);
         }
       }

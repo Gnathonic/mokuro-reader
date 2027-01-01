@@ -622,7 +622,7 @@ describe('inflateNatively', () => {
           { compressionMethod: 8, encrypted: false, offset: 0, compressedSize: packed.byteLength },
           () => {}
         )
-      ).rejects.toBe(boom);
+      ).rejects.toMatchObject({ name: 'ArchiveUnreadableError', cause: boom });
     } finally {
       await tracker.stop();
     }

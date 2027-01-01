@@ -55,7 +55,7 @@ type Prompt = {
   source: { label: string; values: string[] };
   warnings: string[];
   notes: string[];
-  checkboxOption?: { label: string; storageKey?: string; defaultValue: boolean };
+  checkboxOption?: { label: string; defaultValue: boolean };
   onConfirm: (box?: boolean) => Promise<void>;
   onCancel: () => void;
 };
@@ -156,7 +156,6 @@ describe('UploadView (import by link)', () => {
         label: 'Let this link update the series info of “Dr Stone”',
         defaultValue: false
       });
-      expect(prompt.checkboxOption?.storageKey).toBeUndefined();
     });
 
     it('left unticked, the importer is told to leave the series alone', async () => {

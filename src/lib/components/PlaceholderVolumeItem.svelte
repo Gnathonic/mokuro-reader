@@ -135,11 +135,11 @@
           {:else}
             <Button color="blue" onclick={onDownloadClicked}>
               <DownloadSolid class="me-2 h-4 w-4" />
-              Download
+              <span>Download</span>
             </Button>
             <Button color="red" onclick={onDeleteClicked}>
               <TrashBinSolid class="me-2 h-4 w-4" />
-              Delete
+              <span>Delete</span>
             </Button>
           {/if}
         </div>
