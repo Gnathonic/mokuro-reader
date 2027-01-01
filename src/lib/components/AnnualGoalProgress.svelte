@@ -252,13 +252,17 @@
               <Button size="xs" color="alternative" onclick={cancelEditing}>Cancel</Button>
             </div>
           {:else}
-            <p class="text-sm text-gray-400">
+            <!-- Flex, and the sentence in a span: Migaku would pull it into the button. -->
+            <p class="flex flex-wrap text-sm text-gray-400">
               <!-- Keyed: the target is rewritten in place by Migaku/Yomitan, which then holds
                    the old number after an edit or a period switch (CLAUDE.md). -->
-              Read {#key progress.targetVolumes}<span>{progress.targetVolumes}</span>{/key} volumes in
-              {progress.periodLabel}
+              <span>
+                Read {#key progress.targetVolumes}<span>{progress.targetVolumes}</span>{/key} volumes
+                in
+                {progress.periodLabel}
+              </span>
               <button
-                class="ml-2 text-primary-400 hover:text-primary-300 hover:underline"
+                class="ml-3 text-primary-400 hover:text-primary-300 hover:underline"
                 onclick={startEditing}
               >
                 Edit
