@@ -55,7 +55,9 @@ export type ModelConfig = {
   modelName: string;
   deckName: string; // Supports {series}, {volume} templates
   fieldMappings: FieldMapping[];
-  tags?: string; // Tag template with variables: "{series}", "{volume}", "{existing}" (update mode only)
+  // Tag template with variables: "{series}", "{volume}", "{existing}" (update mode only).
+  // '' = cleared by the user; absent = never saved, the card window falls back to the old global tags
+  tags?: string;
   quickCapture?: boolean; // Send directly without showing modal (per-model setting)
 };
 
