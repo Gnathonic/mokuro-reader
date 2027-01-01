@@ -91,6 +91,7 @@ import {
   isCbzFile,
   isDirectlyInFolder,
   layerOwnerArchive,
+  namesItself,
   nearestNameFirst,
   splitLayerSidecarName
 } from './syncable-file';
@@ -993,18 +994,23 @@ class UnifiedCloudManager {
    * the other. Where nothing tells they are the volume's if it is one name and no
    * other volume here folds alike; else they are left out, or with `refuseUnclear`
    * the call throws `UNCLEAR_OWNER`. `newBasePath` is the name a rename moves the
-   * files to.
+   * files to. A main of a volume elsewhere tells against it (`isOfNoVolumeHere`),
+   * but not when no file is to move (`stays`).
    */
   async getSweepableCloudFilesForVolume(
     seriesTitle: string,
     volumeTitle: string,
     volumeUuid?: string,
-    options?: { refuseUnclear?: boolean; newBasePath?: string }
+    options?: { refuseUnclear?: boolean; newBasePath?: string; stays?: boolean }
   ): Promise<CloudFileMetadata[]> {
     const ownsFilesAt = (stem: string) =>
       volumeUuid ? this.ownsFilesAt(stem, seriesTitle, volumeTitle, volumeUuid) : true;
     const isAlone = async () =>
       !volumeUuid || (await this.othersLike(seriesTitle, volumeTitle, volumeUuid)).length === 0;
+    const isForeign = async (stem: string) =>
+      volumeUuid !== undefined &&
+      !options?.stays &&
+      (await this.isOfNoVolumeHere(stem, volumeTitle, volumeUuid, options?.newBasePath));
     const names = this.listedAs(seriesTitle, volumeTitle);
     const folderTitle = this.resolveCloudFolderTitle(seriesTitle);
     const exactStem = normalizeCloudPath(`${folderTitle}/${volumeTitle}`);
@@ -1042,13 +1048,16 @@ class UnifiedCloudManager {
       break;
     }
     if (!own && unclear) {
-      if (candidates < 2 && (await isAlone())) {
+      const hasMoved = await this.hasMovedTo(options?.newBasePath, volumeUuid);
+      // Once the volume stands at the new name, files without a main are not its own.
+      const mayBeOwn = candidates < 2 && (!hasMoved || !!this.mainAt(unclear.stem));
+      if (mayBeOwn && (await isAlone()) && !(await isForeign(unclear.stem))) {
         own = unclear;
-      } else if (options?.refuseUnclear) {
+      } else if (options?.refuseUnclear && !hasMoved) {
         throw new ProviderError(
           `Couldn't rename: '${unclear.stem}' in the cloud may be the backup of this volume or of ` +
             `another one with almost the same name. Rename it there to the exact name its volume ` +
-            `has here, then try again.`,
+            `has here, or to a clearly different one if that volume is not here, then try again.`,
           this.getActiveProvider()!.type,
           'UNCLEAR_OWNER'
         );
@@ -1115,6 +1124,20 @@ class UnifiedCloudManager {
         -layer.layerId.length - 1
       );
       if (layerStem === stem || ((await ownsFilesAt(layerStem)) ?? (await isAlone()))) {
+        // What stands at the new name does not move.
+        const moves = layerStem !== stem && layerStem !== options?.newBasePath;
+        if (moves && (await isForeign(layerStem))) {
+          // When the volume has moved already, only its old main is left here.
+          const left = managed.filter((f) => normalizeCloudPath(f.path).startsWith(`${stem}.`));
+          const hasMoved = left.length < 2 && this.hasMovedTo(options?.newBasePath, volumeUuid);
+          if (!options?.refuseUnclear || (await hasMoved)) continue;
+          throw new ProviderError(
+            `Couldn't rename: the OCR layer '${path}' in the cloud may be of another volume. ` +
+              `Rename all files of that name there to a clearly different one, then try again.`,
+            providerType!,
+            'UNCLEAR_OWNER'
+          );
+        }
         swept.push(layer.file);
       }
     }
@@ -1169,6 +1192,58 @@ class UnifiedCloudManager {
     );
     if (own === 2 || own > other || (own > 0 && sameTitles)) return true;
     return own < other ? false : undefined;
+  }
+
+  /**
+   * Are the files at `stem`, which no row here owns by `ownsFilesAt`, those of a volume
+   * that is not on this device? So says a uuid in the main there. But an edited volume's
+   * newer main keeps the uuid a server gave it: it is the volume's by its name or the title
+   * in it. Or by what a rename cut short left: the title that one gives (to `newBasePath`),
+   * which a change of case writes first, or without an archive the hash it filed.
+   */
+  private async isOfNoVolumeHere(
+    stem: string,
+    volumeTitle: string,
+    volumeUuid: string,
+    newBasePath = ''
+  ): Promise<boolean> {
+    const main = this.mainAt(stem);
+    if (!main) return false;
+    const blob = await this.downloadFile(main);
+    const { uuid, title = '' } = await this.volumeInSidecar(main.path, blob);
+    if (!uuid || uuid === volumeUuid) return false;
+    const isSame = (a: string, b: string) => a.normalize('NFC') === b.normalize('NFC');
+    if (isSame(basenameOfPath(stem), volumeTitle) || isSame(title, volumeTitle)) return false;
+    const row = await db.volumes.get(volumeUuid);
+    if (!row?.ocr_edited_at || !row.updated_ocr_sha256) return true;
+    const isRespelled = stem !== newBasePath && isSameNameFolded(stem, newBasePath);
+    if (isRespelled && isSame(title, basenameOfPath(newBasePath))) return false;
+    return this.hasArchiveAt(stem) || row.updated_ocr_sha256 !== (await sha256Hex(blob));
+  }
+
+  /**
+   * Did a rename to `newBasePath` move the volume there, though its last answer was lost?
+   * The archive is there then, and a main with the volume's uuid, or with the hash filed
+   * for it. That is the hash from before when the lost answer was the main's own: then it
+   * is the one of this main with the titles the row still has.
+   */
+  private async hasMovedTo(newBasePath = '', volumeUuid = ''): Promise<boolean> {
+    const main = this.mainAt(newBasePath);
+    if (!main || !this.hasArchiveAt(newBasePath)) return false;
+    const blob = await this.downloadFile(main);
+    const { uuid } = await this.volumeInSidecar(main.path, blob);
+    const row = await db.volumes.get(volumeUuid);
+    if (!uuid || uuid === volumeUuid || !row?.updated_ocr_sha256) return uuid === volumeUuid;
+    const { series_title, volume_title, updated_ocr_sha256 } = row;
+    const provider = this.getActiveProvider()!;
+    const before = await this.retitledCloudMain(provider, main, series_title, volume_title);
+    return [await sha256Hex(blob), await sha256Hex(before)].includes(updated_ocr_sha256);
+  }
+
+  private hasArchiveAt(stem: string): boolean {
+    return this.getAllCloudVolumes().some(
+      ({ path }) => isCbzFile(path) && stripManagedFileExtension(normalizeCloudPath(path)) === stem
+    );
   }
 
   /**
@@ -1252,17 +1327,22 @@ class UnifiedCloudManager {
 
   /** The volume uuid in a listed main sidecar; undefined when it cannot be read as one. */
   private async uuidOfMain(main: CloudFileMetadata): Promise<string | undefined> {
-    return this.uuidInMain(main.path, await this.downloadFile(main));
+    return (await this.volumeInSidecar(main.path, await this.downloadFile(main))).uuid;
   }
 
-  private async uuidInMain(path: string, blob: Blob): Promise<string | undefined> {
+  /** The volume a `.mokuro` file names; nothing when it cannot be read as one. */
+  private async volumeInSidecar(
+    path: string,
+    blob: Blob
+  ): Promise<{ uuid?: string; title?: string }> {
     // Lazily: the OCR-upgrade module sits on top of the sync stack.
     const { decodeMokuroSidecar } = await import('#lib/catalog/cloud-ocr-upgrade.js');
     try {
       const json = JSON.parse((await (await decodeMokuroSidecar(path, blob))?.text()) ?? '');
-      return typeof json?.volume_uuid === 'string' ? json.volume_uuid : undefined;
+      const asString = (value: unknown) => (typeof value === 'string' ? value : undefined);
+      return { uuid: asString(json?.volume_uuid), title: asString(json?.volume) };
     } catch {
-      return undefined;
+      return {};
     }
   }
 
@@ -1516,6 +1596,70 @@ class UnifiedCloudManager {
       );
     }
 
+    const newMainPath = `${newBasePath}.mokuro`;
+    const isOwnUuid = async (uuid: string | undefined): Promise<boolean> => {
+      if (!volumeUuid || uuid === undefined) return false;
+      if (uuid === volumeUuid) return true;
+      // An edited volume's newer cloud main keeps the uuid a server gave it.
+      return (
+        !!freshMokuroBlob &&
+        uuid === (await this.volumeInSidecar(newMainPath, freshMokuroBlob)).uuid
+      );
+    };
+
+    // GATE (before any remote write): `Vol 1.5` is a title, and what layer `5` of `Vol 1`
+    // is called. So `Vol 1.5.mokuro` reads as that layer while no `Vol 1.5.cbz` is listed,
+    // as after a rename to `Vol 1.5` that was cut short. The title in it tells: a main is
+    // no layer to move, whatever row here vouches for it, and the gate below decides about
+    // it. A layer there would be lost under the new main.
+    for (const file of [...layerDestinations.keys(), ...unvouchedLayers]) {
+      if (!isSameNameFolded(stripManagedFileExtension(file.path), newBasePath)) continue;
+      const name = basenameOfPath(file.path);
+      const { uuid, title } = await this.volumeInSidecar(file.path, await this.downloadFile(file));
+      const isMain = namesItself(name, title);
+      if (unvouchedLayers.has(file)) {
+        if (isMain) continue;
+        throw new ProviderError(
+          `Couldn't rename: '${name}' in the cloud has the name this volume's text would get, ` +
+            `and it may be an OCR layer from another device. ` +
+            `Choose another title, or remove that file first.`,
+          provider.type,
+          'DUPLICATE_FILES'
+        );
+      }
+      // With the uuid of no volume here it may be a layer some tool made: refused below.
+      if (isMain && uuid && ((await isOwnUuid(uuid)) || (await db.volumes.get(uuid)))) {
+        layerDestinations.delete(file);
+        managedFiles.splice(managedFiles.indexOf(file), 1);
+      }
+    }
+    // A layer whose id ends the old or the new title would take the name of a main, now or
+    // at a later rename, when the title in it reads as a main's too. The `original` snapshot
+    // of an edited volume cannot be deleted, so it is refused only where the names meet now.
+    if (normalizeVolumeTitleKey(listedName) !== normalizeVolumeTitleKey(newVolumeTitle)) {
+      for (const [file, path] of layerDestinations) {
+        const name = basenameOfPath(file.path);
+        const { layerId } = splitLayerSidecarName(name)!;
+        const ending = `.${layerId}`;
+        const endsOldTitle = foldStem(listedName).endsWith(ending);
+        if (!endsOldTitle && !foldStem(newVolumeTitle).endsWith(ending)) continue;
+        const isOriginal = layerId === 'original';
+        const namesMeet =
+          isSameNameFolded(stripManagedFileExtension(file.path), newBasePath) ||
+          isSameNameFolded(stripManagedFileExtension(path), listedBase);
+        if (isOriginal && !namesMeet) continue;
+        const wayOut = isOriginal
+          ? 'Choose another title.'
+          : `${endsOldTitle ? 'Delete' : 'Choose another title, or delete'} that layer first.`;
+        throw new ProviderError(
+          `Couldn't rename: the OCR layer '${name}' in the cloud can't be told apart from ` +
+            `the text of a volume whose title ends in '${ending}'. ${wayOut}`,
+          provider.type,
+          'DUPLICATE_FILES'
+        );
+      }
+    }
+
     let changed = 0;
 
     // GATE (before any remote write): Drive and MEGA can hold two files of one
@@ -1590,18 +1734,10 @@ class UnifiedCloudManager {
     // tells: this volume's, and a rename that was cut short goes on. What stands
     // there is its own then, perhaps the only copy. Any other main, or one that
     // cannot be read, is another volume's.
-    const newMainPath = `${newBasePath}.mokuro`;
     const mainsThere = [newMainPath, `${newMainPath}.gz`].flatMap(occupantsOf);
     let continues = false;
-    if (volumeUuid && mainsThere.length > 0) {
-      const ownUuids = [volumeUuid];
-      // An edited volume's newer cloud main keeps the uuid a server gave it.
-      const written = freshMokuroBlob && (await this.uuidInMain(newMainPath, freshMokuroBlob));
-      if (written) ownUuids.push(written);
-      for (const main of mainsThere) {
-        const uuid = await this.uuidOfMain(main);
-        if (uuid !== undefined && ownUuids.includes(uuid)) continues = true;
-      }
+    for (const main of volumeUuid ? mainsThere : []) {
+      if (await isOwnUuid(await this.uuidOfMain(main))) continues = true;
     }
 
     // With no main there, a file as large as the one to move may be its copy.
@@ -1998,13 +2134,14 @@ class UnifiedCloudManager {
       // ignores case keeps the listed spelling when a volume is renamed.
       const baseOf = (file: CloudFileMetadata) =>
         stripManagedFileExtension(normalizeCloudPath(file.path));
+      const stays = this.resolveCloudFolderTitle(newSeriesTitle) === oldFolderTitle;
       const ownBases = await Promise.all(
         volumes.map(async ({ volumeUuid, volumeTitle }) => {
           const [own] = await this.getSweepableCloudFilesForVolume(
             oldFolderTitle,
             volumeTitle,
             volumeUuid,
-            { refuseUnclear: true }
+            { refuseUnclear: true, stays }
           );
           if (own) return baseOf(own);
           if (this.resolveCloudFolderTitle(newSeriesTitle) !== oldFolderTitle) {

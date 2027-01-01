@@ -35,9 +35,10 @@ export type CacheAddMetadata<T> = T & { modifiedTimeProvisional: boolean };
 
 /**
  * What one change-feed refresh did ({@link CloudCache.refreshFromChanges}):
- * nothing to apply, changes applied, or a full listing instead.
+ * nothing to apply, changes applied, a full listing instead, or neither: the feed
+ * could not answer, and the listing did not arrive. Then the cache is as old as it was.
  */
-export type ChangeFeedResult = 'unchanged' | 'applied' | 'reset';
+export type ChangeFeedResult = 'unchanged' | 'applied' | 'reset' | 'failed';
 
 /**
  * The cache entry ONE successful upload earns — the single rule for

@@ -8,6 +8,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import 'fake-indexeddb/auto';
+import Dexie from 'dexie';
 import { saveVolume, volumeExists, removeVolumeFiles, deleteVolumeCompletely } from '../database';
 import type { ProcessedVolume, ProcessedMetadata, ProcessedPage } from '../types';
 
@@ -117,6 +119,20 @@ describe('saveVolume', () => {
     expect(db.volumes.add).toHaveBeenCalledTimes(1);
     expect(db.volume_ocr.add).toHaveBeenCalledTimes(1);
     expect(db.volume_files.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('says once that the device is full, through the real Dexie', async () => {
+    const real = new Dexie('full');
+    real.version(1).stores({ rows: 'id' });
+    vi.mocked(db.transaction).mockImplementation(((_mode: 'rw', _tables: unknown, save: never) =>
+      real.transaction('rw', real.table('rows'), save)) as never);
+    vi.mocked(db.volumes.add).mockImplementationOnce((() =>
+      Dexie.Promise.reject(new DOMException('', 'QuotaExceededError'))) as never);
+
+    const error = await saveVolume(createProcessedVolume()).catch((e: Error) => e);
+    expect(error).toMatchObject({
+      message: 'Not enough space on this device, so the volume was not added.'
+    });
   });
 
   it('writes metadata with correct structure', async () => {
