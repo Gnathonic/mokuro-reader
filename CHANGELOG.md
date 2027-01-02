@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed small files failing to sync on some WebDAV servers
+- Fixed misplaced volume numbers and button icons with Migaku
+- Reading speed rounds up the extra minutes needed
+- "Restart series" keeps finished volumes in your goals and stats
+- Fixed covers failing to load after editing a volume in Safari
+- Uploads that MEGA refuses now show an error
+- Fixed extra OCR layers from interrupted renames to titles like "Vol 1.5"
+- Fixed renames and deletions affecting similarly named cloud backups
+- Replacing a WebDAV backup keeps the volume's text and cover
+- Fixed finish dates after quick lookups and "Jump to the end"
+- Fixed sync undoing "Mark as unread" and re-reads
+
 ## [1.12.4] - 2027-01-01
 
 ### Changed
