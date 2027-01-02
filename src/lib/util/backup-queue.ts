@@ -1118,6 +1118,12 @@ async function processBackup(item: BackupQueueItem, processId: string): Promise<
         includeSidecars = await sendsSidecars();
         stopIfCancelled();
         const credentials = await getUploadWorkerCredentials(provider!, item.seriesTitle);
+        // Beside a page folder that shares names with this volume no archive is deleted
+        // before its PUT, whatever the server is: a mokuro-bunko that did not say so at the
+        // sign-in would take the folder's text along, and it may be of a volume not here.
+        if (item.sidecarOptions.includeSidecars && !includeSidecars) {
+          credentials.webdavReplacesInPlace = true;
+        }
         // After the credentials: MEGA brings an old tree up to date for them.
         await keepCloudCopy();
 

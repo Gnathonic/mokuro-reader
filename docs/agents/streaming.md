@@ -383,7 +383,9 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
 - The count belongs to ONE finish (`FINISH_FIELDS`): a finish without it was of the whole volume and never gets one, one of
   more pages keeps its own, and whatever copies or merges a finish takes it along. Of two copies of one finish the lower
   count holds, and none beats both. Known limits: an app from before it drops the field, so a finish that went through one
-  may stay. A device that still shows only the part, and comes to its end after another one read the whole, has the
+  may stay. "Restart series" archives a date without its count: one of a part, restarted before the grown folder was
+  opened, stays in the goals. Don't drop that date: of a whole folder of images it is a real one, and looks the same.
+  A device that still shows only the part, and comes to its end after another one read the whole, has the
   newer finish: it wins, and is taken back when the folder is listed.
 - A sideways strip that is moved by hand to the end of a streamed volume reports the last page or the one before it,
   whatever their shapes (`detectPageToTheEnd`, `page-detection.ts`). Its middle does not: a last page wider than two
@@ -445,8 +447,9 @@ Whose an archive, main, cover or layer is, and every collision, overwrite and re
   only into the list of the `session()` its upload began in: a sign-in can fall into the upload or into that listing.
 - The text and cover go up before the archive and not again, so its upload must not take them away. A mokuro-bunko
   deletes them with an archive (from 0.5.0 the text of a page folder `Vol 1.5` too, as a layer of `Vol 1`): there the
-  upload core never deletes before a PUT (`webdavReplacesInPlace`, `cloud-sync.md`). A plain server deletes the
-  archive alone.
+  upload core never deletes before a PUT (`webdavReplacesInPlace`, `cloud-sync.md`). One that gave no answer at
+  sign-in passes for a plain server, so a backup beside such a page folder sets that flag for any server. Sending
+  again what was lost (`replacedByDelete`) would not do here: the folder's text may be of a volume not on this device.
 
 **Installing a page folder** (`util/page-folder-download.ts`, `download-queue.ts`, `download-volume-repair.ts`).
 

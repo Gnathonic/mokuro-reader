@@ -56,6 +56,8 @@ class OldBunko {
   /** Library path to body. */
   files = new Map<string, string>();
   requests: string[] = [];
+  /** Does it say at sign-in that it is a mokuro-bunko? */
+  saysWhoItIs = true;
   /** Runs before a PUT is applied; a number refuses it. */
   onPut: (path: string) => number | void = () => {};
   private server?: Server;
@@ -99,7 +101,7 @@ class OldBunko {
   }
 
   private answer(method: string, path: string, depth: string, body: Buffer): [number, string?] {
-    if (path === 'login/api/me') return [200, ME];
+    if (path === 'login/api/me') return this.saysWhoItIs ? [200, ME] : [503];
     if (method === 'PUT' || method === 'DELETE') this.requests.push(`${method} ${path}`);
     switch (method) {
       case 'PROPFIND':
@@ -322,3 +324,19 @@ describe.each([
     expect(replaced(made)).toEqual([]);
   });
 });
+
+it.each([
+  ['its own', ['S/Vol 1/001.jpg']],
+  ['"Vol 1.5", whose text reads as a layer of it', ['S/Vol 1.5/001.jpg', 'S/Vol 1.5.mokuro']]
+])(
+  'a backup deletes no archive beside a page folder, %s, on a server that did not say what it is',
+  async (_which, folder) => {
+    server.saysWhoItIs = false;
+    const paths = [...filesOf('Vol 1'), ...folder];
+    await backUp('Vol 1', paths);
+    expect(missing(paths)).toEqual([]);
+    expect(replaced(['S/Vol 1.cbz', 'S/Vol 1.gcv.mokuro', ...folder])).toEqual(['S/Vol 1.cbz']);
+    expect(server.requests).not.toContain('DELETE S/Vol 1.cbz');
+    expect(ui.notify.mock.calls).toEqual(BACKED_UP('Vol 1'));
+  }
+);
