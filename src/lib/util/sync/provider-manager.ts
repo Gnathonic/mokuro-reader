@@ -140,6 +140,12 @@ class ProviderManager {
       }
     }
 
+    // Drive may have been left without a logout (its token ran out): what this
+    // device saved of it goes all the same.
+    if (provider.type !== 'google-drive') {
+      void import('./providers/google-drive/saved-listing').then((m) => m.forgetSavedListing());
+    }
+
     // Set THE provider
     this.currentProvider = provider;
 

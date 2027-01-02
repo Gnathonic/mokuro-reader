@@ -100,8 +100,9 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   `files.get`, not-owned and trashed files leave, a receipt newer than the feed is kept, our
   own write's echo changes nothing (same map identity → `'unchanged'`, no re-emit), and a
   same-name folder collision starts the dedup. No position (never listed / account switch /
-  refused token), a failed feed read, more than `MAX_CHANGE_PAGES` (13) pages, a removed
-  reader folder, or a full listing over `CHANGE_FEED_MAX_AGE_MS` (24 h) → `'reset'`: a full
+  refused token), a failed feed read, more than `changePageLimit` pages (Google gives at
+  most 50 changes per page, and 460 files per listing page), a removed
+  reader folder, or a last walk over `CHANGE_FEED_MAX_AGE_MS` (7 days) → `'reset'`: a full
   fetch. Only a 401 from `changes.*` is auth: rethrown, never followed by a full fetch
   (that would start the re-auth twice). Any other HTTP status — a 403 the general rule
   would call auth, a 5xx or rate limit past its retries — is "feed unavailable"
@@ -111,9 +112,46 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   never toggles `fetching`/`loaded`. It runs at the top of
   `runProviderSync` (Drive only, before volume data), and metadata writers'
   `ensureFreshCloudListing` takes it via `fetchAllCloudVolumes({ fromChangeFeed: true })`
-  once the cache is loaded; the backup run's single post-run listing stays. Unverified
-  without a real account: whether `drive.file` scope shows another device's writes and
-  folder moves in the feed — the full-fetch fallback covers any feed failure.
+  once the cache is loaded; the backup run's single post-run listing stays. Measured on a real
+  account: under `drive.file` the feed shows what another device wrote, renamed, moved,
+  trashed, restored and deleted, 1 to 3 s after the write.
+- **The listing is saved between visits** (`saved-listing.ts`, its own IndexedDB database
+  `mokuro_drive_listing`). It holds Drive's OWN rows (the listing's fields, by file id), the
+  feed position they belong to, when the account was last walked, and whose account it is
+  (`about.user.permissionId`, `driveApiClient.getAccountId`). Never the cache map, a receipt, a
+  path or the reader folder: those are derived anew. `fetchAllCloudVolumes({ remembered: true })`
+  (app start, Connect, after a re-auth) loads it, adds the changes since (`applyChanges`) and puts
+  the result through the SAME `installListing` as a walk. Rules:
+  - Nothing is published, and `isLoaded()` stays false, before the changes are in. Never publish
+    saved rows by themselves: deletes, renames, badges and uploads trust a loaded listing.
+  - Anything in doubt is a walk: no, incomplete or damaged rows, another account, format or Google
+    client, a refused position, too many pages, a failed request, a last walk over 7 days ago.
+    Google answers a position from beyond the end of the log with "nothing changed", not an
+    error: the record is sealed, and a new position behind the saved one is a walk too.
+  - `applyChanges` must equal a fresh listing. A trashed or deleted folder takes what was in it
+    along; what the feed calls live stays (a folder moved INTO a trashed one is not trashed); a
+    folder that changed is looked into with `files.list`, one folder at a time when the grouped
+    query answers nothing. `saved-listing.test.ts` plays random histories against a model of
+    Drive built from measurements; extend the model before changing the rule.
+  - A library in a folder the app cannot see (made on the website) or that is not the user's is
+    never saved (`unseenParents`): what happens to such a folder is not surely in the feed.
+  - Rows and position are written in one transaction, and changes only onto the listing they were
+    read for (two tabs). Explicit refreshes, renames and the end of a backup run still walk, and
+    each walk replaces what is saved, under a position 50 entries before its own (`files.list` may
+    trail a write). Signing out, or connecting another provider, drops it. A tab notes the device's count of sign-outs when it connects, and every write asks
+    inside its transaction whether that still holds (`maySave`): another tab cannot save it again.
+  - In a running session the cache is newer than anything saved: `fetchRemembered` then only reads
+    the feed, or walks when the account is not known to be the same one.
+  - **A re-auth may choose another account, and Drive takes the old one's feed position without an
+    error.** So a walk asks whose account it is before and after, and a feed batch is applied only
+    when the answer is the account the cache is of. Another one: `dropOtherAccount` first clears
+    the cache and all else held of the last account (`forgetter`), then lists.
+  - Background work here (`checkListing`, `lookAgain`) never runs on an expired token: it must not
+    bring up a sign-in.
+  - A walk over a day old is checked by another one in the background (`checkListing`, a minute
+    after the start, or at the next feed read): nothing waits for it, `isFetching` stays false. It
+    reads the changes since its walk began and installs both in one swap; the walk alone would take
+    back what the feed brought meanwhile.
 
 **Provider status is published, never polled.** The navbar's reconnect banner, the cloud
 screen and every read-only gate read `providerManager.status`, which moves only when
@@ -302,7 +340,7 @@ sent fails the upload too.
   (`linkLateNodes`), else a binned folder looks live. Trashed files still count against the
   account, and the storage-full wording says so.
 - **Restored from Drive's trash:** when the change feed reports only the
-  folder, its files stay missing until the next full listing.
+  folder, its files stay missing until the next start or full listing.
 - **Bunko merges, the reader steps aside.** Before each pass
   (`runDeduplication`, `mega-cache.ts` / `drive-files-cache.ts`) the cache
   re-reads the marker (`refreshCloudBunkoMarker`) and skips the pass while

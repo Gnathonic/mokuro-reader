@@ -35,7 +35,7 @@ import { googleDriveProvider } from './google-drive-provider';
 import {
   CHANGE_FEED_MAX_AGE_MS,
   FULL_LISTING_REUSE_MS,
-  MAX_CHANGE_PAGES,
+  MIN_CHANGE_PAGES,
   driveFilesCache
 } from './drive-files-cache';
 import { uploadCacheEntry, type CacheAddMetadata } from '../../cloud-cache-interface';
@@ -158,7 +158,7 @@ describe('driveFilesCache change feed (#288)', () => {
     expect(api.listChanges).toHaveBeenCalledWith(
       'token-1',
       expect.stringContaining('ownedByMe'),
-      MAX_CHANGE_PAGES
+      MIN_CHANGE_PAGES
     );
     expect(api.listFiles).not.toHaveBeenCalled();
     expect(get(driveFilesCache.store)).toBe(before);
@@ -532,7 +532,7 @@ describe('driveFilesCache change feed (#288)', () => {
     expect(api.listChanges).toHaveBeenLastCalledWith(
       'token-fresh',
       expect.any(String),
-      MAX_CHANGE_PAGES
+      MIN_CHANGE_PAGES
     );
   });
 
@@ -750,7 +750,7 @@ describe('driveFilesCache change feed (#288)', () => {
       expect(api.listFiles).toHaveBeenCalledTimes(1);
     });
 
-    it('when the last full listing is over a day old', async () => {
+    it('when the last full listing is too old', async () => {
       const now = Date.now();
       vi.spyOn(Date, 'now').mockReturnValue(now + CHANGE_FEED_MAX_AGE_MS + 1);
 
@@ -855,7 +855,7 @@ describe('driveFilesCache change feed (#288)', () => {
       expect(api.listChanges).toHaveBeenLastCalledWith(
         'token-after',
         expect.any(String),
-        MAX_CHANGE_PAGES
+        MIN_CHANGE_PAGES
       );
       expect(api.listFiles).toHaveBeenCalledTimes(1);
     });
@@ -877,7 +877,7 @@ describe('driveFilesCache change feed (#288)', () => {
       expect(api.listChanges).toHaveBeenLastCalledWith(
         'token-1',
         expect.any(String),
-        MAX_CHANGE_PAGES
+        MIN_CHANGE_PAGES
       );
       expect(api.listFiles).toHaveBeenCalledTimes(1);
     });

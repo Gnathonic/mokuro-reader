@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Faster Google Drive sync when reopening the app
+
 ### Fixed
 
 - Fixed small files failing to sync on some WebDAV servers

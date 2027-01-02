@@ -8,6 +8,7 @@ vi.mock('./token-manager', () => ({
     reAuthenticate: vi.fn(),
     clearToken: vi.fn(),
     initTokenClient: vi.fn(async () => {}),
+    getTimeUntilExpiry: vi.fn((): number | null => 3_600_000),
     token: { subscribe: (cb: (v: string) => void) => (cb(tk.value), () => {}) }
   }
 }));
@@ -679,5 +680,58 @@ describe('driveApiClient change feed (changes.getStartPageToken / changes.list)'
     expect(isDriveAuthFailure(error)).toBe(false);
     expect(error.feedUnavailable).toBeUndefined();
     expect(tokenManager.reAuthenticate).not.toHaveBeenCalled();
+  });
+});
+
+describe('whose account it is', () => {
+  const get = vi.fn();
+  beforeEach(() => {
+    get.mockReset();
+    get.mockResolvedValue({ result: { user: { permissionId: 'me' } } });
+    (globalThis as { gapi?: unknown }).gapi = { client: { drive: { about: { get } } } };
+    vi.mocked(tokenManager.reAuthenticate).mockClear();
+    localStorage.setItem('gdrive_has_authenticated', 'true');
+  });
+  afterEach(() => {
+    tk.value = 'TOKEN';
+    delete (globalThis as { gapi?: unknown }).gapi;
+    localStorage.clear();
+  });
+
+  it('is asked once per token', async () => {
+    tk.value = 'ACCOUNT-1';
+    await expect(driveApiClient.getAccountId()).resolves.toBe('me');
+    await expect(driveApiClient.getAccountId()).resolves.toBe('me');
+    expect(get).toHaveBeenCalledTimes(1);
+    tk.value = 'ACCOUNT-2';
+    get.mockResolvedValue({ result: { user: { permissionId: 'else' } } });
+    await expect(driveApiClient.getAccountId()).resolves.toBe('else');
+  });
+
+  it('is asked again when the token changes during the answer', async () => {
+    tk.value = 'ACCOUNT-3';
+    get.mockImplementationOnce(async () => {
+      tk.value = 'ACCOUNT-4';
+      return { result: { user: { permissionId: 'me' } } };
+    });
+    get.mockResolvedValue({ result: { user: { permissionId: 'else' } } });
+    await expect(driveApiClient.getAccountId()).resolves.toBe('else');
+  });
+
+  it('is not asked after a sign-out, which would bring up a sign-in', async () => {
+    tk.value = '';
+    const error = await driveApiClient.getAccountId().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(isDriveAuthFailure(error)).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+    expect(tokenManager.reAuthenticate).not.toHaveBeenCalled();
+  });
+
+  it('background work needs a token that lasts, and a device still signed in', () => {
+    expect(driveApiClient.tokenLasts()).toBe(true);
+    vi.mocked(tokenManager.getTimeUntilExpiry).mockReturnValueOnce(60_000);
+    expect(driveApiClient.tokenLasts()).toBe(false);
+    localStorage.removeItem('gdrive_has_authenticated'); // another tab signed out
+    expect(driveApiClient.tokenLasts()).toBe(false);
   });
 });

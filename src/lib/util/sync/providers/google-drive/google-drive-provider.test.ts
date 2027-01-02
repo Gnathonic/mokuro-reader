@@ -38,6 +38,7 @@ vi.mock('#lib/util/sync/providers/google-drive/api-client.js', () => ({
 }));
 vi.mock('#lib/util/sync/providers/google-drive/drive-files-cache.js', () => ({
   driveFilesCache: {
+    forgetSaved: vi.fn(async () => {}),
     getReaderFolderId: vi.fn(async () => 'reader-root'),
     setReaderFolderId: vi.fn(),
     pickReaderFolder: vi.fn(async () => ({ id: null, topLevelKnown: true })),

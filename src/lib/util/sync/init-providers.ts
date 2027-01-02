@@ -160,7 +160,7 @@ export async function initializeProviders(): Promise<void> {
     if (shouldFetch) {
       console.log(`📦 Populating cloud cache from ${currentProvider.type}...`);
       try {
-        await unifiedCloudManager.fetchAllCloudVolumes();
+        await unifiedCloudManager.fetchAllCloudVolumes({ remembered: true });
         console.log('✅ Cloud cache populated on app startup');
 
         // Sync progress after cache is populated

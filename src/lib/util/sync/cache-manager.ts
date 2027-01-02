@@ -203,10 +203,20 @@ class CacheManager {
   /**
    * Fetch fresh data from the active provider
    */
-  async fetchAll(): Promise<void> {
-    if (this.activeCache) {
+  async fetchAll(options?: { remembered?: boolean }): Promise<void> {
+    if (options?.remembered && this.activeCache?.fetchRemembered) {
+      await this.activeCache.fetchRemembered();
+    } else if (this.activeCache) {
       await this.activeCache.fetch();
     }
+  }
+
+  /** What is held of the signed-in account besides its listing (sign-out, another account). */
+  forgetAccount(): void {
+    clearRootFileMemo();
+    clearCloudPositions();
+    clearVolumeDataDeferred();
+    notListed.set(null);
   }
 
   /**
@@ -218,10 +228,7 @@ class CacheManager {
     }
     // Logout and every cache clear: the root-file memo goes with the listing,
     // and with it what positions.json held and any upload owed to the account.
-    clearRootFileMemo();
-    clearCloudPositions();
-    clearVolumeDataDeferred();
-    notListed.set(null);
+    this.forgetAccount();
     this.activeCache = null;
     this.activeProviderType = null;
     this.activeCacheStore.set(null);

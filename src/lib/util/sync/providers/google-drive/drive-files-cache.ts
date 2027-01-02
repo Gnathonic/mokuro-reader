@@ -11,6 +11,23 @@ import type { DriveChange, DriveFile } from './constants';
 import { HISTORY_FOLDER, isHistoryFileName } from '#lib/reading-history/paths.js';
 import { driveHistoryPath } from './drive-history-path';
 import {
+  LISTING_FIELDS,
+  LISTING_FILTER,
+  SAVED_LISTING_MAX_AGE_MS,
+  applyChanges,
+  childrenQuery,
+  forgetSavedListing,
+  inListingOrder,
+  listingRow,
+  loadSavedListing,
+  noteSignOut,
+  saveChanges,
+  saveListing,
+  signOuts,
+  unseenParents
+} from './saved-listing';
+import {
+  clearCloudBunkoMarkers,
   cloudBunkoMergesDuplicates,
   refreshCloudBunkoMarker
 } from '#lib/catalog/cloud-bunko-marker.js';
@@ -22,7 +39,9 @@ import {
  * 1. Detect backup status by checking if local volume paths exist in Drive (path collision check)
  * 2. Discover remote-only files for download placeholders (future feature)
  *
- * The cache is populated with a single bulk API call and lives only for the session.
+ * The cache is populated from one listing of the whole account and lives only for the
+ * session; the listing itself is saved on the device (`saved-listing.ts`), so the next
+ * session starts from it plus what changed since.
  * It does NOT track local files - only what exists in Google Drive.
  *
  * Implements CloudCache interface for multi-provider architecture compatibility.
@@ -44,21 +63,74 @@ type TopLevelTest = (f: DriveFile) => boolean;
 /** Folder id → its name and (first) parent: what placing a file by its folders needs. */
 type FolderMap = Map<string, { name: string; parent?: string }>;
 
+/** One listing of the whole account, walked now or saved and brought up to date. */
+interface Walk {
+  items: Map<string, DriveFile>;
+  /** Where the change feed resumes; null when Drive gave none. */
+  position: string | null;
+  /** When the walk began. */
+  walkedAt: number;
+  account: string | null;
+  /** {@link DriveFilesCacheManager.signOutsSeen} when the walk began. */
+  seen: string;
+  /** An older position this session resumes from if it edited the cache meanwhile. */
+  olderPosition?: string;
+}
+
 const READER_FOLDER = GOOGLE_DRIVE_CONFIG.FOLDER_NAMES.READER;
 const FOLDER_MIME = GOOGLE_DRIVE_CONFIG.MIME_TYPES.FOLDER;
 
 /**
- * How long the change feed may stand in for a whole-account listing. A
- * safety net, not a schedule: whatever the feed could ever miss (a change it
- * does not report, an entry applied wrong) is corrected at least this often.
+ * How long the change feed stands in for a whole-account listing before the
+ * account is walked again in the background ({@link DriveFilesCacheManager}'s
+ * `checkListing`): whatever the feed could ever miss (a change it does not
+ * report, an entry applied wrong) is corrected about this often, and nobody
+ * waits for it.
  */
-export const CHANGE_FEED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const LISTING_CHECK_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Past this many pages of changes (1,000 each) the log costs more than the
- * listing it would save — a 12,500-file account lists in 13 pages.
+ * How long it may at most: with no check done by then (each one failed, or the
+ * app never stayed open long enough), the next refresh lists in full first.
  */
-export const MAX_CHANGE_PAGES = 13;
+export const CHANGE_FEED_MAX_AGE_MS = SAVED_LISTING_MAX_AGE_MS;
+
+/** A start has its sync and its covers to do first. */
+export const LISTING_CHECK_DELAY_MS = 60_000;
+
+/**
+ * A walk is saved under a position this many entries before its own: should
+ * `files.list` ever trail a write just made, the next start reads that write
+ * from the feed. One page of changes, and reading a change twice is harmless.
+ */
+const POSITION_MARGIN = 50;
+
+/** Google reports a change 2 to 3 s late: a start looks once more after this. */
+export const SECOND_LOOK_MS = 5_000;
+
+/** Storage that hangs must not hold up the listing. */
+export const LOAD_SAVED_TIMEOUT_MS = 3_000;
+
+/** After a check that failed. */
+const LISTING_CHECK_RETRY_MS = 60 * 60 * 1000;
+
+/**
+ * Past this many pages of changes the log is not read to its end: the listing
+ * is the faster way. Measured against Google: the feed gives at most 50
+ * changes per page (~0.22 s) whatever is asked for, the listing at most 460
+ * files (~0.56 s). So the limit grows with the library: about half the time
+ * its listing takes, and never under 13 pages.
+ */
+export const MIN_CHANGE_PAGES = 13;
+export function changePageLimit(files: number): number {
+  return Math.max(MIN_CHANGE_PAGES, Math.ceil((files / 460) * 1.3));
+}
+
+/**
+ * So many files changed in this session, and the saved listing is brought up
+ * to date now: the next start then has few pages of changes to read.
+ */
+const SAVE_AFTER_CHANGES = 300;
 
 /**
  * With no feed to read (no position, or a feed Drive will not serve), a
@@ -75,7 +147,7 @@ export const FULL_LISTING_REUSE_MS = 30_000;
  * trashed or ours (the listing filters on both) and its `version`.
  */
 const CHANGE_FIELDS =
-  'changes(fileId,removed,file(id,name,mimeType,modifiedTime,size,parents,description,trashed,ownedByMe,version))';
+  'changes(fileId,removed,file(id,name,mimeType,modifiedTime,size,parents,description,createdTime,trashed,ownedByMe,version))';
 
 /** Walk bound for a folder's ancestors: the reader's deepest path is three folders. */
 const MAX_FOLDER_DEPTH = 8;
@@ -371,6 +443,12 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   private cacheLoadedStore = writable<boolean>(false);
   private fetchingFlag = false;
   private lastFetchTime: number | null = null;
+  /**
+   * When the account was last walked from end to end; `lastFetchTime` is when
+   * the cache was last known current, by a walk or by a saved listing with its
+   * changes added.
+   */
+  private walkedAt: number | null = null;
   /** How many full listings have arrived. */
   private arrivedListings = 0;
   private readerFolderId: string | null = null;
@@ -402,6 +480,19 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * throwing them away. `null` when no fetch is running — see {@link mutate}.
    */
   private mutationsDuringFetch: CacheMutation[] | null = null;
+  /** The same for a background check's walk ({@link checkListing}). */
+  private mutationsDuringCheck: CacheMutation[] | null = null;
+  private checkRunning = false;
+  private checkTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastCheckAttempt = 0;
+  /** Files the feed reported since the listing was last saved. */
+  private changedSinceSave = new Set<string>();
+  /** This device's sign-outs when this tab connected: after another one it saves nothing more. */
+  private signOutsSeen = signOuts();
+  /** Whose files the cache holds, when Drive said. */
+  private account: string | null = null;
+  /** The save in flight; each waits for the one before. */
+  private saving: Promise<unknown> = Promise.resolve();
   /**
    * Bumped by anything that invalidates the cache outright (`clearCache`,
    * which logout and account switching go through). A fetch that started
@@ -466,8 +557,13 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * function as a result of this function. Every other caller resets the
    * re-entry counter, so an ordinary refresh is never charged for an earlier
    * dedup storm.
+   *
+   * `options.remembered`: the listing this device saved will do, brought up to
+   * date from the change feed first ({@link catchUpSavedListing}); without one
+   * to rely on, the account is walked as ever. Nothing is published, and the
+   * cache does not count as loaded, before the changes are in.
    */
-  async fetchAllFiles(options?: { dedupRefetch?: boolean }): Promise<void> {
+  async fetchAllFiles(options?: { dedupRefetch?: boolean; remembered?: boolean }): Promise<void> {
     if (this.fetchingFlag) {
       console.log('Drive files cache fetch already in progress');
       // Return existing promise to allow callers to wait
@@ -485,174 +581,22 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     // From here until the swap below, every mutation is recorded as well as
     // applied, so the snapshot this fetch is about to take cannot erase the
     // uploads that land while it pages. See `mutate`.
-    this.mutationsDuringFetch = [];
+    const mutations: CacheMutation[] = (this.mutationsDuringFetch = []);
     const startedAtGeneration = this.cacheGeneration;
 
     // Create promise for this fetch operation
     this.fetchPromise = (async () => {
       let shouldDeduplicate = false;
       try {
-        console.log('Fetching all Drive file metadata...');
-
-        // The change feed's position, taken BEFORE the walk: a change made
-        // while it pages is then read again by the next feed (applying it
-        // twice changes nothing), never missed.
-        const startToken = await this.takeStartPageToken();
-
-        // Get only files owned by the user (guarantees edit permissions)
-        // This filters out viewer-only shared files while keeping shared files with edit access that user owns
-        const allItems = await driveApiClient.listFiles(
-          `'me' in owners and trashed=false`,
-          'files(id,name,mimeType,modifiedTime,size,parents,description,createdTime)'
-        );
-        console.log('Found items:', allItems);
-
-        // Count by file type
-        const typeCounts: Record<string, number> = {};
-        const cbzFiles: DriveFile[] = [];
-        const sidecarFiles: DriveFile[] = [];
-        const rootConfigFiles: DriveFile[] = [];
-        const historyFiles: DriveFile[] = [];
-        // id -> name + parent, for paths deeper than one folder (history/<device>/…)
-        const folders: FolderMap = new Map();
-        const foundFolderNames: string[] = [];
-        const readerFolders: DriveFile[] = [];
-        const seenFolderKeys = new Set<string>();
-        let hasDuplicateFolders = false;
-
-        for (const item of allItems) {
-          const ext =
-            item.name && item.name.includes('.')
-              ? item.name.split('.').pop() || 'no-extension'
-              : 'no-extension';
-          typeCounts[ext] = (typeCounts[ext] || 0) + 1;
-
-          if (item.mimeType === FOLDER_MIME) {
-            folders.set(item.id, { name: item.name, parent: item.parents?.[0] });
-            foundFolderNames.push(item.name);
-
-            // Detect duplicate folders in-memory from the listing we already
-            // fetched so `runDeduplication()` can skip its extra full-Drive
-            // `listFolders()` query whenever zero duplicates exist.
-            const parentKey = item.parents?.[0] ?? '';
-            const folderKey = `${parentKey}\u0000${item.name}`;
-            if (seenFolderKeys.has(folderKey)) {
-              hasDuplicateFolders = true;
-            } else {
-              seenFolderKeys.add(folderKey);
-            }
-
-            if (item.name === READER_FOLDER) {
-              readerFolders.push(item);
-            }
-            continue;
-          }
-          const kind = fileKind(item);
-          if (kind === 'archive') cbzFiles.push(item);
-          else if (kind === 'history') historyFiles.push(item);
-          else if (kind === 'sidecar') sidecarFiles.push(item);
-          else if (kind === 'root-config') rootConfigFiles.push(item);
-        }
-
-        // Log warning if duplicates found
-        const volumeDataCount = rootConfigFiles.filter(
-          (file) => file.name.toLowerCase() === GOOGLE_DRIVE_CONFIG.FILE_NAMES.VOLUME_DATA
-        ).length;
-        if (volumeDataCount > 1) {
-          console.warn(
-            `Found ${volumeDataCount} volume-data.json files - duplicates will be merged and cleaned up during sync`
-          );
-        }
-
-        console.log('File type counts:', typeCounts);
-        console.log(
-          `Found ${cbzFiles.length} .cbz files, ${sidecarFiles.length} sidecar files and ${folders.size} folders`
-        );
-        console.log('Folder names:', foundFolderNames);
-
-        // Build cache from files using the folder map (see `placeFile`, the
-        // rule the change feed applies too). Archives and sidecars first, then
-        // root config, then history: the order entries had before the rule
-        // was shared, so `get()`'s first-of-duplicates pick is unchanged.
-        const cacheMap = new Map<string, DriveFileMetadata[]>();
-        for (const file of [...cbzFiles, ...sidecarFiles, ...rootConfigFiles, ...historyFiles]) {
-          const placed = placeFile(file, folders);
-          if (!placed) continue;
-          const existing = cacheMap.get(placed.key);
-          if (existing) existing.push(placed.entry);
-          else cacheMap.set(placed.key, [placed.entry]);
-        }
-
-        console.log(
-          `Cached ${cbzFiles.length} .cbz files, ${sidecarFiles.length} sidecar files and ${rootConfigFiles.length} root config file(s)`
-        );
-        // Chosen before the swap below, and kept only if the account is still
-        // this one: the choice may ask Drive for My Drive's id.
-        const { id: readerFolderId } = await this.pickReaderFolder(
-          readerFolders,
-          new Set(allItems.map((item) => item.id))
-        );
-        // IDENTITY IS A SIGNAL, so do not spend it on a listing that did not
-        // change. `catalog/index.ts`'s `volumesWithPlaceholders` decides
-        // whether to re-mint EVERY placeholder object by comparing the
-        // cloud-files Map by reference (`lastPlaceholderInputs.cloudFiles !==
-        // $cloudFiles`) — that identity check is its documented contract and
-        // the reason a cover landing no longer re-derives the catalog. A
-        // brand-new Map after a fetch that found exactly the same files
-        // therefore re-mints thousands of placeholders for nothing, and every
-        // re-minted bare placeholder is re-resolved by `cover-service.ts`,
-        // which schedules another `series.json` write, which (before
-        // `ScheduleOptions.fromCloudListing`) fetched the whole account
-        // again. Publishing the SAME Map when nothing moved cuts that at the
-        // source, for every consumer rather than one.
-        //
-        // ATOMIC SWAP. `cacheMap` was built entirely off to the side — no
-        // subscriber has seen a half-assembled listing — and it is installed
-        // here in ONE `set`, with two corrections applied first:
-        //
-        // 1. Mutations that landed WHILE this fetch was paging are replayed
-        //    on top, so an upload made during the fetch survives it (see
-        //    `mutate` for why erasing them does not stay erased).
-        // 2. A `clearCache()` during the fetch wins outright. It means the
-        //    account went away (logout, or a switch to another provider);
-        //    publishing the old account's listing over the empty cache would
-        //    hand every consumer files it must not see.
-        if (this.cacheGeneration !== startedAtGeneration) {
-          console.log('Drive files cache was cleared mid-fetch; discarding this listing');
-          return;
-        }
-        if (readerFolderId) {
-          this.readerFolderId = readerFolderId;
-          console.log('Found mokuro-reader folder ID:', readerFolderId);
-        }
-        this.readerFolderIds = readerFolders.map((f) => f.id);
-        // The feed resumes from this listing: its folders, and the position
-        // taken before it began.
-        this.folders = folders;
-        this.changesToken = startToken;
-        this.changesTokenGeneration = startedAtGeneration;
-        const replayed = (this.mutationsDuringFetch ?? []).reduce(
-          (map, fn) => fn(map),
-          cacheMap as Map<string, DriveFileMetadata[]>
-        );
-        this.mutationsDuringFetch = null;
-        // Compared against the STATE (which already holds the replayed
-        // mutations), not the published side: when they agree, the listing
-        // brought nothing the state didn't know.
-        const previous = this.cache.read();
-        if (!sameCacheMap(previous, replayed)) {
-          this.cache.set(replayed);
-        } else {
-          // The listing changed nothing — but mutations may still be riding
-          // the coalescing timer, and "a fetch completed" is the moment
-          // consumers wait on. Publish them now; a no-op (identity
-          // preserved) when nothing is pending.
-          this.cache.flush();
-        }
-        this.lastFetchTime = Date.now();
-        this.arrivedListings++;
-        this.cacheLoadedStore.set(true);
-        shouldDeduplicate = hasDuplicateFolders || readerFolders.length > 1;
+        const saved = options?.remembered ? await this.catchUpSavedListing() : null;
+        if (this.cacheGeneration !== startedAtGeneration) return;
+        const walk = saved ?? (await this.walkAccount());
+        const installed = await this.installListing(walk, mutations, startedAtGeneration);
+        if (!installed) return;
+        shouldDeduplicate = installed.duplicates;
+        if (saved) this.lookAgain(startedAtGeneration);
+        if (saved) this.scheduleCheck(LISTING_CHECK_DELAY_MS);
+        else void this.saveWalk(walk);
       } catch (error) {
         console.error('Failed to fetch Drive files cache:', error);
         console.error('Error details:', error);
@@ -662,28 +606,481 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         }
         // Don't clear cache on error, keep stale data
       } finally {
-        this.mutationsDuringFetch = null;
-        this.fetchingFlag = false;
-        this.isFetchingStore.set(false);
-        this.fetchPromise = null;
+        // Cleared meanwhile: what is there now belongs to another listing.
+        if (this.cacheGeneration === startedAtGeneration) {
+          this.mutationsDuringFetch = null;
+          this.fetchingFlag = false;
+          this.isFetchingStore.set(false);
+          this.fetchPromise = null;
+        }
 
         // Only run folder deduplication if the listing we just fetched actually
         // contains duplicate folders — avoids a redundant full-Drive paged
         // `listFolders()` query on every clean startup.
-        if (shouldDeduplicate) {
-          this.runDeduplication();
-        } else if (this.readerFolderId) {
-          const readerFolderId = this.readerFolderId;
-          void import('./google-drive-provider').then(({ googleDriveProvider }) => {
-            if (googleDriveProvider.isAuthenticated()) {
-              googleDriveProvider.adoptListedReaderFolder(readerFolderId);
-            }
-          });
-        }
+        if (this.cacheGeneration === startedAtGeneration) this.afterListing(shouldDeduplicate);
       }
     })();
 
     return this.fetchPromise;
+  }
+
+  /** Merge duplicate folders if the listing has any; else hand the provider its write root. */
+  private afterListing(duplicates: boolean): void {
+    if (duplicates) {
+      this.runDeduplication();
+    } else if (this.readerFolderId) {
+      const readerFolderId = this.readerFolderId;
+      void import('./google-drive-provider').then(({ googleDriveProvider }) => {
+        if (googleDriveProvider.isAuthenticated()) {
+          googleDriveProvider.adoptListedReaderFolder(readerFolderId);
+        }
+      });
+    }
+  }
+
+  /**
+   * Walk the whole account (`files.list`), with the feed's position from before
+   * it. Throws when another account signed in meanwhile: the pages may be of both.
+   */
+  private async walkAccount(): Promise<Walk> {
+    console.log('Fetching all Drive file metadata...');
+    const seen = this.signOutsSeen;
+    // Asked before the position and after the last page: the same answer covers both.
+    const before = await this.accountNow();
+    // The change feed's position, taken BEFORE the walk: a change made
+    // while it pages is then read again by the next feed (applying it
+    // twice changes nothing), never missed.
+    const position = await this.takeStartPageToken();
+    const walkedAt = Date.now();
+    // Get only files owned by the user (guarantees edit permissions)
+    // This filters out viewer-only shared files while keeping shared files with edit access that user owns
+    const rows = await driveApiClient.listFiles(LISTING_FILTER, `files(${LISTING_FIELDS})`);
+    console.log('Found items:', rows.length);
+    // By id: a file that changes while the walk pages may be listed twice.
+    const items = new Map(rows.map((row) => [row.id, listingRow(row)]));
+    const after = await this.accountNow();
+    if (before && after && before !== after) {
+      throw new Error('Another Google account signed in while Drive was listed');
+    }
+    return { items, position, walkedAt, account: before && after, seen };
+  }
+
+  /**
+   * Make one listing of the whole account the cache, in one swap. The one way
+   * in for a walk, a saved listing with its changes added, and a background
+   * check alike, so all three make the same of the same files. `mutations`:
+   * this app's own edits since the listing began, put on top again. Null when
+   * the account went away meanwhile (or `stillWanted` says no): nothing done.
+   */
+  private async installListing(
+    { items, position, walkedAt, account, olderPosition }: Walk,
+    mutations: CacheMutation[],
+    generation: number,
+    stillWanted?: () => boolean
+  ): Promise<{ duplicates: boolean; changed: boolean } | null> {
+    const allItems = inListingOrder(items.values());
+    // Count by file type
+    const typeCounts: Record<string, number> = {};
+    const cbzFiles: DriveFile[] = [];
+    const sidecarFiles: DriveFile[] = [];
+    const rootConfigFiles: DriveFile[] = [];
+    const historyFiles: DriveFile[] = [];
+    // id -> name + parent, for paths deeper than one folder (history/<device>/…)
+    const folders: FolderMap = new Map();
+    const foundFolderNames: string[] = [];
+    const readerFolders: DriveFile[] = [];
+    const seenFolderKeys = new Set<string>();
+    let hasDuplicateFolders = false;
+
+    for (const item of allItems) {
+      const ext =
+        item.name && item.name.includes('.')
+          ? item.name.split('.').pop() || 'no-extension'
+          : 'no-extension';
+      typeCounts[ext] = (typeCounts[ext] || 0) + 1;
+
+      if (item.mimeType === FOLDER_MIME) {
+        folders.set(item.id, { name: item.name, parent: item.parents?.[0] });
+        foundFolderNames.push(item.name);
+
+        // Detect duplicate folders in-memory from the listing we already
+        // fetched so `runDeduplication()` can skip its extra full-Drive
+        // `listFolders()` query whenever zero duplicates exist.
+        const parentKey = item.parents?.[0] ?? '';
+        const folderKey = `${parentKey}\u0000${item.name}`;
+        if (seenFolderKeys.has(folderKey)) {
+          hasDuplicateFolders = true;
+        } else {
+          seenFolderKeys.add(folderKey);
+        }
+
+        if (item.name === READER_FOLDER) {
+          readerFolders.push(item);
+        }
+        continue;
+      }
+      const kind = fileKind(item);
+      if (kind === 'archive') cbzFiles.push(item);
+      else if (kind === 'history') historyFiles.push(item);
+      else if (kind === 'sidecar') sidecarFiles.push(item);
+      else if (kind === 'root-config') rootConfigFiles.push(item);
+    }
+
+    // Log warning if duplicates found
+    const volumeDataCount = rootConfigFiles.filter(
+      (file) => file.name.toLowerCase() === GOOGLE_DRIVE_CONFIG.FILE_NAMES.VOLUME_DATA
+    ).length;
+    if (volumeDataCount > 1) {
+      console.warn(
+        `Found ${volumeDataCount} volume-data.json files - duplicates will be merged and cleaned up during sync`
+      );
+    }
+
+    console.log('File type counts:', typeCounts);
+    console.log(
+      `Found ${cbzFiles.length} .cbz files, ${sidecarFiles.length} sidecar files and ${folders.size} folders`
+    );
+    console.log('Folder names:', foundFolderNames);
+
+    // Build cache from files using the folder map (see `placeFile`, the
+    // rule the change feed applies too). Archives and sidecars first, then
+    // root config, then history: the order entries had before the rule
+    // was shared, so `get()`'s first-of-duplicates pick is unchanged.
+    const cacheMap = new Map<string, DriveFileMetadata[]>();
+    for (const file of [...cbzFiles, ...sidecarFiles, ...rootConfigFiles, ...historyFiles]) {
+      const placed = placeFile(file, folders);
+      if (!placed) continue;
+      const existing = cacheMap.get(placed.key);
+      if (existing) existing.push(placed.entry);
+      else cacheMap.set(placed.key, [placed.entry]);
+    }
+
+    console.log(
+      `Cached ${cbzFiles.length} .cbz files, ${sidecarFiles.length} sidecar files and ${rootConfigFiles.length} root config file(s)`
+    );
+    if (account !== this.account) this.forgetMyDrive();
+    // Another account, or perhaps another: Drive did not say.
+    const forget = this.account && account !== this.account ? await this.forgetter() : null;
+    // Chosen before the swap below, and kept only if the account is still
+    // this one: the choice may ask Drive for My Drive's id.
+    const { id: readerFolderId } = await this.pickReaderFolder(
+      readerFolders,
+      new Set(allItems.map((item) => item.id))
+    );
+    // IDENTITY IS A SIGNAL, so do not spend it on a listing that did not
+    // change. `catalog/index.ts`'s `volumesWithPlaceholders` decides
+    // whether to re-mint EVERY placeholder object by comparing the
+    // cloud-files Map by reference (`lastPlaceholderInputs.cloudFiles !==
+    // $cloudFiles`) — that identity check is its documented contract and
+    // the reason a cover landing no longer re-derives the catalog. A
+    // brand-new Map after a fetch that found exactly the same files
+    // therefore re-mints thousands of placeholders for nothing, and every
+    // re-minted bare placeholder is re-resolved by `cover-service.ts`,
+    // which schedules another `series.json` write, which (before
+    // `ScheduleOptions.fromCloudListing`) fetched the whole account
+    // again. Publishing the SAME Map when nothing moved cuts that at the
+    // source, for every consumer rather than one.
+    //
+    // ATOMIC SWAP. `cacheMap` was built entirely off to the side — no
+    // subscriber has seen a half-assembled listing — and it is installed
+    // here in ONE `set`, with two corrections applied first:
+    //
+    // 1. Mutations that landed WHILE this fetch was paging are replayed
+    //    on top, so an upload made during the fetch survives it (see
+    //    `mutate` for why erasing them does not stay erased).
+    // 2. A `clearCache()` during the fetch wins outright. It means the
+    //    account went away (logout, or a switch to another provider);
+    //    publishing the old account's listing over the empty cache would
+    //    hand every consumer files it must not see.
+    if (this.cacheGeneration !== generation || (stillWanted && !stillWanted())) {
+      console.log('Drive files cache was cleared mid-fetch; discarding this listing');
+      return null;
+    }
+    if (forget) {
+      forget();
+      this.readerFolderId = null;
+    }
+    if (readerFolderId) {
+      this.readerFolderId = readerFolderId;
+      console.log('Found mokuro-reader folder ID:', readerFolderId);
+    }
+    this.readerFolderIds = readerFolders.map((f) => f.id);
+    // The feed resumes from this listing: its folders, and the position
+    // taken before it began.
+    this.folders = folders;
+    // An edit of this app's on top may hide a newer state the changes already
+    // brought: from the older position the next feed read brings it again.
+    this.changesToken = (mutations.length > 0 && olderPosition) || position;
+    this.changesTokenGeneration = generation;
+    const replayed = mutations.reduce(
+      (map, fn) => fn(map),
+      cacheMap as Map<string, DriveFileMetadata[]>
+    );
+    // Compared against the STATE (which already holds the replayed
+    // mutations), not the published side: when they agree, the listing
+    // brought nothing the state didn't know.
+    const previous = this.cache.read();
+    if (!sameCacheMap(previous, replayed)) {
+      this.cache.set(replayed);
+    } else {
+      // The listing changed nothing — but mutations may still be riding
+      // the coalescing timer, and "a fetch completed" is the moment
+      // consumers wait on. Publish them now; a no-op (identity
+      // preserved) when nothing is pending.
+      this.cache.flush();
+    }
+    this.lastFetchTime = Date.now();
+    this.walkedAt = walkedAt;
+    this.account = account;
+    this.arrivedListings++;
+    this.cacheLoadedStore.set(true);
+    return {
+      duplicates: hasDuplicateFolders || readerFolders.length > 1,
+      changed: this.cache.read() !== previous
+    };
+  }
+
+  /** My Drive's id and what was learnt with it are one account's. */
+  private forgetMyDrive(): void {
+    this.myDriveRootId = null;
+    this.notTopLevel.clear();
+    this.topLevelPromise = null;
+  }
+
+  /** What forgets all that was learnt of the last account outside this cache, as a sign-out does. */
+  private async forgetter(): Promise<() => void> {
+    const { googleDriveProvider } = await import('./google-drive-provider');
+    const { cacheManager } = await import('../../cache-manager');
+    return () => {
+      googleDriveProvider.forgetAccount();
+      cacheManager.forgetAccount();
+      clearCloudBunkoMarkers();
+    };
+  }
+
+  /**
+   * Another account is signed in than the cache is of: nothing of the last one
+   * may stay, least of all when the new one cannot be listed right now.
+   */
+  private async dropOtherAccount(): Promise<void> {
+    const generation = this.cacheGeneration;
+    const forget = await this.forgetter();
+    if (generation !== this.cacheGeneration) return;
+    console.log('[DriveCache] Another Google account is signed in; dropping the last one');
+    forget();
+    this.clearCache();
+  }
+
+  /** The signed-in account's id, or null when Drive would not say. Throws an auth failure. */
+  private async accountNow(): Promise<string | null> {
+    try {
+      return await driveApiClient.getAccountId();
+    } catch (error) {
+      if (isDriveAuthFailure(error)) throw error;
+      console.warn('[DriveCache] Could not ask whose account this is:', error);
+      return null;
+    }
+  }
+
+  /**
+   * The listing this device saved, brought up to date from the change feed;
+   * null when the account has to be walked: nothing saved, another account,
+   * a position Drive refuses, a log too long to be cheaper, any failure. Only
+   * an auth failure is thrown, as the walk would fail the same way.
+   */
+  private async catchUpSavedListing(): Promise<Walk | null> {
+    if (this.feedUnavailable) return null;
+    const seen = this.signOutsSeen;
+    const saved = await Promise.race([
+      loadSavedListing(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), LOAD_SAVED_TIMEOUT_MS))
+    ]);
+    if (!saved) return null;
+    let feed: Awaited<ReturnType<typeof driveApiClient.listChanges>>;
+    try {
+      // A position says nothing about whose it is, so the account comes first.
+      if ((await driveApiClient.getAccountId()) !== saved.account) {
+        console.log("[DriveCache] The saved listing is another account's; listing in full");
+        return null;
+      }
+      const pageLimit = changePageLimit(saved.items.size);
+      feed = await driveApiClient.listChanges(saved.position, CHANGE_FIELDS, pageLimit);
+    } catch (error) {
+      if (isDriveAuthFailure(error)) throw error;
+      this.noteFeedFailure(error);
+      console.warn('[DriveCache] The saved listing is not used:', error);
+      return null;
+    }
+    if (!feed) {
+      console.log('[DriveCache] Too much changed since the saved listing; listing in full');
+      return null;
+    }
+    try {
+      const { changes, newStartPageToken: position } = feed;
+      // Drive takes a position from beyond the log's end for "nothing changed".
+      if (Number(position) < Number(saved.position)) {
+        console.warn('[DriveCache] The saved position is ahead of the change log; listing in full');
+        return null;
+      }
+      const items = await this.withChanges(saved.items, changes);
+      for (const parent of unseenParents(items)) {
+        if (parent === saved.root) continue;
+        console.log('[DriveCache] A folder this app cannot see holds listed ones; listing in full');
+        return null;
+      }
+      // Still the same account after the last request.
+      if ((await driveApiClient.getAccountId()) !== saved.account) return null;
+      this.changedSinceSave.clear();
+      this.save(() => saveChanges(saved, { position, items }, seen));
+      console.log(
+        `[DriveCache] Saved listing: ${items.size} items, ${changes.length} changes since`
+      );
+      return {
+        items,
+        position,
+        walkedAt: saved.walkedAt,
+        account: saved.account,
+        seen,
+        olderPosition: saved.position
+      };
+    } catch (error) {
+      if (isDriveAuthFailure(error)) throw error;
+      console.warn('[DriveCache] The saved listing could not be brought up to date:', error);
+      return null;
+    }
+  }
+
+  /** A listing's rows with a feed batch added ({@link applyChanges}). */
+  private withChanges(items: ReadonlyMap<string, DriveFile>, changes: DriveChange[]) {
+    return applyChanges(items, changes, (ids) =>
+      driveApiClient.listFiles(childrenQuery(ids), `files(${LISTING_FIELDS})`)
+    );
+  }
+
+  /** Save a walk for the next start, when it is known whose it is. */
+  private async saveWalk({ items, position, walkedAt, account, seen }: Walk): Promise<void> {
+    if (!position || !account) return;
+    try {
+      const unseen = [...unseenParents(items)];
+      const root = unseen[0] ?? null;
+      if (unseen.length > 1 || (root && root !== (await this.myDriveId(items)))) {
+        console.log('[DriveCache] Folders in one this app cannot see: the listing is not saved');
+        return this.save(forgetSavedListing);
+      }
+      // The token may have been renewed while it paged, to another account.
+      if ((await this.accountNow()) !== account) return;
+      const from =
+        Number(position) > POSITION_MARGIN ? `${Number(position) - POSITION_MARGIN}` : position;
+      this.changedSinceSave.clear();
+      this.save(() => saveListing({ account, position: from, walkedAt, root, items }, seen));
+    } catch (error) {
+      console.warn('[DriveCache] The listing was not saved:', error);
+    }
+  }
+
+  /** My Drive's own folder id, as the reader folders in it tell; null when none is. */
+  private async myDriveId(items: ReadonlyMap<string, DriveFile>): Promise<string | null> {
+    const readers = [...items.values()].filter(
+      (row) => row.mimeType === FOLDER_MIME && row.name === READER_FOLDER
+    );
+    if (!this.myDriveRootId && readers.length > 0) await this.topLevelTest(readers);
+    return this.myDriveRootId;
+  }
+
+  /** One more feed read shortly after a start from the saved listing. */
+  private lookAgain(generation: number): void {
+    setTimeout(() => {
+      if (generation !== this.cacheGeneration || !driveApiClient.tokenLasts()) return;
+      void this.refreshFromChanges().catch(() => undefined);
+    }, SECOND_LOOK_MS);
+  }
+
+  /** One save after another; clearing the cache meanwhile wins. */
+  private save(write: () => Promise<void>): void {
+    const generation = this.cacheGeneration;
+    this.saving = this.saving.then(() =>
+      this.cacheGeneration === generation ? write() : undefined
+    );
+  }
+
+  /** Forget what this device saved of the account (sign-out, which never waits long for it). */
+  async forgetSaved(): Promise<void> {
+    noteSignOut();
+    this.saving = this.saving.then(forgetSavedListing);
+    await Promise.race([
+      this.saving,
+      new Promise((resolve) => setTimeout(resolve, LOAD_SAVED_TIMEOUT_MS))
+    ]);
+  }
+
+  /** Walk the account again `delay` from now, if its last walk is a day old by then. */
+  private scheduleCheck(delay: number): void {
+    if (this.checkTimer !== null) return;
+    this.checkTimer = setTimeout(() => {
+      this.checkTimer = null;
+      void this.checkListing();
+    }, delay);
+  }
+
+  /**
+   * The safety net under the change feed: walk the whole account in the
+   * background and make that the cache, without anything waiting for it or
+   * the cache counting as being fetched. What changed while it walked goes in
+   * with it, in the one swap: the walk alone would take back what the feed has
+   * brought meanwhile. This app's own edits made meanwhile are put on top.
+   */
+  private async checkListing(): Promise<void> {
+    const due = () =>
+      this.isLoaded() &&
+      this.walkedAt !== null &&
+      !(Math.abs(Date.now() - this.walkedAt) <= LISTING_CHECK_AGE_MS);
+    if (this.checkRunning || this.fetchingFlag || !due()) return;
+    if (Date.now() - this.lastCheckAttempt < LISTING_CHECK_RETRY_MS) return;
+    // Nobody asked for this walk: it must not ask for a sign-in.
+    if (!driveApiClient.tokenLasts()) return;
+    this.lastCheckAttempt = Date.now();
+    this.checkRunning = true;
+    const mutations: CacheMutation[] = (this.mutationsDuringCheck = []);
+    const generation = this.cacheGeneration;
+    const arrived = this.arrivedListings;
+    try {
+      const walk = await this.walkAccount();
+      // Without a position the feed could not follow on from this walk.
+      if (!walk.position || walk.account !== this.account) return;
+      const limit = changePageLimit(walk.items.size);
+      let position = walk.position;
+      let items = walk.items;
+      const behind = () => Number(this.changesToken) > Number(position);
+      for (let round = 0; round === 0 || (behind() && round < 3); round++) {
+        if (this.feedPromise) await this.feedPromise.catch(() => undefined);
+        const feed = await driveApiClient.listChanges(walk.position, CHANGE_FIELDS, limit);
+        if (!feed) return;
+        items = await this.withChanges(walk.items, feed.changes);
+        position = feed.newStartPageToken;
+      }
+      if ((await this.accountNow()) !== walk.account) return;
+      const installed = await this.installListing(
+        { ...walk, items, position, olderPosition: walk.position },
+        mutations,
+        generation,
+        // A listing in full, begun or done meanwhile, is as good or better; the
+        // feed may have gone on past this one.
+        () =>
+          !this.fetchingFlag && !this.feedPromise && this.arrivedListings === arrived && !behind()
+      );
+      if (!installed) return;
+      console.log(
+        `[DriveCache] Background check done: ${installed.changed ? 'the list was corrected' : 'nothing to correct'}`
+      );
+      await this.saveWalk(walk);
+      if (installed.duplicates) this.dedupRefetchDepth = 0;
+      this.afterListing(installed.duplicates);
+    } catch (error) {
+      console.warn('[DriveCache] The background check did not finish:', error);
+    } finally {
+      this.mutationsDuringCheck = null;
+      this.checkRunning = false;
+    }
   }
 
   /**
@@ -729,7 +1126,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * - `'reset'`: it listed in full instead — no position (never listed, an
    *   account switch, a position Drive refused), a log too long to be
    *   cheaper, a failed feed read, the write root gone, or a last full
-   *   listing over a day old (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
+   *   listing over a week old (`CHANGE_FEED_MAX_AGE_MS`). Also when a full
    *   listing overtook this read (the read is dropped: the listing is newer).
    * - `'failed'`: it had to list in full, and that listing did not arrive.
    *
@@ -763,16 +1160,19 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       if (this.listedJustNow()) return 'unchanged';
       return this.listInFull('no change-feed position');
     }
-    if (this.lastFetchTime === null || Date.now() - this.lastFetchTime > CHANGE_FEED_MAX_AGE_MS) {
-      return this.listInFull('the last full listing is over a day old');
-    }
+    if (!this.walkIsRecent()) return this.listInFull('the last full listing is too old');
+    this.scheduleCheck(0);
     const epoch = this.fetchEpoch;
+    const pageLimit = changePageLimit(this.getAllDriveFiles().length);
 
     let feed: Awaited<ReturnType<typeof driveApiClient.listChanges>>;
     let resolved: FolderMap;
+    let account: string | null;
     try {
-      feed = await driveApiClient.listChanges(token, CHANGE_FIELDS, MAX_CHANGE_PAGES);
+      feed = await driveApiClient.listChanges(token, CHANGE_FIELDS, pageLimit);
       resolved = feed ? await this.resolveUnknownParents(feed.changes) : new Map();
+      // Drive takes another account's position without an error.
+      account = await this.accountNow();
     } catch (error) {
       if (isDriveAuthFailure(error)) throw error;
       if (generation !== this.cacheGeneration) return this.listedSince(arrived);
@@ -787,7 +1187,11 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       if (this.fetchPromise) await this.fetchPromise;
       return this.listedSince(arrived);
     }
-    if (!feed) return this.listInFull(`more than ${MAX_CHANGE_PAGES} pages of changes`);
+    if (account !== this.account) {
+      if (account && this.account) await this.dropOtherAccount();
+      return this.listInFull('the signed-in account is not known to be the one listed');
+    }
+    if (!feed) return this.listInFull(`more than ${pageLimit} pages of changes`);
 
     let plan: FeedPlan;
     let current: Map<string, DriveFileMetadata[]>;
@@ -813,10 +1217,20 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       .filter(([, folder]) => folder.name === READER_FOLDER)
       .map(([id]) => id);
     this.changesToken = feed.newStartPageToken;
+    for (const change of feed.changes) {
+      const id = change.file?.id ?? change.fileId;
+      if (id) this.changedSinceSave.add(id);
+    }
+    if (this.changedSinceSave.size > SAVE_AFTER_CHANGES) {
+      this.changedSinceSave.clear();
+      void this.catchUpSavedListing().catch(() => undefined);
+    }
     if (next !== current) {
       // `next` is the apply on the state as it stands; a replay onto another
       // map (a fetch's) decides afresh by the same rules.
-      this.mutate((map) => (map === current ? next : applyFeed(map, plan)));
+      const apply: CacheMutation = (map) => (map === current ? next : applyFeed(map, plan));
+      this.mutationsDuringFetch?.push(apply);
+      this.cache.update(apply);
     }
     if (this.collidingFolder(plan)) {
       // Two folders of one name under one parent: another device (or a race)
@@ -870,6 +1284,10 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     /** The folders the batch itself reports gone. */
     const gone = new Set<string>();
     const moved = new Set<string>();
+    /** Those of them that are only in the trash, not deleted for good. */
+    const inTrash = new Set<string>();
+    /** The folders it reports live, wherever they are. */
+    const live = new Set<string>();
     for (const id of resolved.keys()) moved.add(id);
     const files: DriveChange[] = [];
 
@@ -883,7 +1301,12 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
         continue;
       }
       if (isGone(change)) {
-        gone.add(id);
+        // One that was in the trash before took its contents along then: what
+        // was moved into it since is not trashed.
+        const trashed = !change.removed && !!change.file?.trashed;
+        if (!trashed || folders.has(id)) gone.add(id);
+        if (trashed) inTrash.add(id);
+        live.delete(id);
         moved.delete(id);
         folders.delete(id);
         continue;
@@ -892,6 +1315,7 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       const next = { name: file.name, parent: file.parents?.[0] };
       const held = folders.get(id);
       folders.set(id, next);
+      live.add(id);
       gone.delete(id);
       if (!held || held.name !== next.name || held.parent !== next.parent) moved.add(id);
     }
@@ -903,11 +1327,21 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     // and this device reads both in one batch. Judged by the old parent, the
     // series would leave with the root and take its files out of the cache.
     // The whole set is decided before anything leaves the map, so a folder
-    // two levels down still finds its way up through its parent.
+    // two levels down still finds its way up through its parent. A folder the
+    // batch calls live stays when what it sits in was only trashed, with what
+    // is in it: Drive goes on listing one that was moved into a trashed folder.
+    const underGone = (start: string) => {
+      let id: string | undefined = start;
+      let isLive = false;
+      for (let depth = 0; id && depth <= MAX_FOLDER_DEPTH; depth++) {
+        if (gone.has(id) && !(isLive && inTrash.has(id))) return true;
+        isLive ||= live.has(id);
+        id = folders.get(id)?.parent;
+      }
+      return false;
+    };
     const removed = new Set(gone);
-    for (const [id, folder] of folders) {
-      if (descendsFrom(folder.parent, gone, folders)) removed.add(id);
-    }
+    for (const id of folders.keys()) if (underGone(id)) removed.add(id);
     for (const id of removed) {
       folders.delete(id);
       moved.delete(id);
@@ -1236,7 +1670,8 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
    * landed first.
    */
   private mutate(fn: CacheMutation): void {
-    if (this.mutationsDuringFetch) this.mutationsDuringFetch.push(fn);
+    this.mutationsDuringFetch?.push(fn);
+    this.mutationsDuringCheck?.push(fn);
     this.cache.update(fn);
   }
 
@@ -1333,12 +1768,21 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
     this.cache.set(new Map());
     this.cacheLoadedStore.set(false);
     this.lastFetchTime = null;
+    this.walkedAt = null;
+    this.account = null;
+    this.signOutsSeen = signOuts();
+    this.lastCheckAttempt = 0;
+    if (this.checkTimer !== null) clearTimeout(this.checkTimer);
+    this.checkTimer = null;
+    this.changedSinceSave.clear();
     this.readerFolderId = null;
     this.readerFolderIds = null;
-    this.myDriveRootId = null;
-    this.notTopLevel.clear();
-    this.topLevelPromise = null;
+    this.forgetMyDrive();
+    // A listing still under way is nobody's now: the next one need not wait for it.
     this.fetchPromise = null;
+    this.fetchingFlag = false;
+    this.isFetchingStore.set(false);
+    this.mutationsDuringFetch = null;
     this.folders = new Map();
     this.changesToken = null;
     this.feedPromise = null;
@@ -1430,6 +1874,33 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
   }
 
   /**
+   * The first listing of a visit, or the one after a re-auth. In a running
+   * session the cache itself is the newest there is (this app's own writes
+   * of the last seconds are in it, and not in the feed yet), so there the
+   * feed is added to that; unless the re-auth chose another account.
+   */
+  async fetchRemembered(): Promise<void> {
+    const arrived = this.arrivedListings;
+    // One under way may have begun before the re-auth: look at what it brought.
+    if (this.fetchPromise) await this.fetchPromise;
+    if (this.isLoaded()) {
+      try {
+        const account = await this.accountNow();
+        if (account && account === this.account) {
+          if (this.arrivedListings === arrived) await this.refreshFromChanges();
+          return;
+        }
+        if (!account || !this.account) return await this.fetchAllFiles();
+        await this.dropOtherAccount();
+      } catch (error) {
+        console.error('Failed to refresh the Drive files cache:', error);
+        return;
+      }
+    }
+    await this.fetchAllFiles({ remembered: true });
+  }
+
+  /**
    * Clear all cached data
    */
   clear(): void {
@@ -1516,9 +1987,15 @@ class DriveFilesCacheManager implements CloudCache<DriveFileMetadata> {
       this.changesToken !== null &&
       this.changesTokenGeneration === this.cacheGeneration &&
       this.isLoaded() &&
-      this.lastFetchTime !== null &&
-      Date.now() - this.lastFetchTime <= CHANGE_FEED_MAX_AGE_MS
+      this.walkIsRecent()
     );
+  }
+
+  /** Was the whole account walked within {@link CHANGE_FEED_MAX_AGE_MS}? */
+  private walkIsRecent(): boolean {
+    if (this.walkedAt === null) return false;
+    const age = Date.now() - this.walkedAt;
+    return age >= 0 && age <= CHANGE_FEED_MAX_AGE_MS;
   }
 
   /**

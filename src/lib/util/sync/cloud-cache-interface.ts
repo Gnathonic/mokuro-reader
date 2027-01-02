@@ -146,6 +146,13 @@ export interface CloudCache<T = any> {
   fetch(): Promise<void>;
 
   /**
+   * The same, but a listing saved on this device will do once it is brought
+   * up to date; without one to rely on, a plain {@link fetch}. OPTIONAL:
+   * Google Drive's cache is the one that saves its listing.
+   */
+  fetchRemembered?(): Promise<void>;
+
+  /**
    * Bring the cache up to date from the provider's change feed — the changes
    * since the last listing, not the listing again; falls back to a full
    * {@link fetch} whenever the feed cannot answer (`'reset'`). Never toggles

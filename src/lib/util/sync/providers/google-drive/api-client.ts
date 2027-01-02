@@ -224,6 +224,8 @@ export function isDriveAuthFailure(error: unknown): boolean {
 }
 
 class DriveApiClient {
+  /** The last answer of {@link getAccountId}, and the token it is for. */
+  private account: { token: string; id: string } | null = null;
   private isInitialized = false;
 
   /**
@@ -392,6 +394,47 @@ class DriveApiClient {
         return result.startPageToken;
       })
     );
+  }
+
+  /**
+   * Is there a token good for a while yet? Background work that nobody asked
+   * for waits without one: a refused request would bring up a sign-in.
+   */
+  tokenLasts(): boolean {
+    // Another tab may have signed out: this one still holds its token.
+    if (localStorage.getItem(GOOGLE_DRIVE_CONFIG.STORAGE_KEYS.HAS_AUTHENTICATED) !== 'true') {
+      return false;
+    }
+    const left = tokenManager.getTimeUntilExpiry();
+    return !!getCurrentToken() && (left === null || left > 2 * 60_000);
+  }
+
+  /**
+   * Which Google account the held token belongs to: Drive's id for its user
+   * (`about.user.permissionId`; the app knows no other identity). Asked once
+   * per token, since a re-auth may sign in to another account. Kept to the
+   * change feed's failure rule: only a 401 is auth.
+   */
+  async getAccountId(): Promise<string> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = getCurrentToken();
+      // Signed out meanwhile: asking without a token would bring up a sign-in.
+      if (!before) throw new Error('Not signed in to Google Drive');
+      if (this.account?.token === before) return this.account.id;
+      const id = await this.handleFeedFailure((request) =>
+        request(async () => {
+          const { result } = await gapi.client.drive.about.get({ fields: 'user(permissionId)' });
+          return result.user?.permissionId;
+        })
+      );
+      if (!id) throw new Error('Drive did not say whose account this is');
+      // Renewed meanwhile: the answer may be the other token's.
+      const token = getCurrentToken();
+      if (token !== before) continue;
+      this.account = { token, id };
+      return id;
+    }
+    throw new Error('The Google token kept changing');
   }
 
   /**
