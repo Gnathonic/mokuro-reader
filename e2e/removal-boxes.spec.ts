@@ -53,6 +53,9 @@ async function install(page: Page, stub: WebDavStub) {
 
 async function openSeries(page: Page, uuid: string) {
   await page.evaluate((uuid) => (window.location.hash = `#/series/${uuid}`), uuid);
+  // The page before it has a "Remove manga" of its own.
+  const { title } = SERIES.find((s) => s.uuid === uuid)!;
+  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
 }
 
 /** Delete on the volume's card, as a hover and the Delete key do. */
@@ -135,4 +138,37 @@ test('a "yes" an older version saved ticks nothing', async ({ browser }) => {
   await page.getByRole('button', { name: 'Remove manga' }).click();
   await expect(cloudBox(page)).not.toBeChecked();
   await expect(statsBox(page)).not.toBeChecked();
+});
+
+test('a removal that ends later does not take the reader off the page they went to', async ({
+  browser
+}) => {
+  const stub = new WebDavStub();
+  const page = await device(browser, stub);
+  await install(page, stub);
+
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let asked = 0;
+  await page.route('**/*.cbz', async (route) => {
+    if (route.request().method() === 'DELETE') {
+      asked++;
+      await held;
+    }
+    await route.fallback();
+  });
+
+  // The only volume of its series: staying there would end in the catalog.
+  await openSeries(page, 'e2e-box-b');
+  await askToRemove(page, 'Vol 1');
+  await cloudBox(page).check();
+  await statsBox(page).check();
+  await yes(page);
+  await expect.poll(() => asked).toBe(1);
+
+  await openSeries(page, 'e2e-box-a');
+  release();
+  await expect.poll(() => pagesOnDevice(page, 'e2e-box-b-Vol-1')).toBe(false);
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => window.location.hash)).toBe('#/series/e2e-box-a');
 });
