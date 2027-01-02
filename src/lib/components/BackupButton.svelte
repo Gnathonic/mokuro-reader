@@ -225,7 +225,7 @@
     title={`Delete from ${providerDisplayName}`}
   >
     <TrashBinSolid class="me-2 h-4 w-4" />
-    Delete from {providerDisplayName}
+    <span>Delete from {providerDisplayName}</span>
   </Button>
 {:else if isQueued}
   <Button color="light" size="xs" class={className} disabled={true} title="Queued for backup">
@@ -249,7 +249,7 @@
     </span>
     <Button color="red" outline size="xs" onclick={handleBackup} title="Retry the upload">
       <CloudArrowUpOutline class="me-2 h-4 w-4" />
-      Retry
+      <span>Retry</span>
     </Button>
   </div>
 {:else if asPagesIn}
@@ -271,6 +271,6 @@
     title={`Backup to ${providerDisplayName}`}
   >
     <CloudArrowUpOutline class="me-2 h-4 w-4" />
-    Backup to {providerDisplayName}
+    <span>Backup to {providerDisplayName}</span>
   </Button>
 {/snippet}

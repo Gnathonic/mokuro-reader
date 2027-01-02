@@ -135,6 +135,12 @@ height while empty, so nothing below it moves.
 
 **mokuro-bunko specifics** (the WebDAV provider against a bunko server):
 
+- **Replacing an archive.** Deleting a `.cbz` on bunko deletes the volume's sidecars
+  with it. A server that verifies its PUTs (`X-Mokuro-Put: verified`) is never sent a
+  delete first; before deleting an archive the upload core asks once more, since the
+  probe at login may have failed. Where the archive was deleted first (an older bunko, a
+  plain WebDAV server) the upload result says `replacedByDelete`, and
+  `uploadVolumeFiles` sends everything it had sent before the archive again.
 - **Write access.** `/login/api/me` decides who may write; any answer from it
   (anonymous and rate limited included) settles it. Only when it gives none
   does `checkWritePermissions` guess, and a server known to be bunko —
@@ -238,6 +244,12 @@ rename does with it: `ocr-layers.md`.
 (`renameFile`, `renameFolder`: `TARGET_EXISTS`). Nodes are compared by `nodeId`
 (`sameNode`); a megajs node has no `id`. `deleteFile` unlinks the node at once, not when
 the `sc` packet arrives, so a rename may take a name just deleted.
+
+**A megajs stream says only by its `error` event that it gave up** on a chunk (nine tries,
+about eight minutes): the callback of `upload()` never comes, so every upload listens for
+the event, or a rename or sync waits for ever. `uploadAttribute` hides its stream, so the
+worker waits for a thumbnail one minute at most. A file that cannot be read while it is
+sent fails the upload too.
 
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 

@@ -186,7 +186,7 @@
           {#if isDownloading}
             <Button color="light" disabled={true}>
               <Spinner size="4" class="me-2" />
-              {Math.round(downloadProgress)}%
+              <span>{Math.round(downloadProgress)}%</span>
             </Button>
           {:else}
             <Button
@@ -195,12 +195,12 @@
               onclick={onDownloadClicked}
             >
               <DownloadSolid class="me-2 h-4 w-4" />
-              Download
+              <span>Download</span>
             </Button>
             {#if !isFolderOnly}
               <Button color="red" onclick={onDeleteClicked}>
                 <TrashBinSolid class="me-2 h-4 w-4" />
-                Delete
+                <span>Delete</span>
               </Button>
             {/if}
           {/if}
@@ -225,20 +225,17 @@
         <DownloadSolid class="h-4 w-4 text-white" />
       {/if}
     </button>
-    <a
-      href={readerLink}
-      onclick={onOpenClicked}
-      class="flex flex-col items-center gap-[5px] text-center"
-    >
+    <!-- `block`, never `flex`: as in `VolumeItem`, for Migaku. -->
+    <a href={readerLink} onclick={onOpenClicked} class="block space-y-[5px] text-center">
       <!-- Firefox makes no click of a press whose element went away before the
            release, and the cover arrives when it likes: the link takes the press. -->
-      <div class="pointer-events-none relative">
+      <div class="pointer-events-none relative mx-auto w-fit">
         <PlaceholderThumbnail {volume} message={volName} />
         {#if !opensOnPick}
           <DownloadBadge class="right-1 bottom-1" />
         {/if}
       </div>
-      <p class="line-clamp-2 font-semibold sm:w-[250px]">{volName}</p>
+      <p class="mx-auto line-clamp-2 font-semibold sm:w-[250px]">{volName}</p>
       <div
         class="flex flex-wrap items-center justify-center gap-x-2 px-8 text-xs text-gray-500 dark:text-gray-400"
       >

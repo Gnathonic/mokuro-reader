@@ -12,7 +12,10 @@ vi.mock('#lib/util/sync/providers/webdav/webdav-upload.js', async (importOrigina
 });
 const davClient = vi.hoisted(() => ({
   exists: vi.fn(async () => false),
-  deleteFile: vi.fn(async () => {})
+  deleteFile: vi.fn(async () => {}),
+  getHeaders: () => ({ Authorization: 'Bearer old' }),
+  setHeaders: vi.fn(),
+  customRequest: vi.fn(async (..._args: unknown[]) => new Response(null, { status: 200 }))
 }));
 vi.mock('webdav', () => ({
   AuthType: { Password: 'password', None: 'none' },
@@ -103,6 +106,7 @@ describe('webdavCore.uploadFile delete-before-PUT', () => {
   beforeEach(() => {
     davClient.exists.mockReset().mockResolvedValue(true);
     davClient.deleteFile.mockReset().mockResolvedValue(undefined);
+    davClient.customRequest.mockReset().mockResolvedValue(new Response(null, { status: 200 }));
     uploadFileWithClient.mockResolvedValue({ path: '/mokuro-reader/S/V.cbz' });
   });
 
@@ -143,7 +147,71 @@ describe('webdavCore.uploadFile delete-before-PUT', () => {
     expect(deleteOrder).toBeLessThan(putOrder);
   });
 
+  const upload = (filename = 'V.cbz') =>
+    webdavCore.uploadFile({ seriesTitle: 'S', filename, blob: new Blob(['x']), credentials });
+
+  it('says so when an archive was deleted first: its sidecars may be gone with it', async () => {
+    await expect(upload()).resolves.toEqual({
+      fileId: '/mokuro-reader/S/V.cbz',
+      replacedByDelete: true
+    });
+    // Also when the DELETE's answer never came: it may have been applied.
+    davClient.deleteFile.mockRejectedValueOnce(new Error('network'));
+    await expect(upload()).resolves.toMatchObject({ replacedByDelete: true });
+  });
+
+  it('does not say so for a new archive or a sidecar', async () => {
+    davClient.exists.mockResolvedValueOnce(false);
+    expect(await upload()).not.toHaveProperty('replacedByDelete');
+    expect(await upload('V.mokuro')).not.toHaveProperty('replacedByDelete');
+    expect(davClient.deleteFile).toHaveBeenCalledTimes(1);
+    expect(davClient.customRequest).not.toHaveBeenCalled();
+  });
+
+  it('asks before deleting an archive, and leaves it when the server verifies its PUTs', async () => {
+    davClient.customRequest.mockResolvedValueOnce(
+      new Response(null, { status: 200, headers: { 'X-Mokuro-Put': 'verified' } })
+    );
+    expect(await upload()).not.toHaveProperty('replacedByDelete');
+    expect(davClient.customRequest).toHaveBeenCalledWith('/mokuro-reader/S/V.cbz', {
+      method: 'OPTIONS'
+    });
+    expect(davClient.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('deletes as before when that question fails', async () => {
+    davClient.customRequest.mockRejectedValueOnce(new Error('network'));
+    await expect(upload()).resolves.toMatchObject({ replacedByDelete: true });
+    expect(davClient.deleteFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('still says so when the token had to be replaced after the delete', async () => {
+    davClient.exists.mockResolvedValueOnce(true).mockResolvedValue(false);
+    uploadFileWithClient.mockReset();
+    uploadFileWithClient
+      .mockRejectedValueOnce(
+        new WebdavUploadError('WebDAV upload failed: 401', {
+          status: 401,
+          reason: 'unauthorized',
+          detail: '',
+          retryable: false
+        })
+      )
+      .mockResolvedValueOnce({ path: '/mokuro-reader/S/V.cbz' });
+    await expect(
+      webdavCore.uploadFile({
+        seriesTitle: 'S',
+        filename: 'V.cbz',
+        blob: new Blob(['x']),
+        credentials: { webdavUrl: 'https://bunko.example/dav', webdavToken: 'old' },
+        refreshAuth: async () => ({ webdavUrl: 'https://bunko.example/dav', webdavToken: 'new' })
+      })
+    ).resolves.toMatchObject({ replacedByDelete: true });
+    expect(davClient.deleteFile).toHaveBeenCalledTimes(1);
+  });
+
   it('reports a PUT response that says the server stages and verifies', async () => {
+    davClient.exists.mockResolvedValue(false);
     uploadFileWithClient.mockResolvedValue({ path: '/mokuro-reader/S/V.cbz', putVerified: true });
     await expect(
       webdavCore.uploadFile({
@@ -329,6 +397,60 @@ describe('webdavCore.downloadFile and a 503 that names its wait (Retry-After)', 
       await expect(done).resolves.toHaveProperty('byteLength', 3);
       expect(server.gets()).toBe(2);
     }
+  });
+});
+
+describe('webdavCore.downloadFile and a size that is not the size of the bytes', () => {
+  const whole = '{"small":"file"}';
+  const none = () => new Response(null, { status: 416 });
+  const packed = (body: BodyInit = whole) =>
+    new Response(body, { headers: { 'Content-Length': String(whole.length + 11) } });
+  const cutOff = () => {
+    let sent = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent) return controller.error(new TypeError('network error'));
+        sent = true;
+        controller.enqueue(new TextEncoder().encode(whole));
+      }
+    });
+    return packed(stream);
+  };
+
+  /** Download with these answers to the GETs; the ranges asked for, and the text or the error. */
+  async function download(...answers: (() => Response)[]) {
+    const ranges: (string | null)[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      if (init.method === 'HEAD') return packed(null as never);
+      ranges.push(new Headers(init.headers).get('Range'));
+      return answers.shift()!();
+    });
+    const result = webdavCore.downloadFile({ fileId: '/a.json', credentials }).then(
+      (buffer) => new TextDecoder().decode(buffer),
+      (error: Error) => error
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    return { ranges, result: await result };
+  }
+  afterEach(() => vi.unstubAllGlobals());
+
+  // Nextcloud packs a small file, and names the packed size.
+  it('takes a file that packing made larger, once the server says there is no more', async () => {
+    const { result, ranges } = await download(packed, none);
+    expect(result).toBe(whole);
+    expect(ranges).toEqual([null, `bytes=${whole.length}-`]);
+  });
+
+  it('still fetches the rest of a file that did end early', async () => {
+    const rest = () =>
+      new Response('more', { status: 206, headers: { 'Content-Range': 'bytes 16-19/20' } });
+    expect((await download(packed, rest)).result).toBe(`${whole}more`);
+  });
+
+  it('takes no part of a broken transfer for the whole', async () => {
+    expect((await download(cutOff, none)).result).toMatchObject({
+      message: expect.stringContaining('416')
+    });
   });
 });
 

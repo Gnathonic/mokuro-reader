@@ -84,7 +84,7 @@
     id="drawer-label"
     class="mb-4 inline-flex items-center text-base font-semibold text-gray-900 dark:text-white"
   >
-    <UserSettingsSolid class="mr-2.5 h-4 w-4" />Settings
+    <UserSettingsSolid class="mr-2.5 h-4 w-4" /><span>Settings</span>
   </h5>
   <div class="flex flex-col gap-5">
     <Accordion flush>

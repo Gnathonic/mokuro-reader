@@ -633,8 +633,9 @@ describe('Local Folder', () => {
 
   it('copies them where the browser would store a reference to the file', async () => {
     const whole = vi.spyOn(Blob.prototype, 'arrayBuffer');
-    // Not the reads of a header, which are slices.
-    const pagesCopied = () => whole.mock.contexts.filter((blob) => blob instanceof File);
+    // Not the reads of a header, which are slices, nor of the cover (`ownedCovers`).
+    const pagesCopied = () =>
+      whole.mock.contexts.filter((blob) => blob instanceof File && /^\d+\.\w+$/.test(blob.name));
     await download(local());
     expect(pagesCopied()).toHaveLength(0);
 

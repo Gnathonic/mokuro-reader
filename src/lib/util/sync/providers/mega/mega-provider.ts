@@ -1932,7 +1932,8 @@ export class MegaProvider implements SyncProvider {
                 }
               }
             );
-            // Requests that failed too often end here, not in the callback.
+            // A chunk megajs gave up on, after nine tries, ends in this event only. A
+            // refusal (a full account) comes here too when somebody listens.
             uploadStream?.on?.('error', reject);
             if (onProgress && uploadStream && typeof uploadStream.on === 'function') {
               uploadStream.on('progress', (progress: any) => {

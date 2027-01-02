@@ -41,7 +41,7 @@ import {
   volumesWithTrash,
   type BeforeMark
 } from '#lib/settings/volume-data.js';
-import { clearedAtOf } from '#lib/util/sync/volume-record-merge.js';
+import { clearedAtOf, withoutGuess } from '#lib/util/sync/volume-record-merge.js';
 import { stampMs } from '#lib/util/volume-helpers.js';
 import { newestUploaded, unwatchEscapes, watchEscapes } from './escapes';
 import { noteReaderTurned } from './reader-open';
@@ -55,6 +55,7 @@ interface Snapshot {
   completedAt?: string;
   finishClearedAt?: string;
   finishedPages?: number;
+  finishGuessedAt?: string;
   beforeMark?: BeforeMark;
   stamp: number;
 }
@@ -94,6 +95,7 @@ function snapshotOf(volume: string): Snapshot | null {
     completedAt: record.completedAt,
     finishClearedAt: clearedAtOf(record),
     finishedPages: record.finishedPages,
+    finishGuessedAt: record.finishGuessedAt,
     beforeMark: record.beforeMark,
     stamp: stampMs(record.lastProgressUpdate)
   };
@@ -181,19 +183,28 @@ function check(volume: string): void {
   const uploaded = newestUploaded(volume);
   const escaped = uploaded > v.snapshot.stamp;
   const at = escaped ? uploaded + 1 : v.snapshot.stamp;
-  const own = (iso: string | undefined) => v.own.has(stampMs(iso)) || v.ownDates.has(stampMs(iso));
+  // A missing date is nobody's: it reads as 0, the stamp of a volume never read.
+  const own = (iso: string | undefined) =>
+    !!iso && (v.own.has(stampMs(iso)) || v.ownDates.has(stampMs(iso)));
   const merged = (['completedAt', 'finishClearedAt'] as const).some(
     (field) => record[field] && record[field] !== snapshot[field] && !own(record[field])
   );
   if (merged) {
-    snapshot.completed = record.completed;
-    snapshot.completedAt = record.completedAt;
-    snapshot.finishClearedAt = record.finishClearedAt ?? snapshot.finishClearedAt;
-    snapshot.finishedPages = record.finishedPages;
-  } else if (escaped && !snapshot.completed && own(record.completedAt)) {
-    // The visit's own finish may have gone up.
-    snapshot.finishClearedAt = new Date(at).toISOString();
+    const theirs = own(record.finishGuessedAt) ? withoutGuess(record) : record;
+    snapshot.completed = !!theirs.completed;
+    snapshot.completedAt = theirs.completedAt;
+    snapshot.finishClearedAt = theirs.finishClearedAt ?? snapshot.finishClearedAt;
+    snapshot.finishGuessedAt = theirs.finishGuessedAt;
+    snapshot.finishedPages = theirs.finishedPages;
+  } else if (escaped && !snapshot.completed) {
+    // A finish of the visit's own may have gone up. The newest that did is taken back.
+    const newest = Math.max(0, ...[...v.ownDates].filter((date) => date <= uploaded));
+    if (newest > stampMs(snapshot.finishClearedAt)) {
+      snapshot.finishClearedAt = new Date(newest).toISOString();
+    }
   }
+  // What did not go up is undone here for good.
+  for (const date of v.ownDates) if (date > uploaded) v.ownDates.delete(date);
   v.own.add(at);
   restoring = true;
   try {

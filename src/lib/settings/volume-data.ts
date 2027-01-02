@@ -5,7 +5,7 @@ import {
   getHistoryTurns,
   historyTurns
 } from '#lib/reading-history/turns-store.js';
-import { clearedAtOf, unionTurns } from '#lib/util/sync/volume-record-merge.js';
+import { clearedAtOf, ownsFinish, unionTurns } from '#lib/util/sync/volume-record-merge.js';
 import { settings as globalSettings } from './settings';
 import { db } from '#lib/catalog/db.js';
 import { pagesNow, type PageTotal } from '#lib/catalog/volume-state.js';
@@ -134,6 +134,25 @@ function parseBeforeMark(value: unknown): BeforeMark | undefined {
     : undefined;
 }
 
+/**
+ * A guess (`finishGuessedAt`) stands in the file as 1.12.4 writes one: in both dates.
+ * That version would take back, or carry over, any other form like a finish. What the
+ * dates really are goes in `besideGuess`, which it does not see and drops; without it
+ * nothing is known beside the guess. Two dates that differ are left as they are: each
+ * version would write its own form back over the other's.
+ */
+function guessFromFile(data: Partial<VolumeDataJSON>): Partial<VolumeDataJSON> {
+  const { completed, completedAt, finishClearedAt, finishGuessedAt, besideGuess } = data;
+  if (finishGuessedAt || !completed || !completedAt || !finishClearedAt) return data;
+  if (Date.parse(completedAt) !== Date.parse(finishClearedAt)) return data;
+  return {
+    ...data,
+    finishGuessedAt: completedAt,
+    completedAt: besideGuess?.completedAt ?? completedAt,
+    finishClearedAt: besideGuess?.finishClearedAt ?? new Date(0).toISOString()
+  };
+}
+
 type Progress = Record<string, number> | undefined;
 type VolumeDataJSON = {
   progress?: number;
@@ -144,6 +163,10 @@ type VolumeDataJSON = {
   /** ISO stamp: every finish up to then is taken back. See the class field. */
   finishClearedAt?: string;
   finishedPages?: number;
+  /** ISO stamp of a position at the volume's end that finished it. See the class field. */
+  finishGuessedAt?: string;
+  /** Only in the file: what the two dates are beside a guess (`guessFromFile`). */
+  besideGuess?: Pick<VolumeDataJSON, 'completedAt' | 'finishClearedAt'>;
   timeReadInMinutes?: number;
   settings?: VolumeSettings;
   lastProgressUpdate?: string;
@@ -192,18 +215,25 @@ export class VolumeData implements VolumeDataJSON {
    * date of that finish), any other move of an unfinished record writes
    * `clearedAtOf`, and reaching the end drops it.
    *
-   * On a finished record, before `completedAt`: the finish is borrowed from
-   * another copy, and goes again if that turns out to be un-read. Equal to it:
-   * the date is a guess, from a position alone.
+   * On a finished record: the finish is borrowed from another copy, and goes
+   * again if that turns out to be un-read.
    */
   finishClearedAt?: string;
   /**
    * How many pages the volume had when it was finished. Only for a page folder
    * without a `.mokuro`, which may still be uploading: with more pages than
    * this it was not finished (`judgedByPages`). It goes with that finish: none
-   * without one.
+   * without one. Of a guess beside an earlier finish it is the finish's.
    */
   finishedPages?: number;
+  /**
+   * The volume counts as finished because another device was at its end at this
+   * time, known from its position alone. `completedAt` is this time too, until a
+   * copy brings the date of a finish. Only beside `completed` and
+   * `finishClearedAt`: whatever un-reads the volume, or reaches the end here,
+   * drops it.
+   */
+  finishGuessedAt?: string;
   timeReadInMinutes: number;
   settings: VolumeSettings;
   lastProgressUpdate: string;
@@ -226,6 +256,7 @@ export class VolumeData implements VolumeDataJSON {
   beforeMark?: BeforeMark;
 
   constructor(data: Partial<VolumeDataJSON> = {}) {
+    data = guessFromFile(data);
     this.progress = typeof data.progress === 'number' ? data.progress : 0;
     this.chars = typeof data.chars === 'number' ? data.chars : 0;
     this.completed = !!data.completed;
@@ -242,6 +273,14 @@ export class VolumeData implements VolumeDataJSON {
         : undefined;
     if ((this.completed || this.completedAt) && Number.isInteger(data.finishedPages)) {
       this.finishedPages = data.finishedPages;
+    }
+    const guess = Date.parse(data.finishGuessedAt ?? '');
+    if (this.completed && this.finishClearedAt && !Number.isNaN(guess)) {
+      this.finishGuessedAt = data.finishGuessedAt;
+      // What was taken back counts only up to the guess: the page at the end is newer.
+      if (Date.parse(this.finishClearedAt) >= guess) {
+        this.finishClearedAt = new Date(guess - 1).toISOString();
+      }
     }
     this.timeReadInMinutes =
       typeof data.timeReadInMinutes === 'number' ? data.timeReadInMinutes : 0;
@@ -310,6 +349,11 @@ export class VolumeData implements VolumeDataJSON {
     // The epoch too: it says "none taken back", which a missing one does not.
     if (this.finishClearedAt) result.finishClearedAt = this.finishClearedAt;
     if (this.finishedPages) result.finishedPages = this.finishedPages;
+    if (this.finishGuessedAt) {
+      const { completedAt, finishClearedAt } = this;
+      result.besideGuess = { completedAt, finishClearedAt };
+      result.completedAt = result.finishClearedAt = this.finishGuessedAt;
+    }
     if (this.timeReadInMinutes > 0) result.timeReadInMinutes = this.timeReadInMinutes;
 
     // Only include lastProgressUpdate if it's not epoch
@@ -889,8 +933,8 @@ function takesFinishBack(record: VolumeData, now: number, pageCount?: number): b
  * Where the end is unknown (`completed` undefined, a closed volume) nothing
  * changes, unless it is a finish of the pages there were then (`finishedPages`):
  * there may be more by now, so that one is borrowed too. The volume's end finishes
- * it, but the date is a guess, marked by an equal `finishClearedAt`: such a finish
- * is never carried over to another record.
+ * it, but the date is a guess (`finishGuessedAt`): such a finish is never carried
+ * over to another record.
  */
 function finishByPosition(
   current: VolumeData,
@@ -904,12 +948,20 @@ function finishByPosition(
     if (borrows && !current.completedAt) {
       return { completed: false, finishClearedAt: new Date(0).toISOString() };
     }
-    return { finishClearedAt: borrows ? new Date(0).toISOString() : clearedAtOf(current) };
+    return borrows
+      ? { finishClearedAt: new Date(0).toISOString(), finishGuessedAt: undefined }
+      : { finishClearedAt: clearedAtOf(current) };
   }
   const finishedPages = finishedPagesAfter(current, completed, total);
   if (current.completedAt) return { completed, finishClearedAt: undefined, finishedPages };
   const guess = new Date(readAt).toISOString();
-  return { completed, completedAt: guess, finishClearedAt: guess, finishedPages };
+  return {
+    completed,
+    completedAt: guess,
+    finishClearedAt: clearedAtOf(current),
+    finishGuessedAt: guess,
+    finishedPages
+  };
 }
 
 /**
@@ -1095,10 +1147,12 @@ export function updateProgress(
  * and at the end now is that reading, a finish of its own.
  */
 function judgedByPages(record: VolumeData, total: PageTotal | undefined): VolumeData {
-  const { progress, finishedPages, completedAt, finishClearedAt } = record;
+  const { progress, finishedPages, completedAt, finishClearedAt, finishGuessedAt } = record;
   if (!total || !finishedPages || pagesNow(total) <= finishedPages) return record;
   const atEnd = isVolumeComplete(progress, pagesNow(total));
   if (atEnd && progress <= finishedPages) return record;
+  // The count is that of an earlier finish: a guess beside it, at the end now, stands.
+  const guess = finishGuessedAt !== completedAt ? stampMs(finishGuessedAt) : 0;
   const unfinished = new VolumeData({
     ...record,
     completed: false,
@@ -1109,7 +1163,7 @@ function judgedByPages(record: VolumeData, total: PageTotal | undefined): Volume
     ).toISOString()
   });
   if (!atEnd) return unfinished;
-  const readAt = stampMs(record.lastProgressUpdate);
+  const readAt = guess || stampMs(record.lastProgressUpdate);
   return new VolumeData({ ...unfinished, ...finishByPosition(unfinished, true, readAt, total) });
 }
 
@@ -1159,6 +1213,7 @@ export function restoreVolumePosition(
     | 'completedAt'
     | 'finishClearedAt'
     | 'finishedPages'
+    | 'finishGuessedAt'
     | 'beforeMark'
   >,
   stamp: number,
@@ -1179,6 +1234,7 @@ export function restoreVolumePosition(
         completedAt: snapshot.completedAt,
         finishClearedAt: snapshot.finishClearedAt,
         finishedPages: snapshot.finishedPages,
+        finishGuessedAt: snapshot.finishGuessedAt,
         beforeMark: snapshot.beforeMark,
         lastProgressUpdate: new Date(stamp).toISOString()
       })
@@ -1232,7 +1288,8 @@ export function jumpToPosition(
  * Take a position another device set (`positions.json`), WITH ITS STAMP: this
  * device did not move it now, so it must not out-rank a later turn made on the
  * device that did. A no-op (false) unless `setAt` is strictly newer than the
- * local stamp, and for a deleted ("forget stats") record. Reading, not a user
+ * local stamp, for a deleted ("forget stats") record, and for a closed volume
+ * with a finish of its own or a guessed one, of all its pages. Reading, not a user
  * action here: no page view, no completion notice, no position notice.
  */
 export function adoptPosition(
@@ -1244,6 +1301,13 @@ export function adoptPosition(
   setAt: number,
   total?: PageTotal
 ): boolean {
+  // A closed volume finished here, or guessed so, stays on its page. On the other
+  // device's page and stamp the finish would tie with that device's record, which may
+  // have taken it back, and win. The full sync brings that record, page and all. A
+  // finish of a part (`finishedPages`) is borrowed from then on, and wins no such tie.
+  const held = get(_volumesInternal)[volume];
+  const keepsPage = held && !held.finishedPages && (ownsFinish(held) || held.finishGuessedAt);
+  if (completed === undefined && keepsPage) return false;
   let adopted = false;
   _volumesInternal.update((prev) => {
     const current = judgedByPages(prev[volume] || new VolumeData(), total);
