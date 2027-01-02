@@ -126,6 +126,18 @@ describe('a task settles exactly once', () => {
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ error: 'crashed' }));
   });
 
+  it('a worker whose script did not load, which gives no reason, still yields one', async () => {
+    const { pool, worker } = poolOfOne('no-script');
+    const onError = vi.fn();
+    pool.addTask(task('t', onError));
+    await Promise.resolve();
+    worker().onerror!({} as ErrorEvent);
+
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Reload the page and try again.' })
+    );
+  });
+
   it('so does one reached through its data failing to prepare', async () => {
     const { pool } = poolOfOne('reentrant-prepare');
     const onError = vi.fn(() => pool.terminate());
@@ -276,5 +288,114 @@ describe('WorkerPool.cancelTasks', () => {
 
     expect(pool.cancelTasks(() => true)).toBe(0);
     expect(onError).not.toHaveBeenCalled();
+  });
+});
+
+describe('a worker that failed', () => {
+  // A page still open after another tab took an update cannot load its worker
+  // script any more: every worker of its pool fails, most before their first task.
+  function poolOf(size: number) {
+    for (const level of ['log', 'warn', 'error'] as const) {
+      vi.spyOn(console, level).mockImplementation(() => {});
+    }
+    return new WorkerPool('failed-test', SilentWorker as unknown as new () => Worker, size, 500);
+  }
+  const fail = (worker: SilentWorker) => worker.onerror!({} as ErrorEvent);
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('before its first task is not given one: a new worker is', async () => {
+    const pool = poolOf(1);
+    const dead = SilentWorker.instances[0];
+    fail(dead);
+    expect(dead.terminated).toBe(true);
+    expect(SilentWorker.instances).toHaveLength(1); // none is started before it is needed
+
+    const onError = vi.fn();
+    pool.addTask(task('t', onError));
+    await tick();
+
+    expect(dead.posted).toEqual([]);
+    expect(SilentWorker.instances).toHaveLength(2);
+    expect(SilentWorker.instances[1].posted).toEqual([{ mode: 'noop', fileId: 't' }]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('during a task fails that task and leaves the next one to a new worker', async () => {
+    const pool = poolOf(1);
+    const first = vi.fn();
+    const second = vi.fn();
+    pool.addTask(task('first', first));
+    pool.addTask(task('second', second));
+    await tick();
+    fail(SilentWorker.instances[0]);
+    await tick();
+
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+    expect(SilentWorker.instances[0].posted).toEqual([{ mode: 'noop', fileId: 'first' }]);
+    expect(SilentWorker.instances[1].posted).toEqual([{ mode: 'noop', fileId: 'second' }]);
+  });
+
+  it('never leaves a task waiting when no worker can start', async () => {
+    const pool = poolOf(2);
+    [...SilentWorker.instances].forEach(fail);
+    const handlers = ['a', 'b', 'c'].map((id) => {
+      const onError = vi.fn();
+      pool.addTask(task(id, onError));
+      return onError;
+    });
+    for (let i = 0; i < 5; i++) {
+      await tick();
+      SilentWorker.instances.filter((w) => !w.terminated).forEach(fail);
+    }
+
+    for (const onError of handlers) expect(onError).toHaveBeenCalledTimes(1);
+    expect(pool.totalPendingTasks).toBe(0);
+    // One attempt for each task, and no more than that.
+    expect(SilentWorker.instances).toHaveLength(2 + 3);
+  });
+
+  it('gives back the memory and the provider slot its task held', async () => {
+    const pool = poolOf(1);
+    const slot = { provider: 'mega:upload', providerConcurrencyLimit: 1 };
+    pool.addTask({ ...task('first', vi.fn()), ...slot });
+    pool.addTask({ ...task('second', vi.fn()), ...slot });
+    await tick();
+    const before = pool.memoryUsage.current;
+    fail(SilentWorker.instances[0]);
+    await tick();
+
+    expect(pool.memoryUsage.current).toBe(before);
+    expect(SilentWorker.instances[1].posted).toEqual([{ mode: 'noop', fileId: 'second' }]);
+  });
+
+  it('while its task was being prepared never hands that data to another task', async () => {
+    const pool = poolOf(1);
+    let prepared: (data: unknown) => void = () => {};
+    const first = vi.fn();
+    pool.addTask({
+      ...task('first', first),
+      prepareData: () => new Promise((r) => (prepared = r))
+    });
+    pool.addTask(task('second', vi.fn()));
+    fail(SilentWorker.instances[0]);
+    prepared({ mode: 'noop', fileId: 'first' });
+    await tick();
+
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(SilentWorker.instances[1].posted).toEqual([{ mode: 'noop', fileId: 'second' }]);
+  });
+
+  it('starts no worker when the error handler terminated the pool', async () => {
+    const pool = poolOf(1);
+    pool.addTask(task('t', () => pool.terminate()));
+    await tick();
+    fail(SilentWorker.instances[0]);
+    await tick();
+
+    expect(SilentWorker.instances).toHaveLength(1);
+    expect(pool.totalPendingTasks).toBe(0);
   });
 });

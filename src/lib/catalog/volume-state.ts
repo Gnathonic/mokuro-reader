@@ -36,3 +36,22 @@ export function needsDownload(volume: VolumeMetadata): boolean {
 export function isMetadataOnly(volume: VolumeMetadata): boolean {
   return !volume.isPlaceholder && !!volume.metadata_only;
 }
+
+/**
+ * True when a volume row carries legacy primary OCR (as opposed to being an
+ * image-only volume whose text lives only in `volume_ocr_layers`).
+ *
+ * Deliberately does NOT inspect `character_count`: layer-only volumes populate
+ * `character_count` / `page_char_counts` from their active OCR layer for
+ * catalog/series stats while keeping `mokuro_version === ''`.
+ */
+export function hasPrimaryOcrMetadata(
+  volume: Pick<VolumeMetadata, 'mokuro_version' | 'ocr_edited_at' | 'ocr_maker'> | null | undefined
+): boolean {
+  if (!volume) return false;
+  return (
+    (volume.mokuro_version ?? '').trim() !== '' ||
+    !!volume.ocr_edited_at ||
+    !!volume.ocr_maker?.engine
+  );
+}

@@ -67,7 +67,7 @@ export function warmThumbnailer(): void {
   try {
     const from = document.createElement('canvas');
     from.width = from.height = 64;
-    if (!from.getContext('2d')) return;
+    if (!from.getContext('2d', { willReadFrequently: true })) return;
     const to = document.createElement('canvas');
     to.width = to.height = 32;
     void getPicaDefault()
@@ -86,7 +86,7 @@ function resizeWithCanvas(
   destCanvas: HTMLCanvasElement,
   mimeType: string
 ): Promise<Blob> {
-  const ctx = destCanvas.getContext('2d');
+  const ctx = destCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not get canvas context');
 
   // Enable image smoothing for better quality
@@ -115,7 +115,7 @@ function prescaleCanvas(srcCanvas: HTMLCanvasElement, maxPixels: number): HTMLCa
   scaled.width = newWidth;
   scaled.height = newHeight;
 
-  const ctx = scaled.getContext('2d');
+  const ctx = scaled.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not get canvas context');
 
   ctx.imageSmoothingEnabled = true;
@@ -145,7 +145,7 @@ export async function convertToWebP(thumbnailFile: File): Promise<Blob> {
   const canvas = document.createElement('canvas');
   canvas.width = img.width;
   canvas.height = img.height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not get canvas context');
   ctx.drawImage(img, 0, 0);
 
@@ -185,7 +185,7 @@ export async function generateThumbnail(
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = img.width;
   srcCanvas.height = img.height;
-  const srcCtx = srcCanvas.getContext('2d');
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
   if (!srcCtx) throw new Error('Could not get canvas context');
   srcCtx.drawImage(img, 0, 0);
 

@@ -8,6 +8,7 @@
     parseHtmlDownloadRequest,
     type HtmlDownloadResult
   } from '#lib/import/index.js';
+  import { isBlankCover } from '#lib/catalog/blank-cover.js';
   import { db } from '#lib/catalog/db.js';
   import { installedUuids, pickCoverTarget } from '#lib/import/cover-sidecar.js';
   import { importDeepLinkedArchive, localSeriesKeys } from '#lib/import/deep-link-import.js';
@@ -19,6 +20,7 @@
     promptConfirmationWith,
     showSnackbar
   } from '#lib/util/index.js';
+  import { showBackgroundNotice, showErrorNotice } from '#lib/util/error-notice.js';
   import { requestPersistentStorage } from '#lib/util/upload.js';
   import { nav } from '#lib/util/hash-router.js';
   import { progressTrackerStore } from '#lib/util/progress-tracker.js';
@@ -69,6 +71,10 @@
     const cover = await toRasterImageFile(coverFile, coverFile.name);
     if (!cover) {
       console.warn('[HTML Download] Sidecar thumbnail is not a raster image; skipped');
+      return;
+    }
+    if (await isBlankCover(cover)) {
+      console.warn('[HTML Download] Sidecar thumbnail is blank; the cover made from pages stays');
       return;
     }
 
@@ -184,7 +190,8 @@
 
       progressTrackerStore.updateProcess(processId, { status, progress: 100 });
 
-      showSnackbar(message);
+      // Yields to what the import itself reported as failed.
+      showBackgroundNotice(message);
 
       // Remove from tracker after a short delay
       setTimeout(() => {
@@ -196,7 +203,7 @@
         status: `Failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         progress: 0
       });
-      showSnackbar(`Import failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      showErrorNotice(`Import failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
 
       // Remove failed process after delay
       setTimeout(() => {
@@ -251,7 +258,7 @@
     seriesUpdateKey = seriesUpdate?.seriesKey;
     promptConfirmationWith({
       ...details,
-      // Not remembered (no storageKey): every link is asked afresh, unticked.
+      // Every link is asked afresh, unticked.
       ...(seriesUpdate
         ? { checkboxOption: { label: seriesUpdate.label, defaultValue: false } }
         : {}),

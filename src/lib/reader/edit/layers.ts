@@ -573,6 +573,9 @@ export async function upsertLayerPages(
     await putLayerWithPages(db, layer);
     return layer;
   });
-  if (written) await syncLayerCharCounts(volumeUuid);
+  // A running OCR job saves pages in batches. Each count update would also
+  // rewrite the unchanged thumbnail Blob in IndexedDB. WebKit can fail that
+  // write on repeated flushes. The reader already has live counts from pages.
+  if (written && !opts.incomplete) await syncLayerCharCounts(volumeUuid);
   return written;
 }

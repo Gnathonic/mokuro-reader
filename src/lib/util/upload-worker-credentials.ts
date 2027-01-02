@@ -10,9 +10,12 @@ import type { SyncProvider } from './sync/provider-interface';
  * caller would reopen it.
  */
 
-// Series upload target initialization lock (provider-agnostic)
-// Prevents multiple concurrent workers from racing to prepare the same provider+series target
-// Maps "provider:seriesTitle" -> Promise that resolves when target is guaranteed to exist
+// Series upload target preparation in flight (provider-agnostic), so concurrent
+// workers never race to prepare the same provider+series target.
+// Maps "provider:seriesTitle" -> the running preparation. Only while it runs: a
+// folder id kept longer outlives the folder. A trashed folder still takes
+// uploads, so the next backup after a series delete, rename or merge would
+// "succeed" into the trash.
 const seriesFolderLocks = new Map<string, Promise<Record<string, any> | void>>();
 
 export async function prepareSeriesUploadTarget(
@@ -27,18 +30,13 @@ export async function prepareSeriesUploadTarget(
     return await existingLock;
   }
 
-  const lockPromise = (async () => {
-    try {
-      return await provider.prepareUploadTarget!(seriesTitle);
-    } catch (error) {
-      // On error, remove lock so it can be retried
-      seriesFolderLocks.delete(lockKey);
-      throw error;
-    }
-  })();
-
+  const lockPromise = (async () => provider.prepareUploadTarget!(seriesTitle))();
   seriesFolderLocks.set(lockKey, lockPromise);
-  return await lockPromise;
+  try {
+    return await lockPromise;
+  } finally {
+    seriesFolderLocks.delete(lockKey);
+  }
 }
 
 export async function getUploadWorkerCredentials(

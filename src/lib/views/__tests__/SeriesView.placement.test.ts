@@ -9,8 +9,9 @@ const {
   routeParams,
   providerStatus,
   queueSeriesVolumes,
-  readingProgress,
+  readingRecords,
   cloudListing,
+  cloudFolders,
   existsInCloud
 } = vi.hoisted(() => {
   function createStore<T>(initial: T) {
@@ -30,7 +31,9 @@ const {
   }
   return {
     queueSeriesVolumes: vi.fn(),
-    readingProgress: createStore<Record<string, number>>({}),
+    readingRecords: createStore<Record<string, { progress: number; completed?: boolean }>>({
+      'uuid-1': { progress: 1 }
+    }),
     providerStatus: createStore({
       hasAnyAuthenticated: false,
       currentProviderType: null as string | null,
@@ -40,6 +43,8 @@ const {
     currentSeries: createStore<unknown[]>([]),
     routeParams: createStore<Record<string, string | undefined>>({ manga: 'One Piece' }),
     cloudListing: createStore<Map<string, unknown[]>>(new Map()),
+    // What the cloud lists, by its own spelling of the folder.
+    cloudFolders: new Map<string, unknown[]>(),
     existsInCloud: vi.fn((_series: string, _title: string) => false)
   };
 });
@@ -67,10 +72,12 @@ vi.mock('#lib/settings/settings.js', () => ({
   // though nothing in this suite exercises it.
   settings: emptyStore({})
 }));
-vi.mock('#lib/settings/index.js', () => ({
+vi.mock('#lib/settings/index.js', async () => ({
   deleteVolume: vi.fn(),
-  volumes: emptyStore<Record<string, unknown>>({ 'uuid-1': { progress: 1 } }),
-  progress: readingProgress,
+  volumes: readingRecords,
+  progress: (await import('svelte/store')).derived(readingRecords, (records) =>
+    Object.fromEntries(Object.entries(records).map(([id, record]) => [id, record.progress]))
+  ),
   settings: emptyStore({}),
   markVolumeAsComplete: vi.fn(),
   markVolumeAsUnread: vi.fn()
@@ -120,7 +127,9 @@ vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
     // `activeAccountScope()` asks the active provider for its scope.
     getActiveProvider: () => ({ name: 'Drive', getStatus: () => ({ accountScope: null }) }),
     getAllCloudVolumes: () => [],
-    getCloudVolumesBySeries: () => [],
+    getCloudVolumesBySeries: (folder: string) => cloudFolders.get(folder) ?? [],
+    resolveCloudFolderTitle: (title: string) =>
+      [...cloudFolders.keys()].find((f) => f.toLowerCase() === title.toLowerCase()) ?? title,
     existsInCloud: (series: string, title: string) => existsInCloud(series, title),
     getCloudFile: () => null,
     deleteManagedVolume: vi.fn(),
@@ -403,6 +412,44 @@ describe('SeriesView downloads every volume of the series that is not here', () 
   });
 });
 
+describe('SeriesView offers to clean duplicate cloud files', () => {
+  beforeEach(() => {
+    localStorage.setItem('series-view-mode', 'list');
+    providerStatus.set({
+      hasAnyAuthenticated: true,
+      currentProviderType: 'google-drive',
+      providers: {},
+      needsAttention: false
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    cloudFolders.clear();
+    providerStatus.set({
+      hasAnyAuthenticated: false,
+      currentProviderType: null,
+      providers: {},
+      needsAttention: false
+    });
+  });
+
+  it.each(['One Piece', 'ONE PIECE'])('in the folder the cloud spells %s', async (folder) => {
+    const copy = (fileId: string) => ({
+      provider: 'google-drive',
+      fileId,
+      path: `${folder}/Vol 1.cbz`,
+      modifiedTime: '2026-01-01T00:00:00.000Z',
+      size: 1
+    });
+    cloudFolders.set(folder, [copy('a'), copy('b')]);
+    currentSeries.set([volume('Vol 1')]);
+    const { container } = render(SeriesView);
+    await tick();
+    expect(container.textContent).toContain('Clean Duplicates');
+  });
+});
+
 describe('SeriesView keeps a partly-downloaded series whole', () => {
   beforeEach(() => {
     localStorage.setItem('series-view-mode', 'list');
@@ -454,11 +501,20 @@ describe('SeriesView orders a cloud-only series by volume, not by page count', (
 
   it('still sorts unread before finished for volumes that have progress', () => {
     currentSeries.set([volume('Vol 1', { page_count: 10 }), volume('Vol 2', { page_count: 10 })]);
-    readingProgress.set({ 'uuid-Vol-1': 10 });
+    readingRecords.set({ 'uuid-Vol-1': { progress: 10 } });
     const { container } = render(SeriesView);
 
     expect(pageOrder(container)).toEqual(['Vol 2', 'Vol 1']);
-    readingProgress.set({});
+    readingRecords.set({});
+  });
+
+  it('keeps a finished volume left on an earlier page after the unread ones', () => {
+    currentSeries.set([volume('Vol 1'), volume('Vol 2')]);
+    readingRecords.set({ 'uuid-Vol-1': { progress: 5, completed: true } });
+    const { container } = render(SeriesView);
+
+    expect(pageOrder(container)).toEqual(['Vol 2', 'Vol 1']);
+    readingRecords.set({});
   });
 });
 

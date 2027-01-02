@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { expect, test } from './support/app';
+import { expect, test, type ImportApp } from './support/app';
 import { noiseBytes } from './support/images';
 
 /**
@@ -34,6 +34,15 @@ const WEBKIT_SLICES = 'WebKit stores the whole file for a slice of a file';
  */
 const WEBKIT_SOURCE_TIED = 'WebKit serves a stored Blob from its source until the page is reloaded';
 
+/**
+ * And again: a Blob read from a row and put back into it (any change to the row:
+ * IndexedDB writes whole rows) still reads from its old file, which WebKit deletes
+ * with the old row. The Blob cannot be read or stored again until the browser is
+ * quit. So there a volume's cover is written as a copy (`catalog/owned-cover.ts`),
+ * which can go when this expectation starts failing. WebKit bugs 235687 and 240216.
+ */
+const WEBKIT_REWRITE = 'WebKit deletes the file a rewritten Blob still reads from';
+
 /** Runs in the page: store `blobs` in a scratch database, one row each. */
 async function storeBlobs(blobs: Blob[]): Promise<string> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -56,6 +65,19 @@ async function storeBlobs(blobs: Blob[]): Promise<string> {
   } finally {
     db.close();
   }
+}
+
+interface StoreInPage {
+  storeBlobs: typeof storeBlobs;
+}
+
+/**
+ * Give the page `storeBlobs`, for what is evaluated there next to call. By the
+ * test driver, which the page's policy does not bind: code in the page cannot
+ * build a function from a string (`csp-policy.js`, the script floor).
+ */
+async function installStoreBlobs(app: ImportApp): Promise<void> {
+  await app.page.evaluate(`void (window.storeBlobs = ${storeBlobs.toString()})`);
 }
 
 /** Runs in the page: hash every stored blob, in key order. */
@@ -108,20 +130,17 @@ test('a slice of a picked file can be stored in IndexedDB and outlives the file'
     document.body.append(input);
   });
   await app.setInputFile('#platform-probe-input', path);
-  const stored = await app.page.evaluate(
-    async ([ranges, storeSource]) => {
-      const file = (document.getElementById('platform-probe-input') as HTMLInputElement).files![0];
-      const store = new Function(`return (${storeSource})`)() as (blobs: Blob[]) => Promise<string>;
-      // Exactly what an import would store: a named File wrapping a range of the picked file.
-      return store(
-        (ranges as [number, number][]).map(
-          ([from, to], i) =>
-            new File([file.slice(from, to)], `page-${i}.png`, { type: 'image/png' })
-        )
-      );
-    },
-    [ranges, storeBlobs.toString()] as const
-  );
+  await installStoreBlobs(app);
+  const stored = await app.page.evaluate(async (ranges) => {
+    const file = (document.getElementById('platform-probe-input') as HTMLInputElement).files![0];
+    const store = (window as unknown as StoreInPage).storeBlobs;
+    // Exactly what an import would store: a named File wrapping a range of the picked file.
+    return store(
+      ranges.map(
+        ([from, to], i) => new File([file.slice(from, to)], `page-${i}.png`, { type: 'image/png' })
+      )
+    );
+  }, ranges);
   expect(stored, 'IndexedDB accepted slices of a file on disk').toBe('stored');
 
   await app.platform.deleteSources([path]);
@@ -136,10 +155,10 @@ test('a worker can write an origin-private scratch file whose slices can be stor
   app
 }) => {
   test.fail(app.engine === 'webkit', WEBKIT_SLICES);
-  const result = await app.page.evaluate(
-    async ([size, storeSource]) => {
-      if (!navigator.storage?.getDirectory) return { step: 'no navigator.storage.getDirectory' };
-      const workerSource = `
+  await installStoreBlobs(app);
+  const result = await app.page.evaluate(async (size) => {
+    if (!navigator.storage?.getDirectory) return { step: 'no navigator.storage.getDirectory' };
+    const workerSource = `
         self.onmessage = async (event) => {
           try {
             const root = await navigator.storage.getDirectory();
@@ -163,33 +182,31 @@ test('a worker can write an origin-private scratch file whose slices can be stor
             self.postMessage({ ok: false, error: String(error) });
           }
         };`;
-      const worker = new Worker(
-        URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }))
-      );
-      const name = 'platform-probe.scratch';
-      const wrote = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
-        worker.onmessage = (event) => resolve(event.data);
-        worker.onerror = (event) => resolve({ ok: false, error: `worker error: ${event.message}` });
-        worker.postMessage({ name, size });
-      });
-      worker.terminate();
-      if (!wrote.ok) return { step: `worker could not write the scratch file: ${wrote.error}` };
+    const worker = new Worker(
+      URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }))
+    );
+    const name = 'platform-probe.scratch';
+    const wrote = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      worker.onmessage = (event) => resolve(event.data);
+      worker.onerror = (event) => resolve({ ok: false, error: `worker error: ${event.message}` });
+      worker.postMessage({ name, size });
+    });
+    worker.terminate();
+    if (!wrote.ok) return { step: `worker could not write the scratch file: ${wrote.error}` };
 
-      const root = await navigator.storage.getDirectory();
-      const file = await (await root.getFileHandle(name)).getFile();
-      if (file.size !== size) return { step: `scratch file is ${file.size} bytes, wrote ${size}` };
-      const store = new Function(`return (${storeSource})`)() as (blobs: Blob[]) => Promise<string>;
-      const stored = await store([
-        new File([file.slice(0, 100_000)], 'a.png'),
-        new File([file.slice(100_000, size)], 'b.png')
-      ]);
-      if (stored !== 'stored')
-        return { step: `IndexedDB refused slices of the scratch file: ${stored}` };
-      await root.removeEntry(name);
-      return { step: 'ok' };
-    },
-    [SIZE, storeBlobs.toString()] as const
-  );
+    const root = await navigator.storage.getDirectory();
+    const file = await (await root.getFileHandle(name)).getFile();
+    if (file.size !== size) return { step: `scratch file is ${file.size} bytes, wrote ${size}` };
+    const store = (window as unknown as StoreInPage).storeBlobs;
+    const stored = await store([
+      new File([file.slice(0, 100_000)], 'a.png'),
+      new File([file.slice(100_000, size)], 'b.png')
+    ]);
+    if (stored !== 'stored')
+      return { step: `IndexedDB refused slices of the scratch file: ${stored}` };
+    await root.removeEntry(name);
+    return { step: 'ok' };
+  }, SIZE);
   expect(result.step).toBe('ok');
 
   await app.reload();
@@ -211,10 +228,7 @@ test('a worker can write an origin-private scratch file whose slices can be stor
  * Runs in the page: have a worker write one scratch file per size, then store
  * each WHOLE — renamed and typed, as a page is, never a range of it.
  */
-async function storeWholeScratchFiles([sizes, storeSource]: readonly [
-  number[],
-  string
-]): Promise<string> {
+async function storeWholeScratchFiles(sizes: number[]): Promise<string> {
   if (!navigator.storage?.getDirectory) return 'no navigator.storage.getDirectory';
   const workerSource = `
     self.onmessage = async (event) => {
@@ -251,7 +265,7 @@ async function storeWholeScratchFiles([sizes, storeSource]: readonly [
     const file = await (await root.getFileHandle(`platform-probe-${index}.scratch`)).getFile();
     files.push(new File([file], `page-${index}.png`, { type: 'image/png' }));
   }
-  const store = new Function(`return (${storeSource})`)() as (blobs: Blob[]) => Promise<string>;
+  const store = (window as unknown as StoreInPage).storeBlobs;
   return store(files);
 }
 
@@ -277,15 +291,62 @@ test('scratch files stored WHOLE can be removed as soon as the save completes', 
   // get scratch space at all: the import frees it the moment a volume is saved.
   test.fail(app.engine === 'webkit', WEBKIT_SOURCE_TIED);
   const expected = await scratchHashes();
-  expect(
-    await app.page.evaluate(storeWholeScratchFiles, [SCRATCH_SIZES, storeBlobs.toString()] as const)
-  ).toBe('stored');
+  await installStoreBlobs(app);
+  expect(await app.page.evaluate(storeWholeScratchFiles, SCRATCH_SIZES)).toBe('stored');
   await app.page.evaluate(removeScratchFiles, SCRATCH_SIZES.length);
   expect(await app.page.evaluate(hashStoredBlobs), 'readable in the same session').toEqual(
     expected
   );
   await app.reload();
   expect(await app.page.evaluate(hashStoredBlobs), 'and after a load').toEqual(expected);
+});
+
+/** Runs in the page: read row 0 and put its Blob back, in one transaction. */
+async function rewriteFirstBlob(): Promise<string> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open('import-platform-probe', 1);
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      const request = store.get(0);
+      request.onsuccess = () => store.put(request.result, 0);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? new Error('aborted'));
+    });
+    return 'stored';
+  } catch (error) {
+    return `failed: ${String(error)}`;
+  } finally {
+    db.close();
+  }
+}
+
+test('a Blob read from a row can be written back to it', async ({ app }) => {
+  test.skip(!app.platform.restart, 'needs a browser this process started');
+  test.fail(app.engine === 'webkit', WEBKIT_REWRITE);
+  await installStoreBlobs(app);
+  // Two rows: a lone one gets the same file name back, which hides it.
+  await app.page.evaluate(() =>
+    (window as unknown as StoreInPage).storeBlobs([new Blob(['cover']), new Blob(['other'])])
+  );
+  await app.restart();
+  const before = await app.page.evaluate(hashStoredBlobs);
+  // In one call: WebKit can read the row again about 1.5 s later, and a slow machine
+  // can lose that much between two calls.
+  const [first, after, second] = await app.page.evaluate<[string, string[], string]>(
+    `(async () => {
+      const rewrite = ${rewriteFirstBlob};
+      const hash = ${hashStoredBlobs};
+      return [await rewrite(), await hash(), await rewrite()];
+    })()`
+  );
+  expect(first).toBe('stored');
+  expect(after, 'readable in the same session').toEqual(before);
+  expect(second, 'and can be written back again').toBe('stored');
 });
 
 test('raw deflate can be inflated natively, as a stream', async ({ app }) => {

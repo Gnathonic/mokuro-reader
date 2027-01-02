@@ -1,5 +1,6 @@
 import { writable, get } from 'svelte/store';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { showErrorNotice } from './error-notice';
 import { progressTrackerStore } from './progress-tracker';
 import type { WorkerTask } from './worker-pool';
 import type { VolumeMetadata as WorkerVolumeMetadata } from './worker-pool';
@@ -19,6 +20,7 @@ import {
   incrementPoolUsers,
   decrementPoolUsers
 } from './file-processing-pool';
+import { OCR_FILE_BYTES, gunzip } from './bounded-inflate';
 import { normalizeFilename } from './misc';
 import { requestPersistentStorage } from './upload';
 import {
@@ -26,7 +28,6 @@ import {
   isImageExtension,
   processVolume,
   saveVolume,
-  deleteVolumeCompletely,
   isSystemFile
 } from '#lib/import/index.js';
 import type { DecompressedVolume } from '#lib/import/index.js';
@@ -44,7 +45,12 @@ import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import { dropStrandedMetadataOnlyRow } from '#lib/catalog/stranded-rows.js';
 import { isMetadataOnly, needsDownload } from '#lib/catalog/volume-state.js';
 import { recordArchiveSize } from '#lib/catalog/archive-size.js';
-import { foldStem, miscasedLayerStem, splitLayerSidecarName } from './sync/syncable-file';
+import {
+  foldStem,
+  isDirectlyInFolder,
+  miscasedLayerStem,
+  splitLayerSidecarName
+} from './sync/syncable-file';
 import { attachLayerToVolume, readLayerFile } from '#lib/reader/edit/layer-import.js';
 import { pullLayersForVolume } from '#lib/metadata/layer-sync.js';
 import {
@@ -97,16 +103,19 @@ function isThumbnailSidecar(filename: string, basePath: string): boolean {
   return normalized === `${stem}.webp`;
 }
 
+/** All packed OCR files of one volume, unpacked: its primary and the layers are held at once. */
+const VOLUME_OCR_BYTES = 2 * OCR_FILE_BYTES;
+
 async function parseMokuroGzEntry(
   entry: DecompressedEntry,
-  normalizedFilename: string
+  normalizedFilename: string,
+  limit: number
 ): Promise<File | null> {
   if (typeof DecompressionStream === 'undefined') {
     return null;
   }
 
-  const stream = new Blob([entry.data]).stream().pipeThrough(new DecompressionStream('gzip'));
-  const decompressedBlob = await new Response(stream).blob();
+  const decompressedBlob = await gunzip(new Blob([entry.data]), Math.min(limit, OCR_FILE_BYTES));
   const mokuroName = normalizedFilename.replace(/\.gz$/i, '');
   return new File([decompressedBlob], mokuroName, { type: 'application/json' });
 }
@@ -333,7 +342,7 @@ const SCRATCH_ARCHIVE = 'archive';
  * The entries of a downloaded archive that was left on disk, in the shape the
  * worker used to return them: pages as Files that point into the archive (or
  * into scratch space of their own — `archive-reader.ts`), the small files a
- * volume is made from besides (OCR, layers, archives inside it) as bytes.
+ * volume is made from besides (OCR, layers) as bytes.
  * `release` lets go of what the page Files point at: after the volume is saved.
  */
 async function entriesOfArchiveOnDisk(
@@ -346,16 +355,14 @@ async function entriesOfArchiveOnDisk(
     if (isSystemFile(filename)) continue;
     const extension = filename.toLowerCase().split('.').pop() || '';
     if (isImageExtension(extension)) pages.push(filename);
-    else if (
-      /\.mokuro(\.gz)?$/i.test(filename) ||
-      ['zip', 'cbz', 'cbr', 'rar', '7z'].includes(extension)
-    ) {
-      small.push(filename);
-    }
+    // Not the archives inside it: a download installs one volume and never
+    // opens those, and they are no small files to hold in memory.
+    else if (/\.mokuro(\.gz)?$/i.test(filename)) small.push(filename);
   }
-  const extracted = await reader.files(pages);
   const entries: DecompressedEntry[] = [];
+  // Before the pages: nothing is held in scratch space yet if this fails.
   for (const [filename, data] of await reader.read(small)) entries.push({ filename, data });
+  const extracted = await reader.files(pages);
   for (const [filename, data] of extracted.files) entries.push({ filename, data });
   return { entries, release: extracted.release };
 }
@@ -376,6 +383,7 @@ async function entriesToDecompressedVolume(
   const imageFiles = new Map<string, File>();
   const nestedArchives: File[] = [];
   const layerFiles: Array<{ layerId: string; file: File }> = [];
+  let ocrBytesLeft = VOLUME_OCR_BYTES;
 
   for (const entry of entries) {
     // Skip system files (macOS metadata, etc.)
@@ -396,9 +404,10 @@ async function entriesToDecompressedVolume(
       const layer = classifyArchiveMokuroEntry(normalizedFilename, getBaseStem(basePath));
       if (layer && 'orphan' in layer) continue;
       const decoded = normalizedFilename.endsWith('.gz')
-        ? await parseMokuroGzEntry(entry, normalizedFilename)
+        ? await parseMokuroGzEntry(entry, normalizedFilename, ocrBytesLeft)
         : new File([entry.data], normalizedFilename, { type: 'application/json' });
       if (!decoded) continue;
+      if (normalizedFilename.endsWith('.gz')) ocrBytesLeft -= decoded.size;
       if (layer) {
         layerFiles.push({ layerId: layer.layerId, file: decoded });
       } else {
@@ -539,17 +548,15 @@ export async function processVolumeData(
   ) {
     // A metadata-only row is this volume's history: leave it for `saveVolume`
     // to fill in place (same uuid, same cover). Any other stale row is replaced
-    // wholesale by the save below, so it can go.
-    if (existingVolume && !isMetadataOnly(existingVolume)) {
-      await deleteVolumeCompletely(processedVolume.metadata.volumeUuid);
-    }
+    // wholesale, by the save itself: one that fails leaves the old volume whole.
+    const replaceInstalled = existingVolume !== undefined && !isMetadataOnly(existingVolume);
 
     // Save using unified database function. preserveTitles: the titles here
     // come from the cloud path / legacy .mokuro — sanitizing them would break
     // the stored-title === cloud-path identity for legacy backups (volume
     // reads as un-backed-up, renames miss its files). Legacy titles are
     // sanitized at rename time instead, when the cloud files move with them.
-    saved = await saveVolume(processedVolume, { preserveTitles: true });
+    saved = await saveVolume(processedVolume, { preserveTitles: true, replaceInstalled });
     await dropStrandedMetadataOnlyRow(processedVolume.metadata.volumeUuid);
 
     // How big the archive we just installed was — inside this branch on
@@ -699,16 +706,13 @@ function findSidecarFiles(
     (placeholder as VolumeMetadata & { cloudPath?: string }).cloudPath ||
     `${placeholder.series_title}/${placeholder.volume_title}.cbz`;
   const cloudDir = normalizePathKey(dirname(cloudPath));
-  const seriesPrefix = `${normalizePathKey(placeholder.series_title)}/`;
+  const seriesDir = normalizePathKey(placeholder.series_title);
 
   const fallbackMatches = allFiles.filter((file) => {
     const filePathKey = normalizePathKey(file.path);
-    // Prefer the original cloud directory when available, then fall back to series title.
-    if (
-      cloudDir &&
-      !filePathKey.startsWith(`${cloudDir}/`) &&
-      !filePathKey.startsWith(seriesPrefix)
-    ) {
+    // Directly in the archive's own directory or the series folder: deeper, a
+    // namesake is a page image or another volume's file.
+    if (!isDirectlyInFolder(filePathKey, cloudDir) && !isDirectlyInFolder(filePathKey, seriesDir)) {
       return false;
     }
 
@@ -787,6 +791,7 @@ function handleDownloadError(item: QueueItem, processId: string, errorMessage: s
     progress: 0,
     status: `Error: ${errorMessage}`
   });
+  showErrorNotice(`Download failed: ${item.volumeTitle} — ${errorMessage || 'Unknown error'}`);
   queueStore.update((q) => q.filter((i) => i.volumeUuid !== item.volumeUuid));
   setTimeout(() => progressTrackerStore.removeProcess(processId), 3000);
 }

@@ -1,8 +1,8 @@
+import { hasPrimaryOcrMetadata } from './volume-state';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
 /**
- * A content signature of a `volumes` row: equal signatures = nothing about
- * the row changed.
+ * A reload signal for the primary pages and image files of a volume.
  *
  * The `volumes` store re-reads the whole table on any write to ANY row, and
  * again whenever it restarts (the hash router swapping catalog → reader drops
@@ -18,7 +18,13 @@ import type { VolumeMetadata } from '#lib/types/index.js';
  * compared by size and type, not identity.
  */
 export function volumeRowSignature(row: VolumeMetadata): string {
-  return JSON.stringify(row, (_key, value) =>
-    value instanceof Blob ? `blob:${value.size}:${value.type}` : value
-  );
+  // For layer-only volumes these are live OCR stats. Updating them changes
+  // neither the primary pages nor the images used by the reader.
+  const layerOnly = !hasPrimaryOcrMetadata(row);
+  return JSON.stringify(row, function (key, value) {
+    if (layerOnly && this === row && (key === 'character_count' || key === 'page_char_counts')) {
+      return undefined;
+    }
+    return value instanceof Blob ? `blob:${value.size}:${value.type}` : value;
+  });
 }

@@ -7,6 +7,7 @@ import {
   incrementPoolUsers
 } from '#lib/util/file-processing-pool.js';
 import { generateUUID } from '#lib/util/uuid.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { mayBeImageType } from '#lib/util/image-content-type.js';
 import { RASTER_FORMAT_NAMES, toRasterImageFile } from '#lib/util/raster-image.js';
 import { assertNoRedirectEscape } from '#lib/util/link-safety.js';
@@ -397,8 +398,7 @@ async function tryFetchMokuroSidecar(
       continue;
     }
     const gzBlob = await gzResponse.blob();
-    const stream = gzBlob.stream().pipeThrough(new DecompressionStream('gzip'));
-    const blob = await new Response(stream).blob();
+    const blob = await gunzip(gzBlob);
     const file = new File([blob], `${normalizedVolume}.mokuro`, {
       type: 'application/json'
     });
@@ -483,13 +483,6 @@ async function fetchListedFile(url: string, what: string): Promise<Response | nu
   return null;
 }
 
-async function gunzip(blob: Blob): Promise<Blob> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('this browser cannot decompress gzip');
-  }
-  return new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).blob();
-}
-
 async function fetchManifestOcr(
   ocr: NonNullable<VolumeManifest['ocr']>,
   normalizedVolume: string
@@ -498,7 +491,12 @@ async function fetchManifestOcr(
   if (!response) return null;
   try {
     let blob = await response.blob();
-    if (ocr.gz) blob = await gunzip(blob);
+    if (ocr.gz) {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('this browser cannot decompress gzip');
+      }
+      blob = await gunzip(blob);
+    }
     const file = new File([blob], `${normalizedVolume}.mokuro`, { type: 'application/json' });
     setRelativePath(file, `/${normalizedVolume}.mokuro`);
     return file;

@@ -252,26 +252,22 @@ export class ImageCache {
   }
 
   /**
-   * Get a cached image URL, waiting for it to be ready if necessary
+   * Get a cached image URL, waiting for it to be ready if necessary. Null when
+   * the image could not be loaded (never a rejection): the next request for
+   * the page tries again.
    */
   async getImage(index: number): Promise<string | null> {
-    const cached = this.cache.get(index);
-    if (cached) {
-      // Wait for image to be decoded if it's still loading
-      if (cached.loading) {
-        await cached.loading;
-      }
-      return cached.image.src;
+    try {
+      await this.preloadImage(index);
+    } catch {
+      return null;
     }
-
-    // Image not in cache, load it now
-    await this.preloadImage(index);
-    const newCached = this.cache.get(index);
-    return newCached?.image.src || null;
+    return this.getImageSync(index);
   }
 
   /**
-   * Preload and decode an image by its page index
+   * Preload and decode an image by its page index. Rejects when the load
+   * fails, and forgets the entry, so the next request loads it afresh.
    */
   private async preloadImage(index: number): Promise<void> {
     // Already cached
@@ -299,22 +295,18 @@ export class ImageCache {
     const loading = this.decodeImage(img, url);
 
     // Add to cache with Image element (img.src will hold the blob URL)
-    this.cache.set(index, {
-      image: img,
-      file,
-      decoded: false,
-      loading
-    });
+    const entry: CachedImage = { image: img, file, decoded: false, loading };
+    this.cache.set(index, entry);
 
-    // Wait for decode
-    await loading;
-
-    // Mark as decoded
-    const cached = this.cache.get(index);
-    if (cached) {
-      cached.decoded = true;
-      cached.loading = null;
+    // Settle THIS entry only: by now the index may hold another file's.
+    try {
+      await loading;
+    } catch (error) {
+      if (this.cache.get(index) === entry) this.removeFromCache(index);
+      throw error;
     }
+    entry.decoded = true;
+    entry.loading = null;
   }
 
   /**

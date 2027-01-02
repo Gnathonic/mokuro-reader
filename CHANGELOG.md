@@ -1,31 +1,83 @@
 # Changelog
 
-## [1.12.0] - 2026-12-12
-
-### Added
-
-- **In-browser OCR** — run OCR on image-only manga right in your browser with live text as you read, background queueing, automatic resume after interruptions, and Local OCR settings, GPU-accelerated when available (#153, @brianhvo02)
-- Page Up, Page Down, and Space scroll tall or wide pages before turning (#283, @jakobnator)
-- Edit a finished volume's completion date in the volume editor (#304, @kos-mos-cow-bunkle)
-- Support for upcoming mokuro-bunko 0.8 features across all sync providers (per-series OCR queue updates, clearer queue status labels, and faster series-only refreshes when server OCR finishes)
-
-### Changed
-
-- Faster library startup, catalog covers, navigation, and cloud library listings
-- Importing a zip or cbz is several times faster
-- OCR layers show which engine and version created them; pending server OCR jobs list soonest first
-- Volumes with OCR layers show accurate character counts, reading time estimates, and full volume/series text without needing a legacy `.mokuro` file
-- Cover and Anki image crops keep your selection anchored when resized
+## [Unreleased]
 
 ### Fixed
 
-- Looking back in a finished volume keeps it finished with its original date (#304, @kos-mos-cow-bunkle)
-- Importing a large archive no longer runs out of memory on tablets and phones (including private/incognito Chromium windows)
-- Keys pressed right after opening or switching into continuous scroll act on the right page instead of jumping back
-- Cover and Anki crops no longer stall under load on Chromium and Android
-- Volume and series action menus no longer show stray bullet points
-- Rapid sync updates on WebDAV servers that restrict CORS headers are no longer missed
-- Renaming an image-only volume or series after server OCR arrives keeps its OCR attribution and renames the series cleanly
+- Fixed small files failing to sync on some WebDAV servers
+- Fixed misplaced volume numbers and button icons with Migaku
+- Reading speed rounds up the extra minutes needed
+- "Restart series" keeps finished volumes in your goals and stats
+- Fixed covers failing to load after editing a volume in Safari
+- Uploads that MEGA refuses now show an error
+- Fixed extra OCR layers from interrupted renames to titles like "Vol 1.5"
+- Fixed renames and deletions affecting similarly named cloud backups
+- Replacing a WebDAV backup keeps the volume's text and cover
+- Fixed finish dates after quick lookups and "Jump to the end"
+- Fixed sync undoing "Mark as unread" and re-reads
+- Fixed downloads and uploads getting stuck after app updates
+- Fixed empty volumes reappearing after deleting or renaming a series
+- You stay on your page when a deletion finishes
+
+## [1.12.4] - 2027-01-01
+
+### Changed
+
+- Deleted series go to the trash on Google Drive and MEGA
+- Checkboxes in delete dialogs start unchecked
+- Failed imports and downloads now say why
+
+### Fixed
+
+- Fixed new devices resetting your Mobile and Desktop settings
+- Fixed sync overwriting cloud data before the library loaded
+- Fixed duplicate MEGA folders and uploads landing in the Rubbish Bin
+- Fixed volumes with missing pages being imported or replacing cloud backups
+- Finished volumes stay finished across devices (#304, @kos-mos-cow-bunkle)
+- "Unread first" puts unread volumes ahead of finished ones
+- Continuous scroll marks volumes finished on the last two pages
+- Fixed character counts after changing a volume's page (#224)
+- Fixed black covers and Anki images in some Firefox-based browsers (#422, @BalderSKY)
+- Escape in the OCR editor keeps you in the reader
+
+## [1.12.3] - 2026-12-23
+
+### Fixed
+
+- New covers no longer come out black on some Firefox-based browsers (#422, @BalderSKY)
+
+## [1.12.2] - 2026-12-13
+
+### Fixed
+
+- Local OCR uses less memory on iPhone and iPad to prevent crashes when starting a volume
+- Local OCR updates only the page it finishes. Images and text on other pages stay in place, so you can keep using dictionary and selection tools while OCR runs
+
+## [1.12.1] - 2026-12-13
+
+### Fixed
+
+- Volumes open again on iPhone when “Open reader in fullscreen” is enabled
+
+## [1.12.0] - 2026-12-13
+
+### Added
+
+- Run OCR on image-only manga in your browser (#153, @brianhvo02)
+- Use Page Up, Page Down, or Space to scroll through pages larger than the screen (#283, @jakobnator)
+- Edit a volume's completion date (#304, @kos-mos-cow-bunkle)
+- Support for seeing OCR ETAs on all volumes with Mokuro-Bunko 0.8 (coming soon)
+
+### Changed
+
+- The library opens faster and covers appear sooner
+- ZIP and CBZ files import faster and use less memory
+- OCR layers show which engine created them
+
+### Fixed
+
+- Revisiting a finished volume keeps it marked as read with its original date (#304, @kos-mos-cow-bunkle)
+- Series can be renamed after image-only volumes receive server OCR
 
 ## [1.11.0] - 2026-11-07
 
