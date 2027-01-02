@@ -5,7 +5,7 @@ import {
   getHistoryTurns,
   historyTurns
 } from '#lib/reading-history/turns-store.js';
-import { clearedAtOf, unionTurns } from '#lib/util/sync/volume-record-merge.js';
+import { clearedAtOf, ownsFinish, unionTurns } from '#lib/util/sync/volume-record-merge.js';
 import { settings as globalSettings } from './settings';
 import { db } from '#lib/catalog/db.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
@@ -1203,7 +1203,8 @@ export function jumpToPosition(
  * Take a position another device set (`positions.json`), WITH ITS STAMP: this
  * device did not move it now, so it must not out-rank a later turn made on the
  * device that did. A no-op (false) unless `setAt` is strictly newer than the
- * local stamp, and for a deleted ("forget stats") record. Reading, not a user
+ * local stamp, for a deleted ("forget stats") record, and for a closed volume
+ * with a finish of its own or a guessed one. Reading, not a user
  * action here: no page view, no completion notice, no position notice.
  */
 export function adoptPosition(
@@ -1214,6 +1215,11 @@ export function adoptPosition(
   completed: boolean | undefined,
   setAt: number
 ): boolean {
+  // A closed volume finished here, or guessed so, stays on its page. On the other
+  // device's page and stamp the finish would tie with that device's record, which may
+  // have taken it back, and win. The full sync brings that record, page and all.
+  const held = get(_volumesInternal)[volume];
+  if (completed === undefined && held && (ownsFinish(held) || held.finishGuessedAt)) return false;
   let adopted = false;
   _volumesInternal.update((prev) => {
     const current = prev[volume] || new VolumeData();

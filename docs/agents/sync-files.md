@@ -189,10 +189,13 @@ to `forgotAt` is taken over.
   a rule per pair let three devices overwrite each other until the next page turn.
 - The fields of a finish are listed in `FINISH_FIELDS`: a field that belongs to
   it goes there, and is carried over or dropped with it.
-- Adopting a position never drops a dated finish. In a closed volume, where the page
-  count is unknown, a finish of the device's own stays its own. Jump and a page
-  turn take one back within `FINISH_SETTLE_MS` of it, a borrowed or guessed one
-  only from the volume's end.
+- Adopting a position never drops a dated finish. A closed volume with a finish of the
+  device's own, or a guess, does not adopt one (`adoptPosition`): under that page and
+  stamp the finish would tie with the other device's record and win, also over an
+  un-read or a re-read, and its old date over a new one. That record brings page and finish with a full sync; while its upload is
+  deferred (below) the card keeps the old page. Opened, the volume adopts as ever.
+  Jump and a page turn take a finish back within `FINISH_SETTLE_MS` of it, a borrowed
+  or guessed one only from the volume's end.
 - Older clients carry no field, so beside one an un-read can still be undone:
   their copy of a taken-over finish wins a tie with the record that dropped it,
   and they cannot say that they un-read a volume once a newer record replaced
@@ -200,6 +203,19 @@ to `forgotAt` is taken over.
   at every sync until the next page turn.
 - A volume finished again under its old date (Mark as read after paging back)
   loses that finish to a device that knows only the paging back.
+- The finish goes, too, where the volume was finished on a device that was offline and
+  another one, not knowing that, looked at the last page (or, on 1.12.3, turned any
+  page) since. And where a device that knows the last page only by position opens the
+  volume before its full sync: the date moves to that moment, and paging back takes
+  the finish along.
+- And where another device pressed "Restart series" without knowing of it: the restart
+  takes back every finish up to then, and its entry in `archivedReads` stays unfinished,
+  so goals and statistics lack that finish. The page turns are kept. Do not rescue it in
+  the merge (tried twice): after a restart the record no longer shows what was un-read
+  before it, so an old copy of an un-read finish looks the same. Telling them apart needs
+  a new synced field and an archive entry that is no pass, which the forget horizon, the
+  conversion to history events and goal counting all misread.
+- A page turned offline in a volume that was un-read elsewhere brings the finish back.
 
 **Mid-session page turns do not upload `volume-data.json`**
 (`util/sync/volume-data-deferral.ts`, pure; inputs gathered by
