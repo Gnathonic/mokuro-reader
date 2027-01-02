@@ -335,9 +335,18 @@ test('a Blob read from a row can be written back to it', async ({ app }) => {
   );
   await app.restart();
   const before = await app.page.evaluate(hashStoredBlobs);
-  expect(await app.page.evaluate(rewriteFirstBlob)).toBe('stored');
-  expect(await app.page.evaluate(hashStoredBlobs), 'readable in the same session').toEqual(before);
-  expect(await app.page.evaluate(rewriteFirstBlob), 'and can be written back again').toBe('stored');
+  // In one call: WebKit can read the row again about 1.5 s later, and a slow machine
+  // can lose that much between two calls.
+  const [first, after, second] = await app.page.evaluate<[string, string[], string]>(
+    `(async () => {
+      const rewrite = ${rewriteFirstBlob};
+      const hash = ${hashStoredBlobs};
+      return [await rewrite(), await hash(), await rewrite()];
+    })()`
+  );
+  expect(first).toBe('stored');
+  expect(after, 'readable in the same session').toEqual(before);
+  expect(second, 'and can be written back again').toBe('stored');
 });
 
 test('raw deflate can be inflated natively, as a stream', async ({ app }) => {
