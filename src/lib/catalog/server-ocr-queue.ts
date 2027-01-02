@@ -37,7 +37,11 @@ import {
   type SeriesQueueFile
 } from './series-queue';
 import { WatchSchedule, type WatchGroup, type WatchLook } from './series-queue-watch';
-import { SERIES_QUEUE_FILE_NAME } from '#lib/util/sync/syncable-file.js';
+import {
+  SERIES_QUEUE_FILE_NAME,
+  isCbzFile,
+  isDirectlyInFolder
+} from '#lib/util/sync/syncable-file.js';
 import {
   isVolumeShown,
   queueStatusStore,
@@ -1417,6 +1421,7 @@ export const SERIES_PULL_RETRY_MS: readonly number[] = [60_000, 120_000, 240_000
 
 type CloudManager =
   (typeof import('#lib/util/sync/unified-cloud-manager.js'))['unifiedCloudManager'];
+type CacheManager = (typeof import('#lib/util/sync/cache-manager.js'))['cacheManager'];
 type SeriesFolderRefresh = NonNullable<Awaited<ReturnType<CloudManager['refreshSeriesFolder']>>>;
 
 interface PullStem {
@@ -1636,7 +1641,7 @@ function completeSeriesVolumes(c: {
 }
 
 /** The app's side of the series page loop. */
-function seriesQueueEnv(manager: CloudManager): SeriesQueueEnv {
+function seriesQueueEnv(manager: CloudManager, listing: CacheManager): SeriesQueueEnv {
   return {
     provider: activeProvider,
     async scopeOf(provider) {
@@ -1659,7 +1664,13 @@ function seriesQueueEnv(manager: CloudManager): SeriesQueueEnv {
       if (firstTime || poller.state === 'idle') poller.trigger('shown');
     },
     folderFor: (title) => manager.resolveCloudFolderTitle(title),
-    folderListed: (folder) => manager.getCloudVolumesBySeries(folder).length > 0,
+    folderListed(folder) {
+      const files = manager.getCloudVolumesBySeries(folder);
+      if (listing.getPageFolders(folder).length === 0) return files.length > 0;
+      // A server makes OCR for archives only. It has no queue file for a folder
+      // of page folders alone, and its 404 there says nothing about its version.
+      return files.some((file) => isCbzFile(file.path) && isDirectlyInFolder(file.path, folder));
+    },
     holder: (scope) => cloudBunkoHolder(scope),
     refreshMarker: (provider) => refreshCloudBunkoMarker(provider),
     watchedKeys: () => watchedEntries().map((w) => w.key),
@@ -1674,9 +1685,10 @@ let defaultSeriesQueueEnv: Promise<SeriesQueueEnv> | null = null;
 
 /** The app's env of the series loop; the folder lookups need the manager (every provider), loaded once, lazily. */
 function seriesEnv(): Promise<SeriesQueueEnv> {
-  return (defaultSeriesQueueEnv ??= import('#lib/util/sync/unified-cloud-manager.js').then((m) =>
-    seriesQueueEnv(m.unifiedCloudManager)
-  ));
+  return (defaultSeriesQueueEnv ??= Promise.all([
+    import('#lib/util/sync/unified-cloud-manager.js'),
+    import('#lib/util/sync/cache-manager.js')
+  ]).then(([m, c]) => seriesQueueEnv(m.unifiedCloudManager, c.cacheManager)));
 }
 
 /**

@@ -38,8 +38,7 @@
   import { isUpgrading } from '#lib/catalog/db.js';
   import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
   import { queueSeriesVolumes } from '#lib/util/download-queue.js';
-  import { getCloudFileId, getCloudProvider } from '#lib/util/cloud-fields.js';
-  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { cloudProviderOf, isDownloadable } from '#lib/util/page-folder-controls.js';
   import { isSeriesFinished } from '#lib/util/volume-helpers.js';
   import { lastReadTimes, seriesLastRead } from '#lib/reading-history/last-read.js';
   import { showSnackbar } from '#lib/util/index.js';
@@ -259,15 +258,14 @@
   let placeholderSeries = $derived(sections.cloudSeries);
 
   // Everything "Download all" fetches: every volume in the LIBRARY that is not on this
-  // device and has a cloud file to pull from — cloud-only placeholders and metadata-only
+  // device and has a cloud copy to pull from — cloud-only placeholders and metadata-only
   // rows alike, wherever their series card is currently filed. The button has always meant
   // "get all the ones I don't have"; scoping it to the cloud section's own series dropped
   // both the removed rows and the cloud volumes of a partly-downloaded series.
-  // Same rule as the series page's "Download all" (needsDownload + a cloud file id).
+  // Same rule as the series page's "Download all" (`isDownloadable`: an archive or a
+  // page folder in the connected listing).
   let downloadableVolumes = $derived(
-    sortedCatalog.flatMap((series) =>
-      series.volumes.filter((vol) => needsDownload(vol) && !!getCloudFileId(vol))
-    )
+    sortedCatalog.flatMap((series) => series.volumes.filter(isDownloadable))
   );
 
   // Provider breakdown OF THAT SET, so the line above the button counts what the button
@@ -275,7 +273,7 @@
   let placeholdersByProvider = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const vol of downloadableVolumes) {
-      const provider = getCloudProvider(vol) || 'unknown';
+      const provider = cloudProviderOf(vol) || 'unknown';
       counts[provider] = (counts[provider] || 0) + 1;
     }
     return counts;

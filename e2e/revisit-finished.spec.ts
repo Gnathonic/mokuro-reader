@@ -132,6 +132,8 @@ test('a finished volume left on an earlier page stays behind the unread ones', a
     .toBe(2);
 
   await openVolume(page);
+  // The series page shows the same count.
+  await expect(page.locator('#page-num')).toBeVisible({ timeout: 20000 });
   await expect(counter(page, PAGES)).toBeVisible({ timeout: 20000 });
   for (let p = PAGES - 1; p >= 44; p--) await turn(page, 'ArrowRight', p);
 

@@ -11,6 +11,7 @@ import { indexCoverSidecarsByBasePath, type CoverSidecarInfo } from '#lib/catalo
 import { needsDownload } from '#lib/catalog/volume-state.js';
 import { isArchiveSize } from '#lib/metadata/series-file.js';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
+import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 
@@ -172,6 +173,13 @@ async function runCoverInstall(seriesTitle: string): Promise<number> {
   const covers = foldCoverIndex(indexCoverSidecarsByBasePath(listing));
   if (covers.size === 0) return 0;
   const archivePaths = foldArchiveIndex(listing);
+  // The cache identity of a volume without an archive.
+  const pageFolders = new Map(
+    cacheManager.getPageFolders().map((folder) => {
+      const cut = folder.path.lastIndexOf('/');
+      return [coverKey(folder.path.slice(0, cut), folder.path.slice(cut + 1)), folder];
+    })
+  );
 
   const seriesKey = normalizeSeriesKey(seriesTitle);
   const rows = (await db.volumes
@@ -196,6 +204,7 @@ async function runCoverInstall(seriesTitle: string): Promise<number> {
       ...row,
       cloudProvider: provider.type,
       cloudPath: archivePaths.get(key) ?? row.cloudPath,
+      cloudPageFolder: pageFolders.get(key),
       cloudThumbnailFileId: info.fileId,
       cloudThumbnailPath: info.path,
       ...(isArchiveSize(info.size) ? { cloudThumbnailSize: info.size } : {}),

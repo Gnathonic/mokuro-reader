@@ -8,16 +8,25 @@ import type {
   StorageQuota,
   UploadPayload,
   UploadFileResult,
-  ControlFileResult
+  ControlFileResult,
+  LibraryListing,
+  ListLibraryOptions,
+  PageAccess,
+  PageFile,
+  PageFolder,
+  RootListing,
+  SeriesListing
 } from '../../provider-interface';
-import { ProviderError } from '../../provider-interface';
+import { PageAccessError, ProviderError } from '../../provider-interface';
+import { PAGE_CONCURRENCY, reconnectProvider } from '../../library-access';
+import { evidenceInside, isImageName, pagesOf } from '../../page-folders';
+import { abortable, throwIfAborted } from '../../core/page-request';
+import { MOKURO_FOLDER, megaFiles, megaFilesBelow, megaLibrary, megaRoot } from './mega-library';
+import { downloadMegaPage, megaPageFailure } from './mega-page-download';
 import { megaCache } from './mega-cache';
 import { cacheManager } from '../../cache-manager';
 import { setActiveProviderKey, clearActiveProviderKey } from '../../provider-detection';
 import {
-  isCbzFile,
-  isSidecarFile,
-  isRootConfigFile,
   isBunkoControlFile,
   foldFolderName,
   BUNKO_MARKER_NAME,
@@ -32,7 +41,6 @@ import {
 } from '../../control-file-read';
 import { withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
 import { SERIES_FILE_NAME } from '#lib/metadata/series-file.js';
-import { isHistoryFileName, isHistoryFilePath } from '#lib/reading-history/paths.js';
 import type { FolderOperations, FolderInfo, FolderItem } from '../../folder-deduplicator';
 import {
   isMfaRequiredError,
@@ -45,6 +53,7 @@ import {
 import { megaGatewayOption } from '../../cloud-test-hooks';
 import { cancelProviderUploads } from '../../upload-cancellation';
 import { storageFullMessage } from '../../core/storage-full';
+import { rasterTypeForName } from '#lib/util/raster-image.js';
 import { linkLateNodes, serverHasBinned } from '../../core/providers/mega-tree';
 
 /**
@@ -111,7 +120,6 @@ const STORAGE_KEYS = {
   FOLDER_PATH: 'mega_folder_path'
 };
 
-const MOKURO_FOLDER = 'mokuro-reader';
 const VOLUME_DATA_FILE = 'volume-data.json';
 const PROFILES_FILE = 'profiles.json';
 function getUploadPayloadSize(payload: UploadPayload): number {
@@ -207,6 +215,15 @@ function seriesFolderNameOf(folder: any): string | null {
   return root?.directory && root.name === MOKURO_FOLDER ? folder.name : null;
 }
 
+/**
+ * Above this many nodes a listing of a library with page folders answers from
+ * the tree in hand while the server's changes keep it current: a load is about
+ * 300 bytes and one key decryption per node, and there is no smaller request.
+ */
+export const LIVE_TREE_MIN_NODES = 20_000;
+/** A tree older than this is loaded again whatever the change stream says. */
+export const LIVE_TREE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 /** How often a dead server-change poll is retried (1 s, 2 s, 4 s, …) before waiting for the next load. */
 const SC_RECOVERY_ATTEMPTS = 6;
 
@@ -281,6 +298,9 @@ export class MegaProvider implements SyncProvider {
   private storage: any = null;
   private mokuroFolder: any = null;
   private needsReconnect = false;
+  /** The last restore of the stored session got no answer. */
+  private unanswered = false;
+  private resuming: Promise<void> | null = null;
   private reconnectEmail: string | null = null;
   private initPromise: Promise<void>;
 
@@ -295,6 +315,11 @@ export class MegaProvider implements SyncProvider {
   private treeRefresh: Promise<void> | null = null;
   /** Stops the running server-change poll (see startServerChanges). */
   private stopServerChanges: (() => void) | null = null;
+  /** Full tree loads that arrived, and when the last one did. */
+  private treeLoads = 0;
+  private treeLoadedAt = 0;
+  /** Handles of the listed page folders that hold a page. */
+  private listedPageFolders = new Set<string>();
   /** Bumped on logout/expiry so a load that lands afterwards starts no poll. */
   private sessionEpoch = 0;
   /**
@@ -332,6 +357,13 @@ export class MegaProvider implements SyncProvider {
   private controlPending = new Map<string, { name: string; folder?: string }>();
   private controlNotifyTimer: ReturnType<typeof setTimeout> | null = null;
   private vanishedControlHandles = new Set<string>();
+
+  readonly pages: PageAccess = {
+    concurrency: PAGE_CONCURRENCY.mega,
+    listPages: (folder, opts) => this.listPages(folder, opts),
+    readPage: (_folder, page, opts) => this.readPage(page, opts),
+    reconnect: () => void reconnectProvider(this)
+  };
 
   /**
    * Reactive cache: megajs's sc stream applies every change (ours AND other
@@ -374,9 +406,23 @@ export class MegaProvider implements SyncProvider {
       for (const folder of folders) this.scheduleControlNotify(name, folder, storage);
     };
     for (const event of ['add', 'move', 'delete', 'update']) {
-      storage.on(event, schedule);
+      storage.on(event, (node: any) => {
+        // One more page of a listed page folder changes no listing. Uploading a
+        // volume is 200 of these, here or on another device, and each refresh
+        // is a pass over the whole tree and the whole catalog.
+        if (event !== 'add' || !this.isListedPage(node)) schedule();
+      });
       storage.on(event, onNode);
     }
+  }
+
+  private isListedPage(node: any): boolean {
+    if (this.listedPageFolders.size === 0 || !node || node.directory) return false;
+    if (!isImageName(node.name || '')) return false;
+    for (let folder = node.parent; folder; folder = folder.parent) {
+      if (this.listedPageFolders.has(folder.nodeId)) return true;
+    }
+    return false;
   }
 
   private scheduleControlNotify(name: string, folder: string | undefined, storage: any): void {
@@ -453,6 +499,17 @@ export class MegaProvider implements SyncProvider {
     await this.initPromise;
   }
 
+  get sessionPending(): boolean {
+    return this.unanswered && !this.storage && !this.needsReconnect;
+  }
+
+  resumeSession(): Promise<void> {
+    if (this.resuming) return this.resuming;
+    if (!this.sessionPending) return this.initPromise;
+    this.initPromise = this.restorePersistedSession();
+    return (this.resuming = this.initPromise.finally(() => (this.resuming = null)));
+  }
+
   isAuthenticated(): boolean {
     return this.storage !== null;
   }
@@ -495,6 +552,7 @@ export class MegaProvider implements SyncProvider {
     // newer entry).
     this.mokuroFolderPromise = null;
     this.seriesFolderPromises.clear();
+    this.listedPageFolders.clear();
     // Control-file bodies and pending notifications belong to this session's
     // tree; logout and expiry both end here, so neither leaks into the next.
     this.controlCache.clear();
@@ -662,6 +720,7 @@ export class MegaProvider implements SyncProvider {
 
     this.endSession();
     this.needsReconnect = false;
+    this.unanswered = false;
     this.reconnectEmail = null;
 
     if (browser) {
@@ -757,6 +816,7 @@ export class MegaProvider implements SyncProvider {
   /** Restore on app load: session blob first, then one-time legacy email/password migration. */
   async restorePersistedSession(): Promise<void> {
     if (!browser) return;
+    this.unanswered = false;
 
     const sessionRaw = localStorage.getItem(STORAGE_KEYS.SESSION);
     if (sessionRaw) {
@@ -769,6 +829,7 @@ export class MegaProvider implements SyncProvider {
           console.error('Stored MEGA session invalid; reconnect required');
           this.markSessionExpired();
         } else {
+          this.unanswered = true;
           console.warn('Failed to restore MEGA session (temporary error), will retry:', error);
         }
       }
@@ -792,6 +853,7 @@ export class MegaProvider implements SyncProvider {
           this.reconnectEmail = email;
           this.markSessionExpired();
         } else {
+          this.unanswered = true;
           console.warn('MEGA migration deferred (temporary error), keeping legacy creds:', error);
         }
       }
@@ -966,7 +1028,8 @@ export class MegaProvider implements SyncProvider {
               return;
             }
             this.graftNewerNodes(storage, previous.files, knownBefore);
-            this.treeConfirmedAt = Date.now();
+            this.treeLoads++;
+            this.treeLoadedAt = this.treeConfirmedAt = Date.now();
             if (sn && epoch === this.sessionEpoch) this.startServerChanges(storage, sn);
           }, fail);
         },
@@ -1487,98 +1550,163 @@ export class MegaProvider implements SyncProvider {
       }
       await this.ensureMokuroFolder();
 
-      // Get all files from storage
-      const files = Object.values(this.storage.files || {});
-
-      // Find ALL mokuro-reader folders (there may be multiple from different sessions)
-      // Note: We don't check parent because MEGA's root folder location varies by account/locale
-      const mokuroFolders = files.filter((f: any) => f.name === MOKURO_FOLDER && f.directory);
-
-      // Filter CBZ and JSON files that are in ANY mokuro-reader folder or its subfolders
-      const allFiles: import('../../provider-interface').CloudFileMetadata[] = [];
-
-      for (const file of files) {
-        // Skip non-files
-        if ((file as any).directory) continue;
-
-        // Check if file is a CBZ, sidecar, or JSON
-        const name = (file as any).name || '';
-        const isCbz = isCbzFile(name);
-        const isSidecar = isSidecarFile(name);
-        const isJson = isRootConfigFile(name);
-        const isHistory = isHistoryFileName(name);
-
-        if (!isCbz && !isSidecar && !isJson && !isHistory) continue;
-
-        // Deleted (still in storage.files) or in the Rubbish Bin — including a
-        // whole mokuro-reader folder moved there, which the walk below would
-        // stop at before ever reaching the bin.
-        if (!this.isLiveNode(file)) continue;
-
-        // Check if file is in ANY mokuro-reader folder or subfolder
-        let parent = (file as any).parent;
-        let pathParts: string[] = [];
-        let foundMokuroRoot = false;
-
-        // Walk up the tree to build path and verify it's under a mokuro-reader folder
-        while (parent) {
-          // Check if this parent is ANY mokuro-reader folder
-          const isMokuroFolder = mokuroFolders.some((mf: any) => mf === parent);
-          if (isMokuroFolder) {
-            foundMokuroRoot = true;
-            break;
-          }
-          if (parent.name) {
-            pathParts.unshift(parent.name);
-          }
-          parent = parent.parent;
-        }
-
-        // If we found mokuro root, this file is under a mokuro-reader folder
-        if (foundMokuroRoot) {
-          // For JSON files in the mokuro root, use just the filename as path
-          // For CBZ files, build full path as "SeriesTitle/VolumeTitle.cbz"
-          let path: string;
-          if (isJson && pathParts.length === 0) {
-            // JSON file directly in mokuro folder
-            path = name;
-          } else {
-            // CBZ file or JSON in subfolder
-            pathParts.push(name);
-            path = pathParts.join('/');
-          }
-          // A history name only counts at history/<device>/<file>: a stray
-          // `device.json` in a series folder is not ours.
-          if (isHistory && !isCbz && !isSidecar && !isHistoryFilePath(path)) continue;
-
-          // Get file metadata
-          const fileId = (file as any).nodeId || (file as any).id || '';
-          const modifiedTime = (file as any).timestamp
-            ? new Date((file as any).timestamp * 1000).toISOString()
-            : new Date().toISOString();
-          const size = (file as any).size || 0;
-
-          allFiles.push({
-            provider: 'mega',
-            fileId,
-            path,
-            modifiedTime,
-            size
-          });
-        }
-      }
-
+      // Every live `mokuro-reader` folder counts: there may be several from
+      // different sessions, and the drive's root differs by account and locale.
+      const allFiles = megaFiles(this.storage);
       console.log(`✅ Listed ${allFiles.length} files from MEGA`);
       return allFiles;
     } catch (error) {
+      throw this.listFailure(error);
+    }
+  }
+
+  private listFailure(error: unknown): ProviderError {
+    return new ProviderError(
+      `Failed to list cloud volumes: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      'mega',
+      'LIST_FAILED',
+      false,
+      true
+    );
+  }
+
+  async listLibrary({ lookAgain, reuseTree }: ListLibraryOptions = {}): Promise<LibraryListing> {
+    this.requireSession();
+    try {
+      let library = lookAgain || reuseTree ? null : this.followedLibrary();
+      if (!library) {
+        if (!reuseTree) await this.reinitialize();
+        await this.ensureMokuroFolder();
+        library = megaLibrary(this.storage);
+      }
+      const { files, pageFolders } = library;
+      this.listedPageFolders = new Set(
+        pageFolders.filter((folder) => !folder.empty).map((folder) => folder.folderId)
+      );
+      console.log(
+        `✅ Listed ${files.length} files and ${pageFolders.length} page folders from MEGA`
+      );
+      return { files, pageFolders };
+    } catch (error) {
+      throw this.listFailure(error);
+    }
+  }
+
+  /**
+   * The library from the tree in hand, when loading that again would cost much
+   * and tell nothing new. Null for a library without page folders: that one is
+   * loaded afresh on every listing, however large the account.
+   */
+  private followedLibrary(): LibraryListing | null {
+    if (!this.followsServer()) return null;
+    if (Object.keys(this.storage.files || {}).length <= LIVE_TREE_MIN_NODES) return null;
+    const library = megaLibrary(this.storage);
+    return library.pageFolders.length > 0 ? library : null;
+  }
+
+  /** Do other devices' changes reach the tree, and is it recent enough to trust that? */
+  private followsServer(): boolean {
+    return !!this.stopServerChanges && Date.now() - this.treeLoadedAt < LIVE_TREE_MAX_AGE_MS;
+  }
+
+  /** From the tree in hand; one load when nothing kept that current. Rejects when it stays stale. */
+  async listSeriesFolder(series: string): Promise<SeriesListing> {
+    this.requireSession();
+    await this.requireCurrentTree();
+    return megaLibrary(this.storage, series.replace(/^\/+|\/+$/g, ''));
+  }
+
+  /** As {@link listSeriesFolder}. */
+  async listRoot(): Promise<RootListing> {
+    this.requireSession();
+    await this.requireCurrentTree();
+    return megaRoot(this.storage);
+  }
+
+  private requireSession(): void {
+    if (this.isAuthenticated()) return;
+    throw new ProviderError('Not authenticated', 'mega', 'NOT_AUTHENTICATED', true);
+  }
+
+  /**
+   * A caller deletes and writes by what it reads next, so unlike a listing
+   * this does not go on with a tree whose load failed (`reinitialize` does).
+   */
+  private async requireCurrentTree(): Promise<void> {
+    if (this.followsServer()) return;
+    const loads = this.treeLoads;
+    await this.reinitialize();
+    this.requireSession();
+    if (this.treeLoads === loads) {
       throw new ProviderError(
-        `Failed to list cloud volumes: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        'MEGA did not answer; the tree may be stale',
         'mega',
-        'LIST_FAILED',
+        'STALE_TREE',
         false,
         true
       );
     }
+  }
+
+  private async listPages(
+    { folderId }: PageFolder,
+    { signal, confirm }: { signal?: AbortSignal; confirm?: boolean } = {}
+  ): Promise<PageFile[]> {
+    throwIfAborted(signal);
+    this.requirePageSession();
+    try {
+      await abortable(signal, this.requireCurrentTree());
+      if (confirm) await abortable(signal, this.confirmFolder(folderId));
+    } catch (error) {
+      throwIfAborted(signal);
+      this.requirePageSession();
+      throw megaPageFailure(error);
+    }
+    const node = this.storage.files?.[folderId];
+    if (!node?.directory || !this.isLiveNode(node)) {
+      throw new PageAccessError('The folder is not in MEGA any more', 'mega', 'gone');
+    }
+    const files = megaFilesBelow(node);
+    if (evidenceInside(files.map((file) => file.name)).archiveInside) {
+      throw new PageAccessError('This folder holds archives', 'mega', 'nested');
+    }
+    return pagesOf(files);
+  }
+
+  /**
+   * After a sleep the tree may still show a folder that was binned meanwhile, and the poll
+   * be open without a word of it. Three small requests, where a new tree may be 100 MB.
+   */
+  private async confirmFolder(folderId: string): Promise<void> {
+    if (!this.isTreeUnconfirmed()) return;
+    const binned = await serverHasBinned(this.storage, this.storage.files?.[folderId]);
+    if (binned !== false) await this.confirmListings();
+  }
+
+  private async readPage(
+    page: PageFile,
+    { signal, onBytes }: { signal?: AbortSignal; onBytes?: () => void } = {}
+  ): Promise<Blob> {
+    throwIfAborted(signal);
+    this.requirePageSession();
+    const node = this.storage.files?.[page.id];
+    if (!node || node.directory || !this.isLiveNode(node)) {
+      throw new PageAccessError('The page is not in MEGA any more', 'mega', 'gone');
+    }
+    try {
+      return await this.raceLogout(downloadMegaPage(node, { signal, onBytes }));
+    } catch (error) {
+      throwIfAborted(signal);
+      if (isSessionExpiredError(error)) this.markSessionExpired();
+      throw megaPageFailure(error);
+    }
+  }
+
+  /** Signed out needs the user; a session that could not be restored yet needs the network. */
+  private requirePageSession(): void {
+    if (this.isAuthenticated()) return;
+    const waits = !this.needsReconnect && this.getStatus().hasStoredCredentials;
+    throw new PageAccessError('MEGA is not connected', 'mega', waits ? 'no-answer' : 'sign-in');
   }
 
   /**
@@ -1815,6 +1943,10 @@ export class MegaProvider implements SyncProvider {
               });
             }
           });
+          // Every page of a page folder would ask three times more. The listing that ends
+          // its upload asks once for them all (`listPages` with `confirm`).
+          const isPage = pathParts.length > 1 && rasterTypeForName(fileName) !== null;
+          if (isPage && existingFiles.length === 0) return uploadResult;
           // Before the old copies go: a new one in the bin replaces nothing.
           const binned = await serverHasBinned(this.storage, targetFolder);
           if (binned) throw new Error(LANDED_IN_BIN);
@@ -1883,9 +2015,13 @@ export class MegaProvider implements SyncProvider {
    * full listing slow here), filtered to the folder.
    */
   async listFolder(folder: string): Promise<CloudFileMetadata[]> {
-    const prefix = `${folder.replace(/^\/+|\/+$/g, '')}/`;
-    const all = await this.listCloudVolumes(true);
-    return all.filter((file) => file.path.startsWith(prefix));
+    this.requireSession();
+    try {
+      await this.ensureMokuroFolder();
+      return megaFiles(this.storage, folder.replace(/^\/+|\/+$/g, ''));
+    } catch (error) {
+      throw this.listFailure(error);
+    }
   }
 
   /**
@@ -2099,6 +2235,19 @@ export class MegaProvider implements SyncProvider {
     }
   }
 
+  /**
+   * megajs writes the new name into its tree before it asks, and leaves it there when
+   * the request fails: the next listing has to load the tree, or the file looks renamed.
+   */
+  private async renameNode(node: any, name: string): Promise<void> {
+    try {
+      await this.raceLogout(node.rename(name));
+    } catch (error) {
+      this.treeLoadedAt = 0;
+      throw error;
+    }
+  }
+
   async renameFile(file: CloudFileMetadata, newPath: string): Promise<CloudFileMetadata> {
     if (!this.isAuthenticated()) {
       throw new ProviderError('Not authenticated', 'mega', 'NOT_AUTHENTICATED', true);
@@ -2163,7 +2312,7 @@ export class MegaProvider implements SyncProvider {
             }
           }
           if (megaFile.name !== newFileName) {
-            await this.raceLogout(megaFile.rename(newFileName));
+            await this.renameNode(megaFile, newFileName);
           }
 
           const nextFileId = megaFile.nodeId || megaFile.id || file.fileId;
@@ -2254,7 +2403,7 @@ export class MegaProvider implements SyncProvider {
             await this.raceLogout(sourceFolder.moveTo(targetParent));
           }
           if (sourceFolder.name !== newFolderName) {
-            await this.raceLogout(sourceFolder.rename(newFolderName));
+            await this.renameNode(sourceFolder, newFolderName);
           }
         },
         `Rename series folder '${normalizedOldPath}' in MEGA`,
@@ -2357,6 +2506,7 @@ export class MegaProvider implements SyncProvider {
       throw new ProviderError('Not authenticated', 'mega', 'NOT_AUTHENTICATED', true);
     }
 
+    let found = false;
     try {
       // Wrap delete in retry logic to handle stale cache
       await retryWithCacheRefresh(
@@ -2367,10 +2517,8 @@ export class MegaProvider implements SyncProvider {
           const children = await this.childrenOfNode(mokuroFolder);
           const seriesFolder = children.find((f: any) => f.name === seriesTitle && f.directory);
 
-          if (!seriesFolder) {
-            console.log(`Series folder '${seriesTitle}' not found in MEGA`);
-            return;
-          }
+          found = !!seriesFolder;
+          if (!seriesFolder) return;
 
           // With everything in it, files the reader never lists included.
           await this.moveToRubbishBin(seriesFolder);
@@ -2388,6 +2536,14 @@ export class MegaProvider implements SyncProvider {
         'DELETE_FAILED',
         false,
         true
+      );
+    }
+    // The series may lie in another `mokuro-reader` folder, whose files are listed too.
+    if (!found) {
+      throw new ProviderError(
+        `Series folder '${seriesTitle}' not found`,
+        'mega',
+        'FOLDER_NOT_FOUND'
       );
     }
   }
@@ -2434,6 +2590,31 @@ export class MegaProvider implements SyncProvider {
     };
   }
 
+  /** Has the server not confirmed the tree just now? */
+  private isTreeUnconfirmed(): boolean {
+    const maxAge = this.stopServerChanges ? UPLOAD_TREE_MAX_AGE_MS : UPLOAD_TREE_MAX_AGE_NO_POLL_MS;
+    return Date.now() - this.treeConfirmedAt > maxAge;
+  }
+
+  /** Load a tree again that the server has not confirmed just now. Rejects when it stays old. */
+  async confirmListings(): Promise<void> {
+    if (!this.isTreeUnconfirmed()) return;
+    await this.reinitialize();
+    // It answers an ended session by signing out here, without a throw.
+    if (!this.isAuthenticated()) {
+      throw new ProviderError(
+        'MEGA session expired — please reconnect',
+        'mega',
+        'SESSION_EXPIRED',
+        true
+      );
+    }
+    // It goes on with the old tree when MEGA does not answer; a backup must not.
+    if (this.isTreeUnconfirmed()) {
+      throw new Error('MEGA does not answer right now. Please try again later');
+    }
+  }
+
   async prepareUploadTarget(seriesTitle: string): Promise<Record<string, any>> {
     // Create the series folder once here (coalesced by ensureSeriesFolder's mutex) and pass
     // its node id to the upload workers. Workers must NOT mkdir — each worker has its own
@@ -2442,22 +2623,7 @@ export class MegaProvider implements SyncProvider {
     // MEGA takes uploads into a binned folder without an error. After a sleep the
     // tree may still show a folder live that MEGA's own app deleted meanwhile, so
     // one the server has not confirmed just now is loaded again first.
-    const maxAge = this.stopServerChanges ? UPLOAD_TREE_MAX_AGE_MS : UPLOAD_TREE_MAX_AGE_NO_POLL_MS;
-    const tooOld = () => Date.now() - this.treeConfirmedAt > maxAge;
-    if (tooOld()) {
-      await this.reinitialize();
-      // It answers an ended session by signing out here, without a throw.
-      if (!this.isAuthenticated()) {
-        throw new ProviderError(
-          'MEGA session expired — please reconnect',
-          'mega',
-          'SESSION_EXPIRED',
-          true
-        );
-      }
-      // It goes on with the old tree when MEGA does not answer; a backup must not.
-      if (tooOld()) throw new Error('MEGA does not answer right now. Please try again later');
-    }
+    await this.confirmListings();
     let seriesFolder = await this.seriesFolderNow(seriesTitle);
     if (!this.isLiveNode(this.current(seriesFolder))) {
       // Made in a library folder that is gone: MEGA put it in the bin.
@@ -2638,11 +2804,12 @@ export class MegaProvider implements SyncProvider {
         // In age order: the deduplicator keeps the first of a group after a
         // STABLE sort by age, so ties fall to handle order here — the same
         // folder findMokuroFolder and findSubfolder write to.
-        const files = (Object.values(this.storage.files || {}) as any[]).sort(compareByAge);
+        const directories = (Object.values(this.storage.files || {}) as any[])
+          .filter((f) => f.directory)
+          .sort(compareByAge);
 
         const folders: FolderInfo[] = [];
-        for (const f of files) {
-          if (!f.directory) continue;
+        for (const f of directories) {
           if (!this.isLiveNode(f)) continue;
           // The session sees the user's WHOLE drive: two same-named folders
           // of their own elsewhere are not ours to merge.

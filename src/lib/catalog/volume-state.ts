@@ -14,7 +14,8 @@ import type { VolumeMetadata } from '#lib/types/index.js';
  *   cloud (`isPlaceholder`, synthesised per listing by `placeholders.ts`).
  *
  * The last two both mean "the pages are not here, offer a download"; only the
- * first means "the pages are here". Test them through these two helpers instead
+ * first means "the pages are here". Either of the two may still be readable
+ * from a page folder ({@link isStreamable}), which changes neither answer. Test them through these two helpers instead
  * of the raw flags, so a site is never accidentally written for one of the two
  * absent states and not the other.
  */
@@ -25,8 +26,50 @@ export function isVolumeInstalled(volume: VolumeMetadata): boolean {
 }
 
 /** Does this volume need downloading before it can be read? */
-export function needsDownload(volume: VolumeMetadata): boolean {
+export function needsDownload(
+  volume: Pick<VolumeMetadata, 'isPlaceholder' | 'metadata_only'>
+): boolean {
   return !!(volume.isPlaceholder || volume.metadata_only);
+}
+
+/**
+ * Can it be read without being installed, from its page folder in the cloud?
+ * A stored marker counts only while `streamOf` (`stream-scope.ts`) says so: the
+ * catalog join drops a dead one, and whoever reads raw rows asks it first.
+ */
+export function isStreamable(
+  volume: Pick<VolumeMetadata, 'isPlaceholder' | 'metadata_only' | 'cloudPageFolder' | 'stream'>
+): boolean {
+  return needsDownload(volume) && !!(volume.cloudPageFolder || volume.stream);
+}
+
+/**
+ * May the volume get more pages than it has? One read from a page folder without a
+ * `.mokuro`: the folder may still be uploading, and nothing says how many are to come.
+ */
+export function mayGrow(
+  volume: Parameters<typeof isStreamable>[0] & Pick<VolumeMetadata, 'mokuro_version'>
+): boolean {
+  return isStreamable(volume) && volume.mokuro_version === '';
+}
+
+/** A volume's page count, for judging a page by: `soFar` when it {@link mayGrow}. */
+export type PageTotal = number | { soFar: number };
+
+/** The pages there are now. */
+export function pagesNow(total: PageTotal): number {
+  return typeof total === 'object' ? total.soFar : total;
+}
+
+export function pageTotalOf(
+  volume: Parameters<typeof mayGrow>[0] & Pick<VolumeMetadata, 'page_count'>
+): PageTotal {
+  return mayGrow(volume) ? { soFar: volume.page_count } : volume.page_count;
+}
+
+/** May picking this volume open the reader at once? */
+export function canOpen(volume: VolumeMetadata): boolean {
+  return isVolumeInstalled(volume) || isStreamable(volume);
 }
 
 /**

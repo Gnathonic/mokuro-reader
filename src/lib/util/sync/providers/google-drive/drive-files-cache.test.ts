@@ -1127,3 +1127,113 @@ describe('driveFilesCache history segments', () => {
     expect(driveFilesCache.get('history/dev-b/2026-10.events')?.fileId).toBe('up');
   });
 });
+
+describe('driveFilesCache and page folders', () => {
+  const FOLDER = 'application/vnd.google-apps.folder';
+  const list = driveApiClient.listFiles as unknown as ReturnType<typeof vi.fn>;
+  const deduplicateAll = folderDeduplicator.deduplicateAll as unknown as ReturnType<typeof vi.fn>;
+  const folder = (id: string, name: string, parent: string) => ({
+    id,
+    name,
+    mimeType: FOLDER,
+    parents: [parent]
+  });
+  const file = (id: string, name: string, parent: string) => ({
+    id,
+    name,
+    mimeType: 'application/octet-stream',
+    parents: [parent],
+    modifiedTime: '2026-03-09T00:00:00.000Z',
+    size: '1'
+  });
+  const library = [
+    folder('root', 'mokuro-reader', 'MY_DRIVE'),
+    folder('saga', 'Saga', 'root'),
+    folder('a', 'Vol 1', 'saga'),
+    folder('b', 'Vol 1', 'saga')
+  ];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    deduplicateAll.mockResolvedValue({ groupsMerged: 0 });
+    (googleDriveProvider.isAuthenticated as ReturnType<typeof vi.fn>).mockReturnValue(true);
+    driveFilesCache.clear();
+  });
+  afterEach(() => {
+    (googleDriveProvider.isAuthenticated as ReturnType<typeof vi.fn>).mockReturnValue(false);
+  });
+
+  const listed = async (items: object[]) => {
+    list.mockResolvedValue(items);
+    await driveFilesCache.fetch();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  };
+
+  it('starts no dedup run for two page folders of one name', async () => {
+    await listed([...library, file('p1', '001.jpg', 'a'), file('p2', '001.png', 'b')]);
+    expect(deduplicateAll).not.toHaveBeenCalled();
+  });
+
+  it('starts one for two folders of archives, and for two series folders', async () => {
+    await listed([...library, file('p1', '001.jpg', 'a'), file('c', 'x.cbz', 'b')]);
+    expect(deduplicateAll).toHaveBeenCalledTimes(1);
+
+    await listed([library[0], library[1], folder('saga2', 'Saga', 'root')]);
+    expect(deduplicateAll).toHaveBeenCalledTimes(2);
+  });
+
+  it('names the account only once a listing has, an empty library included', async () => {
+    driveFilesCache.setReaderFolderId('made-here');
+    expect(driveFilesCache.listedAccountId()).toBeNull();
+    await listed([library[0]]);
+    expect(driveFilesCache.listedAccountId()).toBe('root');
+    driveFilesCache.clear();
+    expect(driveFilesCache.listedAccountId()).toBeNull();
+  });
+
+  it('lists again for "look again" instead of joining a listing in flight', async () => {
+    let finish!: (items: object[]) => void;
+    list.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    list.mockResolvedValue(library.slice(0, 1));
+    const plain = driveFilesCache.fetch();
+    const again = driveFilesCache.fetch({ lookAgain: true });
+    const joined = driveFilesCache.fetch();
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    finish(library.slice(0, 1));
+    await Promise.all([plain, joined]);
+    await again;
+    expect(list).toHaveBeenCalledTimes(2);
+
+    // One that looks again already is joined; a sign-out ends the wait.
+    list.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const looking = driveFilesCache.fetch({ lookAgain: true });
+    const same = driveFilesCache.fetch({ lookAgain: true });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+    finish([]);
+    await Promise.all([looking, same]);
+    expect(list).toHaveBeenCalledTimes(3);
+  });
+
+  it('drops a waiting "look again" when the account goes away', async () => {
+    let finish!: (items: object[]) => void;
+    list.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const plain = driveFilesCache.fetch();
+    const again = driveFilesCache.fetch({ lookAgain: true });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    driveFilesCache.clear();
+    finish([]);
+    await Promise.all([plain, again]);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a page folder added while the account is listed', async () => {
+    let finish!: (items: object[]) => void;
+    list.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const done = driveFilesCache.fetch();
+    const added = { provider: 'google-drive' as const, folderId: 'a', path: 'Saga/Vol 1' };
+    driveFilesCache.listing.addPageFolder(added);
+    finish(library.slice(0, 3));
+    await done;
+    expect(driveFilesCache.listing.getPageFolder('Saga/Vol 1')).toEqual(added);
+  });
+});

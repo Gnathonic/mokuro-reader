@@ -3,6 +3,7 @@ import { get } from 'svelte/store';
 import { db } from '#lib/catalog/db.js';
 import { volumesForFoldedSeriesTitle } from '#lib/catalog/volumes-by-series.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
+import { cacheManager } from '#lib/util/sync/cache-manager.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 import { isCbzFile } from '#lib/util/sync/syncable-file.js';
@@ -42,7 +43,12 @@ import { acquireWriteSlot, releaseWriteSlot, _resetWriteSlotForTests } from './w
  *   arriving FROM a sidecar (`upsertFromSeriesFile`) never schedules a write,
  *   so two devices cannot ping-pong the same file.
  * - Preceded by ONE cloud listing refresh per flush (shared by every series in
- *   it), because the write merges and prunes against that listing.
+ *   it), because the write merges and prunes against that listing. While the
+ *   library holds a page folder the refresh is of the root and the written
+ *   series alone (`ensureFreshCloudListing`).
+ * - A volume that is a page folder alone is written along, never a reason to
+ *   write: an app that knows archives only prunes it, and the two would rewrite
+ *   the file against each other for ever (`docs/agents/series-json.md`).
  *
  * Failures are logged and dropped: the next edit or backup rewrites the file.
  */
@@ -279,11 +285,10 @@ async function maybeBackfillNewlyLinkedSeries(seriesTitle: string): Promise<void
  * `writeSeriesFile` merges on top of the cloud copy the listing points at and
  * prunes against the volumes the listing shows, so a listing that predates
  * another device's write would erase that device's link and its newer volumes
- * on every edit. The refresh closes that window — but there is no per-folder
- * listing in the provider interface, so it is a whole-account fetch and a
- * burst of edits must not stack one per series: the first flusher starts it and
- * everyone flushed while it is in flight awaits the same promise. A listing
- * that succeeded within `LISTING_TTL_MS` is reused outright (an import batch or
+ * on every edit. The refresh closes that window — but it is a whole-account
+ * fetch, so a burst of edits must not stack one per series: the first flusher
+ * starts it and everyone flushed while it is in flight awaits the same promise.
+ * A listing that succeeded within `LISTING_TTL_MS` is reused outright (an import batch or
  * a tagging spree schedules one flush per series), and a refresh that hangs
  * past `LISTING_TIMEOUT_MS` counts as failed so it cannot pin the writer for
  * the rest of the session.
@@ -318,36 +323,40 @@ export function _resetListingRefreshForTests(): void {
  * stale. Shared by both metadata writers (`series.json` and `catalog.json`):
  * both merge and prune against the listing, and a burst of edits must cost at
  * most one whole-account fetch.
+ *
+ * `seriesTitles` are the series the caller writes; `catalog.json` needs none.
+ * Only a library that holds a page folder reads them: there the root and those
+ * series are listed instead of everything (the manager's `refreshListingFor`,
+ * which shares its answers between callers for the same TTL). That is no
+ * listing of the account, so it does not count as one for `lastListingAt`.
  */
-export function ensureFreshCloudListing(): Promise<boolean> {
+export function ensureFreshCloudListing(seriesTitles: string[] = []): Promise<boolean> {
   if (listingRefresh) return listingRefresh;
   if (lastListingAt && Date.now() - lastListingAt < LISTING_TTL_MS) return Promise.resolve(true);
+  if (cacheManager.getPageFolders().length > 0 && unifiedCloudManager.refreshesSeriesAlone()) {
+    return withinListingTimeout(
+      unifiedCloudManager.refreshListingFor(seriesTitles, { maxAgeMs: LISTING_TTL_MS })
+    ).catch((error) => {
+      console.debug('[series-file-sync] could not refresh the listing of a series:', error);
+      return false;
+    });
+  }
 
   // Deferred to a microtask so the promise identity below exists before the
   // body can settle, whatever the provider does synchronously.
   const refresh = Promise.resolve().then(async () => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       // No index refresh: that pass downloads sidecars, and this is a write
       // path that is about to publish one. On Google Drive the change feed
       // brings the listing current without walking the whole account.
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`listing refresh exceeded ${LISTING_TIMEOUT_MS} ms`)),
-          LISTING_TIMEOUT_MS
-        );
-      });
-      await Promise.race([
-        unifiedCloudManager.fetchAllCloudVolumes({ refreshIndexes: false, fromChangeFeed: true }),
-        timeout
-      ]);
+      await withinListingTimeout(
+        unifiedCloudManager.fetchAllCloudVolumes({ refreshIndexes: false, fromChangeFeed: true })
+      );
       lastListingAt = Date.now();
       return true;
     } catch (error) {
       console.debug('[series-file-sync] could not refresh the cloud listing:', error);
       return false;
-    } finally {
-      if (timer) clearTimeout(timer);
     }
   });
 
@@ -357,6 +366,22 @@ export function ensureFreshCloudListing(): Promise<boolean> {
     if (listingRefresh === refresh) listingRefresh = null;
   });
   return refresh;
+}
+
+/** `listing`, or a rejection when it hangs past `LISTING_TIMEOUT_MS`. */
+async function withinListingTimeout<T>(listing: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`listing refresh exceeded ${LISTING_TIMEOUT_MS} ms`)),
+      LISTING_TIMEOUT_MS
+    );
+  });
+  try {
+    return await Promise.race([listing, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -413,7 +438,7 @@ async function performWrite(seriesKey: string): Promise<void> {
     //   re-fetching it is what closes the reconcile/cover-resolve loop that
     //   flag documents.
     if (!options?.duringBackupRun && !options?.fromCloudListing) {
-      if (!(await ensureFreshCloudListing())) return;
+      if (!(await ensureFreshCloudListing([seriesTitle]))) return;
     }
     if (!(await hasBackedUpVolume(seriesTitle)) && !(await hasPublishableFacts(seriesTitle))) {
       return;

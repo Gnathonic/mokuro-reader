@@ -1,5 +1,6 @@
 import type { VolumeMetadata } from '#lib/types/index.js';
-import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
+import type { PageFolderMap } from '#lib/util/sync/page-folders.js';
+import type { CloudFileMetadata, PageFolder } from '#lib/util/sync/provider-interface.js';
 import type { CloudVolumeWithProvider } from '#lib/util/sync/unified-cloud-manager.js';
 import { browser } from '$app/env';
 import { generateDeterministicUUID } from '#lib/util/series-extraction.js';
@@ -30,10 +31,13 @@ function archiveKey(seriesTitle: string, volumeTitle: string): string {
 
 /** {@link archiveKey} for a listed cloud path (`<Series>/<Volume>.cbz`). */
 function cloudArchiveKey(path: string): string {
-  const trimmed = path.replace(/^\/+|\/+$/g, '');
-  const cut = trimmed.lastIndexOf('/');
-  if (cut < 0) return '';
-  return archiveKey(trimmed.slice(0, cut), trimmed.slice(cut + 1).replace(/\.cbz$/i, ''));
+  return volumeKey(path.replace(/^\/+|\/+$/g, '').replace(/\.cbz$/i, ''));
+}
+
+/** {@link archiveKey} for `<Series>/<Volume>`, as a page folder's path is. */
+function volumeKey(basePath: string): string {
+  const cut = basePath.lastIndexOf('/');
+  return cut < 0 ? '' : archiveKey(basePath.slice(0, cut), basePath.slice(cut + 1));
 }
 
 /**
@@ -231,8 +235,48 @@ function createPlaceholder(
   const parsed = parseCloudPath(cloudFile.path, cloudFile.description);
   if (!parsed) return null;
 
-  const { seriesTitle, volumeTitle } = parsed;
+  const placeholder = placeholderOf(parsed, seriesUuid, indexEntry);
+  placeholder.cloudProvider = cloudFile.provider;
+  placeholder.cloudFileId = cloudFile.fileId;
+  placeholder.cloudModifiedTime = cloudFile.modifiedTime;
+  placeholder.cloudSize = cloudFile.size;
+  placeholder.cloudPath = cloudFile.path; // Store path for series extraction during download
 
+  // The listing measured THIS file just now; the index is what another device
+  // wrote about it, possibly before a re-OCR changed the archive. So the
+  // listing wins, and the index only fills a listing that reports no size.
+  if (isArchiveSize(cloudFile.size)) {
+    placeholder.archive_size = cloudFile.size;
+  } else if (isArchiveSize(indexEntry?.archive_size)) {
+    placeholder.archive_size = indexEntry.archive_size;
+  }
+
+  return placeholder;
+}
+
+/**
+ * The volume of a page folder without an archive. It has no `cloudFileId` and no
+ * `cloudPath` (those are an archive's), and does not take `archive_size` from
+ * the index either: that archive is not there any more.
+ */
+function createFolderPlaceholder(
+  folder: PageFolder,
+  titles: { seriesTitle: string; volumeTitle: string },
+  seriesUuid: string,
+  indexEntry?: SeriesFileVolume
+): VolumeMetadata {
+  const placeholder = placeholderOf(titles, seriesUuid, indexEntry);
+  placeholder.cloudProvider = folder.provider;
+  placeholder.cloudPageFolder = folder;
+  return placeholder;
+}
+
+/** What every placeholder has, wherever its pages are. */
+function placeholderOf(
+  { seriesTitle, volumeTitle }: { seriesTitle: string; volumeTitle: string },
+  seriesUuid: string,
+  indexEntry?: SeriesFileVolume
+): VolumeMetadata {
   // Generate deterministic volume UUID from series + volume name
   // This ensures the same volume gets the same UUID across devices
   const volumeUuid =
@@ -255,13 +299,7 @@ function createPlaceholder(
     character_count: indexEntry?.character_count ?? 0, // Unknown until downloaded
     page_char_counts: [], // Empty until downloaded — the index carries totals only
 
-    // Placeholder-specific fields
-    isPlaceholder: true,
-    cloudProvider: cloudFile.provider,
-    cloudFileId: cloudFile.fileId,
-    cloudModifiedTime: cloudFile.modifiedTime,
-    cloudSize: cloudFile.size,
-    cloudPath: cloudFile.path // Store path for series extraction during download
+    isPlaceholder: true
   };
 
   // Where this volume's identity came from, recorded at the one moment it is
@@ -270,17 +308,10 @@ function createPlaceholder(
 
   if (indexEntry?.spine_width !== undefined) placeholder.spine_width = indexEntry.spine_width;
 
-  // The listing measured THIS file just now; the index is what another device
-  // wrote about it, possibly before a re-OCR changed the archive. So the
-  // listing wins, and the index only fills a listing that reports no size.
-  if (isArchiveSize(cloudFile.size)) {
-    placeholder.archive_size = cloudFile.size;
-  } else if (isArchiveSize(indexEntry?.archive_size)) {
-    placeholder.archive_size = indexEntry.archive_size;
-  }
-
   return placeholder;
 }
+
+const NO_PAGE_FOLDERS: PageFolderMap = new Map();
 
 /**
  * Identify cloud-only files by comparing cloud files with local volumes
@@ -300,11 +331,15 @@ function createPlaceholder(
  * contributor). Cover BYTES now reach a card through `cover-resolver.ts`'s
  * keyed per-path read instead, which costs one `cloud_covers.get` for the one
  * card that wants it. Nothing about a cover may re-enter this function.
+ *
+ * `pageFolders`: the page folders of the same listing. One is a volume of its
+ * own, or the other half of the archive that has its name.
  */
 export function generatePlaceholders(
   cloudFilesMap: Map<string, CloudVolumeWithProvider[]>,
   localVolumes: VolumeMetadata[],
-  indexMap?: Map<string, SeriesIndexRecord>
+  indexMap?: Map<string, SeriesIndexRecord>,
+  pageFolders: PageFolderMap = NO_PAGE_FOLDERS
 ): VolumeMetadata[] {
   // Skip during SSR/build
   if (!browser) {
@@ -381,6 +416,15 @@ export function generatePlaceholders(
     }
   }
 
+  const folderByKey = pageFoldersByKey(pageFolders);
+  // The folders that are a volume by themselves: no archive has their name.
+  const ownFolders = new Map(folderByKey);
+  if (ownFolders.size > 0) {
+    for (const file of cloudFiles) {
+      if (parseCloudPath(file.path)) ownFolders.delete(cloudArchiveKey(file.path));
+    }
+  }
+
   // Find cloud-only files
   const cloudOnlyFiles = cloudFiles.filter((file) => !localPaths.has(cloudArchiveKey(file.path)));
 
@@ -388,52 +432,68 @@ export function generatePlaceholders(
   const placeholders: VolumeMetadata[] = [];
   const emittedUuids = new Set<string>();
   let warnedDuplicateUuid = false;
+
+  // Use existing series UUID if we have local volumes with this series title
+  // Otherwise generate a deterministic UUID for a new series
+  const seriesUuidOf = (seriesTitle: string) =>
+    seriesTitleToUuid.get(seriesTitle.toLowerCase()) || generateDeterministicUUID(seriesTitle);
+
+  /** `cloudPath`: the archive's, or the page folder's. */
+  const emit = (placeholder: VolumeMetadata, cloudPath: string) => {
+    // Installed already (under any title), or a duplicate of a placeholder we
+    // just emitted: either way a second row with this uuid would clobber the
+    // first one in the catalog's uuid-keyed map.
+    if (localUuids.has(placeholder.volume_uuid)) return;
+    if (emittedUuids.has(placeholder.volume_uuid)) {
+      // Two cloud files claiming one uuid means a stale or hand-edited index
+      // (the same entry listed for two volumes). Warn once per run so the
+      // volume that silently vanishes from the catalog is diagnosable.
+      if (!warnedDuplicateUuid) {
+        warnedDuplicateUuid = true;
+        console.warn(
+          '[Placeholders] Dropping a cloud volume whose indexed uuid is already taken:',
+          cloudPath,
+          placeholder.volume_uuid
+        );
+      }
+      return;
+    }
+    emittedUuids.add(placeholder.volume_uuid);
+
+    const basePath = cloudPath.replace(/\.cbz$/i, '').toLowerCase();
+    const thumbnailInfo = thumbnailMap.get(basePath);
+    if (thumbnailInfo) {
+      placeholder.cloudThumbnailFileId = thumbnailInfo.fileId;
+      placeholder.cloudThumbnailPath = thumbnailInfo.path;
+      if (isArchiveSize(thumbnailInfo.size)) placeholder.cloudThumbnailSize = thumbnailInfo.size;
+      if (thumbnailInfo.modifiedTime) {
+        placeholder.cloudThumbnailModifiedTime = thumbnailInfo.modifiedTime;
+      }
+    }
+
+    placeholders.push(placeholder);
+  };
+
   for (const cloudFile of cloudOnlyFiles) {
     const parsed = parseCloudPath(cloudFile.path, cloudFile.description);
     if (!parsed) continue;
 
-    // Use existing series UUID if we have local volumes with this series title
-    // Otherwise generate a deterministic UUID for a new series
-    const seriesUuid =
-      seriesTitleToUuid.get(parsed.seriesTitle.toLowerCase()) ||
-      generateDeterministicUUID(parsed.seriesTitle);
-
     const indexEntry = findIndexEntry(indexMap, parsed.folderName, parsed.volumeTitle);
-    const placeholder = createPlaceholder(cloudFile, seriesUuid, indexEntry);
-    if (placeholder) {
-      // Installed already (under any title), or a duplicate of a placeholder we
-      // just emitted: either way a second row with this uuid would clobber the
-      // first one in the catalog's uuid-keyed map.
-      if (localUuids.has(placeholder.volume_uuid)) continue;
-      if (emittedUuids.has(placeholder.volume_uuid)) {
-        // Two cloud files claiming one uuid means a stale or hand-edited index
-        // (the same entry listed for two volumes). Warn once per run so the
-        // volume that silently vanishes from the catalog is diagnosable.
-        if (!warnedDuplicateUuid) {
-          warnedDuplicateUuid = true;
-          console.warn(
-            '[Placeholders] Dropping a cloud volume whose indexed uuid is already taken:',
-            cloudFile.path,
-            placeholder.volume_uuid
-          );
-        }
-        continue;
-      }
-      emittedUuids.add(placeholder.volume_uuid);
+    const placeholder = createPlaceholder(cloudFile, seriesUuidOf(parsed.seriesTitle), indexEntry);
+    if (!placeholder) continue;
+    const folder = folderByKey.get(cloudArchiveKey(cloudFile.path));
+    if (folder && !folder.empty) placeholder.cloudPageFolder = folder;
+    emit(placeholder, cloudFile.path);
+  }
 
-      const basePath = cloudFile.path.replace(/\.cbz$/i, '').toLowerCase();
-      const thumbnailInfo = thumbnailMap.get(basePath);
-      if (thumbnailInfo) {
-        placeholder.cloudThumbnailFileId = thumbnailInfo.fileId;
-        placeholder.cloudThumbnailPath = thumbnailInfo.path;
-        if (isArchiveSize(thumbnailInfo.size)) placeholder.cloudThumbnailSize = thumbnailInfo.size;
-        if (thumbnailInfo.modifiedTime) {
-          placeholder.cloudThumbnailModifiedTime = thumbnailInfo.modifiedTime;
-        }
-      }
-
-      placeholders.push(placeholder);
-    }
+  for (const [key, folder] of ownFolders) {
+    if (localPaths.has(key)) continue;
+    const titles = titlesOf(folder);
+    const indexEntry = findIndexEntry(indexMap, titles.seriesTitle, titles.volumeTitle);
+    emit(
+      createFolderPlaceholder(folder, titles, seriesUuidOf(titles.seriesTitle), indexEntry),
+      folder.path
+    );
   }
 
   console.log(
@@ -444,12 +504,21 @@ export function generatePlaceholders(
   );
 
   // Auto-upgrade local image-only volumes when matching remote .mokuro sidecar exists.
-  for (const cloudFile of cloudFiles) {
-    const parsed = parseCloudPath(cloudFile.path, cloudFile.description);
+  // A volume in the cloud is an archive, or a page folder without one.
+  const cloudVolumes = [
+    ...cloudFiles.map((file) => ({
+      basePath: file.path.replace(/\.cbz$/i, ''),
+      parsed: parseCloudPath(file.path, file.description)
+    })),
+    ...[...ownFolders.values()].map((folder) => ({
+      basePath: folder.path,
+      parsed: titlesOf(folder)
+    }))
+  ];
+  for (const { basePath, parsed } of cloudVolumes) {
     if (!parsed) continue;
 
-    const cloudPathKey = cloudFile.path.toLowerCase();
-    let localVolume = localVolumeByPath.get(cloudPathKey);
+    let localVolume = localVolumeByPath.get(`${basePath}.cbz`.toLowerCase());
     if (!localVolume) {
       // Fallback only when series title also matches; never pair by volume title alone.
       const candidates = localImageOnlyByVolumeTitle.get(parsed.volumeTitle.toLowerCase()) || [];
@@ -475,7 +544,6 @@ export function generatePlaceholders(
       typeof localVolume.mokuro_version === 'string' ? localVolume.mokuro_version.trim() : '';
     if (currentMokuroVersion !== '') continue;
 
-    const basePath = cloudFile.path.replace(/\.cbz$/i, '');
     const remoteMokuro = mokuroMap.get(basePath);
     if (remoteMokuro) {
       console.log(
@@ -590,6 +658,45 @@ export function indexCloudFilesByUuid(
   return index;
 }
 
+/** The titles of a page folder's volume; `isPageFolderCandidate` let no other path in. */
+function titlesOf(folder: PageFolder): { seriesTitle: string; volumeTitle: string } {
+  const [seriesTitle, volumeTitle] = folder.path.split('/');
+  return { seriesTitle, volumeTitle };
+}
+
+/** By {@link archiveKey}. Two that fold alike are one volume, the first one. */
+function pageFoldersByKey(pageFolders: PageFolderMap): Map<string, PageFolder> {
+  const index = new Map<string, PageFolder>();
+  for (const folders of pageFolders.values()) {
+    for (const folder of folders) {
+      const key = volumeKey(folder.path);
+      if (!index.has(key)) index.set(key, folder);
+    }
+  }
+  return index;
+}
+
+/** The page folders of a listing, as {@link cloudFieldsForRemovedVolume} looks them up. */
+export interface PageFolderIndex {
+  byKey: Map<string, PageFolder>;
+  /** By the uuid the folder's `series.json` entry claims. */
+  byUuid: Map<string, PageFolder>;
+}
+
+export function indexPageFolders(
+  pageFolders: PageFolderMap,
+  indexMap: Map<string, SeriesIndexRecord> | undefined
+): PageFolderIndex {
+  const byKey = pageFoldersByKey(pageFolders);
+  const byUuid = new Map<string, PageFolder>();
+  for (const folder of byKey.values()) {
+    const { seriesTitle, volumeTitle } = titlesOf(folder);
+    const uuid = findIndexEntry(indexMap, seriesTitle, volumeTitle)?.volume_uuid;
+    if (uuid && !byUuid.has(uuid)) byUuid.set(uuid, folder);
+  }
+  return { byKey, byUuid };
+}
+
 /**
  * The cloud fields a volume whose files were removed needs to be downloadable
  * again, or `undefined` when the cloud no longer holds it.
@@ -615,12 +722,15 @@ export function indexCloudFilesByUuid(
  * row, so without this a materialized row's card would stay blank until its
  * SERIES is opened (`installCoversForSeries`) rather than the moment it is
  * merely visible in the catalog grid.
+ *
+ * `pageFolders` adds the row's page folder ({@link pageFolderOfRow}).
  */
 export function cloudFieldsForRemovedVolume(
   cloudIndex: Map<string, CloudVolumeWithProvider>,
   volume: VolumeMetadata,
   coverIndex?: Map<string, CloudVolumeWithProvider>,
-  uuidIndex?: Map<string, CloudVolumeWithProvider>
+  uuidIndex?: Map<string, CloudVolumeWithProvider>,
+  pageFolders?: PageFolderIndex
 ): Partial<VolumeMetadata> | undefined {
   // BY UUID FIRST, name second.
   //
@@ -641,20 +751,25 @@ export function cloudFieldsForRemovedVolume(
   const file =
     uuidIndex?.get(volume.volume_uuid) ??
     cloudIndex.get(archiveKey(volume.series_title, volume.volume_title));
-  if (!file) return undefined;
+  const beside = pageFolders && pageFolderOfRow(pageFolders, volume, file);
+  const folder = file && beside?.empty ? undefined : beside;
+  if (!file && !folder) return undefined;
 
-  const fields: Partial<VolumeMetadata> = {
-    cloudProvider: file.provider,
-    cloudFileId: file.fileId,
-    cloudModifiedTime: file.modifiedTime,
-    cloudSize: file.size,
-    cloudPath: file.path
-  };
+  const fields: Partial<VolumeMetadata> = file
+    ? {
+        cloudProvider: file.provider,
+        cloudFileId: file.fileId,
+        cloudModifiedTime: file.modifiedTime,
+        cloudSize: file.size,
+        cloudPath: file.path
+      }
+    : { cloudProvider: folder!.provider };
+  if (folder) fields.cloudPageFolder = folder;
 
   // Keyed off the MATCHED FILE's path, not the row's stored title: after a
   // rename those disagree, and looking the cover up by the stale title would
   // leave a renamed series' rows visible but permanently blank.
-  const cover = coverIndex?.get(cloudArchiveKey(file.path));
+  const cover = coverIndex?.get(file ? cloudArchiveKey(file.path) : volumeKey(folder!.path));
   if (cover) {
     fields.cloudThumbnailFileId = cover.fileId;
     fields.cloudThumbnailPath = cover.path;
@@ -663,4 +778,22 @@ export function cloudFieldsForRemovedVolume(
   }
 
   return fields;
+}
+
+/**
+ * The page folder of a row: the one it streams from (its marker, unless the
+ * caller took a dead one away), the one beside its archive `file`, the one whose
+ * `series.json` entry has its uuid, the one of its title.
+ */
+export function pageFolderOfRow(
+  { byKey, byUuid }: PageFolderIndex,
+  volume: VolumeMetadata,
+  file?: CloudVolumeWithProvider
+): PageFolder | undefined {
+  return (
+    (volume.stream && byKey.get(volumeKey(volume.stream.path))) ??
+    (file && byKey.get(cloudArchiveKey(file.path))) ??
+    byUuid.get(volume.volume_uuid) ??
+    byKey.get(archiveKey(volume.series_title, volume.volume_title))
+  );
 }

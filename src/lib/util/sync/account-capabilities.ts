@@ -17,6 +17,7 @@ import {
   type CuratedVolume,
   type ProviderStatus
 } from './provider-interface';
+import { isRefusal } from './page-folder-guard';
 import { normalizeVolumeTitleKey } from '#lib/metadata/series-key.js';
 
 type Capabilities = Pick<ProviderStatus, 'canAddFiles' | 'canModifyDelete'>;
@@ -163,6 +164,7 @@ export function canPublishCuratedVolume(
  * A refusal is not a connection problem and must never be reported as one.
  */
 export function renameRefusalMessage(error: unknown): string | null {
+  if (isRefusal(error)) return error.message; // written for the user
   if (!(error instanceof ProviderError)) return null;
   switch (error.code) {
     case 'NOT_PERMITTED':

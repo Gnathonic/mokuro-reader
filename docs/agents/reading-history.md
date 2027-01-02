@@ -12,8 +12,9 @@ tables in `mokuro_v3`. Every event is permanent and keyed `[device+seq]`:
 IndexedDB rw transaction as the write (`appendEvent`), so two tabs never
 collide. Kinds: `page` (one per reader VIEW — whole pages on screen, raw
 uncapped `dwell_ms`, emitted when the view ends via `ViewTracker`; a hidden
-tab has no view), `adjust` (volume editor time/chars edits), `restart`
-("restart series"), `forget` (delete stats), `position` (an answer to a
+tab has no view, nor has a streamed page that is not here yet), `adjust`
+(volume editor time/chars edits), `restart` ("restart series"), `forget`
+(delete stats), `position` (an answer to a
 cross-device position offer — see below), `resolve` (an answer about a long
 pause — see below). Record through `recordEvent` (`recordView` for a view and
 its answer in one transaction, `recordResolve` for a later answer), which

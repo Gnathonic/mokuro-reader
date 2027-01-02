@@ -1,7 +1,11 @@
 <script lang="ts">
   import { nav } from '#lib/util/hash-router.js';
   import { downloadQueue } from '#lib/util/download-queue.js';
-  import { needsDownload } from '#lib/catalog/volume-state.js';
+  import { isStreamable, needsDownload } from '#lib/catalog/volume-state.js';
+  import { openVolume } from '#lib/catalog/open-volume.js';
+  import { miscSettings } from '#lib/settings/misc.js';
+  import { cloudProviderOf } from '#lib/util/page-folder-controls.js';
+  import { PROVIDER_SHORT_LABELS } from '#lib/util/sync/provider-display.js';
   import { getCloudFileId, getCloudProvider } from '#lib/util/cloud-fields.js';
   import { showSnackbar } from '#lib/util/snackbar.js';
   import type { VolumeMetadata } from '#lib/types/index.js';
@@ -69,8 +73,23 @@
   /** Can this not-installed volume actually be fetched from somewhere? */
   let downloadable = $derived(!!volume && !!getCloudFileId(volume) && !!getCloudProvider(volume));
 
+  /** Read from its page folder without a download. */
+  let streams = $derived(!!volume && isStreamable(volume));
+  let streamsFrom = $derived.by(() => {
+    const provider = volume && streams ? cloudProviderOf(volume) : null;
+    return provider && $miscSettings.streamOpenMode === 'open'
+      ? PROVIDER_SHORT_LABELS[provider]
+      : null;
+  });
+
   function openOrDownload(event: MouseEvent) {
+    if (streams && (event.ctrlKey || event.metaKey || event.shiftKey)) return;
     event.preventDefault();
+
+    if (volume && streams) {
+      openVolume(volume);
+      return;
+    }
 
     if (!isNotInstalled) {
       if (seriesId) nav.toReader(seriesId, volumeId);
@@ -170,13 +189,15 @@
   <!-- `use:gate` arms the viewport gate the cover request waits on. -->
   <div use:gate class="imagebox">
     <a
-      href={isNotInstalled
+      href={isNotInstalled && !streams
         ? `#/series/${seriesId ?? ''}`
         : `#/reader/${seriesId ?? ''}/${volumeId}`}
       title={isNotInstalled
-        ? downloadable
-          ? 'Not on this device — click to download'
-          : 'Not on this device, and no cloud copy is available'
+        ? streamsFrom
+          ? `Not on this device. Click to read it from ${streamsFrom}.`
+          : downloadable || streams
+            ? 'Not on this device — click to download'
+            : 'Not on this device, and no cloud copy is available'
         : undefined}
       onclick={openOrDownload}
     >
@@ -207,9 +228,9 @@
     <div class="pending bg-gray-950/55" style:--progress={progressPercentString}></div>
     {#if isNotInstalled}
       <div
-        class="absolute right-1 bottom-1 rounded bg-gray-950/75 px-1 py-0.5 text-[10px] text-gray-200"
+        class="absolute right-1 bottom-1 max-w-[117px] truncate rounded bg-gray-950/75 px-1 py-0.5 text-[10px] text-gray-200"
       >
-        Not on device
+        {streamsFrom ? `Streams from ${streamsFrom}` : 'Not on device'}
       </div>
     {/if}
   </div>

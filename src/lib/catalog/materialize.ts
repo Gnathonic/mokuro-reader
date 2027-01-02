@@ -48,8 +48,8 @@ import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
  *    need a provenance marker on the row; that is deliberately not implemented,
  *    because fill-never-downgrade is exactly what keeps local authoritative.
  *
- * Gated on `cloudVolumeTitles` — the `.cbz` titles the current listing shows in
- * the folder — so a stale index cannot resurrect a deleted volume. An empty set
+ * Gated on `cloudVolumeTitles` — the titles of the `.cbz` files and page folders
+ * the current listing shows in the folder — so a stale index cannot resurrect a deleted volume. An empty set
  * means the listing is unavailable as often as it means the folder is empty, so
  * nothing is materialized.
  *

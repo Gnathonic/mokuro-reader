@@ -54,6 +54,7 @@ interface Snapshot {
   completed: boolean;
   completedAt?: string;
   finishClearedAt?: string;
+  finishedPages?: number;
   finishGuessedAt?: string;
   beforeMark?: BeforeMark;
   stamp: number;
@@ -93,6 +94,7 @@ function snapshotOf(volume: string): Snapshot | null {
     completed: record.completed,
     completedAt: record.completedAt,
     finishClearedAt: clearedAtOf(record),
+    finishedPages: record.finishedPages,
     finishGuessedAt: record.finishGuessedAt,
     beforeMark: record.beforeMark,
     stamp: stampMs(record.lastProgressUpdate)
@@ -193,6 +195,7 @@ function check(volume: string): void {
     snapshot.completedAt = theirs.completedAt;
     snapshot.finishClearedAt = theirs.finishClearedAt ?? snapshot.finishClearedAt;
     snapshot.finishGuessedAt = theirs.finishGuessedAt;
+    snapshot.finishedPages = theirs.finishedPages;
   } else if (escaped && !snapshot.completed) {
     // A finish of the visit's own may have gone up. The newest that did is taken back.
     const newest = Math.max(0, ...[...v.ownDates].filter((date) => date <= uploaded));

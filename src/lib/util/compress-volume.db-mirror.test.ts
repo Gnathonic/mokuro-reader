@@ -145,6 +145,9 @@ describe('the shared mokuro_v3 schema', () => {
       expect(schemaSignature(db)).toEqual([
         'catalog_index: id []',
         'cloud_covers: [account_scope+path] [cached_at]',
+        'page_cache: [account_scope+path] [last_opened_at]',
+        'page_folders: [account_scope+path] []',
+        'page_locations: [account_scope+path] []',
         'series_index: series_key []',
         'series_metadata: series_key [folded_key]',
         'volume_files: volume_uuid []',

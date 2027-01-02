@@ -24,6 +24,7 @@ vi.mock('./provider-manager', () => ({
     registerProvider: vi.fn(),
     updateStatus: vi.fn(),
     initializeCurrentProvider: vi.fn(),
+    getProviderInstance: vi.fn(),
     getActiveProvider: vi.fn(() => ({ type: 'google-drive' }))
   }
 }));
@@ -50,7 +51,9 @@ vi.mock('#lib/settings/misc.js', async () => {
 });
 vi.mock('../snackbar', () => ({ showSnackbar: vi.fn() }));
 
-import { initializeProviders } from './init-providers';
+import { initializeProviders, resumeSession } from './init-providers';
+import type { SyncProvider } from './provider-interface';
+import { providerManager } from './provider-manager';
 import { tokenManager } from '#lib/util/sync/providers/google-drive/token-manager.js';
 import { unifiedCloudManager } from './unified-cloud-manager';
 
@@ -119,5 +122,42 @@ describe('initializeProviders, Google Drive', () => {
     boot.configured = null;
     await initializeProviders();
     expect(order).toEqual([]);
+  });
+});
+
+describe('resumeSession, after a start without an answer', () => {
+  const waiting = (answers: boolean) => {
+    const provider = {
+      type: 'webdav',
+      sessionPending: true,
+      isAuthenticated: () => !provider.sessionPending,
+      resumeSession: vi.fn(async () => {
+        if (answers) provider.sessionPending = false;
+      })
+    };
+    vi.mocked(providerManager.getProviderInstance).mockReturnValue(
+      provider as unknown as SyncProvider
+    );
+    return provider;
+  };
+  beforeEach(() => vi.mocked(providerManager.initializeCurrentProvider).mockClear());
+
+  it('makes up for the start: the provider is current, then the listing and the sync', async () => {
+    const provider = waiting(true);
+    await Promise.all([resumeSession('webdav'), resumeSession('webdav')]);
+    expect(provider.resumeSession).toHaveBeenCalledTimes(1);
+    expect(providerManager.initializeCurrentProvider).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(unifiedCloudManager.syncProgress).toHaveBeenCalledTimes(1));
+    expect(unifiedCloudManager.fetchAllCloudVolumes).toHaveBeenCalledTimes(1);
+
+    await resumeSession('webdav');
+    expect(provider.resumeSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('changes nothing while there is still no answer', async () => {
+    waiting(false);
+    await resumeSession('webdav');
+    expect(providerManager.initializeCurrentProvider).not.toHaveBeenCalled();
+    expect(unifiedCloudManager.fetchAllCloudVolumes).not.toHaveBeenCalled();
   });
 });

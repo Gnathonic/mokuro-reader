@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Page } from '#lib/types/index.js';
 import { ImageCache } from './image-cache';
 import { BLOB_URL_GRACE_MS } from './blob-urls';
+import { LocalPageSource } from './pages/local-source';
 
 const page = (img_path: string, text = ''): Page =>
   ({
@@ -41,16 +42,20 @@ describe('ImageCache.updateCache', () => {
     const cache = new ImageCache();
     const files = filesFor(names);
     cache.updateCache(
-      files,
-      names.map((n) => page(n)),
+      new LocalPageSource(
+        files,
+        names.map((n) => page(n))
+      ),
       0
     );
     const first = created;
     expect(first).toBeGreaterThan(0);
 
     cache.updateCache(
-      files,
-      names.map((n) => page(n, 'other layer')),
+      new LocalPageSource(
+        files,
+        names.map((n) => page(n, 'other layer'))
+      ),
       0
     );
     expect(created).toBe(first);
@@ -61,15 +66,19 @@ describe('ImageCache.updateCache', () => {
     const cache = new ImageCache();
     const files = filesFor(names);
     cache.updateCache(
-      files,
-      names.map((n) => page(n)),
+      new LocalPageSource(
+        files,
+        names.map((n) => page(n))
+      ),
       0
     );
     const first = created;
 
     cache.updateCache(
-      filesFor(names),
-      names.map((n) => page(n)),
+      new LocalPageSource(
+        filesFor(names),
+        names.map((n) => page(n))
+      ),
       0
     );
     vi.advanceTimersByTime(BLOB_URL_GRACE_MS);
@@ -121,7 +130,7 @@ describe('ImageCache after a failed load', () => {
     const cache = new ImageCache();
     const files = filesFor(['1.png']);
     const pages = [page('1.png')];
-    cache.updateCache(files, pages, 0);
+    cache.updateCache(new LocalPageSource(files, pages), 0);
     const waiting = cache.getImage(0);
     FakeImage.made[0].onerror!();
     await expect(waiting).resolves.toBeNull();
@@ -130,7 +139,7 @@ describe('ImageCache after a failed load', () => {
     await settle();
     expect(FakeImage.made).toHaveLength(1);
 
-    cache.updateCache(files, pages, 0);
+    cache.updateCache(new LocalPageSource(files, pages), 0);
     expect(FakeImage.made).toHaveLength(2);
     const retried = cache.getImage(0);
     FakeImage.made[1].onload!();
@@ -143,7 +152,7 @@ describe('ImageCache after a failed load', () => {
     const files = filesFor(['1.png']);
     const pages = [page('1.png')];
     for (let request = 1; request <= 3; request++) {
-      cache.updateCache(files, pages, 0);
+      cache.updateCache(new LocalPageSource(files, pages), 0);
       expect(FakeImage.made).toHaveLength(request);
       void cache.getImage(0);
       FakeImage.made[request - 1].onerror!();
@@ -160,9 +169,9 @@ describe('ImageCache after a failed load', () => {
   it('a load that outlives its entry neither drops nor marks ready the one that replaced it', async () => {
     const cache = new ImageCache();
     const pages = [page('1.png')];
-    cache.updateCache(filesFor(['1.png']), pages, 0);
-    cache.updateCache(filesFor(['1.png']), pages, 0); // new Files: entry replaced
-    cache.updateCache(filesFor(['1.png']), pages, 0);
+    cache.updateCache(new LocalPageSource(filesFor(['1.png']), pages), 0);
+    cache.updateCache(new LocalPageSource(filesFor(['1.png']), pages), 0); // new Files: entry replaced
+    cache.updateCache(new LocalPageSource(filesFor(['1.png']), pages), 0);
     expect(FakeImage.made).toHaveLength(3);
     FakeImage.made[0].onerror!();
     FakeImage.made[1].onload!();

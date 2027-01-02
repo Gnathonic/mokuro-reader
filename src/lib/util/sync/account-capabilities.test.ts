@@ -32,6 +32,10 @@ describe('account capabilities', () => {
     expect(renameRefusalMessage(new ProviderError('x', 'webdav', 'READ_ONLY'))).toMatch(
       /read-only/
     );
+    for (const code of ['PAGE_FOLDER', 'LISTING_FAILED']) {
+      const why = 'This volume has a page folder in WebDAV, which the reader cannot rename yet.';
+      expect(renameRefusalMessage(new ProviderError(why, 'webdav', code))).toBe(why);
+    }
     expect(renameRefusalMessage(new ProviderError('x', 'webdav', 'RENAME_FAILED'))).toBeNull();
     // These two name the files, so their own message is the reason.
     for (const code of ['DUPLICATE_FILES', 'UNCLEAR_OWNER']) {

@@ -210,18 +210,24 @@ class OneDriveTokenManager {
   async getAccessToken(): Promise<string> {
     const injected = __MOKURO_TEST_HOOKS__ ? cloudTestToken('onedrive') : null;
     if (injected !== null) return injected;
+    return this.acquireSilently();
+  }
+
+  private async acquireSilently(forceRefresh = false): Promise<string> {
     await this.initialize();
     if (!this.instance || !this.account || !this.msal) {
       throw new Error('Not authenticated with OneDrive');
     }
     const request: SilentRequest = {
       scopes: ONEDRIVE_CONFIG.SCOPES as unknown as string[],
-      account: this.account
+      account: this.account,
+      ...(forceRefresh ? { forceRefresh } : {})
     };
     try {
       const result = await this.instance.acquireTokenSilent(request);
       this.tokenStore.set(result.accessToken);
-      this.setNeedsAttention(false);
+      // MSAL hands a refused token out until it expires; that is no recovery.
+      if (result.accessToken !== this.renewal?.refused) this.setNeedsAttention(false);
       return result.accessToken;
     } catch (error) {
       if (error instanceof this.msal.InteractionRequiredAuthError) {
@@ -229,6 +235,30 @@ class OneDriveTokenManager {
       }
       throw error;
     }
+  }
+
+  /** The last forced refresh, and the token whose refusal asked for it. */
+  private renewal: { refused: string; token: Promise<string> } | null = null;
+
+  /**
+   * A token to use instead of `refused`, which Graph answered with a 401: the
+   * one held now when it is another, else ONE forced refresh per refused token,
+   * however many requests it was refused to. A refresh that failed for want of
+   * a sign-in stays failed; one that found no network is tried again.
+   */
+  async renewAccessToken(refused: string): Promise<string> {
+    const held = await this.getAccessToken();
+    if (held !== refused) return held;
+    if (this.renewal?.refused !== refused) {
+      const token = this.acquireSilently(true);
+      const renewal = { refused, token };
+      this.renewal = renewal;
+      token.catch((error) => {
+        const needsSignIn = !!this.msal && error instanceof this.msal.InteractionRequiredAuthError;
+        if (!needsSignIn && this.renewal === renewal) this.renewal = null;
+      });
+    }
+    return this.renewal!.token;
   }
 
   /** Flag the session as needing user re-authentication (e.g. Graph 401). */

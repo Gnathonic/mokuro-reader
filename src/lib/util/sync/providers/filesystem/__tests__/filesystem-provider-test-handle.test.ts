@@ -15,7 +15,8 @@ vi.mock('../handle-store', () => ({
 
 vi.mock('../../../provider-detection', () => ({
   setActiveProviderKey: vi.fn(),
-  clearActiveProviderKey: vi.fn()
+  clearActiveProviderKey: vi.fn(),
+  getActiveProviderKey: () => null
 }));
 
 import { FilesystemProvider } from '../filesystem-provider';

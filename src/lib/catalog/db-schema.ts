@@ -8,18 +8,25 @@ import type { Transaction } from 'dexie';
  * `CatalogDexieV3` (db-v3.ts) owns it on the main thread, and
  * `compress-volume.ts` opens a SEPARATE connection to the same on-disk database
  * from a Web Worker. Nothing in IndexedDB reconciles two differing declarations
- * of one database, and the two ways they break are not symmetrical:
+ * of one database, and all but one of the ways they break are silent (Dexie 4.4.7):
  *
- * - a connection declaring an OLDER version than what is on disk throws
- *   `VersionError` on open (loud, harmless);
+ * - a connection declaring an OLDER version than what is on disk OPENS: Dexie
+ *   catches the `VersionError` and opens the database at the version it finds.
+ *   No store is deleted and no upgrade runs, but a store or index only the old
+ *   declaration has is added again. So nothing keeps an older build, or a tab
+ *   still running one, from reading and writing rows whose shape it does not know;
  * - a connection declaring a NEWER version with a SMALLER store set makes
- *   Dexie treat the missing stores as "added since" and recreate them, wiping
- *   every row in them — silent data loss, reproduced once on this branch when a
- *   worker mirror stuck on an old table list emptied `catalog_index` and
- *   `cloud_covers` the moment it opened after the main schema;
- * - and a SAME-version divergence in a primary key or an index list is quieter
- *   still: neither connection complains, they simply file rows under different
- *   key paths, and the damage surfaces later as reads that find nothing.
+ *   Dexie delete the stores it does not declare, with every row in them —
+ *   silent data loss, reproduced once when a worker mirror stuck on an old
+ *   table list emptied `catalog_index` and `cloud_covers` the moment it opened
+ *   after the main schema (which then added them again, empty);
+ * - a NEWER version with another primary key for a store is the loud one: the
+ *   open fails with an `UpgradeError`;
+ * - a SAME-version divergence in nothing but a primary key is quieter still:
+ *   neither connection complains, and the damage surfaces later as reads that find
+ *   nothing. A missing store or index is added, with a console warning. But
+ *   Dexie adds it by opening the database again one native version higher, and
+ *   that upgrade deletes any store this declaration lacks, with every row in it.
  *
  * A shared constant removes the whole class: there is one declaration, so there
  * is nothing to diverge. `compress-volume.db-mirror.test.ts` guards the only
@@ -65,6 +72,35 @@ async function moveLayerPagesToOwnTable(tx: Transaction): Promise<void> {
     await layers.put(meta);
   }
 }
+
+/**
+ * Streaming volumes (`docs/agents/streaming.md`): additive, no upgrade. If
+ * another branch ships this number first, only {@link STREAMING_VERSION} and
+ * the stores its entry spreads change.
+ *
+ * Three tables because their readers differ: a listing reads every verdict and
+ * must not deserialize the page lists, and storing a page must not rewrite the
+ * locations. Page bytes are in none of them.
+ */
+const STREAMING_VERSION = 5;
+const STREAMING_STORES = {
+  page_folders: '[account_scope+path]',
+  page_locations: '[account_scope+path]',
+  page_cache: '[account_scope+path], last_opened_at'
+};
+
+/** Every store of v4, unchanged since. */
+const V4_STORES = {
+  volumes: 'volume_uuid, series_uuid, series_title, ocr_edited_at',
+  volume_ocr: 'volume_uuid',
+  volume_files: 'volume_uuid',
+  series_metadata: 'series_key, folded_key',
+  series_index: 'series_key',
+  catalog_index: 'id',
+  cloud_covers: '[account_scope+path], cached_at',
+  volume_ocr_layers: '[volume_uuid+layer_id], volume_uuid',
+  volume_ocr_layer_pages: '[volume_uuid+layer_id], volume_uuid'
+};
 
 export const MOKURO_DB_SCHEMA: readonly MokuroSchemaVersion[] = [
   // v1: the shipped schema — three tables, thumbnails inlined in volumes.
@@ -158,19 +194,10 @@ export const MOKURO_DB_SCHEMA: readonly MokuroSchemaVersion[] = [
   // runs the upgrade that moves their pages.
   {
     version: 4,
-    stores: {
-      volumes: 'volume_uuid, series_uuid, series_title, ocr_edited_at',
-      volume_ocr: 'volume_uuid',
-      volume_files: 'volume_uuid',
-      series_metadata: 'series_key, folded_key',
-      series_index: 'series_key',
-      catalog_index: 'id',
-      cloud_covers: '[account_scope+path], cached_at',
-      volume_ocr_layers: '[volume_uuid+layer_id], volume_uuid',
-      volume_ocr_layer_pages: '[volume_uuid+layer_id], volume_uuid'
-    },
+    stores: V4_STORES,
     upgrade: moveLayerPagesToOwnTable
-  }
+  },
+  { version: STREAMING_VERSION, stores: { ...V4_STORES, ...STREAMING_STORES } }
 ];
 
 /**

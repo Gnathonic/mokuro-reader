@@ -3,12 +3,13 @@
  * Maintains a windowed cache: previous 2 + current + next 3 pages
  *
  * Public API is index-based for clean caller usage.
- * Uses fuzzy matching to align files with pages when paths don't match exactly.
+ * Which file is which page is the page source's business (`reader/pages`).
  */
 
 import type { Page } from '#lib/types/index.js';
 import { getBasename, normalizeFilename, removeExtension } from '#lib/util/misc.js';
 import { acquireBlobUrl, releaseBlobUrl } from './blob-urls';
+import type { PageSource } from './pages/types';
 
 export interface CachedImage {
   image: HTMLImageElement; // Image element holds decoded bitmap and blob URL (in img.src)
@@ -181,48 +182,29 @@ export function matchFilesToPages(files: Record<string, File>, pages: Page[]): F
 
 export class ImageCache {
   private cache = new Map<number, CachedImage>(); // Keyed by page index
-  private files: File[] = []; // Indexed array aligned with pages
-  private pages: Page[] = [];
-  private sourceFiles: Record<string, File> | null = null;
+  private source: Pick<PageSource, 'peek' | 'count'> | null = null;
   private currentIndex = 0;
   private windowSize = { prev: 2, next: 3 };
 
   /**
-   * Initialize or update the cache with new files and current page
+   * Decode the pages around the current one, as far as the source has them. It
+   * asks for no page: call it again when one arrives.
    * Returns immediately - all preloading happens in the background
    */
-  updateCache(files: Record<string, File>, pages: Page[], currentIndex: number): void {
-    // Re-match when either input is a new object, but only drop the entries
-    // whose File actually changed: an OCR layer swap hands in new pages with
-    // the same images, and throwing away their decoded bitmaps would make
-    // every visible page load (and flash) again.
-    if (this.sourceFiles !== files || this.pages !== pages) {
-      const next = matchFilesToPages(files, pages);
-      for (const [index] of [...this.cache]) {
-        if (next[index] !== this.files[index]) this.removeFromCache(index);
-      }
-      this.files = next;
-      this.pages = pages;
-      this.sourceFiles = files;
-    }
-
+  updateCache(source: Pick<PageSource, 'peek' | 'count'>, currentIndex: number): void {
+    this.source = source;
     this.currentIndex = currentIndex;
 
-    // Calculate window range
     const startIndex = Math.max(0, currentIndex - this.windowSize.prev);
-    const endIndex = Math.min(pages.length - 1, currentIndex + this.windowSize.next);
+    const endIndex = Math.min(source.count - 1, currentIndex + this.windowSize.next);
 
-    // Get indices in the window
-    const windowIndices = new Set<number>();
-    for (let i = startIndex; i <= endIndex; i++) {
-      windowIndices.add(i);
-    }
-
-    // Remove items outside the window
-    for (const [index] of this.cache.entries()) {
-      if (!windowIndices.has(index)) {
-        this.removeFromCache(index);
-      }
+    // Drop what left the window, and a page only when its File is another one:
+    // an OCR layer swap brings a new source with the same images, and throwing
+    // away their decoded bitmaps would make every visible page load (and flash)
+    // again.
+    for (const [index, { file }] of [...this.cache]) {
+      const inWindow = index >= startIndex && index <= endIndex;
+      if (!inWindow || source.peek(index) !== file) this.removeFromCache(index);
     }
 
     // Preload all items in the window (non-blocking)
@@ -231,13 +213,6 @@ export class ImageCache {
         console.error(`Failed to preload image at index ${i}:`, err);
       });
     }
-  }
-
-  /**
-   * Get the File for a page index (for MangaPage fallback rendering)
-   */
-  getFile(index: number): File | undefined {
-    return this.files[index];
   }
 
   /**
@@ -279,7 +254,7 @@ export class ImageCache {
       return;
     }
 
-    const file = this.files[index];
+    const file = this.source?.peek(index);
     if (!file) {
       return;
     }
@@ -363,7 +338,7 @@ export class ImageCache {
     return {
       size: this.cache.size,
       currentIndex: this.currentIndex,
-      fileCount: this.files.length,
+      pageCount: this.source?.count ?? 0,
       cached: Array.from(this.cache.keys()),
       decoded: Array.from(this.cache.entries())
         .filter(([_, v]) => v.decoded)

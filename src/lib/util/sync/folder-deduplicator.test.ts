@@ -11,7 +11,7 @@ vi.mock('./syncable-file', async (importOriginal) => {
   };
 });
 
-import { folderDeduplicator, type FolderOperations } from './folder-deduplicator';
+import { folderDeduplicator, holdsPagesApart, type FolderOperations } from './folder-deduplicator';
 
 // The merge rule over an in-memory drive: what each copy of a file becomes
 // when two duplicate folders merge. Provider-specific behaviour (what a
@@ -337,5 +337,170 @@ describe('FolderDeduplicator: a duplicate folder the provider keeps', () => {
     expect(refused).toEqual(['I2']);
     expect(result.foldersDeleted).toBe(2);
     expect(result.groupsMerged).toBe(2);
+  });
+});
+
+describe('FolderDeduplicator: page folders of one name', () => {
+  const folder = (id: string, parentId: string, name: string, minute = 1): Node => ({
+    id,
+    name,
+    parentId,
+    isFolder: true,
+    createdTime: at(minute)
+  });
+  const ids = async (ops: FolderOperations) => (await ops.listFolders()).map((f) => f.id).sort();
+  /** One library, with `Saga` twice. */
+  const twoSeries = (nodes: Node[]) =>
+    memoryDrive([
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S1', 'ROOT', 'Saga', 1),
+      folder('S2', 'ROOT', 'Saga', 2),
+      ...nodes
+    ]);
+
+  it('merges the two series folders and leaves both scans of a volume whole', async () => {
+    const drive = twoSeries([
+      folder('A', 'S1', 'Vol 1'),
+      file('a1', 'A', '001.jpg', at(1)),
+      file('a2', 'A', '002.jpg', at(1)),
+      folder('B', 'S2', 'Vol 1'),
+      file('b1', 'B', '001.jpg', at(9)),
+      file('b3', 'B', '003.png', at(9)),
+      file('m', 'S2', 'Vol 1.mokuro', at(9))
+    ]);
+
+    const result = await folderDeduplicator.deduplicateAll('mega', drive.ops);
+
+    expect(await ids(drive.ops)).toEqual(['A', 'B', 'ROOT', 'S1']);
+    expect(drive.filesIn('A')).toEqual(['001.jpg#a1', '002.jpg#a2']);
+    expect(drive.filesIn('B')).toEqual(['001.jpg#b1', '003.png#b3']);
+    expect(drive.filesIn('S1')).toEqual(['Vol 1.mokuro#m']);
+    expect(drive.trashed()).toEqual([]);
+    expect(result.groupsMerged).toBe(1);
+    // Nothing left to merge: a later listing finds the pair and changes nothing.
+    expect((await folderDeduplicator.deduplicateAll('mega', drive.ops)).groupsMerged).toBe(0);
+  });
+
+  it('finds the pages in a subfolder, and keeps the subfolders of one volume apart too', async () => {
+    const drive = memoryDrive([
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S', 'ROOT', 'Saga'),
+      folder('A', 'S', 'Vol 1', 1),
+      folder('A1', 'A', 'ch1', 1),
+      folder('A2', 'A', 'ch1', 2),
+      file('a1', 'A1', '001.webp', at(1)),
+      file('a2', 'A2', '001.webp', at(2)),
+      folder('B', 'S', 'Vol 1', 3)
+    ]);
+
+    await folderDeduplicator.deduplicateAll('mega', drive.ops);
+
+    expect(await ids(drive.ops)).toEqual(['A', 'A1', 'A2', 'B', 'ROOT', 'S']);
+  });
+
+  it('still merges folders of archives with their covers, at any depth', async () => {
+    const drive = memoryDrive([
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S', 'ROOT', 'Saga'),
+      folder('A', 'S', 'Extras', 1),
+      file('a1', 'A', 'x.jpg', at(1)),
+      folder('B', 'S', 'Extras', 2),
+      folder('B1', 'B', 'deep', 2),
+      file('b1', 'B1', 'x.cbz', at(1))
+    ]);
+
+    await folderDeduplicator.deduplicateAll('mega', drive.ops);
+
+    expect(await ids(drive.ops)).toEqual(['A', 'B1', 'ROOT', 'S']);
+  });
+
+  it('still merges folders of books in other formats, whose images are covers', async () => {
+    const drive = memoryDrive([
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S', 'ROOT', 'Saga'),
+      folder('A', 'S', 'Extras', 1),
+      file('a1', 'A', 'x.jpg', at(1)),
+      folder('B', 'S', 'Extras', 2),
+      file('b1', 'B', 'x.cbr', at(1))
+    ]);
+
+    await folderDeduplicator.deduplicateAll('mega', drive.ops);
+
+    expect(await ids(drive.ops)).toEqual(['A', 'ROOT', 'S']);
+  });
+
+  it('keeps two scans apart that hold a stray document, by the .mokuro beside them', async () => {
+    const drive = memoryDrive([
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S', 'ROOT', 'Saga'),
+      file('m', 'S', 'Vol 1.mokuro', at(1)),
+      folder('A', 'S', 'Vol 1', 1),
+      file('a1', 'A', '001.jpg', at(1)),
+      file('a2', 'A', 'credits.pdf', at(1)),
+      folder('B', 'S', 'Vol 1', 2),
+      file('b1', 'B', '001.jpg', at(2))
+    ]);
+
+    await folderDeduplicator.deduplicateAll('mega', drive.ops);
+
+    expect(await ids(drive.ops)).toEqual(['A', 'B', 'ROOT', 'S']);
+  });
+
+  it('knows a recognised page folder by its id, without its images in hand', async () => {
+    const folders = [
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S', 'ROOT', 'Saga'),
+      folder('A', 'S', 'Vol 1', 1),
+      folder('B', 'S', 'Vol 1', 2),
+      folder('A1', 'A', 'ch1', 1),
+      folder('A2', 'A', 'ch1', 2)
+    ];
+    const apart = (group: string[], known: string[], inside: string[] = []) =>
+      holdsPagesApart(
+        group,
+        folders,
+        'mokuro-reader',
+        (id) => (id === 'B' ? inside.map((name) => ({ id: name, name, isFolder: false })) : []),
+        new Set(known)
+      );
+    expect(await apart(['A', 'B'], [])).toBe(false);
+    expect(await apart(['A', 'B'], ['A'])).toBe(true);
+    // The same-named subfolders of one volume.
+    expect(await apart(['A1', 'A2'], ['A'])).toBe(true);
+    // Archives in one of them: merged as ever.
+    expect(await apart(['A', 'B'], ['A'], ['x.cbz'])).toBe(false);
+  });
+
+  it('still merges series folders that hold loose images only, and device folders', async () => {
+    const drive = twoSeries([
+      file('i1', 'S1', 'a.jpg', at(1)),
+      file('i2', 'S2', 'b.jpg', at(1)),
+      folder('H', 'ROOT', 'history'),
+      folder('D1', 'H', 'device', 1),
+      folder('D2', 'H', 'device', 2),
+      file('odd', 'D2', 'shot.jpg', at(1))
+    ]);
+
+    await folderDeduplicator.deduplicateAll('mega', drive.ops);
+
+    expect(await ids(drive.ops)).toEqual(['D1', 'H', 'ROOT', 'S1']);
+    expect(drive.filesIn('S1')).toEqual(['a.jpg#i1', 'b.jpg#i2']);
+  });
+
+  it('leaves a group alone for the run when it cannot look into it', async () => {
+    const drive = memoryDrive([
+      folder('ROOT', 'DRIVE', 'mokuro-reader', 0),
+      folder('S', 'ROOT', 'Saga'),
+      folder('A', 'S', 'Vol 1', 1),
+      folder('B', 'S', 'Vol 1', 2)
+    ]);
+    const listFolderContents = vi.fn(async () => {
+      throw new Error('offline');
+    });
+
+    await folderDeduplicator.deduplicateAll('mega', { ...drive.ops, listFolderContents });
+
+    expect(await ids(drive.ops)).toEqual(['A', 'B', 'ROOT', 'S']);
+    expect(listFolderContents).toHaveBeenCalledTimes(1);
   });
 });

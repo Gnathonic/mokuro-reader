@@ -4,17 +4,18 @@ import { liveQuery } from 'dexie';
 import { derived, readable, type Readable } from 'svelte/store';
 import { deriveSeriesFromVolumes } from '#lib/catalog/catalog.js';
 import { createSeriesIdentityMemo } from '#lib/catalog/series-identity.js';
-import {
-  unifiedCloudManager,
-  type CloudVolumeWithProvider
-} from '#lib/util/sync/unified-cloud-manager.js';
+import type { CloudVolumeWithProvider } from '#lib/util/sync/unified-cloud-manager.js';
+import { cloudLibrary, streamAccountOf } from '#lib/catalog/cloud-library.js';
 import {
   cloudFieldsForRemovedVolume,
   indexCloudFilesByUuid,
   generatePlaceholders,
   indexCloudFilesByPath,
-  indexCoverFilesByArchiveKey
+  indexCoverFilesByArchiveKey,
+  indexPageFolders,
+  type PageFolderIndex
 } from '#lib/catalog/placeholders.js';
+import { streamOf } from '#lib/catalog/stream-scope.js';
 import { routeParams } from '#lib/util/hash-router.js';
 import { getLegacyImageOnlyVolumeUuid } from '#lib/util/download-volume-repair.js';
 import { normalizeSeriesKey } from '#lib/metadata/series-key.js';
@@ -25,7 +26,36 @@ import { preferredTitleLanguage } from '#lib/settings/settings.js';
 import { isMetadataOnly } from '#lib/catalog/volume-state.js';
 import { volumeRowSignature } from '#lib/catalog/volume-row-signature.js';
 
+/**
+ * A volume read from its page folder: no `files`, and for an image-only one no
+ * text row either, so its pages are the ones listed. A page nobody has measured
+ * has size 0 here; the page source learns the size.
+ */
+async function loadStreamedVolumeData(volume: VolumeMetadata): Promise<VolumeData | undefined> {
+  const from = streamOf(volume);
+  if (!from) return undefined;
+  const { volume_uuid } = volume;
+  const ocr = await db.volume_ocr.get(volume_uuid);
+  if (ocr) return { volume_uuid, pages: ocr.pages };
+  if (volume.mokuro_version !== '') return undefined;
+  const located = await db.page_locations.get([from.scope, from.path]);
+  return (
+    located && {
+      volume_uuid,
+      pages: located.pages.map(({ name, width = 0, height = 0 }) => ({
+        version: '',
+        img_path: name,
+        img_width: width,
+        img_height: height,
+        blocks: []
+      }))
+    }
+  );
+}
+
 async function loadCurrentVolumeData(volume: VolumeMetadata): Promise<VolumeData | undefined> {
+  if (isMetadataOnly(volume) && volume.stream) return loadStreamedVolumeData(volume);
+
   let [ocr, files] = await Promise.all([
     db.volume_ocr.get(volume.volume_uuid),
     db.volume_files.get(volume.volume_uuid)
@@ -309,6 +339,7 @@ function seriesIndexSignature(map: Map<string, SeriesIndexRecord>): string {
 let lastPlaceholderInputs: {
   volumes: unknown;
   cloudFiles: unknown;
+  pageFolders: unknown;
   indexSignature: string;
 } | null = null;
 let lastPlaceholders: VolumeMetadata[] = [];
@@ -327,6 +358,11 @@ let lastCoverIndex = new Map<string, CloudVolumeWithProvider>();
 // `series.json` refresh lands the very record that makes a volume resolvable.
 let lastUuidIndexInputs: { files: unknown; indexes: unknown } | null = null;
 let lastUuidIndex = new Map<string, CloudVolumeWithProvider>();
+let lastFolderIndexInputs: { folders: unknown; indexes: unknown } | null = null;
+let lastFolderIndex: PageFolderIndex | undefined;
+
+/** Who is signed in, for the rows that stream. First below: see `cloudLibrary` on order. */
+const streamAccount = streamAccountOf(volumes);
 
 /**
  * Merge local volumes with cloud placeholders.
@@ -349,8 +385,8 @@ let lastUuidIndex = new Map<string, CloudVolumeWithProvider>();
  * store back to this input list.
  */
 export const volumesWithPlaceholders = derived(
-  [volumes, unifiedCloudManager.cloudFiles, seriesIndexMap],
-  ([$volumes, $cloudFiles, $seriesIndexMap]) => {
+  [streamAccount, volumes, cloudLibrary, seriesIndexMap],
+  ([, $volumes, { files: $cloudFiles, pageFolders: $pageFolders }, $seriesIndexMap]) => {
     // `volumes` is `undefined` until its first coalesced emission lands.
     // Propagate that instead of treating it as `{}`, so `catalog`'s loading
     // guard below can actually fire — otherwise every fresh mount (app boot,
@@ -365,18 +401,24 @@ export const volumesWithPlaceholders = derived(
     const localVolumes = Object.values($volumes);
 
     // Generate cloud provider placeholders
-    if ($cloudFiles.size > 0) {
+    const listed = $cloudFiles.size > 0 || $pageFolders.size > 0;
+    if (listed) {
       const indexSignature = seriesIndexSignature($seriesIndexMap);
       if (
         !lastPlaceholderInputs ||
         lastPlaceholderInputs.volumes !== $volumes ||
         lastPlaceholderInputs.cloudFiles !== $cloudFiles ||
+        lastPlaceholderInputs.pageFolders !== $pageFolders ||
         lastPlaceholderInputs.indexSignature !== indexSignature
       ) {
-        lastPlaceholders = generatePlaceholders($cloudFiles, localVolumes, $seriesIndexMap);
+        lastPlaceholders =
+          $pageFolders.size > 0
+            ? generatePlaceholders($cloudFiles, localVolumes, $seriesIndexMap, $pageFolders)
+            : generatePlaceholders($cloudFiles, localVolumes, $seriesIndexMap);
         lastPlaceholderInputs = {
           volumes: $volumes,
           cloudFiles: $cloudFiles,
+          pageFolders: $pageFolders,
           indexSignature
         };
       }
@@ -384,7 +426,9 @@ export const volumesWithPlaceholders = derived(
       for (const placeholder of lastPlaceholders) {
         combined[placeholder.volume_uuid] = placeholder;
       }
+    }
 
+    if (localVolumes.some(isMetadataOnly)) {
       // A metadata-only row shadows the placeholder its cloud file would have
       // produced (a path with a local row is not "cloud only"), so it has to be
       // given the same cloud fields here or there would be nothing to download
@@ -404,30 +448,42 @@ export const volumesWithPlaceholders = derived(
       // for itself. `cover-service.ts` is what stops the removed decoration
       // from turning into a re-download: it consults `cloud_covers` by key
       // before fetching (see `isCachedCoverPath` there).
-      if (localVolumes.some(isMetadataOnly)) {
-        if (lastCloudFiles !== $cloudFiles) {
-          lastCloudIndex = indexCloudFilesByPath($cloudFiles);
-          lastCoverIndex = indexCoverFilesByArchiveKey($cloudFiles);
-          lastCloudFiles = $cloudFiles;
-        }
-        if (
-          lastUuidIndexInputs?.files !== $cloudFiles ||
-          lastUuidIndexInputs?.indexes !== $seriesIndexMap
-        ) {
-          lastUuidIndex = indexCloudFilesByUuid($cloudFiles, $seriesIndexMap);
-          lastUuidIndexInputs = { files: $cloudFiles, indexes: $seriesIndexMap };
-        }
-        for (const vol of localVolumes) {
-          if (!isMetadataOnly(vol)) continue;
-          const cloudFields = cloudFieldsForRemovedVolume(
-            lastCloudIndex,
-            vol,
-            lastCoverIndex,
-            lastUuidIndex
-          );
-          if (!cloudFields) continue;
-          combined[vol.volume_uuid] = { ...vol, ...cloudFields };
-        }
+      if (listed && lastCloudFiles !== $cloudFiles) {
+        lastCloudIndex = indexCloudFilesByPath($cloudFiles);
+        lastCoverIndex = indexCoverFilesByArchiveKey($cloudFiles);
+        lastCloudFiles = $cloudFiles;
+      }
+      if (
+        listed &&
+        (lastUuidIndexInputs?.files !== $cloudFiles ||
+          lastUuidIndexInputs?.indexes !== $seriesIndexMap)
+      ) {
+        lastUuidIndex = indexCloudFilesByUuid($cloudFiles, $seriesIndexMap);
+        lastUuidIndexInputs = { files: $cloudFiles, indexes: $seriesIndexMap };
+      }
+      if (
+        lastFolderIndexInputs?.folders !== $pageFolders ||
+        lastFolderIndexInputs?.indexes !== $seriesIndexMap
+      ) {
+        lastFolderIndex =
+          $pageFolders.size > 0 ? indexPageFolders($pageFolders, $seriesIndexMap) : undefined;
+        lastFolderIndexInputs = { folders: $pageFolders, indexes: $seriesIndexMap };
+      }
+      for (const vol of localVolumes) {
+        if (!isMetadataOnly(vol)) continue;
+        // The marker of another account, or of a folder that is gone, says
+        // nothing. Dropped from the copy only: the row may count again.
+        const row = vol.stream && !streamOf(vol) ? withoutStream(vol) : vol;
+        const cloudFields = listed
+          ? cloudFieldsForRemovedVolume(
+              lastCloudIndex,
+              row,
+              lastCoverIndex,
+              lastUuidIndex,
+              lastFolderIndex
+            )
+          : undefined;
+        if (cloudFields || row !== vol) combined[vol.volume_uuid] = { ...row, ...cloudFields };
       }
     }
 
@@ -435,6 +491,11 @@ export const volumesWithPlaceholders = derived(
   },
   undefined as Record<string, VolumeMetadata> | undefined
 );
+
+function withoutStream(volume: VolumeMetadata): VolumeMetadata {
+  const { stream: _, ...rest } = volume;
+  return rest;
+}
 
 // Each derived store needs to be passed as an array if using multiple inputs.
 // Display titles are resolved here (once per recompute) from series metadata +
@@ -548,6 +609,17 @@ let currentVolumeDataLastUuid: string | undefined;
 /** Signature of the row whose data the store holds (or is loading). */
 let currentVolumeDataSignature: string | undefined;
 let currentVolumeDataGeneration = 0;
+
+/**
+ * The text of this volume was written anew before the reader mounts: what
+ * {@link currentVolumeData} still holds of it must not show for a moment first.
+ */
+export function forgetVolumeData(volumeUuid: string): void {
+  if (currentVolumeDataLastUuid !== volumeUuid) return;
+  currentVolumeDataLastUuid = undefined;
+  currentVolumeDataSignature = undefined;
+  currentVolumeDataGeneration++;
+}
 
 /**
  * Japanese character count for current volume.

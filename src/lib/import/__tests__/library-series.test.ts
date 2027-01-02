@@ -6,7 +6,8 @@ vi.mock('#lib/catalog/db.js', async () => {
   const db: any = new Dexie('library-series-test');
   db.version(1).stores({
     volumes: 'volume_uuid, series_uuid, series_title',
-    volume_ocr: 'volume_uuid'
+    volume_ocr: 'volume_uuid',
+    volume_files: 'volume_uuid'
   });
   return { db };
 });
@@ -108,11 +109,22 @@ describe('matching review candidates to the library (final review #1)', () => {
   beforeEach(async () => {
     await db.volumes.clear();
     await (db as any).volume_ocr.clear();
+    await (db as any).volume_files.clear();
     await (db.volumes as any).bulkPut([
       row(legacyKb, 'Killing Bites', { metadata_only: true }),
       row(legacyCs, 'Chained Soldier (Semi-Color)')
     ]);
     await (db as any).volume_ocr.put({ volume_uuid: legacyCs, pages: [] });
+    await (db as any).volume_files.put({ volume_uuid: legacyCs, files: {} });
+  });
+
+  it('a volume read from its page folder has text here, and is not installed', async () => {
+    await (db as any).volume_ocr.put({ volume_uuid: legacyKb, pages: [] });
+    const groups = groupCandidates([
+      { id: 'k', basePath: 'Killing Bites v01', titlePath: 'Killing Bites v01', source: 'k' }
+    ]);
+    await matchLibraryVolumes(groups);
+    expect(groups[0].matches.get('k')).toEqual({ uuid: legacyKb, installed: false });
   });
 
   it('finds the row a volume already is under any identity it had, keys only', async () => {
@@ -128,7 +140,7 @@ describe('matching review candidates to the library (final review #1)', () => {
     ]);
     const reads = ['toArray', 'each', 'get', 'bulkGet'].flatMap((m) => [
       vi.spyOn(db.volumes, m as any),
-      vi.spyOn((db as any).volume_ocr, m as any)
+      vi.spyOn((db as any).volume_files, m as any)
     ]);
     await matchLibraryVolumes(groups);
     for (const spy of reads) expect(spy).not.toHaveBeenCalled();

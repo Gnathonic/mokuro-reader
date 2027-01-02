@@ -12,6 +12,7 @@
    * component when it switches to another series.
    */
   import { Button, Label, Spinner } from 'flowbite-svelte';
+  import { listedPageFolders, seriesRenameRefusal } from '#lib/util/page-folder-controls.js';
   import { executeRenameSeries } from '#lib/util/series-rename.js';
 
   let {
@@ -37,13 +38,18 @@
 
   let dirty = $derived(renameValue.trim() !== seriesTitle);
 
+  // The cloud manager refuses it too, against a fresh listing; said here first,
+  // before anybody types a name.
+  let refusal = $derived(seriesRenameRefusal(seriesTitle, $listedPageFolders));
+  let locked = $derived(!canRename || refusal !== null);
+
   function resetRename() {
     renameValue = seriesTitle;
     renameError = '';
   }
 
   async function saveRename() {
-    if (!canRename) return;
+    if (locked) return;
 
     const oldTitle = seriesTitle;
     const newTitle = renameValue.trim();
@@ -129,7 +135,7 @@
       type="text"
       bind:value={renameValue}
       onkeydown={handleRenameKeydown}
-      disabled={renameSaving || !canRename}
+      disabled={renameSaving || locked}
       aria-label="Folder name"
       data-escape-reverts={dirty ? '' : undefined}
       class="min-w-0 flex-1 rounded-lg border border-gray-300 bg-gray-50 px-3 py-2 text-gray-900 focus:border-primary-500 focus:ring-primary-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white dark:focus:border-primary-500 dark:focus:ring-primary-500"
@@ -140,7 +146,7 @@
         size="sm"
         color="primary"
         onclick={saveRename}
-        disabled={renameSaving || !dirty || !canRename}
+        disabled={renameSaving || !dirty || locked}
       >
         {#if renameSaving}<Spinner size="4" class="me-1" />{/if}
         Save
@@ -149,13 +155,15 @@
         size="sm"
         color="alternative"
         onclick={resetRename}
-        disabled={renameSaving || !dirty || !canRename}
+        disabled={renameSaving || !dirty || locked}
       >
         Cancel
       </Button>
     </div>
   </div>
-  {#if canRename}
+  {#if refusal && canRename}
+    <p class="text-xs text-amber-600 dark:text-amber-400">{refusal}</p>
+  {:else if canRename}
     <p class="text-xs text-gray-500 dark:text-gray-400">
       This is the folder name in your library and in the cloud — renaming moves the cloud files too.
     </p>

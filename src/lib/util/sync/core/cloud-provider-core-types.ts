@@ -52,6 +52,13 @@ export interface CloudCoreUploadArgs {
   credentials: CloudCoreCredentials;
   mimeType?: string;
   existingFileId?: string;
+  /** The caller knows that the folder is there: WebDAV asks for each one on the way otherwise. */
+  folderIsThere?: boolean;
+  /**
+   * The caller asked, and nothing has this name. WebDAV removes what it finds
+   * under the name before it sends, which must never be a page.
+   */
+  nameIsFree?: boolean;
   onProgress?: (loaded: number, total: number) => void;
   /** A transient failure is being retried (providers that retry archive uploads). */
   onRetry?: (info: UploadRetryInfo) => void;

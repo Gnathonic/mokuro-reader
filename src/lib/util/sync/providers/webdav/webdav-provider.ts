@@ -7,11 +7,20 @@ import type {
   CloudFileMetadata,
   DownloadOptions,
   FileStamp,
+  LibraryListing,
+  ListLibraryOptions,
+  PageAccess,
+  RootListing,
+  SeriesListing,
   UploadFileResult,
   ControlFileResult
 } from '../../provider-interface';
 import { ProviderError } from '../../provider-interface';
-import { setActiveProviderKey, clearActiveProviderKey } from '../../provider-detection';
+import {
+  setActiveProviderKey,
+  clearActiveProviderKey,
+  getActiveProviderKey
+} from '../../provider-detection';
 import type { WebDAVClient } from 'webdav';
 import { getCloudProviderCore } from '../../core/cloud-provider-core-registry';
 import { webdavAuthOptions } from '../../core/providers/webdav-auth';
@@ -37,13 +46,27 @@ import {
 } from '#lib/util/worker-auth-refresh.js';
 import { classifyWriteError, type WriteErrorKind } from './webdav-errors';
 import { CANNOT_RENAME_MESSAGE, OWNERSHIP_REFRESH_MAX_AGE_MS } from '../../account-capabilities';
-import {
-  isBestEffortMetadataPath,
-  isReservedLayerSidecarPath,
-  isSyncableFile
-} from '../../syncable-file';
+import { isBestEffortMetadataPath, isReservedLayerSidecarPath } from '../../syncable-file';
 import { controlReadKey, controlSetEtag, isPathSafeFolderName } from '../../control-file-read';
+import { reconnectProvider } from '../../library-access';
+import { isJunkFolder, recogniseTree } from '../../page-folders';
+import { readDeepListing } from './deep-listing';
+import {
+  libraryPathOf,
+  listedFileOf,
+  listedFilesOf,
+  loadListingMode,
+  MOKURO_FOLDER,
+  nextListingMode,
+  pageEntryLimit,
+  saveListingMode,
+  type WalkedLibrary
+} from './library-listing';
+import { LibraryWalk, limited, type ListFolder } from './library-walk';
+import { ListingParser, type DavItem } from './listing-parser';
+import { pageError, webdavPageAccess } from './webdav-pages';
 import { withCloudBunkoStatus } from '#lib/catalog/cloud-bunko-marker.js';
+import type { FoundVerdict } from '#lib/catalog/page-folder-verdicts.js';
 import { bunkoSupportsHistory } from './bunko-version';
 
 interface WebDAVCredentials {
@@ -150,7 +173,8 @@ export function stripUrlUserinfo(url: string): string {
   }
 }
 
-const MOKURO_FOLDER = '/mokuro-reader';
+/** Folders listed at once, when a listing asks folder by folder. */
+const LIST_CONCURRENCY = 6;
 const VOLUME_DATA_FILE = '/mokuro-reader/volume-data.json';
 const PROFILES_FILE = '/mokuro-reader/profiles.json';
 
@@ -303,6 +327,10 @@ export class WebDAVProvider implements SyncProvider {
   private sessionEpoch = 0;
   /** Set when stored credentials were rejected and the user must re-login */
   private _needsAttention = false;
+  /** The last sign-in with stored credentials got no answer. */
+  private unanswered = false;
+  private resuming: Promise<void> | null = null;
+  private logouts = 0;
   /**
    * Per control-file name: the last read's set etag and the server's raw ETag
    * for its one node (null when the page could not read one: a derived version
@@ -427,6 +455,8 @@ export class WebDAVProvider implements SyncProvider {
     return wrapWebdavClient(raw, async (sent) => {
       if (!bearerOf(sent)) return false;
       const verdict = await this.reissueVerdict(sent);
+      // Another account may be signed in by now: its header is not this client's.
+      if (this.rawClient !== raw) return false;
       if (verdict === 'transient') throw new TransientAuthRefreshError();
       if (verdict !== 'retry') return false;
       // Retry under the session's header as it is NOW: the token may have
@@ -631,6 +661,17 @@ export class WebDAVProvider implements SyncProvider {
     await this.initPromise;
   }
 
+  get sessionPending(): boolean {
+    return this.unanswered && !this.client && !this._needsAttention;
+  }
+
+  resumeSession(): Promise<void> {
+    if (this.resuming) return this.resuming;
+    if (!this.sessionPending) return this.initPromise;
+    this.initPromise = this.loadPersistedCredentials();
+    return (this.resuming = this.initPromise.finally(() => (this.resuming = null)));
+  }
+
   isAuthenticated(): boolean {
     return this.client !== null;
   }
@@ -677,11 +718,13 @@ export class WebDAVProvider implements SyncProvider {
     return promise;
   }
 
-  /** Forget the identity refresh state of the session that is ending. */
+  /** Forget what belongs to the session that is ending: its identity refresh, its page folders. */
   private endIdentitySession(): void {
     this.sessionEpoch++;
     this.identityRefresh = null;
     this.identityAt = undefined;
+    this.listedPageFolders.clear();
+    this.foldersWithPages.clear();
   }
 
   private async askIdentityAgain(
@@ -1094,6 +1137,8 @@ export class WebDAVProvider implements SyncProvider {
   }
 
   async logout(): Promise<void> {
+    this.logouts++;
+    this.unanswered = false;
     this.endIdentitySession();
     this.client = null;
     this.rawClient = null;
@@ -1173,14 +1218,19 @@ export class WebDAVProvider implements SyncProvider {
       return;
     }
 
+    const { logouts } = this;
+    this.unanswered = false;
     try {
       await this.login({
         serverUrl,
         username: username || undefined,
         password: password || undefined
       });
+      // Signed out while the server was being asked: `login` stored it all again.
+      if (this.logouts !== logouts) return await this.logout();
       console.log('Restored WebDAV session from stored credentials');
     } catch (error) {
+      if (this.logouts !== logouts) return;
       // Branch on the typed error - never on message substrings.
       // Retryable errors (isNetworkError, e.g. a rate-limited 429 from the
       // identity check) are NOT credential rejection: the stored password may
@@ -1203,10 +1253,11 @@ export class WebDAVProvider implements SyncProvider {
         this.dropToken();
         this.setNeedsAttention();
       } else {
-        // Temporary error - keep credentials for retry later
+        // Temporary error - keep credentials for retry later (`resumeSession`)
+        this.unanswered = true;
         const errorMessage = error instanceof Error ? error.message : String(error);
         console.warn(
-          'Failed to restore WebDAV session (temporary error), will retry on next sync:',
+          'Failed to restore WebDAV session (temporary error), credentials kept:',
           errorMessage
         );
       }
@@ -1218,18 +1269,18 @@ export class WebDAVProvider implements SyncProvider {
    * a listing always asks the server, so a folder deleted there is made again
    * (the latch only spares the upload path a PROPFIND per file).
    */
-  private async ensureMokuroFolder(recheck = false): Promise<void> {
-    if (!this.client) return;
+  private async ensureMokuroFolder(recheck = false, client = this.client): Promise<void> {
+    if (!client) return;
     if (this.mokuroFolderReady && !recheck) return;
 
     try {
-      const exists = await this.client.exists(MOKURO_FOLDER);
+      const exists = await client.exists(MOKURO_FOLDER);
 
       if (!exists) {
-        await this.client.createDirectory(MOKURO_FOLDER);
+        await client.createDirectory(MOKURO_FOLDER);
         console.log('Created mokuro-reader folder in WebDAV');
       }
-      this.mokuroFolderReady = true;
+      if (this.client === client) this.mokuroFolderReady = true;
     } catch (error) {
       throw new ProviderError(
         `Failed to ensure mokuro folder exists: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -1373,202 +1424,330 @@ export class WebDAVProvider implements SyncProvider {
 
   // GENERIC FILE OPERATIONS
 
-  async listCloudVolumes(): Promise<import('../../provider-interface').CloudFileMetadata[]> {
-    if (!this.isAuthenticated() || !this.client) {
-      throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
-    }
+  /** The connected client. Throws when there is none. */
+  private connectedClient(): WebDAVClient {
+    if (this.client) return this.client;
+    throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
+  }
 
-    try {
-      // Ensure mokuro folder exists first — asked for real on every listing
-      await this.ensureMokuroFolder(true);
-
-      const client = this.client;
-
-      // Check persisted Depth: infinity probe result for this server URL so
-      // servers that reject Depth: infinity (Nextcloud, Apache, nginx) don't
-      // pay a wasted failing PROPFIND on every app startup.
-      const serverUrl = this.sessionAccount()?.serverUrl;
-      const depthCacheKey = serverUrl
-        ? `webdav_depth_infinity:${stripUrlUserinfo(serverUrl)}`
-        : null;
-      if (this._supportsDepthInfinity === null && depthCacheKey && browser) {
-        const cached = localStorage.getItem(depthCacheKey);
-        if (cached === '0') this._supportsDepthInfinity = false;
-        else if (cached === '1') this._supportsDepthInfinity = true;
+  /** `Depth: 1` listings, a few at a time, so that a large library costs no N round trips in a row. */
+  private folderLister(client: WebDAVClient): ListFolder {
+    const list: ListFolder = async (folder) => {
+      try {
+        return (await client.getDirectoryContents(folder)) as DavItem[];
+      } catch (error) {
+        // A NAS closes its own `@eaDir` to users. Nothing in one is a volume's.
+        const isJunk = isJunkFolder(folder.slice(folder.lastIndexOf('/') + 1));
+        if (isJunk && (error as { status?: number } | null)?.status === 403) return [];
+        throw error;
       }
+    };
+    return limited(list, LIST_CONCURRENCY);
+  }
 
-      // Try Depth: infinity first if we haven't determined it's unsupported
-      // Only use depth infinity on mokuro-reader folder (not root) for performance + safety
-      if (this._supportsDepthInfinity !== false) {
-        try {
-          const files = await this.listWithDepthInfinity(client);
-          // Success - server supports depth infinity
-          if (this._supportsDepthInfinity === null) {
-            console.log('[WebDAV] Server supports Depth: infinity - using fast listing');
-            this._supportsDepthInfinity = true;
-            if (depthCacheKey && browser) localStorage.setItem(depthCacheKey, '1');
-          }
-          console.log(`✅ Listed ${files.length} files from WebDAV (depth infinity)`);
-          return files;
-        } catch (error) {
-          // Depth infinity not supported - fall back to recursive
-          const errorMessage = error instanceof Error ? error.message : String(error);
-          // 403 Forbidden, 400 Bad Request, or specific "depth infinity" errors indicate no support
-          const isDepthInfinityError =
-            errorMessage.includes('403') ||
-            errorMessage.includes('400') ||
-            errorMessage.includes('infinity') ||
-            errorMessage.includes('Depth') ||
-            errorMessage.includes('propfind');
-
-          if (isDepthInfinityError && this._supportsDepthInfinity === null) {
-            console.log(
-              '[WebDAV] Server does not support Depth: infinity - falling back to recursive listing'
-            );
-            this._supportsDepthInfinity = false;
-            if (depthCacheKey && browser) localStorage.setItem(depthCacheKey, '0');
-          } else if (this._supportsDepthInfinity === null) {
-            // Unknown error on first try - still fall back but don't cache the result
-            console.warn(
-              '[WebDAV] Depth: infinity failed with unexpected error, trying recursive:',
-              errorMessage
-            );
-          } else {
-            // Cached '1' stopped working — invalidate cache and re-throw
-            if (depthCacheKey && browser) localStorage.removeItem(depthCacheKey);
-            this._supportsDepthInfinity = null;
-            throw error;
-          }
-        }
-      }
-
-      // Fall back to bounded-concurrency recursive folder traversal so large
-      // libraries don't pay N sequential PROPFIND round-trips.
-      const allFiles: import('../../provider-interface').CloudFileMetadata[] = [];
-      const LIST_CONCURRENCY = 6;
-      const folderQueue: string[] = [MOKURO_FOLDER];
-      let active = 0;
-      let firstError: unknown = null;
-
-      await new Promise<void>((resolve, reject) => {
-        const pump = () => {
-          if (firstError) {
-            if (active === 0) reject(firstError);
-            return;
-          }
-          while (active < LIST_CONCURRENCY && folderQueue.length > 0) {
-            const folderPath = folderQueue.shift()!;
-            active++;
-            (
-              client.getDirectoryContents(folderPath) as Promise<
-                Array<{
-                  type: string;
-                  filename: string;
-                  basename: string;
-                  lastmod: string;
-                  size: number;
-                  etag?: string | null;
-                }>
-              >
-            )
-              .then((contents) => {
-                if (firstError) return;
-                for (const item of contents) {
-                  if (item.type === 'directory') {
-                    folderQueue.push(item.filename);
-                  } else {
-                    // Include CBZ files, sidecars, JSON config files and reading
-                    // history — judged by the path RELATIVE to the mokuro folder,
-                    // since history is recognised by its folders, not its basename.
-                    const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
-                    if (isSyncableFile(relativePath)) {
-                      allFiles.push({
-                        provider: 'webdav',
-                        fileId: item.filename, // Full WebDAV path as fileId
-                        path: relativePath,
-                        modifiedTime: item.lastmod || new Date().toISOString(),
-                        size: item.size || 0,
-                        ...etagFields(item.etag)
-                      });
-                    }
-                  }
-                }
-              })
-              .catch((err) => {
-                if (!firstError) firstError = err;
-              })
-              .finally(() => {
-                active--;
-                if (firstError) {
-                  if (active === 0) reject(firstError);
-                  return;
-                }
-                if (folderQueue.length > 0) {
-                  pump();
-                } else if (active === 0) {
-                  resolve();
-                }
-              });
-          }
-        };
-        pump();
-      });
-
-      console.log(`✅ Listed ${allFiles.length} files from WebDAV (recursive)`);
-      return allFiles;
-    } catch (error) {
-      const refused = this.refusedReadAuth(error);
-      if (refused) throw refused;
-      throw new ProviderError(
+  /** What a failed listing rejects with. */
+  private listingFailure(error: unknown): ProviderError {
+    return (
+      this.refusedReadAuth(error) ??
+      new ProviderError(
         `Failed to list cloud volumes: ${error instanceof Error ? error.message : 'Unknown error'}`,
         'webdav',
         'LIST_FAILED',
         false,
         true
+      )
+    );
+  }
+
+  /**
+   * Every listed file, the images inside page folders included: what a library
+   * without page folders holds. The app lists through {@link listLibrary}.
+   */
+  async listCloudVolumes(): Promise<CloudFileMetadata[]> {
+    const client = this.connectedClient();
+    try {
+      // Ensure mokuro folder exists first — asked for real on every listing
+      await this.ensureMokuroFolder(true);
+
+      const deep = await this.tryDepthInfinity(
+        async () => (await client.getDirectoryContents(MOKURO_FOLDER, { deep: true })) as DavItem[]
       );
+      if (deep) {
+        const files = listedFilesOf(deep);
+        console.log(`✅ Listed ${files.length} files from WebDAV (depth infinity)`);
+        return files;
+      }
+
+      const list = this.folderLister(client);
+      const walk = async (folder: string): Promise<CloudFileMetadata[]> => {
+        const items = await list(folder);
+        const folders = items.filter((item) => item.type === 'directory');
+        const below = await Promise.all(folders.map((item) => walk(item.filename)));
+        return [...listedFilesOf(items), ...below.flat()];
+      };
+      const files = await walk(MOKURO_FOLDER);
+      console.log(`✅ Listed ${files.length} files from WebDAV (recursive)`);
+      return files;
+    } catch (error) {
+      throw this.listingFailure(error);
     }
   }
 
   /**
-   * List all files using Depth: infinity PROPFIND (single request)
-   * Only used on mokuro-reader folder, not root, for performance and safety
+   * One `Depth: infinity` listing of the mokuro-reader folder (never the root,
+   * for performance and safety), or null when this server does not allow it and
+   * the folders have to be walked. The answer is remembered per server URL, so
+   * that one that refuses (Nextcloud, Apache, nginx) does not pay a failing
+   * PROPFIND at every app start.
    */
-  private async listWithDepthInfinity(
-    client: WebDAVClient
-  ): Promise<import('../../provider-interface').CloudFileMetadata[]> {
-    // Use deep option which sets Depth: infinity
-    const contents = (await client.getDirectoryContents(MOKURO_FOLDER, {
-      deep: true
-    })) as Array<{
-      type: string;
-      filename: string;
-      basename: string;
-      lastmod: string;
-      size: number;
-      etag?: string | null;
-    }>;
+  private async tryDepthInfinity<T>(list: () => Promise<T>): Promise<T | null> {
+    const server = this.serverKey();
+    const key = server && browser ? `webdav_depth_infinity:${server}` : null;
+    if (this._supportsDepthInfinity === null && key) {
+      const cached = localStorage.getItem(key);
+      if (cached === '0') this._supportsDepthInfinity = false;
+      else if (cached === '1') this._supportsDepthInfinity = true;
+    }
+    if (this._supportsDepthInfinity === false) return null;
 
-    const allFiles: import('../../provider-interface').CloudFileMetadata[] = [];
+    try {
+      const listed = await list();
+      if (this._supportsDepthInfinity === null) {
+        console.log('[WebDAV] Server supports Depth: infinity - using fast listing');
+        this._supportsDepthInfinity = true;
+        if (key) localStorage.setItem(key, '1');
+      }
+      return listed;
+    } catch (error) {
+      if (this._supportsDepthInfinity !== null) {
+        // Cached '1' stopped working — invalidate cache and re-throw
+        if (key) localStorage.removeItem(key);
+        this._supportsDepthInfinity = null;
+        throw error;
+      }
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      // 403 Forbidden, 400 Bad Request, or specific "depth infinity" errors indicate no support
+      if (/403|400|infinity|Depth|propfind/.test(errorMessage)) {
+        console.log(
+          '[WebDAV] Server does not support Depth: infinity - falling back to recursive listing'
+        );
+        this._supportsDepthInfinity = false;
+        if (key) localStorage.setItem(key, '0');
+      } else {
+        // Unknown error on first try - still fall back but don't cache the result
+        console.warn(
+          '[WebDAV] Depth: infinity failed with unexpected error, trying recursive:',
+          errorMessage
+        );
+      }
+      return null;
+    }
+  }
 
-    for (const item of contents) {
-      if (item.type === 'file') {
-        // Include CBZ files, sidecars, JSON config files and reading history
-        // (judged by the relative path — see the recursive listing).
-        const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
-        if (isSyncableFile(relativePath)) {
-          allFiles.push({
-            provider: 'webdav',
-            fileId: item.filename, // Full WebDAV path as fileId
-            path: relativePath,
-            modifiedTime: item.lastmod || new Date().toISOString(),
-            size: item.size || 0,
-            ...etagFields(item.etag)
-          });
-        }
+  /** The server URL as stored keys carry it: without credentials. */
+  private serverKey(): string | null {
+    const serverUrl = this.sessionAccount()?.serverUrl;
+    return serverUrl ? stripUrlUserinfo(serverUrl) : null;
+  }
+
+  // ---------------------------------------------------------------- page folders
+
+  /**
+   * The library's page folders as last listed, by path. The app never deletes,
+   * moves or renames one, nor anything in it, and a WebDAV server has no trash:
+   * {@link refusePageFolders} is asked before every such request.
+   */
+  private listedPageFolders = new Set<string>();
+
+  /**
+   * Folders this session put a page into, so that the next page does not ask
+   * for them again. Emptied by any failed upload: the folder may be what failed.
+   */
+  private foldersWithPages = new Set<string>();
+
+  private isInListedPageFolder(path: string): boolean {
+    return [...this.listedPageFolders].some((folder) => path.startsWith(`${folder}/`));
+  }
+
+  /** Throws when `path` is, holds or lies in a page folder. */
+  private refusePageFolders(path: string): void {
+    for (const folder of this.listedPageFolders) {
+      if (folder === path || folder.startsWith(`${path}/`) || path.startsWith(`${folder}/`)) {
+        throw new ProviderError(
+          `The folder ${folder} holds pages, which this app never changes`,
+          'webdav',
+          'PAGE_FOLDER'
+        );
       }
     }
+  }
 
-    return allFiles;
+  /**
+   * The listed files below a folder that is to be moved or emptied. Throws when
+   * it holds pages, which the last listing need not have shown yet.
+   */
+  private async filesBelow(folder: string): Promise<CloudFileMetadata[]> {
+    const alone = this.listedPageFolders.size > 0 && !folder.includes('/');
+    const listed = alone
+      ? (await this.listSeriesFolder(folder)).files
+      : await this.listCloudVolumes();
+    const files = listed.filter((file) => file.path.startsWith(`${folder}/`));
+    const paths = files.map((file) => file.path);
+    for (const [path, verdict] of recogniseTree(paths, [])) {
+      if (verdict === 'pages') this.listedPageFolders.add(path);
+    }
+    this.refusePageFolders(folder);
+    return files;
+  }
+
+  /** The stored verdicts of this account. */
+  private async verdicts() {
+    const [{ loadVerdicts, saveVerdicts }, { streamScopeOf }] = await Promise.all([
+      import('#lib/catalog/page-folder-verdicts.js'),
+      import('#lib/catalog/stream-scope.js')
+    ]);
+    const scope = streamScopeOf(this);
+    return {
+      load: () => loadVerdicts(scope),
+      save: (found: FoundVerdict[]) => saveVerdicts(scope, found)
+    };
+  }
+
+  /** `SyncProvider.listLibrary`: one large request, or many small ones (`nextListingMode`). */
+  async listLibrary(options: ListLibraryOptions = {}): Promise<LibraryListing> {
+    const client = this.connectedClient();
+    const session = this.sessionEpoch;
+    try {
+      await this.ensureMokuroFolder(true);
+
+      const server = this.serverKey();
+      const mode = server ? loadListingMode(server) : null;
+      let way: 'deep' | 'broken-off' | 'shallow' = 'shallow';
+      let library: WalkedLibrary | null = null;
+      if (mode?.mode !== 'shallow') {
+        const limit = pageEntryLimit(mode?.series ?? 0);
+        const deep = await this.tryDepthInfinity(async () => ({
+          library: await this.readTree(client, limit)
+        }));
+        library = deep?.library ?? null;
+        if (deep) way = library ? 'deep' : 'broken-off';
+      }
+      if (!library) {
+        const verdicts = await (await this.verdicts()).load();
+        const { lookAgain } = options;
+        library = await new LibraryWalk(this.folderLister(client), {
+          verdicts,
+          lookAgain
+        }).library();
+      }
+
+      // After a sign-out, or another sign-in, all of this is about somebody else.
+      if (session === this.sessionEpoch) {
+        this.listedPageFolders = new Set(library.pageFolders.map((folder) => folder.path));
+        if (library.found.length > 0) await (await this.verdicts()).save(library.found);
+        const next = nextListingMode(library, mode, way);
+        if (server && this._supportsDepthInfinity !== false && (mode || next)) {
+          saveListingMode(server, next);
+        }
+      }
+      const { files, pageFolders } = library;
+      console.log(
+        `✅ Listed ${files.length} files from WebDAV (${way === 'deep' ? 'depth infinity' : 'folder by folder'})` +
+          (pageFolders.length > 0 ? ` and ${pageFolders.length} page folders` : '')
+      );
+      return { files, pageFolders };
+    } catch (error) {
+      throw this.listingFailure(error);
+    }
+  }
+
+  /** The request `getDirectoryContents` sends with `deep`, its answer read as it arrives. */
+  private async readTree(client: WebDAVClient, limit: number): Promise<WalkedLibrary | null> {
+    const parser = new ListingParser(this.sessionAccount()?.serverUrl ?? '');
+    const response = await client.customRequest(`${MOKURO_FOLDER}/`, {
+      method: 'PROPFIND',
+      headers: { Accept: 'text/plain,application/xml', Depth: 'infinity' }
+    });
+    // The library's type leaves out what `fetch` answered with.
+    return readDeepListing(response as unknown as Response, parser, limit);
+  }
+
+  /** `SyncProvider.listSeriesFolder`. A folder that is not there holds nothing. */
+  async listSeriesFolder(series: string): Promise<SeriesListing> {
+    const client = this.connectedClient();
+    const session = this.sessionEpoch;
+    const title = series.replace(/^\/+|\/+$/g, '');
+    const nothing: SeriesListing = { files: [], pageFolders: [], otherFolders: [] };
+    if (!title) return nothing;
+    const store = await this.verdicts();
+    const walk = new LibraryWalk(this.folderLister(client), { verdicts: await store.load() });
+    let listing: SeriesListing;
+    try {
+      listing = (await walk.seriesListing(title, this.listedPageFolders.size > 0)) ?? nothing;
+    } catch (error) {
+      throw this.listingFailure(error);
+    }
+    if (session === this.sessionEpoch) {
+      const elsewhere = [...this.listedPageFolders].filter((path) => !path.startsWith(`${title}/`));
+      const here = listing.pageFolders.map((folder) => folder.path);
+      this.listedPageFolders = new Set([...elsewhere, ...here]);
+      await store.save(walk.found);
+    }
+    return listing;
+  }
+
+  /** `SyncProvider.listRoot`: one request. A library folder that is gone is a failure. */
+  async listRoot(): Promise<RootListing> {
+    const client = this.connectedClient();
+    try {
+      const items = (await client.getDirectoryContents(MOKURO_FOLDER)) as DavItem[];
+      return {
+        files: listedFilesOf(items),
+        folders: items
+          .filter((item) => item.type === 'directory')
+          .map((item) => libraryPathOf(item.filename))
+      };
+    } catch (error) {
+      throw this.listingFailure(error);
+    }
+  }
+
+  readonly pages: PageAccess = webdavPageAccess({
+    account: () => this.pageAccount(),
+    refused: (authorization, again) => this.pageRefused(authorization, again),
+    reconnect: () => void reconnectProvider(this)
+  });
+
+  private async pageAccount(): Promise<{ serverUrl: string; authorization: string | null }> {
+    // A reader opened by a reload asks before the session is restored.
+    await this.whenReady();
+    const account = this.sessionAccount();
+    if (account && this.client && !this._needsAttention) {
+      return {
+        serverUrl: stripUrlUserinfo(account.serverUrl),
+        authorization: this.authorizationHeader()
+      };
+    }
+    // Restoring it failed for want of an answer: the sign-in itself is good.
+    if (account && !this._needsAttention && getActiveProviderKey() === 'webdav') {
+      throw pageError('no-answer', 'The server did not answer when the app started');
+    }
+    throw pageError('sign-in', 'Not signed in');
+  }
+
+  /**
+   * Several pages are refused at once, and the user may sign in again before the
+   * last of them comes back: only a refusal of what the session sends NOW is one.
+   */
+  private async pageRefused(sent: string | null, again: boolean): Promise<ReissueVerdict> {
+    if (!again) {
+      const held = this.authorizationHeader();
+      if (held !== sent) return held && !this._needsAttention ? 'retry' : 'final';
+      const verdict = await this.reissueVerdict(sent);
+      if (verdict !== 'final') return verdict;
+    }
+    if (this.authorizationHeader() === sent) this.refusedReadAuth({ status: 401 });
+    return 'final';
   }
 
   async uploadFile(
@@ -1582,22 +1761,36 @@ export class WebDAVProvider implements SyncProvider {
     }
 
     try {
+      // First: another account may be signed in once the requests below are answered.
+      const credentials = await this.getWorkerUploadCredentials();
       await this.ensureMokuroFolder();
+
+      const held = await this.heldPage(path);
+      if (held) {
+        if (held.size === blob.size) return { fileId: `${MOKURO_FOLDER}/${path}`, ...held };
+        throw new ProviderError(`'${path}' is already there`, 'webdav', 'TARGET_EXISTS');
+      }
 
       const pathParts = path.split('/');
       const filename = pathParts.pop() || path;
       const seriesTitle = pathParts.join('/');
 
-      const credentials = await this.getWorkerUploadCredentials();
+      // A volume is hundreds of pages: what `heldPage` and the listing already
+      // answered is not asked again for each.
+      const isPage = this.isInListedPageFolder(path);
       const uploaded = await this.cloudCore.uploadFile({
         seriesTitle,
         filename,
         blob,
         credentials,
+        ...(isPage
+          ? { nameIsFree: true, folderIsThere: this.foldersWithPages.has(seriesTitle) }
+          : {}),
         onProgress,
         refreshAuth: (stale) => this.refreshedWorkerCredentials(stale)
       });
 
+      if (isPage) this.foldersWithPages.add(seriesTitle);
       console.log(`✅ Uploaded ${path} to WebDAV`);
       if (uploaded.serverPutVerified) this.notePutVerified();
       // The receipt is the PUT response's own ETag or nothing. Never a stat
@@ -1607,8 +1800,10 @@ export class WebDAVProvider implements SyncProvider {
       // the file, and the next read downloads it once.
       return uploaded;
     } catch (error) {
+      if (error instanceof ProviderError && error.code === 'TARGET_EXISTS') throw error;
       // The folder may be what failed: ask again next time.
       this.mokuroFolderReady = false;
+      this.foldersWithPages.clear();
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
       // Compiled metadata files are best-effort: a server that compiles them
@@ -1639,16 +1834,26 @@ export class WebDAVProvider implements SyncProvider {
   }
 
   /**
+   * The page a server already holds at `path`, for an upload into a listed page
+   * folder: such a page is never replaced.
+   */
+  private async heldPage(path: string): Promise<FileStamp | null> {
+    if (!this.isInListedPageFolder(path)) return null;
+    const fileId = `${MOKURO_FOLDER}/${path}`;
+    return this.statFile({ provider: 'webdav', fileId, path, modifiedTime: '', size: 0 });
+  }
+
+  /**
    * Ensure a series folder exists under mokuro-reader
    */
-  private async ensureSeriesFolder(folderPath: string): Promise<void> {
-    if (!this.client) return;
+  private async ensureSeriesFolder(folderPath: string, client = this.client): Promise<void> {
+    if (!client) return;
 
     const fullPath = `${MOKURO_FOLDER}/${folderPath}`;
     try {
-      const exists = await this.client.exists(fullPath);
+      const exists = await client.exists(fullPath);
       if (!exists) {
-        await this.client.createDirectory(fullPath, { recursive: true });
+        await client.createDirectory(fullPath, { recursive: true });
         console.log(`Created series folder: ${folderPath}`);
       }
     } catch (error) {
@@ -1962,29 +2167,13 @@ export class WebDAVProvider implements SyncProvider {
     }
     const client = this.client;
     const base = `${MOKURO_FOLDER}/${folder.replace(/^\/+|\/+$/g, '')}`;
-    type Item = {
-      type: string;
-      filename: string;
-      lastmod: string;
-      size: number;
-      etag?: string | null;
-    };
-    const out: import('../../provider-interface').CloudFileMetadata[] = [];
-    const take = (item: Item) => {
-      if (item.type !== 'file') return;
-      const relativePath = item.filename.replace(MOKURO_FOLDER + '/', '');
-      if (!isSyncableFile(relativePath)) return;
-      out.push({
-        provider: 'webdav',
-        fileId: item.filename,
-        path: relativePath,
-        modifiedTime: item.lastmod || new Date().toISOString(),
-        size: item.size || 0,
-        ...etagFields(item.etag)
-      });
+    const out: CloudFileMetadata[] = [];
+    const take = (item: DavItem) => {
+      const file = listedFileOf(item);
+      if (file) out.push(file);
     };
     const walk = async (path: string): Promise<void> => {
-      for (const item of (await client.getDirectoryContents(path)) as Item[]) {
+      for (const item of (await client.getDirectoryContents(path)) as DavItem[]) {
         if (item.type === 'directory') await walk(item.filename);
         else take(item);
       }
@@ -1992,7 +2181,7 @@ export class WebDAVProvider implements SyncProvider {
     try {
       if (this._supportsDepthInfinity !== false) {
         try {
-          const items = (await client.getDirectoryContents(base, { deep: true })) as Item[];
+          const items = (await client.getDirectoryContents(base, { deep: true })) as DavItem[];
           items.forEach(take);
           return out;
         } catch (error) {
@@ -2063,6 +2252,7 @@ export class WebDAVProvider implements SyncProvider {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
 
+    this.refusePageFolders(file.path);
     try {
       // For WebDAV, fileId is the full path
       await this.client.deleteFile(file.fileId);
@@ -2108,11 +2298,15 @@ export class WebDAVProvider implements SyncProvider {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
+    const { client } = this;
 
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
     if (file.path === normalizedNewPath) {
       return file;
     }
+
+    this.refusePageFolders(file.path);
+    this.refusePageFolders(normalizedNewPath);
 
     const newPathParts = normalizedNewPath.split('/');
     newPathParts.pop();
@@ -2121,12 +2315,12 @@ export class WebDAVProvider implements SyncProvider {
 
     try {
       if (destinationFolder) {
-        await this.ensureSeriesFolder(destinationFolder);
+        await this.ensureSeriesFolder(destinationFolder, client);
       } else {
-        await this.ensureMokuroFolder();
+        await this.ensureMokuroFolder(false, client);
       }
 
-      if (await this.client.exists(destinationFullPath)) {
+      if (await client.exists(destinationFullPath)) {
         // Idempotent retry: if our source is gone AND the occupant matches the
         // source's recorded size, a prior attempt moved it here — treat as
         // success. Drive/MEGA verify this case by file identity (id/nodeId);
@@ -2134,8 +2328,8 @@ export class WebDAVProvider implements SyncProvider {
         // identity proxy. Anything else — source still present, or an
         // occupant we can't match to the source — is a genuine conflict and
         // throws before any mutation.
-        if (!(await this.client.exists(file.fileId))) {
-          const destStat = await this.client.stat(destinationFullPath);
+        if (!(await client.exists(file.fileId))) {
+          const destStat = await client.stat(destinationFullPath);
           const destSize = (
             'data' in (destStat as object)
               ? (destStat as { data: { size?: number } }).data
@@ -2158,7 +2352,7 @@ export class WebDAVProvider implements SyncProvider {
         );
       }
 
-      await this.client.moveFile(file.fileId, destinationFullPath, { overwrite: false });
+      await client.moveFile(file.fileId, destinationFullPath, { overwrite: false });
       console.log(`✅ Renamed ${file.path} to ${normalizedNewPath} in WebDAV`);
       return this.buildWebDAVFileMetadata(
         file,
@@ -2203,38 +2397,34 @@ export class WebDAVProvider implements SyncProvider {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
+    const { client } = this;
 
     const normalizedOldPath = oldPath.replace(/^\/+|\/+$/g, '');
     const normalizedNewPath = newPath.replace(/^\/+|\/+$/g, '');
-    if (normalizedOldPath === normalizedNewPath) {
-      const allFiles = await this.listCloudVolumes();
-      return allFiles.filter((file) => file.path.startsWith(`${normalizedOldPath}/`));
-    }
+    if (normalizedOldPath === normalizedNewPath) return this.filesBelow(normalizedOldPath);
 
     const sourceFullPath = `${MOKURO_FOLDER}/${normalizedOldPath}`;
     const destinationFullPath = `${MOKURO_FOLDER}/${normalizedNewPath}`;
-    const renamedFiles = (await this.listCloudVolumes())
-      .filter((file) => file.path.startsWith(`${normalizedOldPath}/`))
-      .map((file) =>
-        this.buildWebDAVFileMetadata(
-          file,
-          `${normalizedNewPath}${file.path.slice(normalizedOldPath.length)}`,
-          file.modifiedTime,
-          file.modifiedTimeProvisional
-        )
-      );
+    const renamedFiles = (await this.filesBelow(normalizedOldPath)).map((file) =>
+      this.buildWebDAVFileMetadata(
+        file,
+        `${normalizedNewPath}${file.path.slice(normalizedOldPath.length)}`,
+        file.modifiedTime,
+        file.modifiedTimeProvisional
+      )
+    );
 
     try {
       const newPathParts = normalizedNewPath.split('/');
       newPathParts.pop();
       const destinationParent = newPathParts.join('/');
       if (destinationParent) {
-        await this.ensureSeriesFolder(destinationParent);
+        await this.ensureSeriesFolder(destinationParent, client);
       } else {
-        await this.ensureMokuroFolder();
+        await this.ensureMokuroFolder(false, client);
       }
 
-      if (await this.client.exists(destinationFullPath)) {
+      if (await client.exists(destinationFullPath)) {
         throw new ProviderError(
           `Target series folder already exists at '${normalizedNewPath}'`,
           'webdav',
@@ -2242,7 +2432,7 @@ export class WebDAVProvider implements SyncProvider {
         );
       }
 
-      await this.client.moveFile(sourceFullPath, destinationFullPath, { overwrite: false });
+      await client.moveFile(sourceFullPath, destinationFullPath, { overwrite: false });
       console.log(
         `✅ Renamed series folder ${normalizedOldPath} to ${normalizedNewPath} in WebDAV`
       );
@@ -2277,28 +2467,30 @@ export class WebDAVProvider implements SyncProvider {
     if (!this.isAuthenticated() || !this.client) {
       throw new ProviderError('Not authenticated', 'webdav', 'NOT_AUTHENTICATED', true);
     }
+    const { client } = this;
 
     const normalizedSeriesTitle = seriesTitle.replace(/^\/+|\/+$/g, '');
     if (!normalizedSeriesTitle) return;
 
+    this.refusePageFolders(normalizedSeriesTitle);
+
     const folderPath = `${MOKURO_FOLDER}/${normalizedSeriesTitle}`;
 
     try {
-      const exists = await this.client.exists(folderPath);
+      const exists = await client.exists(folderPath);
       if (!exists) {
         console.log(`Series folder '${seriesTitle}' not found in WebDAV`);
         return;
       }
 
       // Prefer one collection DELETE request when supported by the server.
-      await this.client.deleteFile(folderPath);
+      await client.deleteFile(folderPath);
       console.log(`✅ Deleted series folder '${seriesTitle}' from WebDAV`);
       return;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
-      // 401 goes through the central write-failure policy; 405/409 fall
-      // through to the per-file deletion fallback below (unchanged behavior).
+      // 401 goes through the central write-failure policy.
       const kind = classifyWriteError(errorMessage);
       if (kind === 'auth') {
         this.handleWriteFailure(kind, 'Delete permission denied - server is read-only');
@@ -2306,99 +2498,30 @@ export class WebDAVProvider implements SyncProvider {
       // A 403 on the COLLECTION says nothing about the files in it:
       // mokuro-bunko refuses a top-level folder DELETE for ownership-based
       // (uploader) accounts while allowing them to delete each file they own.
+      // Nor does a 405 or 409, from a server that deletes no collection.
       // So no demotion here — the caller deletes file by file (each file's
       // own 403, if any, goes through the policy as usual) and counts the
       // volumes that went (`unifiedCloudManager.deleteSeriesFolder`).
-      if (kind === 'permission') {
+      if (kind === 'permission' || kind === 'readonly' || /\b409\b|Conflict/.test(errorMessage)) {
         throw new ProviderError(
           `Series folder delete refused, delete its files one by one: ${errorMessage}`,
           'webdav',
           'FOLDER_DELETE_REFUSED',
           false,
           false,
-          'permission'
+          kind === 'permission' ? 'permission' : 'unknown'
         );
       }
 
-      const needsPerFileFallback =
-        errorMessage.includes('405') ||
-        errorMessage.includes('409') ||
-        errorMessage.includes('Method Not Allowed') ||
-        errorMessage.includes('Conflict');
-
-      if (!needsPerFileFallback) {
-        throw new ProviderError(
-          `Failed to delete series folder: ${errorMessage}`,
-          'webdav',
-          'DELETE_FAILED',
-          false,
-          true,
-          'unknown'
-        );
-      }
+      throw new ProviderError(
+        `Failed to delete series folder: ${errorMessage}`,
+        'webdav',
+        'DELETE_FAILED',
+        false,
+        true,
+        'unknown'
+      );
     }
-
-    // Fallback path for servers that reject collection DELETE:
-    // delete each archive first, then its sidecars.
-    const allFiles = await this.listCloudVolumes();
-    const seriesPrefix = `${normalizedSeriesTitle}/`;
-    const seriesFiles = allFiles.filter((file) => file.path.startsWith(seriesPrefix));
-
-    const getBasePath = (path: string): string => {
-      const lower = path.toLowerCase();
-      if (lower.endsWith('.cbz')) return path.slice(0, -4);
-      if (lower.endsWith('.mokuro.gz')) return path.slice(0, -10);
-      if (lower.endsWith('.mokuro')) return path.slice(0, -7);
-      if (lower.endsWith('.jpeg')) return path.slice(0, -5);
-      if (lower.endsWith('.webp')) return path.slice(0, -5);
-      if (lower.endsWith('.jpg')) return path.slice(0, -4);
-      return path;
-    };
-
-    const archives: CloudFileMetadata[] = [];
-    const nonArchivesByBase = new Map<string, CloudFileMetadata[]>();
-    for (const file of seriesFiles) {
-      if (file.path.toLowerCase().endsWith('.cbz')) {
-        archives.push(file);
-        continue;
-      }
-      const base = getBasePath(file.path);
-      const existing = nonArchivesByBase.get(base);
-      if (existing) {
-        existing.push(file);
-      } else {
-        nonArchivesByBase.set(base, [file]);
-      }
-    }
-
-    const orderedSeriesFiles: CloudFileMetadata[] = [];
-    for (const archive of archives) {
-      orderedSeriesFiles.push(archive);
-      const base = getBasePath(archive.path);
-      const related = nonArchivesByBase.get(base);
-      if (related && related.length > 0) {
-        orderedSeriesFiles.push(...related);
-        nonArchivesByBase.delete(base);
-      }
-    }
-    for (const leftovers of nonArchivesByBase.values()) {
-      orderedSeriesFiles.push(...leftovers);
-    }
-
-    for (const file of orderedSeriesFiles) {
-      await this.deleteFile(file);
-    }
-
-    // Best-effort cleanup of now-empty series directory.
-    try {
-      await this.client.deleteFile(folderPath);
-    } catch {
-      // Some servers auto-remove empty collections, others keep them.
-    }
-
-    console.log(
-      `✅ Deleted series '${seriesTitle}' from WebDAV (${orderedSeriesFiles.length} files via fallback)`
-    );
   }
 
   /**
@@ -2407,19 +2530,21 @@ export class WebDAVProvider implements SyncProvider {
    */
   async removeDirectoryIfEmpty(relativePath: string): Promise<void> {
     if (!this.isAuthenticated() || !this.client) return;
+    const { client } = this;
 
     const normalized = relativePath.replace(/^\/+|\/+$/g, '');
     if (!normalized) return;
 
     const folderPath = `${MOKURO_FOLDER}/${normalized}`;
     try {
+      this.refusePageFolders(normalized);
       // getDirectoryContents returns the folder's CHILDREN; empty = prunable.
-      const contents = await this.client.getDirectoryContents(folderPath);
+      const contents = await client.getDirectoryContents(folderPath);
       const children = Array.isArray(contents)
         ? contents
         : ((contents as { data?: unknown[] })?.data ?? []);
       if (children.length === 0) {
-        await this.client.deleteFile(folderPath);
+        await client.deleteFile(folderPath);
       }
     } catch {
       // Folder gone already, listing unsupported, or server refused — harmless.
@@ -2493,7 +2618,11 @@ export class WebDAVProvider implements SyncProvider {
       ...this.workerAuthCredentials(),
       // Staged, verified PUTs: the upload core then skips its delete-before-PUT.
       webdavPutVerified:
-        !!serverUrl && localStorage.getItem(STORAGE_KEYS.PUT_VERIFIED) === serverUrl
+        !!serverUrl && localStorage.getItem(STORAGE_KEYS.PUT_VERIFIED) === serverUrl,
+      // Every mokuro-bunko replaces an archive in place, also one that has not said that
+      // it verifies PUTs; a delete before it would take the volume's other files along.
+      // Known by the server itself, not by a marker in its library.
+      webdavReplacesInPlace: this._serverCompilesMetadata
     };
   }
 
@@ -2556,11 +2685,6 @@ export const webdavProvider = new WebDAVProvider();
 
 // Workers never re-issue a token themselves: a 401 in any of them comes here.
 registerWorkerAuthRefresher('webdav', (stale) => webdavProvider.refreshedWorkerCredentials(stale));
-
-/** A listed `getetag`, as entry fields (`etag`, and the stamp's `revision`). */
-function etagFields(etag: string | null | undefined): { etag?: string; revision?: string } {
-  return typeof etag === 'string' && etag ? { etag, revision: etag } : {};
-}
 
 // Self-register cache when module is loaded (same pattern as MEGA provider)
 import { cacheManager } from '../../cache-manager';

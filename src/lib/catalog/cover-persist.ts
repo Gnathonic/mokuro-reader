@@ -211,6 +211,8 @@ function scheduleDrain(): void {
  */
 function runDrain(): Promise<void> {
   if (inFlight) return inFlight;
+  // An empty run ends before `inFlight` is set below, which would then keep it for good.
+  if (pending.size === 0) return Promise.resolve();
   const gen = generation;
   const run = (async () => {
     try {

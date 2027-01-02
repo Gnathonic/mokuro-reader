@@ -157,23 +157,45 @@ export async function initializeProviders(): Promise<void> {
       }
     }
 
-    if (shouldFetch) {
-      console.log(`📦 Populating cloud cache from ${currentProvider.type}...`);
-      try {
-        await unifiedCloudManager.fetchAllCloudVolumes();
-        console.log('✅ Cloud cache populated on app startup');
-
-        // Sync progress after cache is populated
-        console.log('🔄 Syncing progress on app startup...');
-        // `syncProgress` itself starts the resolution of any series the
-        // synced progress references but this device has no rows for.
-        await unifiedCloudManager.syncProgress({ silent: true });
-        console.log('✅ Initial sync completed');
-      } catch (error) {
-        console.warn('⚠️ Failed to populate cloud cache or sync on startup:', error);
-      }
-    }
+    if (shouldFetch) await listAndSync(currentProvider);
   } else {
     console.log('ℹ️ Provider not authenticated after restore, skipping cache population and sync');
   }
+}
+
+async function listAndSync(provider: SyncProvider): Promise<void> {
+  console.log(`📦 Populating cloud cache from ${provider.type}...`);
+  try {
+    await unifiedCloudManager.fetchAllCloudVolumes();
+    console.log('✅ Cloud cache populated on app startup');
+
+    // Sync progress after cache is populated
+    console.log('🔄 Syncing progress on app startup...');
+    // `syncProgress` itself starts the resolution of any series the
+    // synced progress references but this device has no rows for.
+    await unifiedCloudManager.syncProgress({ silent: true });
+    console.log('✅ Initial sync completed');
+  } catch (error) {
+    console.warn('⚠️ Failed to populate cloud cache or sync on startup:', error);
+  }
+}
+
+let resuming: Promise<void> | null = null;
+
+/**
+ * The server did not answer when the app started, so nobody is signed in although
+ * everything needed is stored (`SyncProvider.sessionPending`). Sign in now, then
+ * list and sync as the start would have. Streaming asks for this, whose pages
+ * would otherwise wait for a reload. One attempt at a time; resolves once it is
+ * known who is signed in, whatever came out.
+ */
+export function resumeSession(type: ProviderType): Promise<void> {
+  return (resuming ??= (async () => {
+    const provider = providerManager.getProviderInstance(type);
+    if (!provider?.sessionPending || !provider.resumeSession) return;
+    await provider.resumeSession();
+    if (!provider.isAuthenticated()) return;
+    providerManager.initializeCurrentProvider();
+    void listAndSync(provider);
+  })().finally(() => (resuming = null)));
 }

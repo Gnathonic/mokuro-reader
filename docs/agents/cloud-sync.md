@@ -21,6 +21,10 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
 - **provider-manager.ts**: Manages provider instances and state
 - **unified-sync-service.ts**: Provider-agnostic sync logic
 - **providers/**: Provider-specific implementations
+- **coalesced-cache-store.ts**: the store behind every provider's cache. It holds a listing's
+  files AND its page folders and publishes both in one emission
+- **library-access.ts**: `libraryOf(provider)`, the one way to call a provider's page-folder
+  methods (`listLibrary`, `listSeriesFolder`, `listRoot`, `pages`); see `streaming.md`
 
 **Google Drive specifics** (`providers/google-drive/`):
 
@@ -102,7 +106,7 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   same-name folder collision starts the dedup. No position (never listed / account switch /
   refused token), a failed feed read, more than `MAX_CHANGE_PAGES` (13) pages, a removed
   reader folder, or a full listing over `CHANGE_FEED_MAX_AGE_MS` (24 h) → `'reset'`: a full
-  fetch. Only a 401 from `changes.*` is auth: rethrown, never followed by a full fetch
+  fetch, or `'failed'` when that brings no listing either. Only a 401 from `changes.*` is auth: rethrown, never followed by a full fetch
   (that would start the re-auth twice). Any other HTTP status — a 403 the general rule
   would call auth, a 5xx or rate limit past its retries — is "feed unavailable"
   (`feedUnavailable`, `handleFeedFailure` in `api-client.ts`): no re-auth, a full fetch, and
@@ -149,6 +153,14 @@ height while empty, so nothing below it moves.
   in its `Allow` — a collection never lists PUT and lists MKCOL only while
   unmapped (RFC 4918), and PROPPATCH changes only properties, so it does not
   count. A real refusal still demotes through `handleWriteFailure`.
+- **A file is replaced in place, never deleted first.** Deleting an archive there
+  takes the volume's `.mokuro` and cover along (from 0.5.0 its layers too), those
+  only the cloud has as well, and a PUT that then fails leaves nothing. Every bunko
+  puts an ARCHIVE into place itself, also one from before `X-Mokuro-Put: verified`
+  (other files only since July 2026), so the upload core skips its
+  delete-before-PUT on either sign: `webdavPutVerified` (the header) or
+  `webdavReplacesInPlace` (`/login/api/me` or the header says it is a bunko; a
+  marker in the library does not, it can lie on a plain server).
 - **Case-variant series merge.** bunko folds `one piece/` into `One Piece/`. On
   a `serverCompilesMetadata` provider every listing runs
   `adoptCloudSeriesSpellings` (`util/sync/cloud-spelling-adoption.ts`): a local
@@ -190,21 +202,37 @@ included; whatever pairs files with a volume by name takes only the direct ones
 (`isDirectlyInFolder`, `syncable-file.ts`): the sidecar grouping
 (`groupSeriesSidecarFiles`), a delete or rename
 (`getManagedCloudFilesForVolume`, layer files too), `getCloudFile`, the archive
-titles `series.json` is pruned to (`cloudVolumeTitles`), layer sync's own-archive
+titles `series.json` is pruned to (`archiveTitles`), layer sync's own-archive
 pick (`archiveSpellingsOf`), the sidecars a download takes (`findSidecarFiles`),
 and the archives both backfills work from. A page image
 `<Series>/<Volume>/001.jpg` is no cover, and an archive in a subfolder is no
 backup. Ask against the folder, not by
 counting segments: a Drive folder name may hold a `/`. The one exact match that
 reaches deeper is the full path of a legacy title that itself holds a `/`.
+Which volume a sidecar belongs to is asked of `volumeStemsOf(files, pageFolders)`, never of
+the archives alone: the text of the page folder `Vol 1.5` is no layer of `Vol 1`.
 **Google Drive caveat:** its cache builds a path from the IMMEDIATE parent only
-(`placeFile`), so a subfolder's files are listed as a series named after the
-subfolder, `<Volume>/001.jpg`. They stay out of their own series, but every folder
-of one name is ONE series by path, wherever it sits: a subfolder named like a
-series pairs with that series' volumes, and same-named subfolders of two series
-(`A/Volume 01/`, `B/Volume 01/`) pair with each other, so one delete or rename
-takes the files of both. Only a path built from the folder ancestry would tell
-them apart.
+(`placeFile`, `drive-tree.ts`), so a subfolder's files are listed as a series named
+after the subfolder. Libraries grouped into folders (`Group/Series/Vol 1.cbz`) have
+their cards by that name, so this stays. It means that every folder of one name is
+ONE series by path, wherever it sits: a subfolder named like a series pairs with
+that series' volumes, and same-named subfolders of two series pair with each other,
+so one delete or rename takes the files of both. Only what lies IN a page folder is
+filed by its whole ancestry instead (`filedUnder`): it is no series' file.
+
+**A delete takes a volume's archive last, and only when the rest is gone** (`deleteVolumeFiles`,
+the one way for a volume and for a series that goes file by file). By the archive the next delete
+finds the rest: a layer without one can never be deleted from the app. Order: layers, cover, main
+(it may be all that tells whose the files are, `ownsFilesAt`), archive. The first file that will not
+go ends the delete of that volume; `NOT_FOUND` is no failure. A volume says which file it was
+(`FILE_LEFT`), a series counts the volume as failed. A series folder that a provider cannot delete
+whole is `FOLDER_DELETE_REFUSED`, never a loop of its own.
+One exception: a mokuro-bunko over WebDAV deletes the sidecars with the archive, and may refuse an
+account a sidecar whose archive it may delete (every layer to an uploader, before 0.5.2). There a
+`PERMISSION_DENIED` on a sidecar does not hold the archive, and a listing afterwards says whether the
+file went. A cloud-direct marker is no such server (`editLayerSync` is absent).
+A layer that no row here vouches for is not the delete's, so it holds nothing and stays: after a
+failed cloud delete with "Also forget …", the local rows are gone and the next delete leaves the layers.
 
 **A rename to another spelling of one name** (`Vol 1.cbz` to `vol 1.cbz`) must never
 copy and then delete: on a case-insensitive store both are one file. The Local Folder
@@ -241,6 +269,12 @@ sent fails the upload too.
 - **Groups** are an exact name under one parent, within the library only
   (`listFolders` keeps `mokuro-reader` folders and their descendants). The
   kept folder is the oldest, then the smaller id (`compareByAge`).
+- **Page folders are never merged** (`holdsPagesApart`). When a folder of a same-name group,
+  below the series level, holds pages and none holds an archive (nor a `.pdf`, `.cbr`, … without the
+  volume's `.mokuro` beside it), the group is left alone: two scans
+  mixed page by page cannot be taken apart again. Series folders merge as ever, and each page
+  folder moves whole. A group that cannot be looked into is left for the next run. Two page
+  folders of one name do not start a dedup run after a Drive listing either.
 - **Same name on merge.** Folders, or a file beside a folder, move in and keep
   the name twice; so do `dedupKeepsEveryCopy` files (volume-data.json,
   goals.json, positions.json, and bunko's control files `.mokuro-bunko.json` /
@@ -267,8 +301,8 @@ sent fails the upload too.
 - **A trashed folder still takes uploads**, by its id and without an error
   (MEGA; assumed of Drive), so no folder id outlives the upload it was
   resolved for: `prepareSeriesUploadTarget` shares only a preparation that is
-  still running. A folder trashed while an upload is on its way fails that
-  upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
+  still running, and a page-folder upload drops its own once a page fails. A
+  folder trashed while an upload is on its way fails that upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
   "backed up". **MEGA takes an upload or a new folder
   for a folder that is GONE too**, and puts it in the bin: only the new node's
   parent says so, so check that parent (`isBinned`, `LANDED_IN_BIN`), never just
@@ -284,7 +318,14 @@ sent fails the upload too.
   keys, so no names: refused as a tree. When that fails too the load fails and
   the old tree stays. One level is enough for "is it empty" and for walking up the
   parents, which is what `serverHasBinned` does, up to the drive: after the
-  worker's upload and after the page's own, before the old copies go. The
+  worker's upload and after the page's own, before the old copies go. Not for each
+  page of a page folder (three requests for every image): a page replaces nothing.
+  There the listing that ends the upload asks once, for the volume's folder, before
+  the text goes up: `listPages` with `confirm`, which whoever deletes something or
+  calls it backed up by that list has to pass, since after a sleep the tree in hand
+  can show a binned folder as live while the poll is open and silent. And once the
+  cover and the text are up the folder must be the one the pages went to: their
+  retry makes a binned series anew (`expectStillThere`). The
   worker's tree IS the old copy: it uploads into the id it was given even when
   its tree lacks it, or shows it in the bin and `serverHasBinned` does not, never
   into a folder of that name; one the server has in the bin fails the upload, and

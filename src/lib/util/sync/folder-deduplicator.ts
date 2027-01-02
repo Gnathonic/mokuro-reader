@@ -1,4 +1,13 @@
 import type { ProviderType } from './provider-interface';
+import { HISTORY_FOLDER } from '#lib/reading-history/paths.js';
+import {
+  evidenceBeside,
+  isArchiveName,
+  isBookName,
+  isIgnoredName,
+  isImageName,
+  volumeNamesOf
+} from './page-folders';
 import { dedupKeepsEveryCopy, isBunkoControlFile } from './syncable-file';
 
 /**
@@ -109,6 +118,90 @@ function groupKey(folder: FolderInfo): string {
 }
 
 /**
+ * Are these same-named folders PAGE FOLDERS (or folders inside one), which are
+ * never merged? Two scans of one volume would become one folder of mixed pages,
+ * or one would lose its pages to the trash. True when the group lies below a
+ * series folder outside `history/`, one of its folders holds a page image at
+ * any depth, and none holds a `.cbz` or `.mokuro` at any depth, nor a book of
+ * another format unless the volume has its `.mokuro` beside it (the rule of
+ * `recogniseFolder`). Series folders and folders of archives merge.
+ *
+ * `folders` are the library's folders, and `contentsOf` lists one of them: a
+ * provider's request, or a listing already in hand. Such a listing need not hold
+ * the images: `pageFolderIds` are the folders it recognised as page folders,
+ * every one of a shared path, and they hold pages by definition.
+ */
+export async function holdsPagesApart(
+  groupIds: string[],
+  folders: Iterable<FolderInfo>,
+  rootFolderName: string,
+  contentsOf: (folderId: string) => FolderItem[] | Promise<FolderItem[]>,
+  pageFolderIds: ReadonlySet<string> = new Set()
+): Promise<boolean> {
+  const byId = new Map<string, FolderInfo>();
+  for (const folder of folders) byId.set(folder.id, folder);
+  const volume = volumeFolderOf(groupIds[0], byId, rootFolderName);
+  if (!volume) return false;
+
+  const recognised = groupIds.some((id) => isWithin(id, pageFolderIds, byId));
+  let holdsPage = recognised;
+  let holdsBook = false;
+  const seen = new Set<string>();
+  const waiting = [...groupIds];
+  for (let id = waiting.pop(); id !== undefined; id = waiting.pop()) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    for (const item of await contentsOf(id)) {
+      if (isIgnoredName(item.name)) continue;
+      if (item.isFolder) waiting.push(item.id);
+      else if (isArchiveName(item.name)) return false;
+      else if (isBookName(item.name)) holdsBook = true;
+      else if (isImageName(item.name)) holdsPage = true;
+    }
+  }
+  if (!holdsPage || !holdsBook || recognised) return holdsPage;
+  const siblings = volume.parentId ? await contentsOf(volume.parentId) : [];
+  const names = volumeNamesOf(siblings.filter((s) => !s.isFolder).map((s) => s.name));
+  return evidenceBeside(volume.name, names).mokuroBeside;
+}
+
+/** Is this folder, or one above it, among `ids`? */
+function isWithin(
+  id: string,
+  ids: ReadonlySet<string>,
+  byId: ReadonlyMap<string, FolderInfo>
+): boolean {
+  const seen = new Set<string>();
+  for (let at: string | null | undefined = id; at && !seen.has(at); at = byId.get(at)?.parentId) {
+    if (ids.has(at)) return true;
+    seen.add(at);
+  }
+  return false;
+}
+
+/**
+ * The folder `<Series>/<Volume>` this one is, or lies in: null for a series
+ * folder, anything in `history/`, and a folder under no `mokuro-reader`.
+ */
+function volumeFolderOf(
+  id: string,
+  byId: ReadonlyMap<string, FolderInfo>,
+  rootFolderName: string
+): FolderInfo | null {
+  const seen = new Set<string>();
+  const below: FolderInfo[] = [];
+  let folder = byId.get(id);
+  while (folder && folder.name !== rootFolderName) {
+    if (seen.has(folder.id)) return null;
+    seen.add(folder.id);
+    below.push(folder);
+    folder = folder.parentId ? byId.get(folder.parentId) : undefined;
+  }
+  if (!folder || below.length < 2 || below[below.length - 1].name === HISTORY_FOLDER) return null;
+  return below[below.length - 2];
+}
+
+/**
  * Generic folder deduplicator that works with any provider
  *
  * Providers like Google Drive and MEGA allow multiple folders with the same name.
@@ -154,13 +247,37 @@ class FolderDeduplicator {
     const MAX_PASSES = 20;
     // Groups a merge failed on this run, by parent and name (see the loop).
     const skipped = new Set<string>();
+    // Page folders of one name, by their ids: a merge above them may add one.
+    const apart = new Set<string>();
 
     try {
       for (let pass = 1; pass <= MAX_PASSES; pass++) {
         const folders = await ops.listFolders();
         if (folders.length === 0) break;
 
-        const duplicateGroups = this.findAllDuplicateGroups(folders);
+        const duplicateGroups: FolderInfo[][] = [];
+        for (const group of this.findAllDuplicateGroups(folders)) {
+          if (skipped.has(groupKey(group[0]))) continue;
+          const ids = group.map((folder) => folder.id);
+          const members = ids.join('\n');
+          if (apart.has(members)) continue;
+          try {
+            const contentsOf = (id: string) => ops.listFolderContents(id);
+            if (await holdsPagesApart(ids, folders, ops.rootFolderName, contentsOf)) {
+              console.log(
+                `[Dedup:${provider}] Leaving ${group.length} page folders "${group[0].name}" apart`
+              );
+              apart.add(members);
+              continue;
+            }
+          } catch (error) {
+            // Not known to be anything else: leave it as it is.
+            console.warn(`[Dedup:${provider}] Could not look into "${group[0].name}":`, error);
+            skipped.add(groupKey(group[0]));
+            continue;
+          }
+          duplicateGroups.push(group);
+        }
         if (duplicateGroups.length === 0) {
           if (pass === 1) {
             console.log(`[Dedup:${provider}] No duplicate folders found`);
@@ -174,7 +291,6 @@ class FolderDeduplicator {
 
         for (const group of duplicateGroups) {
           const key = groupKey(group[0]);
-          if (skipped.has(key)) continue;
           try {
             const mergeResult = await this.mergeGroup(provider, ops, group);
             result.groupsMerged++;

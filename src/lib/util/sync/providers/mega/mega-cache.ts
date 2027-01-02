@@ -1,8 +1,16 @@
 import { writable } from 'svelte/store';
 import type { CacheAddMetadata, CloudCache } from '../../cloud-cache-interface';
-import type { CloudFileMetadata } from '../../provider-interface';
+import type { CloudFileMetadata, ListLibraryOptions, RootListing } from '../../provider-interface';
 import { CoalescedCacheStore } from '../../coalesced-cache-store';
-import { addMutations, removeMutations, replaceFolderInStore } from '../../listing-mutations';
+import {
+  addMutations,
+  removeMutations,
+  replaceFolderInStore,
+  replaceRootInStore,
+  type FolderEntries
+} from '../../listing-mutations';
+import { libraryOf } from '../../library-access';
+import { groupPageFolders } from '../../page-folders';
 import { megaProvider } from './mega-provider';
 import {
   cloudBunkoMergesDuplicates,
@@ -11,6 +19,12 @@ import {
 
 /** Dedup-triggered refetches in a row before the cache stops asking (see runDeduplication). */
 const MAX_DEDUP_REFETCHES = 2;
+
+/** The tree in hand, a reload of it, a reload that also ignores stored verdicts. */
+function thoroughness(options?: ListLibraryOptions): number {
+  if (options?.lookAgain) return 2;
+  return options?.reuseTree ? 0 : 1;
+}
 
 /**
  * MEGA Cache Wrapper
@@ -23,15 +37,20 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
   // subscribers get incremental mutations coalesced — see CoalescedCacheStore.
   private cache = new CoalescedCacheStore<CloudFileMetadata[]>();
   private isFetchingStore = writable<boolean>(false);
-  /** The fetch in flight, and whether it reloads the tree (a full fetch). */
+  /** The fetch in flight, and how thorough it is ({@link thoroughness}). */
   private running: Promise<void> | null = null;
-  private runningReloads = false;
+  private runningThoroughness = 0;
   private loadedFlag = false;
   /** Refetches in a row that a dedup run asked for (see runDeduplication). */
   private dedupRefetches = 0;
 
   get store() {
     // Return Map grouped by series for efficient series-based operations
+    return this.cache;
+  }
+
+  /** The same listing, page folders included. */
+  get listing() {
     return this.cache;
   }
 
@@ -42,18 +61,19 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
   /**
    * Fetch cloud volumes from MEGA provider
    * This queries MEGA's internal cache (storage.files)
-   * @param skipReinitialize If true, skip reinitializing MEGA connection (use for post-operation refreshes)
+   * @param options `true` is `{ reuseTree: true }`: no reload of the tree (use for
+   *   post-operation refreshes).
    */
-  async fetch(skipReinitialize = false): Promise<void> {
+  async fetch(options?: boolean | ListLibraryOptions): Promise<void> {
+    const asked = typeof options === 'object' ? options : options ? { reuseTree: true } : undefined;
     if (this.running) {
       // Join it rather than return at once: callers read the cache (or
       // upload against the tree) next, and resuming before the listing lands
-      // reads an empty or stale one. A caller that asked for a reload gets
-      // one after a listing-only fetch.
-      const reloads = this.runningReloads;
+      // reads an empty or stale one. A caller that asked for more than the
+      // one in flight does (a reload, a second look) gets its own after it.
+      const covered = this.runningThoroughness >= thoroughness(asked);
       await this.running;
-      if (skipReinitialize || reloads) return;
-      return this.fetch(false);
+      return covered ? undefined : this.fetch(asked);
     }
 
     if (!megaProvider.isAuthenticated()) {
@@ -61,9 +81,9 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
       return;
     }
 
-    this.runningReloads = !skipReinitialize;
+    this.runningThoroughness = thoroughness(asked);
     this.isFetchingStore.set(true);
-    const run: Promise<void> = this.load(skipReinitialize).finally(() => {
+    const run: Promise<void> = this.load(asked).finally(() => {
       if (this.running !== run) return; // cleared meanwhile: a dead account's
       this.running = null;
       this.isFetchingStore.set(false);
@@ -76,12 +96,12 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
     return run;
   }
 
-  private async load(skipReinitialize: boolean): Promise<void> {
+  private async load(options?: ListLibraryOptions): Promise<void> {
     // Uploads and deletes made while the tree reloads are replayed onto its map.
     const listing = this.cache.beginListing();
     try {
       // Query MEGA provider (which reads from its internal storage.files cache)
-      const volumes = await megaProvider.listCloudVolumes(skipReinitialize);
+      const { files: volumes, pageFolders } = await libraryOf(megaProvider).listLibrary(options);
 
       // Group by series title (extracted from path: "SeriesTitle/VolumeTitle.cbz")
       const cacheMap = new Map<string, CloudFileMetadata[]>();
@@ -98,7 +118,7 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
       }
 
       // A clear() meanwhile (sign-out): this listing is a dead account's.
-      if (!listing.install(cacheMap)) return;
+      if (!listing.install(cacheMap, groupPageFolders(pageFolders))) return;
       this.loadedFlag = true;
       console.log(
         `✅ MEGA cache populated with ${volumes.length} files in ${cacheMap.size} series`
@@ -146,7 +166,7 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
         }
         this.dedupRefetches++;
         console.log('[MegaCache] Dedup merged folders, refetching cache...');
-        await this.fetch(true);
+        await this.fetch({ reuseTree: true });
       })
       .catch((err) => {
         console.error('[MegaCache] Deduplication failed:', err);
@@ -205,11 +225,10 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
   }
 
   clear(): void {
-    this.cache.set(new Map());
+    this.cache.clear();
     this.loadedFlag = false;
     // The next fetch lists the new account rather than joining the old one's.
     this.running = null;
-    this.runningReloads = false;
     this.isFetchingStore.set(false);
   }
 
@@ -230,8 +249,15 @@ class MegaCacheManager implements CloudCache<CloudFileMetadata> {
     this.cache.update(...removeMutations(fileId));
   }
 
-  replaceFolderEntries(folder: string, list: () => Promise<CloudFileMetadata[]>): Promise<boolean> {
+  replaceFolderEntries(
+    folder: string,
+    list: () => Promise<FolderEntries<CloudFileMetadata>>
+  ): Promise<boolean> {
     return replaceFolderInStore(this.cache, this.isLoaded(), folder, list);
+  }
+
+  replaceRootEntries(list: () => Promise<RootListing>): Promise<boolean> {
+    return replaceRootInStore(this.cache, this.isLoaded(), list);
   }
 
   update(fileId: string, updates: Partial<CloudFileMetadata>): void {

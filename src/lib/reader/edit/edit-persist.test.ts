@@ -65,6 +65,16 @@ describe('persistPageEdit', () => {
     await vi.waitFor(() => expect(scheduleLayerPush).toHaveBeenCalled());
   });
 
+  it('refuses a volume that only streams: its text is a copy of what the cloud has', async () => {
+    await db.volumes.update('v1', { metadata_only: true });
+    await expect(persistPageEdit('v1', 1, pg('かきくけこ', 'q.png'))).rejects.toThrow(
+      /not installed/
+    );
+    expect((await db.volume_ocr.get('v1'))?.pages[1].blocks[0].lines).toEqual(['うえ']);
+    expect(await getLayerWithPages(db, 'v1', EDIT_LAYER_ID)).toBeUndefined();
+    expect(scheduleLayerPush).not.toHaveBeenCalled();
+  });
+
   it('saves the correction into the edit layer, created from the pre-edit primary', async () => {
     await persistPageEdit('v1', 1, pg('かきくけこ', 'q.png'));
     const edit = await getLayerWithPages(db, 'v1', EDIT_LAYER_ID);

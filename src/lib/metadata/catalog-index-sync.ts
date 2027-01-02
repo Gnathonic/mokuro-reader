@@ -211,6 +211,10 @@ async function runRefresh(
  * existing cloud folder, same as every other publish path. Finishes by
  * scheduling a catalog write — a no-op on servers that compile their own.
  *
+ * A series of page folders alone that the catalog does not list is no reason to
+ * write: an app that knows archives only takes it out again, and the two would
+ * rewrite the file against each other for ever.
+ *
  * Best-effort by contract, like everything else on this path: a heal that
  * fails to schedule is retried by the next listing.
  */
@@ -232,11 +236,15 @@ async function healFactsBehindCatalog(file: CatalogFile, provider: SyncProvider)
     );
     const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
 
+    const pageFoldersOnly = await seriesOfPageFoldersOnly();
+
     const behind: string[] = [];
     for (const record of locals) {
       const localStamp = factsStamp(record);
       if (!localStamp) continue;
-      const cloudStamp = entryStampByKey.get(normalizeVolumeTitleKey(record.series_title));
+      const key = normalizeVolumeTitleKey(record.series_title);
+      const cloudStamp = entryStampByKey.get(key);
+      if (cloudStamp === undefined && pageFoldersOnly.has(key)) continue;
       if (cloudStamp !== undefined && cloudStamp >= localStamp) continue;
       if (unifiedCloudManager.cloudVolumeTitlesFor(record.series_title).size === 0) continue;
       behind.push(record.series_title);
@@ -258,6 +266,24 @@ async function healFactsBehindCatalog(file: CatalogFile, provider: SyncProvider)
   } catch (error) {
     console.debug('[catalog-index-sync] facts heal skipped:', error);
   }
+}
+
+/** Folded titles of the listed series that hold page folders and no archive. */
+async function seriesOfPageFoldersOnly(): Promise<Set<string>> {
+  const [{ cacheManager }, { isCbzFile }, { normalizeVolumeTitleKey }] = await Promise.all([
+    import('#lib/util/sync/cache-manager.js'),
+    import('#lib/util/sync/syncable-file.js'),
+    import('./series-key')
+  ]);
+  const series = new Set(
+    cacheManager.getPageFolders().map(({ path }) => normalizeVolumeTitleKey(path.split('/')[0]))
+  );
+  if (series.size === 0) return series;
+  for (const { path } of cacheManager.getAllFiles()) {
+    const [folder, ...inside] = path.split('/');
+    if (inside.length === 1 && isCbzFile(path)) series.delete(normalizeVolumeTitleKey(folder));
+  }
+  return series;
 }
 
 interface RefreshRequest {

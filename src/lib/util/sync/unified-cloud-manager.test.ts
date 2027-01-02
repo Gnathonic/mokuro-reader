@@ -2027,7 +2027,8 @@ describe('series delete counts volumes, not files', () => {
       deleteSeriesFolder: vi.fn(async () => {
         throw new ProviderError('403 Forbidden', 'webdav', 'FOLDER_DELETE_REFUSED');
       }),
-      // This account owns Volume 1 only: the other volume's files are refused.
+      // This account owns Volume 1 only: the other volume's files are refused, and the
+      // first of them ends the delete of that volume.
       deleteFile: vi.fn(async (file: CloudFileMetadata) => {
         if (file.path.startsWith('S/Volume 2.')) throw new Error('403 Forbidden');
       })
@@ -2040,7 +2041,10 @@ describe('series delete counts volumes, not files', () => {
     const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
     const result = await unifiedCloudManager.deleteSeriesFolder('S');
 
-    expect(provider.deleteFile).toHaveBeenCalledTimes(files.length);
+    const calls = provider.deleteFile.mock.calls as unknown as [CloudFileMetadata][];
+    const asked = calls.map(([file]) => file.path);
+    expect(asked.filter((path) => path.startsWith('S/Volume 1.'))).toHaveLength(4);
+    expect(asked.filter((path) => path.startsWith('S/Volume 2.'))).toHaveLength(1);
     expect(result).toEqual({ succeeded: 1, failed: 1 });
     expect(provider.removeDirectoryIfEmpty).toHaveBeenCalledWith('S');
   });
@@ -2276,7 +2280,7 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
 
     it('deletes the layer this device synced and leaves the look-alike exactly where it is', async () => {
       const deleted = await deleteFoo([stampedLayer('uuid-foo', 'gcv', gcv)]);
-      expect(deleted).toEqual(['S/Foo.mokuro', 'S/Foo.gcv.mokuro', 'S/Foo.cbz']);
+      expect(deleted).toEqual(['S/Foo.gcv.mokuro', 'S/Foo.mokuro', 'S/Foo.cbz']);
       expect(deleted).not.toContain('S/Foo.5.mokuro');
     });
 
@@ -2359,10 +2363,11 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
     });
   });
 
-  it('reports a summary on partial failure but still clears the successes', async () => {
+  it('names the file that would not go, keeps the archive, and clears the successes', async () => {
     const cache = { removeById: vi.fn() };
     const provider = {
       type: 'mega',
+      name: 'MEGA',
       deleteFile: vi.fn(async (file: CloudFileMetadata) => {
         if (file.path.endsWith('.mokuro')) throw new Error('boom');
       })
@@ -2374,11 +2379,10 @@ describe('UnifiedCloudManager.deleteManagedVolume', () => {
 
     const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
     await expect(unifiedCloudManager.deleteManagedVolume('S', 'Vol 1')).rejects.toThrow(
-      /Failed to delete 1 of 3/
+      "'Vol 1.mokuro' could not be deleted in MEGA, so the archive stays there too."
     );
-    // The .cbz and .webp still got removed from cache; only the .mokuro failed.
-    expect(cache.removeById).toHaveBeenCalledWith('cbz-1');
     expect(cache.removeById).toHaveBeenCalledWith('thumb-1');
+    expect(cache.removeById).not.toHaveBeenCalledWith('cbz-1');
     expect(cache.removeById).not.toHaveBeenCalledWith('mokuro-1');
   });
 });

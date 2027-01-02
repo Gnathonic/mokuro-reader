@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { gotoApp } from './helpers/app';
 import { rewriteLikeMigaku } from './helpers/migaku-like';
+import * as streaming from './helpers/streaming';
+import { WebDavStub } from './helpers/webdav-stub';
 
 /**
  * The series page with Migaku on: a volume's name, its badge and its figures each
@@ -64,7 +66,7 @@ function readPage(page: Page) {
     const squeeze = (text: string | null) => (text ?? '').replace(/\s+/g, '');
     // Found before the rewrite, read again after it: the elements themselves stay.
     const w = window as unknown as { __shown?: Element[] };
-    w.__shown ??= [...document.querySelectorAll('main *, a *, p, span')].filter((el) => {
+    w.__shown ??= [...document.querySelectorAll('main *, a, a *, p, span')].filter((el) => {
       const own = [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE);
       return own.some((n) => squeeze(n.textContent)) && el.getClientRects().length > 0;
     });
@@ -92,6 +94,25 @@ for (const view of ['grid', 'list'] as const) {
 
     await rewriteLikeMigaku(page);
     // It did rewrite: the names are in pieces now.
+    await expect(page.locator('.ext-sentence span', { hasText: '英雄' }).first()).toBeAttached();
+    expect(await readPage(page)).toEqual(before);
+  });
+}
+
+for (const view of ['grid', 'list'] as const) {
+  streaming.test(`nor on that of volumes read from the cloud (${view})`, async ({ context }) => {
+    const stub = new WebDavStub();
+    for (const name of NAMES) streaming.exploded(stub, SERIES, name, { pages: 2, cover: true });
+    const page = await streaming.connected(context, stub);
+    await page.evaluate((view) => localStorage.setItem('series-view-mode', view), view);
+    await page.reload();
+    await streaming.openSeries(page, SERIES);
+    for (const name of NAMES) await expect(streaming.volumeLink(page, name)).toBeVisible();
+    await streaming.settled(page, stub);
+
+    const before = await readPage(page);
+    expect(before.names).toEqual(NAMES.map(squeezed));
+    await rewriteLikeMigaku(page);
     await expect(page.locator('.ext-sentence span', { hasText: '英雄' }).first()).toBeAttached();
     expect(await readPage(page)).toEqual(before);
   });

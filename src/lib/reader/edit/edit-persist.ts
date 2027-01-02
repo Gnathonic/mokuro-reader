@@ -29,6 +29,7 @@ import {
 } from '#lib/catalog/layer-store.js';
 import { buildPageCharCounts } from '#lib/catalog/cloud-ocr-upgrade.js';
 import { mainSidecarPagesForCloud as mainSidecarPagesFor } from '#lib/catalog/main-sidecar.js';
+import { needsDownload } from '#lib/catalog/volume-state.js';
 import type { Page } from '#lib/types/index.js';
 import { EDIT_LAYER_ID, layerNameForId } from './layer-names';
 import { editLayerEpoch } from './edit-layer-epoch';
@@ -51,6 +52,12 @@ export async function persistPageEdit(
   editLayerEpoch(); // before the stamp below: this edit is on the new path
   const editedAt = new Date().toISOString();
   await db.transaction('rw', [db.volumes, db.volume_ocr, ...layerTables(db)], async () => {
+    // A streamed volume has text here too, but only a copy of the cloud's: an edit
+    // of it would go with the next opening.
+    const row = await db.volumes.get(volumeUuid);
+    if (row && needsDownload(row)) {
+      throw new Error(`Volume ${volumeUuid} is not installed: its text cannot be edited`);
+    }
     const ocr = await db.volume_ocr.get(volumeUuid);
     if (!ocr) throw new Error(`Volume ${volumeUuid} has no OCR row to edit`);
 

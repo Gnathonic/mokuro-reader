@@ -97,6 +97,17 @@ describe('position store', () => {
     expect(positionPlanFor('v')).toEqual({});
   });
 
+  it.each([
+    [120, undefined],
+    [{ soFar: 120 }, 120]
+  ])('Jump to the end of %j pages finishes the volume', async (pageCount, finishedPages) => {
+    volumesWithTrash.set({ v: new VolumeData({ progress: 41 }) });
+    await store([view('phone', 0, 119), view(own, 10_000, 41)]);
+    await answerPosition('v', positionPlanFor('v').offer!, 'jump', pageCount, db);
+    expect(get(volumesWithTrash).v).toMatchObject({ progress: 119, completed: true });
+    expect(get(volumesWithTrash).v.finishedPages).toBe(finishedPages);
+  });
+
   it('re-applies a restart the newest reading missed, once', async () => {
     volumesWithTrash.set({ v: new VolumeData({ progress: 61, chars: 610 }) });
     const restart: ReadingEvent = {

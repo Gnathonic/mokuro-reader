@@ -8,16 +8,22 @@ import type {
 } from './provider-interface';
 import { cacheManager } from './cache-manager';
 import { getConfiguredProviderType, clearActiveProviderKey } from './provider-detection';
+import { cancelUploadsAtSignOut } from './upload-cancellation';
 import {
   clearCloudBunkoMarkers,
   onCloudBunkoMarkerChange
 } from '#lib/catalog/cloud-bunko-marker.js';
+import { forgetStreamScope, lastStreamScope, streamScopeOf } from '#lib/catalog/stream-scope.js';
+import { owePurge } from '#lib/reader/pages/purge-debts.js';
 
 /**
  * How many times one `updateStatus()` call may recompute because a subscriber
  * re-entered it. See `updateStatus`.
  */
 const MAX_RESTATE_PASSES = 5;
+
+/** A sign-out waits this long for the streamed pages to go; the rest goes on behind it. */
+const PURGE_WAIT_MS = 10_000;
 
 export interface MultiProviderStatus {
   providers: Record<ProviderType, ProviderStatus | null>;
@@ -133,11 +139,15 @@ class ProviderManager {
     // Logout previous provider if switching
     if (this.currentProvider && this.currentProvider.type !== provider.type) {
       console.log(`🔄 Switching from ${this.currentProvider.type} to ${provider.type}`);
+      const scopes = streamScopesOf([this.currentProvider]);
+      await cancelUploadsAtSignOut(this.currentProvider.type);
       try {
         await this.currentProvider.logout();
       } catch (error) {
         console.error(`Failed to logout ${this.currentProvider.type}:`, error);
       }
+      if (scopes.includes(lastStreamScope() ?? '')) forgetStreamScope();
+      void purgeStreamsOf(scopes);
     }
 
     // Set THE provider
@@ -205,8 +215,15 @@ class ProviderManager {
    */
   async logout(options?: LogoutOptions): Promise<LogoutResult> {
     let result: LogoutResult = {};
+    const scopes = streamScopesOf(
+      this.currentProvider ? [this.currentProvider] : this.providerRegistry.values()
+    );
+    // Of whichever provider: nobody is signed in after this.
+    const last = lastStreamScope();
+    if (last && !scopes.includes(last)) scopes.push(last);
     // Try the current provider first
     if (this.currentProvider) {
+      await cancelUploadsAtSignOut(this.currentProvider.type);
       result = (await this.currentProvider.logout(options)) ?? {};
       this.currentProvider = null;
     } else {
@@ -218,6 +235,7 @@ class ProviderManager {
       // Google was never reached when it confirmed the revoke.
       const shown = getConfiguredProviderType();
       for (const provider of this.providerRegistry.values()) {
+        await cancelUploadsAtSignOut(provider.type);
         try {
           const answer = await provider.logout(options);
           if (provider.type === shown) result = answer ?? {};
@@ -254,7 +272,12 @@ class ProviderManager {
       localStorage.removeItem('onedrive_login_pending');
     }
 
+    forgetStreamScope();
     this.updateStatus();
+    await Promise.race([
+      purgeStreamsOf(scopes),
+      new Promise((resolve) => setTimeout(resolve, PURGE_WAIT_MS))
+    ]);
     return result;
   }
 
@@ -327,6 +350,38 @@ class ProviderManager {
     status.needsAttention = this.currentProvider?.getStatus().needsAttention ?? false;
 
     this.statusStore.set(status);
+  }
+}
+
+/**
+ * Whose streamed pages these sign-outs must remove. Asked BEFORE `logout()`:
+ * after it no provider knows its account. The last account counts for a provider
+ * that cannot name its own any more (an expired session) or not yet (Drive).
+ */
+function streamScopesOf(providers: Iterable<SyncProvider>): string[] {
+  const scopes = new Set<string>();
+  const last = lastStreamScope();
+  for (const provider of providers) {
+    try {
+      const scope = streamScopeOf(provider);
+      if (scope) scopes.add(scope);
+    } catch (error) {
+      console.warn(`Account of ${provider.type} not known at its sign-out:`, error);
+    }
+    if (last?.startsWith(`${provider.type}:`)) scopes.add(last);
+  }
+  return [...scopes];
+}
+
+/** Never fails a sign-out: what stays is written down and goes at the next start. */
+async function purgeStreamsOf(scopes: string[]): Promise<void> {
+  if (scopes.length === 0) return;
+  try {
+    owePurge(scopes);
+    const { purgeStreams } = await import('#lib/reader/pages/index.js');
+    await purgeStreams(scopes);
+  } catch (error) {
+    console.warn('Streamed pages of the signed-out account not removed yet:', error);
   }
 }
 

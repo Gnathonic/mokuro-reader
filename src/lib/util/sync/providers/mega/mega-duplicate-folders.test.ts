@@ -629,6 +629,20 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
     expect(await binned('Ippo')).toEqual(['Ippo 01.cbz', 'my notes.txt']);
   });
 
+  it('says so when the series lies in another library folder: its files are deleted one by one then', async () => {
+    const other = await server.otherDevice();
+    await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
+    await other.put('Old/mokuro-reader/Fate/Vol 1.cbz');
+    const provider = await restoredProvider();
+    expect(await listed(provider)).toEqual(['Fate/Vol 1.cbz', 'Ippo/Ippo 01.cbz']);
+
+    await expect(provider.deleteSeriesFolder('Fate')).rejects.toMatchObject({
+      code: 'FOLDER_NOT_FOUND'
+    });
+
+    expect(await binned()).toEqual([]);
+  });
+
   it('removeDirectoryIfEmpty bins the emptied folder', async () => {
     const other = await server.otherDevice();
     await other.put('mokuro-reader/Ippo/Ippo 01.cbz');
@@ -755,6 +769,45 @@ describe('removing a series folder: the Rubbish Bin, never a permanent delete', 
         ]);
       }
     );
+
+    describe('and it holds a page folder', () => {
+      async function sleptWithPages(binned?: string) {
+        await (await server.otherDevice()).put('mokuro-reader/Ippo/Ippo 02/001.jpg');
+        const provider = await restoredProvider();
+        await server.flush();
+        if (binned) await binUnheard(binned);
+        const woke = Date.now() + SLEPT_MS;
+        now = vi.spyOn(Date, 'now').mockImplementation(() => woke);
+        const [folder] = (await provider.listSeriesFolder('Ippo')).pageFolders;
+        return { provider, folder };
+      }
+      const ofClient = () =>
+        server.requests.filter((r) => r.sid === CLIENT_SID && r.body.a === 'f');
+
+      it.each(['mokuro-reader/Ippo/Ippo 02', 'mokuro-reader/Ippo', 'mokuro-reader'])(
+        '%s in the bin: who deletes or reports by its pages hears that it is gone',
+        async (path) => {
+          const { provider, folder } = await sleptWithPages(path);
+          expect(folder.path).toBe('Ippo/Ippo 02');
+          await expect(provider.pages.listPages(folder, { confirm: true })).rejects.toMatchObject({
+            reason: 'gone'
+          });
+          // The tree is a new one: the next try does not find it.
+          expect((await provider.listSeriesFolder('Ippo')).pageFolders).toEqual([]);
+        }
+      );
+
+      it('one that is still there costs a few small requests, and a reader none', async () => {
+        const { provider, folder } = await sleptWithPages();
+        const before = ofClient().length;
+        expect(await provider.pages.listPages(folder)).toHaveLength(1);
+        expect(ofClient()).toHaveLength(before);
+        expect(await provider.pages.listPages(folder, { confirm: true })).toHaveLength(1);
+        const asked = ofClient().slice(before);
+        expect(asked.length).toBeGreaterThan(0);
+        expect(asked.filter((r) => !r.body.n)).toEqual([]);
+      });
+    });
 
     it('volumes prepared together load the tree once', async () => {
       const { provider } = await slept('mokuro-reader/Ippo');
@@ -1477,6 +1530,23 @@ describe('a saved copy, and the event feed or the network fails', () => {
       vi.restoreAllMocks();
     }
     expect((await server.tree()).count('mokuro-reader/Ippo/Ippo 01.cbz')).toBe(2);
+  });
+
+  it('only a page that is new is not looked for: three requests each would triple a volume of pages', async () => {
+    await (await server.otherDevice()).put('mokuro-reader/Ippo/Ippo 01/001.jpg', 'old');
+    const provider = await restoredProvider();
+    const looksFor = async (path: string) => {
+      const looks = () =>
+        server.requests.filter((r) => r.sid === CLIENT_SID && r.body.a === 'f' && r.body.n).length;
+      const before = looks();
+      await provider.uploadFile(path, bytes('new'));
+      return looks() - before;
+    };
+    await looksFor('Ippo/Ippo 01/000.jpg');
+    expect(await looksFor('Ippo/Ippo 01/002.jpg')).toBe(0);
+    expect(await looksFor('Ippo/Ippo 01/001.jpg')).toBeGreaterThan(0);
+    expect(await looksFor('Ippo/Ippo 01.webp')).toBeGreaterThan(0);
+    expect(await looksFor('Ippo/Ippo 01.cbz')).toBeGreaterThan(0);
   });
 
   it('a progress file written right after a sleep replaces nothing from the bin, and goes to a live library', async () => {

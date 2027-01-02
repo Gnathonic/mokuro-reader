@@ -10,6 +10,8 @@ root-config allowlist as `volume-data.json`/`profiles.json`
 (`isRootConfigFile` in `syncable-file.ts`) — every provider lists, caches and
 syncs it the same way — but for writes it is one of the two best-effort
 compiled files, along with `series.json` (see Best-effort writes below).
+A series of page folders alone is listed in it, but is never a reason to write it
+(`series-json.md`).
 
 ### Root `goals.json`
 
@@ -71,6 +73,7 @@ Rules:
 | Shelf alignment (`spine_offset`, per-volume `offset`)              | `<Series>/series.json` (index fields)     | local wins, else the published value   |
 | Primary OCR identity (`mokuro_sha256`)                             | `<Series>/series.json` (index field)      | rides with its file's `mokuro_*` stamp |
 | Volume finish (`completed`, `completedAt`)                         | `volume-data.json` (volume uuid keys)     | the newest page's, or rescued (below)  |
+| Pages at the finish (`finishedPages`, page folders without text)   | `volume-data.json` (volume uuid keys)     | goes with its finish                   |
 | Position before Mark as read / unread (`beforeMark`)               | `volume-data.json` (volume uuid keys)     | rides the whole-entry volume merge     |
 | Reading goals, custom goals, closed-period snapshots               | `goals.json`                              | `lastUpdated` per key; snapshots union |
 | Per-volume reading deadlines                                       | `goals.json` → `volumeDeadlines`          | `lastUpdated` per volume uuid          |
@@ -150,7 +153,8 @@ position, with one exception. `finishClearedAt` on an unfinished record says up
 to when finishes were taken back, or may have been by an older client; when such
 a record wins, it takes over a later finish from the losing one. Mark as unread,
 restart series, the volume editor, paging back from the end and a re-read set
-the field to now; any other write of an unfinished record adds it
+the field to now; a page folder that has grown, to the date of the finish it takes
+back (`streaming.md`); any other write of an unfinished record adds it
 (`clearedAtOf`), and reading to the end drops it. A forget needs none: nothing up
 to `forgotAt` is taken over.
 
@@ -189,11 +193,19 @@ to `forgotAt` is taken over.
   a rule per pair let three devices overwrite each other until the next page turn.
 - The fields of a finish are listed in `FINISH_FIELDS`: a field that belongs to
   it goes there, and is carried over or dropped with it.
+- `finishedPages` does not count in a tie either, for the same reason. Of one finish
+  in two copies the lower count holds, and a copy without one says that it was of
+  the whole volume (`streaming.md`). Beside a guess the count is that of the earlier
+  finish. Where both have one and that of the finish is lower, it was of a part and the
+  guess stands alone. Never drop a finish beside a guess without a count: it may be of the
+  same pages, and the guess goes with the page.
 - Adopting a position never drops a dated finish. A closed volume with a finish of the
   device's own, or a guess, does not adopt one (`adoptPosition`): under that page and
   stamp the finish would tie with the other device's record and win, also over an
   un-read or a re-read, and its old date over a new one. That record brings page and finish with a full sync; while its upload is
-  deferred (below) the card keeps the old page. Opened, the volume adopts as ever.
+  deferred (below) the card keeps the old page. Opened, the volume adopts as ever, and
+  so does a closed one whose finish was of a part (`finishedPages`): that finish is
+  borrowed from then on, and wins no such tie.
   Jump and a page turn take a finish back within `FINISH_SETTLE_MS` of it, a borrowed
   or guessed one only from the volume's end.
 - Older clients carry no field, so beside one an un-read can still be undone:

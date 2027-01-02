@@ -2,16 +2,17 @@
   import type { Page, VolumeMetadata } from '#lib/types/index.js';
   import type { VolumeSettings } from '#lib/settings/volume-data.js';
   import { settings, imageFilter, updateSetting } from '#lib/settings/index.js';
-  import { matchFilesToPages } from '#lib/reader/image-cache.js';
   import { getCharCount } from '#lib/util/count-chars.js';
   import { isVolumeComplete } from '#lib/util/volume-helpers.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
-  import MangaPage from './MangaPage.svelte';
+  import PageSlot from './PageSlot.svelte';
+  import type { PageSourceView, StripPlace } from './page-source-view.svelte';
   import { ScrollAnimator, type ScrollOptions } from '#lib/reader/scroll-animator.js';
   import { ContinuousZoomController, type SettleReason } from '#lib/reader/zoom-controller.js';
   import { applyHorizontalAlignment, applyHorizontalZoomLayout } from '#lib/reader/zoom-layout.js';
   import {
     detectHorizontalPage,
+    detectPageToTheEnd,
     horizontalVisibilityRatio,
     visiblePageRange
   } from '#lib/reader/page-detection.js';
@@ -38,13 +39,19 @@
   import { TapDiscriminator } from '#lib/reader/input/tap.js';
   import type { MotionGate } from '#lib/reader/input/motion-gate.js';
   import { DeferredPlacement } from '#lib/reader/input/deferred-placement.js';
-  import { PageWindow, seedPageWindow } from '#lib/reader/page-window.js';
-  import { onMount, onDestroy, tick } from 'svelte';
+  import {
+    PageDemand,
+    PageWindow,
+    keepInPlace,
+    seedPageWindow,
+    type Offset
+  } from '#lib/reader/page-window.js';
+  import { flushSync, onMount, onDestroy, tick } from 'svelte';
 
   interface Props {
     pages: Page[];
     pageAt?: (index: number) => Page;
-    files: Record<string, File>;
+    source: PageSourceView;
     volume: VolumeMetadata;
     volumeSettings: VolumeSettings;
     currentPage: number;
@@ -62,7 +69,7 @@
   let {
     pages,
     pageAt,
-    files,
+    source,
     volume,
     volumeSettings,
     currentPage,
@@ -80,7 +87,6 @@
   let scroller: ScrollAnimator | null = null;
   let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1024);
   let viewportHeight = $state(typeof window !== 'undefined' ? window.innerHeight : 768);
-  let indexedFiles = $derived.by(() => matchFilesToPages(files, pages));
   let missingPagePaths = $derived(new Set(volume?.missing_page_paths || []));
 
   // Only pages near the viewport mount their image and OCR text; every page
@@ -164,8 +170,10 @@
     // and 'reset' settles have stale scroll geometry the caller re-anchors
     // next — detection on either would land on a garbage page.
     if (reason === 'gesture' || reason === 'interrupt') {
+      movedByHand();
       navTarget = detectCurrentPage();
       navIsKeyboard = false;
+      byHand = false;
       reportProgress();
     }
   }
@@ -230,6 +238,7 @@
     prevLayoutKey = layoutKey;
 
     const pageIdx = lastReportedPage - 1;
+    byHand = false;
     zoomController.reset();
     tick().then(() => {
       applyAlignment(1);
@@ -248,7 +257,15 @@
   // svelte-ignore state_referenced_locally
   let navTarget = $state(currentPage - 1);
   let navIsKeyboard = false; // true when navTarget was set by keyboard, not scroll
+  /** A streamed volume's strip was moved by hand: where it comes to rest is what is read. */
+  let byHand = false;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Scrolled a moment ago: where the reader is has not been reported yet. */
+  let settling = false;
+  /** Where {@link place} scrolled the strip to: the event of that is no reading. */
+  let keptAt: { x: number; y: number } | null = null;
+  /** How far off the page is that {@link place} keeps: less than a pixel. */
+  let off: Offset = { x: 0, y: 0 };
   let pageElements: HTMLDivElement[] = [];
   let lastReportedRange = '';
 
@@ -259,11 +276,26 @@
    */
   function detectCurrentPage(): number {
     if (!scrollContainer) return navTarget;
-    return detectHorizontalPage(
-      scrollContainer.getBoundingClientRect(),
-      pageElements.map((el) => el?.getBoundingClientRect()),
-      navTarget
+    const view = scrollContainer.getBoundingClientRect();
+    const rects = pageElements.map((el) => el?.getBoundingClientRect());
+    if (!byHand) return detectHorizontalPage(view, rects, navTarget);
+    return detectPageToTheEnd(
+      view,
+      rects.slice(0, pages.length),
+      navTarget,
+      rtl ? 'left' : 'right'
     );
+  }
+
+  /**
+   * An installed volume's page is found as ever: see `detectPageToTheEnd`. A touch tells
+   * of itself (`touchmove`, anywhere): the browser may scroll the strip without a pan of
+   * ours, from a text box, from a button over it or once the finger has rested.
+   */
+  function movedByHand() {
+    if (!source.streamed) return;
+    byHand = true;
+    navIsKeyboard = false;
   }
 
   function reportProgress() {
@@ -277,6 +309,10 @@
       onPageChange(pageNum, charCount, isVolumeComplete(pageNum, pages.length));
     }
 
+    reportOnScreen();
+  }
+
+  function reportOnScreen() {
     // Report how many pages are visible for the page counter display
     if (onVisibleCountChange && scrollContainer) {
       const containerRect = scrollContainer.getBoundingClientRect();
@@ -305,11 +341,18 @@
 
   function handleScroll() {
     if (!scrollContainer) return;
+    const { scrollLeft: x, scrollTop: y } = scrollContainer;
+    const kept = keptAt?.x === x && keptAt.y === y;
+    keptAt = null;
+    if (kept) return;
+    off = { x: 0, y: 0 };
     scroller?.onScroll();
     activityTracker.recordActivity();
 
     if (settleTimer) clearTimeout(settleTimer);
+    settling = true;
     settleTimer = setTimeout(() => {
+      settling = false;
       // Mid-zoom layout is in flux; the zoom settle hook reports instead.
       if (zoomController.isActive) return;
       // On settle, sync navTarget from DOM only if it wasn't set by keyboard
@@ -317,9 +360,73 @@
         navTarget = detectCurrentPage();
       }
       navIsKeyboard = false;
+      byHand = false;
       reportProgress();
     }, 150);
   }
+
+  // ============================================================
+  // Pages of a streamed volume
+  // ============================================================
+
+  /** An animation is scrolling the strip. */
+  function isGliding(): boolean {
+    if (!scrollContainer || !scroller) return false;
+    const rest = scroller.restingTarget();
+    return rest.x !== scrollContainer.scrollLeft || rest.y !== scrollContainer.scrollTop;
+  }
+
+  /**
+   * A page's size can arrive after the page was laid out with a likely one: the
+   * page being read stays where it is, and no page is turned by it. When it is this
+   * page's own size, and it stands where a turn puts it, it is put there again: its
+   * edge alone would leave it off the middle. Only while the strip rests: motions
+   * compute positions ahead, in the layout they began in.
+   */
+  const place: StripPlace = {
+    isMoving() {
+      if (!scrollContainer || !scroller) return false;
+      if (opening.pending || settling || zoomController.isActive || tracker.pointerCount > 0) {
+        return true;
+      }
+      return isGliding();
+    },
+    keep(change) {
+      if (!scrollContainer) return change();
+      const { scrollLeft, scrollTop } = scrollContainer;
+      const read = lastReportedPage;
+      const page = pageElements[navTarget];
+      const [width, height] = [page?.offsetWidth, page?.offsetHeight];
+      const centred = isCentred(navTarget);
+      off = keepInPlace(
+        scrollContainer,
+        page,
+        rtl ? 'right' : 'left',
+        () => {
+          change();
+          flushSync();
+          if (isZoomed) applyZoomLayout(zoomController.currentZoom);
+          else applyAlignment(1);
+        },
+        off
+      );
+      scroller?.sync();
+      const resized = page?.offsetWidth !== width || page?.offsetHeight !== height;
+      // Also when the change itself moved the reader on: the page read elsewhere is here now.
+      if (lastReportedPage !== read || (centred && resized)) {
+        navigateToPage(lastReportedPage - 1, { instant: true });
+        off = { x: 0, y: 0 };
+      }
+      const { scrollLeft: x, scrollTop: y } = scrollContainer;
+      if (x !== scrollLeft || y !== scrollTop) keptAt = { x, y };
+      reportOnScreen();
+    }
+  };
+  $effect(() => {
+    const view = source;
+    view.setPlace(place);
+    return () => view.setPlace(null);
+  });
 
   // External page change
   $effect(() => {
@@ -327,6 +434,14 @@
       lastReportedPage = currentPage;
       navigateToPage(currentPage - 1);
     }
+  });
+
+  // What is near is what the source loads. After the effect above: its jump has begun.
+  const demand = new PageDemand({ near: () => nearPages, heading: () => navTarget, isGliding });
+  $effect(() => {
+    void navTarget;
+    void nearPages;
+    if (source.streamed) demand.ask(source.source);
   });
 
   // ============================================================
@@ -402,6 +517,21 @@
       fits: width <= scrollContainer.clientWidth + 2,
       tall: bottom - top > scrollContainer.clientHeight + PAGE_KEY_EPSILON_PX
     };
+  }
+
+  /** Does the page stand where {@link navigateToPage} puts it? */
+  function isCentred(pageIdx: number): boolean {
+    const spread = measureSpread(pageIdx);
+    if (!spread || !scrollContainer) return false;
+    const view = scrollContainer.getBoundingClientRect();
+    const { left, right, top, bottom } = pageElements[pageIdx].getBoundingClientRect();
+    const { span, cross } = spread.fits
+      ? spread
+      : { span: readingSpan(left, right, rtl), cross: { start: top, end: bottom } };
+    const { start, end } = readingSpan(view.left, view.right, rtl);
+    const across = span.start + span.end - start - end;
+    const down = cross.start + cross.end - view.top - view.bottom;
+    return Math.abs(across) < 2 && Math.abs(down) < 2;
   }
 
   /**
@@ -590,6 +720,7 @@
     e.preventDefault();
     motion.beforeAnimatedScroll();
     const delta = normalizeWheelDelta(e.deltaY, e.deltaMode);
+    movedByHand();
     scrollContainer.scrollLeft += rtl ? -delta : delta;
   }
 
@@ -615,11 +746,10 @@
     getElement: () => outerDiv,
     capturePolicy: 'immediate',
     suppressPan: (e) => {
-      if (gestureTargetRole(e.target) === 'textbox') {
-        taps.noteTextBoxInteraction();
-        return true;
-      }
-      return false;
+      const role = gestureTargetRole(e.target);
+      if (role === 'textbox') taps.noteTextBoxInteraction();
+      // Panning captures the pointer on press: a button would lose its click.
+      return role === 'textbox' || role === 'interactive';
     },
     onPress: () => {
       motion.beforeManualPan();
@@ -628,6 +758,7 @@
     },
     onPanMove: (_p, d) => {
       if (!scrollContainer) return;
+      movedByHand();
       scrollContainer.scrollLeft = dragScrollLeft - d.totalDx;
       if (isZoomed || scrollContainer.scrollHeight > scrollContainer.clientHeight + 1) {
         scrollContainer.scrollTop = dragScrollTop - d.totalDy;
@@ -665,6 +796,7 @@
   function handleResize() {
     const wasLandscape = viewportWidth > viewportHeight;
     const pageIdx = lastReportedPage - 1;
+    byHand = false;
     zoomController.reset();
     viewportWidth = window.innerWidth;
     viewportHeight = window.innerHeight;
@@ -688,6 +820,7 @@
       scroller = new ScrollAnimator(scrollContainer);
     }
     outerDiv?.addEventListener('wheel', handleWheel, { passive: false });
+    window.addEventListener('touchmove', movedByHand, { passive: true });
     tracker.attach();
     opening.schedule(() => {
       applyAlignment(1);
@@ -707,7 +840,9 @@
     scroller?.destroy();
     zoomController.destroy();
     pageWindow.detach();
+    demand.stop();
     outerDiv?.removeEventListener('wheel', handleWheel);
+    window.removeEventListener('touchmove', movedByHand);
     tracker.detach();
     taps.cancel();
     if (settleTimer) clearTimeout(settleTimer);
@@ -770,9 +905,11 @@
               style:height={`${page.img_height}px`}
             >
               {#if nearPages.has(i)}
-                <MangaPage
+                <PageSlot
+                  {source}
+                  {scale}
+                  {rtl}
                   page={pageAt?.(i) ?? page}
-                  src={indexedFiles[i]}
                   volumeUuid={volume.volume_uuid}
                   pageIndex={i}
                   forceVisible={missingPagePaths.has(page.img_path)}

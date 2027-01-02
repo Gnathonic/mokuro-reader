@@ -53,7 +53,7 @@ describe.each([
     const onPageChange = vi.fn();
     const { container } = render(Reader, {
       pages,
-      files: {},
+      source: { file: () => new File([], ''), setPlace() {} } as never,
       volume: { volume_uuid: 'vol', page_count: COUNT } as VolumeMetadata,
       volumeSettings: { rightToLeft: true, hasCover: false, singlePageView: 'single' } as never,
       currentPage: 1,

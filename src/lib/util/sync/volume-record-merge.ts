@@ -94,12 +94,13 @@ export interface FinishLike {
   completed?: boolean;
   completedAt?: string;
   finishClearedAt?: string;
+  finishedPages?: number;
   finishGuessedAt?: string;
   lastProgressUpdate?: string;
 }
 
 /** What makes up a finish: carried over together, or dropped together. */
-const FINISH_FIELDS = ['completed', 'completedAt'] as const;
+const FINISH_FIELDS = ['completed', 'completedAt', 'finishedPages'] as const;
 type Finish = Pick<FinishLike, (typeof FINISH_FIELDS)[number]>;
 type FinishFields = Finish & Pick<FinishLike, 'finishClearedAt' | 'finishGuessedAt'>;
 
@@ -126,9 +127,13 @@ export function withoutGuess(record: FinishLike): FinishLike {
   const { finishGuessedAt: guess, ...known } = record;
   if (!guess) return record;
   return stampMs(known.completedAt) === stampMs(guess)
-    ? { ...known, completed: false, completedAt: undefined }
+    ? { ...known, ...finishOf({}), completed: false }
     : known;
 }
+
+/** Of one finish in two copies the lower page count holds. None: it was of the whole volume. */
+const fewerPages = (a: FinishLike, b: FinishLike) =>
+  Math.min(a.finishedPages ?? 0, b.finishedPages ?? 0) || undefined;
 
 /** A finish of the record's own, or an older client's. */
 export const ownsFinish = (record: FinishLike) => !!record.completed && !record.finishClearedAt;
@@ -194,10 +199,18 @@ export function mergeFinish(
   } else if (finish.completed && stampMs(finish.completedAt) >= guessed) {
     return { ...finish, finishClearedAt: undefined };
   }
+  const oneGuess = bothSay && stampMs(loser.finishGuessedAt) === stampMs(winner.finishGuessedAt);
+  const finishedPages = oneGuess
+    ? fewerPages(winner, loser)
+    : (fromLoser ? loser : winner).finishedPages;
   // Finished all the same, on the date of a finish from before the guess if one is known.
+  // One of fewer pages was of a part, and would hide the guess's own count. Without a
+  // count beside it that is not known: it may be of the same pages.
+  const ofPart = (finish.finishedPages ?? Infinity) < (finishedPages ?? 0);
   return {
-    completed: true,
-    completedAt: finish.completed ? finish.completedAt : guess,
+    ...(finish.completed && !ofPart
+      ? finishOf(finish)
+      : { completed: true, completedAt: guess, finishedPages }),
     finishClearedAt: finish.finishClearedAt,
     finishGuessedAt: guess
   };
@@ -211,6 +224,10 @@ function mergeKnownFinish(
   tied: boolean
 ): FinishFields {
   const forgotten = stampMs(forgotAt);
+  if (tied && winner.completedAt === loser.completedAt) {
+    const finishedPages = fewerPages(winner, loser);
+    [winner, loser] = [winner, loser].map((record) => ({ ...record, finishedPages }));
+  }
   if (tied && winner.finishClearedAt && loser.finishClearedAt) {
     const last = lastWord(winner, loser);
     if (last.completed && stampMs(last.completedAt) <= forgotten) {

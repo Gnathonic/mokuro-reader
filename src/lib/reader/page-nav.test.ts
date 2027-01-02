@@ -82,3 +82,48 @@ describe('calculateBackwardTarget', () => {
     expect(calculateBackwardTarget(2, ctx(pages))).toBe(0);
   });
 });
+
+describe('pages whose size is not known yet', () => {
+  const unknown = () => ({ img_width: 0, img_height: 0 }) as Page;
+  const eleven = (make: () => Page) => Array.from({ length: 11 }, make);
+
+  /** Every page turned to: forward to the end, then back to the start. */
+  function walk(context: PageNavContext): { there: number[]; back: number[] } {
+    const count = context.pages.length;
+    const there = [1];
+    while (there.at(-1)! <= count) there.push(calculateForwardTarget(there.at(-1)!, context));
+    there.pop();
+    const back = [there.at(-1)!];
+    while (back.at(-1)! > 1) back.push(calculateBackwardTarget(back.at(-1)!, context));
+    return { there, back };
+  }
+
+  it.each([
+    ['dual', false],
+    ['dual', true],
+    ['auto', false],
+    ['auto', true],
+    ['single', false]
+  ] as const)(
+    '%s, cover %s: the same spreads both ways, as with portrait pages',
+    (mode, hasCover) => {
+      const { there, back } = walk(ctx(eleven(unknown), { mode, hasCover }));
+      expect(there.length).toBeGreaterThan(4);
+      expect(back).toEqual([...there].reverse());
+      expect(walk(ctx(eleven(portrait), { mode, hasCover }))).toEqual({ there, back });
+    }
+  );
+
+  it('counts as portrait beside pages that are known, one of them wide', () => {
+    const known = [portrait(), portrait(), portrait(), wide(), portrait(), portrait(), portrait()];
+    const part = known.map((page) => (page.img_width > page.img_height ? page : unknown()));
+    for (let page = 1; page <= known.length; page++) {
+      expect(calculateForwardTarget(page, ctx(part))).toBe(
+        calculateForwardTarget(page, ctx(known))
+      );
+      expect(calculateBackwardTarget(page, ctx(part))).toBe(
+        calculateBackwardTarget(page, ctx(known))
+      );
+    }
+  });
+});

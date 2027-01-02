@@ -15,7 +15,7 @@ import { requestPersistentStorage } from '#lib/util/upload.js';
 import { sanitizeTitleSegment } from '#lib/util/sanitize-title.js';
 import { namingNoSpace } from './archive-scratch';
 import type { ProcessedVolume } from './types';
-import type { VolumeMetadata } from '#lib/types/index.js';
+import type { StreamMarker, VolumeMetadata } from '#lib/types/index.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 
@@ -70,6 +70,21 @@ export interface SavedVolumeData {
   metadata: VolumeMetadata;
   /** The pages array written to `volume_ocr` (`cumulativeChars` stripped). */
   ocrPages: unknown[];
+}
+
+/**
+ * After an install or a delete: the pages this device kept of the volume's page
+ * folder go. The folder in the cloud is not touched. Outside the transaction,
+ * and never a reason for the save or the delete to fail.
+ */
+async function dropPagesOf(stream: StreamMarker | undefined): Promise<void> {
+  if (!stream) return;
+  try {
+    const { dropStreamedPages } = await import('#lib/reader/pages/index.js');
+    await dropStreamedPages(stream.account_scope, stream.path);
+  } catch (error) {
+    console.warn('[Streaming] pages kept of a volume not dropped:', error);
+  }
 }
 
 /**
@@ -183,6 +198,7 @@ export async function saveVolume(
     ...(beforeWrite ? [db.series_metadata, db.series_index] : []),
     ...(replaceInstalled ? layerTables(db) : [])
   ];
+  let endedStream: StreamMarker | undefined;
   const saving = db.transaction('rw', tables, async () => {
     if (replaceInstalled) {
       const old = await db.volumes.get(canonicalVolumeUuid);
@@ -240,8 +256,9 @@ export async function saveVolume(
     }
 
     if (existingVolume) {
-      // `put` replaces the whole row, which is what clears `metadata_only`:
-      // a row written together with its files is installed by definition.
+      endedStream = existingVolume.stream;
+      // `put` replaces the whole row, which is what clears `metadata_only` and
+      // `stream`: a row written with its files is installed by definition.
       await db.volumes.put(volumeMetadata);
     } else {
       await db.volumes.add(volumeMetadata);
@@ -264,6 +281,8 @@ export async function saveVolume(
   } catch (error) {
     throw namingNoSpace(error); // from here: Dexie would wrap what its own promise throws
   }
+
+  await dropPagesOf(endedStream);
 
   // Import-time thumbnail generation can fail for some files.
   // Trigger best-effort background recovery so UI placeholders resolve
@@ -299,12 +318,19 @@ export async function saveVolume(
  * @param volumeUuid - The volume UUID whose files to remove
  */
 export async function removeVolumeFiles(volumeUuid: string): Promise<void> {
+  let endedStream: StreamMarker | undefined;
   // The volume's layers (both layer tables) stay — see deleteVolumeCompletely.
   await db.transaction('rw', [db.volumes, db.volume_ocr, db.volume_files], async () => {
+    endedStream = (await db.volumes.get(volumeUuid))?.stream;
     await db.volume_ocr.delete(volumeUuid);
     await db.volume_files.delete(volumeUuid);
-    await db.volumes.update(volumeUuid, { metadata_only: true });
+    // A marker says that the text is here; without it the listing alone decides.
+    await db.volumes.update(volumeUuid, {
+      metadata_only: true,
+      ...(endedStream ? { stream: undefined } : {})
+    });
   });
+  await dropPagesOf(endedStream);
 }
 
 /**
@@ -316,12 +342,22 @@ export async function removeVolumeFiles(volumeUuid: string): Promise<void> {
  * replaces an installed volume (`saveVolume`, `replaceInstalled`).
  *
  * @param volumeUuid - The volume UUID to delete
+ * @param when - Asked inside the transaction, with the row as it is now. False
+ *   deletes nothing: for a caller that decided on a row it read before, which an
+ *   install may have filled since.
  */
-export async function deleteVolumeCompletely(volumeUuid: string): Promise<void> {
+export async function deleteVolumeCompletely(
+  volumeUuid: string,
+  when?: (row: VolumeMetadata) => boolean
+): Promise<void> {
+  let endedStream: StreamMarker | undefined;
   await db.transaction(
     'rw',
     [db.volumes, db.volume_ocr, db.volume_files, ...layerTables(db)],
     async () => {
+      const row = await db.volumes.get(volumeUuid);
+      if (when && !(row && when(row))) return;
+      endedStream = row?.stream;
       await db.volumes.delete(volumeUuid);
       await db.volume_ocr.delete(volumeUuid);
       await db.volume_files.delete(volumeUuid);
@@ -332,4 +368,5 @@ export async function deleteVolumeCompletely(volumeUuid: string): Promise<void> 
       await deleteLayersOfVolume(db, volumeUuid);
     }
   );
+  await dropPagesOf(endedStream);
 }

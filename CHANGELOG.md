@@ -2,8 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Read straight from the cloud** — volumes stored as folders of pages open without a download
+- Keep streamed volumes on your device, or install them for offline reading
+- Back up volumes as folders of pages
+
 ### Fixed
 
+- Signing out stops backups that are still running
+- Fixed empty files left behind by failed writes to a local folder
 - Fixed small files failing to sync on some WebDAV servers
 - Fixed misplaced volume numbers and button icons with Migaku
 - Reading speed rounds up the extra minutes needed

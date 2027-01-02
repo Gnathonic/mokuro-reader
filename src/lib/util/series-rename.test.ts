@@ -214,7 +214,13 @@ describe('Series rename cloud propagation', () => {
     await expect(executeRenameSeries('Old Series', '', 'series-1')).rejects.toThrow();
   });
 
-  it.each(['CLOUD_ONLY_VOLUMES', 'UNCLEAR_OWNER', 'DUPLICATE_FILES'])(
+  it.each([
+    'CLOUD_ONLY_VOLUMES',
+    'UNCLEAR_OWNER',
+    'DUPLICATE_FILES',
+    'PAGE_FOLDER',
+    'LISTING_FAILED'
+  ])(
     'gives the reason of a refusal before the first write, and renames nothing (%s)',
     async (code) => {
       const { db } = await import('#lib/catalog/db.js');

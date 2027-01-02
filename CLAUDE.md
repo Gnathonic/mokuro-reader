@@ -76,6 +76,7 @@ Each entry: the file, then the code it governs, then what it holds.
 - `docs/agents/reading-history.md`: `src/lib/reading-history/**`, the reader timer, stats, position offers. Events, stats, long pauses, position across devices, devices, history sync.
 - `docs/agents/text-placement.md`: `reader/line-coords-layout.ts`, `line-grid.ts`, `TextBoxes.svelte`, `EditableBlock.svelte`. Line grid, pitch, rotation, original mode, the editor geometry.
 - `docs/agents/images-and-covers.md`: storing or showing an image Blob; `cover-service.ts`, thumbnails. Raster-only rule, the one cover installer.
+- `docs/agents/streaming.md`: `util/sync/page-folders.ts`, `library-access.ts`, `reader/pages/**`, `catalog/{open-volume,stream-store,stream-scope,page-folder-verdicts}.ts`, any `PageFolder` or `stream` marker. Page folders: recognition, listing, account scope, streamed volumes.
 - `docs/agents/environment-and-csp.md`: `.env*`, `vercel.json`, `src/lib/security/**`, adding a third-party host or script. Env vars, security headers, CSP phases.
 - `docs/agents/bunko-interop-testing.md`: `src/lib/interop/**`, test-hook guards, `interop.yml`. Contract fixtures, the rig driver, hermetic builds.
 

@@ -1,5 +1,6 @@
 import type {
   CloudFileMetadata,
+  PageFolder,
   ProviderType,
   SyncProvider
 } from '#lib/util/sync/provider-interface.js';
@@ -21,7 +22,9 @@ import { upsertManyFromSeriesFiles, type SeriesFileUpsert } from './store';
  *
  * It is a cache refresh, so it is deliberately timid:
  *
- * - Only folders that hold at least one `.cbz` count. An orphan `series.json`
+ * - Only folders that hold at least one volume count, a `.cbz` or a page
+ *   folder: it is where a page folder's uuid, counts and progress come from
+ *   before it was ever opened. An orphan `series.json`
  *   (a folder whose volumes were deleted, or a hand-made one) must never create
  *   a `series_metadata` record or an index for a series with no volumes — that
  *   would resurrect a deleted series in the catalog on every device.
@@ -55,20 +58,22 @@ function normalizeCloudPath(path: string): string {
 interface FolderListing {
   /** The folder name — the stored `series_title`, never derived from content. */
   title: string;
-  hasArchive: boolean;
+  /** An archive or a page folder is directly in it. */
+  hasVolume: boolean;
   sidecar?: CloudFileMetadata;
   /** The folder's own files (exactly one level deep), bucketed in the same pass. */
   files: CloudFileMetadata[];
 }
 
 /**
- * Group a listing into `<Series>/…` folders, noting whether each holds a `.cbz`
+ * Group a listing into `<Series>/…` folders, noting whether each holds a volume
  * and which `series.json` (the newest, when a provider's overwrite leaves more
  * than one cached) belongs to it. Only files exactly one level deep count: a
  * `series.json` nested deeper is not this folder's sidecar.
  */
 function collectFolders(
-  cloudFilesMap: Map<string, CloudFileMetadata[]>
+  cloudFilesMap: Map<string, CloudFileMetadata[]>,
+  pageFolders: Iterable<PageFolder>
 ): Map<string, FolderListing> {
   const folders = new Map<string, FolderListing>();
 
@@ -83,7 +88,7 @@ function collectFolders(
 
       let folder = folders.get(key);
       if (!folder) {
-        folder = { title, hasArchive: false, files: [] };
+        folder = { title, hasVolume: false, files: [] };
         folders.set(key, folder);
       }
       folder.files.push(file);
@@ -96,9 +101,14 @@ function collectFolders(
           folder.sidecar = file;
         }
       } else if (parts[1].toLowerCase().endsWith('.cbz')) {
-        folder.hasArchive = true;
+        folder.hasVolume = true;
       }
     }
+  }
+  for (const { path } of pageFolders) {
+    // Without a file beside its page folders a series has no sidecar to read.
+    const folder = folders.get(normalizeSeriesKey(path.split('/')[0]));
+    if (folder) folder.hasVolume = true;
   }
 
   return folders;
@@ -106,7 +116,7 @@ function collectFolders(
 
 /** A folder whose index is worth having: real volumes AND a sidecar to read. */
 function isIndexable(folder: FolderListing | undefined): boolean {
-  return !!folder?.sidecar && folder.hasArchive;
+  return !!folder?.sidecar && folder.hasVolume;
 }
 
 interface RefreshTask {
@@ -185,10 +195,11 @@ async function runPool<T>(
   await Promise.all(workers);
 }
 
-async function runRefresh(
-  cloudFilesMap: Map<string, CloudFileMetadata[]>,
-  providerType: ProviderType
-): Promise<void> {
+async function runRefresh({
+  cloudFilesMap,
+  providerType,
+  pageFolders
+}: RefreshRequest): Promise<void> {
   // An empty listing means "not fetched" as often as it means "empty cloud"
   // (a provider fetch failure logs and leaves the cache untouched). Cleaning up
   // against it would wipe every cached index on a flaky launch.
@@ -199,7 +210,7 @@ async function runRefresh(
   // between the fetch and this run invalidates every id and path in it.
   if (!provider || provider.type !== providerType) return;
 
-  const folders = collectFolders(cloudFilesMap);
+  const folders = collectFolders(cloudFilesMap, pageFolders);
   const cached = await listSeriesIndexes();
   const cachedByKey = new Map(cached.map((rec) => [rec.series_key, rec]));
 
@@ -285,6 +296,8 @@ interface RefreshRequest {
   cloudFilesMap: Map<string, CloudFileMetadata[]>;
   /** The provider the listing was captured from. */
   providerType: ProviderType;
+  /** The page folders of the same listing. */
+  pageFolders: readonly PageFolder[];
 }
 
 /** The run currently in flight, or `null`. */
@@ -306,19 +319,20 @@ let queued: RefreshRequest | null = null;
  */
 export function refreshSeriesIndexes(
   cloudFilesMap: Map<string, CloudFileMetadata[]>,
-  providerType: ProviderType
+  providerType: ProviderType,
+  pageFolders: readonly PageFolder[] = []
 ): Promise<void> {
   if (inFlight) {
-    queued = { cloudFilesMap, providerType };
+    queued = { cloudFilesMap, providerType, pageFolders };
     return inFlight;
   }
 
   inFlight = (async () => {
     try {
-      let current: RefreshRequest | null = { cloudFilesMap, providerType };
+      let current: RefreshRequest | null = { cloudFilesMap, providerType, pageFolders };
       while (current) {
         try {
-          await runRefresh(current.cloudFilesMap, current.providerType);
+          await runRefresh(current);
         } catch (error) {
           console.warn('[series-index-sync] refresh failed:', error);
         }

@@ -271,6 +271,22 @@ describe('VolumeItem list row resolves its own cloud cover', () => {
     expect(coverBox(container)?.getAttribute('src')).toBe('blob:cover.webp');
   });
 
+  it('keeps the cover of a page folder once the volume has a stored row', async () => {
+    const path = 'Dr Stone/Volume 03';
+    await putCloudCovers([cachedCover({ path })]);
+    const listed = cloudVolume({
+      isPlaceholder: false,
+      metadata_only: true,
+      cloudPath: undefined,
+      cloudPageFolder: { provider: 'webdav', folderId: path, path }
+    });
+    publishCatalogVolumes({ [listed.volume_uuid]: { ...listed, cloudPageFolder: undefined } });
+
+    const { container } = render(VolumeItem, { props: { volume: listed, variant: 'list' } });
+    await settle();
+    expect(coverBox(container)?.getAttribute('src')).toBe('blob:cover.webp');
+  });
+
   it('shows the honest "Cover" box when nothing is cached for its path', async () => {
     const { container } = render(VolumeItem, {
       props: { volume: cloudVolume(), variant: 'list' }

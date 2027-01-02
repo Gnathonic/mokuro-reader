@@ -27,6 +27,12 @@ const { routeParams, catalogVolumes } = vi.hoisted(() => {
   };
 });
 
+/** What was read, by uuid. */
+const read = vi.hoisted(() => ({
+  pages: {} as Record<string, number>,
+  records: {} as Record<string, unknown>
+}));
+
 function emptyStore<T>(value: T) {
   return {
     subscribe(fn: (v: T) => void) {
@@ -38,8 +44,8 @@ function emptyStore<T>(value: T) {
 
 vi.mock('#lib/settings/index.js', () => ({
   deleteVolume: vi.fn(),
-  progress: emptyStore<Record<string, number>>({}),
-  volumes: emptyStore<Record<string, unknown>>({}),
+  progress: emptyStore(read.pages),
+  volumes: emptyStore(read.records),
   settings: emptyStore({}),
   markVolumeAsComplete: vi.fn(),
   markVolumeAsUnread: vi.fn()
@@ -655,6 +661,31 @@ describe('VolumeItem completion', () => {
 
     expect(container.querySelector('[title="Mark as read"]')).not.toBeNull();
     expect(container.querySelector('[title="Mark as unread"]')).toBeNull();
+  });
+
+  const cloudPageFolder = { provider: 'webdav' as const, folderId: 'f', path: 'S/Vol 1' };
+  const streamed = { metadata_only: true as const, cloudPageFolder };
+  it.each([
+    ['streamed', streamed],
+    ['installed', {}]
+  ])('%s: the last two pages are its end, an earlier one only by the flag', (_what, more) => {
+    for (const [progress, completed, shown, finished] of [
+      [7, false, '7 / 7', true],
+      [6, false, '7 / 7', true],
+      [5, true, '5 / 7', true],
+      [5, false, '5 / 7', false]
+    ] as const) {
+      read.pages['uuid-1'] = progress;
+      read.records['uuid-1'] = { progress, completed };
+      const { container, unmount } = render(VolumeItem, {
+        props: { volume: volume({ page_count: 7, ...more }), variant: 'list' }
+      });
+      expect(container.textContent).toContain(shown);
+      expect(!!container.querySelector('[title="Mark as unread"]')).toBe(finished);
+      unmount();
+    }
+    delete read.pages['uuid-1'];
+    delete read.records['uuid-1'];
   });
 });
 

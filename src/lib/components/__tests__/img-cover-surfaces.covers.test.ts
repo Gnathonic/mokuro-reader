@@ -320,3 +320,42 @@ describe('CatalogListItem resolves its own cloud cover', () => {
     expect(_heldCoverCountForTests()).toBe(0);
   });
 });
+
+describe('a volume that is only a page folder', () => {
+  const PATH = 'Dr Stone/Volume 01';
+  const listed = cloudVolume({
+    cloudPath: undefined,
+    cloudPageFolder: { provider: 'webdav', folderId: PATH, path: PATH }
+  });
+
+  it('has its cover under the path of its folder', async () => {
+    await putCloudCovers([cachedCover({ path: PATH })]);
+    const { container } = render(PlaceholderThumbnail, { props: { volume: listed } });
+    await settle();
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:cover.webp');
+  });
+
+  it('keeps it once it has a stored row, which never names the folder', async () => {
+    await putCloudCovers([cachedCover({ path: PATH })]);
+    const row = { ...listed, isPlaceholder: false, metadata_only: true as const };
+    publishCatalogVolumes({ [row.volume_uuid]: { ...row, cloudPageFolder: undefined } });
+    const { container } = render(CatalogListItem, { props: { volumes: [row] } });
+    await settle();
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:cover.webp');
+  });
+
+  it('a stored marker that the catalog dropped names no cover', async () => {
+    await putCloudCovers([cachedCover({ path: PATH })]);
+    const joined = {
+      ...listed,
+      isPlaceholder: false,
+      metadata_only: true as const,
+      cloudPageFolder: undefined
+    };
+    const stream = { account_scope: 'webdav:other', provider: 'webdav' as const, path: PATH };
+    publishCatalogVolumes({ [joined.volume_uuid]: { ...joined, stream } });
+    const { container } = render(CatalogListItem, { props: { volumes: [joined] } });
+    await settle();
+    expect(container.querySelector('img')).toBeNull();
+  });
+});

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { cancelProviderUploads, registerUploadCanceller } from './upload-cancellation';
+import {
+  cancelProviderUploads,
+  cancelUploadsAtSignOut,
+  registerUploadCanceller
+} from './upload-cancellation';
 
 describe('cancelProviderUploads', () => {
   it('runs every registered canceller with the provider and reason, and waits for them', async () => {
@@ -42,5 +46,22 @@ describe('cancelProviderUploads', () => {
     await cancelProviderUploads('mega');
 
     expect(canceller).not.toHaveBeenCalled();
+  });
+});
+
+describe('cancelUploadsAtSignOut', () => {
+  it('runs only the cancellers that asked for every sign-out', async () => {
+    const [every, own] = [vi.fn(), vi.fn()];
+    const offs = [
+      registerUploadCanceller(every, { atEverySignOut: true }),
+      registerUploadCanceller(own)
+    ];
+    await cancelUploadsAtSignOut('webdav');
+    expect(every).toHaveBeenCalledWith('webdav', expect.any(String));
+    expect(own).not.toHaveBeenCalled();
+    await cancelProviderUploads('mega');
+    expect(every).toHaveBeenCalledTimes(2);
+    expect(own).toHaveBeenCalledOnce();
+    offs.forEach((off) => off());
   });
 });

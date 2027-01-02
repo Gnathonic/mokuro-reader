@@ -1,5 +1,5 @@
 import type { VolumeMetadata } from '#lib/types/index.js';
-import { isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
+import { isStreamable, isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
 import { isArchiveSize } from '#lib/metadata/series-file.js';
 import type { ProviderType } from './sync/provider-interface';
 
@@ -95,6 +95,22 @@ export function getCloudSize(volume: VolumeMetadata): number | null {
 }
 
 /**
+ * `<Series>/<Volume>` as the cloud spells it, from the archive or else the page
+ * folder: the stem the volume's `.mokuro`, cover and layers are listed under.
+ */
+export function cloudBasePath(volume: VolumeMetadata): string | null {
+  if (!needsDownload(volume)) return null;
+  if (volume.cloudPath) return volume.cloudPath.replace(/\.cbz$/i, '');
+  return volume.cloudPageFolder?.path ?? volume.stream?.path ?? null;
+}
+
+/** What an install would fetch. The archive wins: one request instead of one per page. */
+export function downloadSourceOf(volume: VolumeMetadata): 'archive' | 'folder' | null {
+  if (getCloudFileId(volume)) return 'archive';
+  return isStreamable(volume) ? 'folder' : null;
+}
+
+/**
  * How big this volume's `.cbz` is, in bytes, or null when nobody has measured it.
  *
  * Two sources, in order: the CURRENT cloud listing (`cloudSize`, decorated onto
@@ -170,8 +186,9 @@ export function hasCloudMetadata(volume: VolumeMetadata): boolean {
  * A metadata-only row whose cloud copy is gone, or lives on a provider that is
  * not connected right now, fails this check: its row, thumbnail and history stay
  * in the database for the stats views, but it gets no card — a card would offer
- * a download from a provider that does not have it.
+ * a download from a provider that does not have it. A volume with a page folder
+ * qualifies without an archive: it opens from there.
  */
 export function isCatalogVisible(volume: VolumeMetadata): boolean {
-  return isVolumeInstalled(volume) || hasCloudMetadata(volume);
+  return isVolumeInstalled(volume) || hasCloudMetadata(volume) || isStreamable(volume);
 }

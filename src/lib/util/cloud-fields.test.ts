@@ -8,7 +8,9 @@ import {
   migrateToCloudFormat,
   createCloudFields,
   hasCloudMetadata,
-  isCatalogVisible
+  isCatalogVisible,
+  cloudBasePath,
+  downloadSourceOf
 } from './cloud-fields';
 import type { VolumeMetadata } from '#lib/types/index.js';
 
@@ -359,5 +361,36 @@ describe('isCatalogVisible', () => {
     // A remembered size is a fact about a file nobody can currently reach.
     const volume = createVolume({ metadata_only: true, archive_size: 1234567 });
     expect(isCatalogVisible(volume)).toBe(false);
+  });
+});
+
+describe('page folders', () => {
+  const pageFolder = { provider: 'webdav' as const, folderId: 'S/Vol 1', path: 'S/Vol 1' };
+  const stream = { account_scope: 'webdav:a', provider: 'webdav' as const, path: 'S/vol 1' };
+  const row = (fields: Partial<VolumeMetadata>) =>
+    ({ isPlaceholder: true, ...fields }) as VolumeMetadata;
+
+  it('cloudBasePath: the archive names the volume, then the folder, then the marker', () => {
+    const archive = { cloudPath: 'S/VOL 1.CBZ' };
+    expect(cloudBasePath(row({ ...archive, cloudPageFolder: pageFolder }))).toBe('S/VOL 1');
+    expect(cloudBasePath(row({ cloudPageFolder: pageFolder, stream }))).toBe('S/Vol 1');
+    expect(cloudBasePath(row({ stream }))).toBe('S/vol 1');
+    expect(cloudBasePath(row({}))).toBeNull();
+    expect(cloudBasePath(row({ isPlaceholder: undefined, ...archive }))).toBeNull();
+  });
+
+  it('downloadSourceOf: the archive is preferred', () => {
+    expect(downloadSourceOf(row({ cloudFileId: 'x', cloudPageFolder: pageFolder }))).toBe(
+      'archive'
+    );
+    expect(downloadSourceOf(row({ driveFileId: 'x' }))).toBe('archive');
+    expect(downloadSourceOf(row({ cloudPageFolder: pageFolder }))).toBe('folder');
+    expect(downloadSourceOf(row({}))).toBeNull();
+    expect(downloadSourceOf(row({ isPlaceholder: undefined, stream }))).toBeNull();
+  });
+
+  it('isCatalogVisible: a page folder needs no archive', () => {
+    expect(isCatalogVisible(row({ cloudPageFolder: pageFolder }))).toBe(true);
+    expect(isCatalogVisible(row({}))).toBe(false);
   });
 });

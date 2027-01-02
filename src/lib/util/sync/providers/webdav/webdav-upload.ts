@@ -88,7 +88,7 @@ export class WebdavUploadError extends Error {
   /** One human sentence: the server's, or ours. */
   readonly detail: string;
   readonly retryable: boolean;
-  /** A 503's short `Retry-After`, in ms (`retryAfterDelayMs`): the server did not apply the PUT. */
+  /** A 503's or 429's short `Retry-After`, in ms (`retryAfterDelayMs`): the server did not apply the PUT. */
   readonly retryAfterMs?: number;
 
   constructor(
@@ -220,7 +220,7 @@ export interface UploadRetryInfo {
 /**
  * Run `attempt` until it settles, retrying only a `WebdavUploadError` that is
  * `retryable` (network, timeout, 5xx but 507, a server `retry: true`, a size
- * mismatch), with backoff — or, for a 503 that named a short wait, after that
+ * mismatch), with backoff — or, for a refusal that named a short wait, after that
  * wait instead of the step's (at most `RETRY_AFTER_MAX_RETRIES` times). Anything else — a refusal the server means, or
  * an error nobody classified — rejects at once. The last error is the one thrown.
  */

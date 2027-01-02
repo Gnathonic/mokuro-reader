@@ -38,6 +38,7 @@ import {
 } from '../graph-client';
 import { ProviderError } from '../../../provider-interface';
 import { oneDriveStorageFullError } from '../graph-errors';
+import { onedriveTokenManager } from '../token-manager';
 
 describe('OneDriveProvider.listCloudVolumes', () => {
   let provider: OneDriveProvider;
@@ -120,6 +121,36 @@ describe('folder creation coalescing', () => {
     const provider = new OneDriveProvider();
     await expect(provider.prepareUploadTarget('Series')).resolves.not.toThrow();
   });
+});
+
+describe('an upload while another account signs in', () => {
+  it.each(['Series/Vol 1.cbz', 'volume-data.json'])(
+    'goes as a whole into the account it began in (%s)',
+    async (path) => {
+      vi.clearAllMocks();
+      const requests: string[] = [];
+      vi.mocked(getItemByPath).mockImplementation(async (token) => (requests.push(token), null));
+      vi.mocked(createFolder).mockImplementation(async (token, _parent, name) => {
+        requests.push(token);
+        return { id: name, name, folder: {} };
+      });
+      const provider = new OneDriveProvider();
+      const upload = vi.fn(async (request: { credentials: Record<string, unknown> }) => {
+        requests.push(String(request.credentials.accessToken));
+        return { fileId: 'f' };
+      });
+      (provider as unknown as { cloudCore: unknown }).cloudCore = { uploadFile: upload };
+      const token = vi.mocked(onedriveTokenManager.getAccessToken);
+      token.mockResolvedValue('NEW').mockResolvedValueOnce('OLD');
+      try {
+        await provider.uploadFile(path, new Blob(['x']));
+      } finally {
+        token.mockReset().mockResolvedValue('TOKEN');
+      }
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(new Set(requests)).toEqual(new Set(['OLD']));
+    }
+  );
 });
 
 describe('removeDirectoryIfEmpty', () => {

@@ -63,6 +63,14 @@ OCR text boxes own their gestures (see `gesture-target.ts`):
   **dismissal** — it must not toggle the overlay
   (`TapDiscriminator.noteTextBoxInteraction`).
 
+### Controls on a page keep their click (role 'interactive')
+
+A streamed page that is not here has a button in its place ("Try again", "Sign in").
+The scroll surfaces capture the pointer on press, which would send the click to the
+surface instead, so `suppressPan` is true for role 'interactive' there, for every
+pointer type. The paged surface captures only past the pan threshold and needs no rule.
+The button stops Space and Enter from reaching the window, where they turn the page.
+
 ### The edit overlay owns its blocks (`.editBlock`, role 'editor')
 
 In OCR edit mode (`EditOverlay.svelte`) every block renders as an

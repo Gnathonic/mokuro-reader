@@ -1,4 +1,4 @@
-import type { ProviderType } from '#lib/util/sync/provider-interface.js';
+import type { PageFile, PageFolder, ProviderType } from '#lib/util/sync/provider-interface.js';
 
 export type Block = {
   box: number[];
@@ -131,6 +131,20 @@ export interface VolumeMetadata {
    */
   metadata_only?: true;
 
+  /**
+   * This volume was opened from its page folder, and streams again from there.
+   * Only on `metadata_only` rows; an install drops it. The marker of another
+   * account, or of a folder that is gone, does not count: ask `streamOf`
+   * (`$lib/catalog/stream-scope`), never this field. Not indexed.
+   */
+  stream?: StreamMarker;
+
+  /**
+   * The page folder the ACTIVE listing holds for this volume. Set by the
+   * listing join on its in-memory copy, never stored. See `isStreamable`.
+   */
+  cloudPageFolder?: PageFolder;
+
   // Generic cloud storage fields (new multi-provider format)
   cloudProvider?: ProviderType;
   cloudFileId?: string;
@@ -194,6 +208,66 @@ export interface VolumeMetadata {
    */
   cover_size?: number;
   cover_modified?: number;
+}
+
+/** Where a streamed volume streams from (`VolumeMetadata.stream`). */
+export interface StreamMarker {
+  /** `streamScopeOf(provider)`, never the status scope. */
+  account_scope: string;
+  provider: ProviderType;
+  /** `<Series>/<Volume>`, spelled as the provider spells it. */
+  path: string;
+}
+
+/** What a look found: a page folder, or a folder of archives. "No image" is never stored. */
+export type PageFolderVerdict = 'pages' | 'nested';
+
+/** `page_folders`: the verdict of one look. Never written for Local Folder. */
+export interface PageFolderRow {
+  account_scope: string;
+  path: string;
+  /** `PageFolder.stamp` when it was looked at. */
+  stamp?: string;
+  verdict: PageFolderVerdict;
+  /** ms epoch */
+  looked_at: number;
+}
+
+/** `page_locations`: where the pages of one page folder live. */
+export interface PageLocationsRow {
+  account_scope: string;
+  path: string;
+  folder_id: string;
+  provider: ProviderType;
+  /** ms epoch */
+  listed_at: number;
+  /** In reading order (`pagesOf`). */
+  pages: PageFile[];
+}
+
+/** One page whose bytes are in Cache Storage. */
+export interface CachedPage {
+  /** Its opaque Cache Storage key. */
+  key: string;
+  size: number;
+  /** The date the LISTING gave when the bytes were fetched. */
+  modified?: string;
+  revision?: string;
+  /** ms epoch */
+  cached_at: number;
+}
+
+/** `page_cache`: which pages of one volume are kept here. The bytes are not in the database. */
+export interface PageCacheRow {
+  account_scope: string;
+  path: string;
+  bytes: number;
+  /** ms epoch; indexed */
+  last_opened_at: number;
+  /** ms epoch; an install in progress protects the pages for 24 hours. */
+  installing_at?: number;
+  /** By `PageFile.name`. */
+  pages: Record<string, CachedPage>;
 }
 
 // v3 table: volume_ocr

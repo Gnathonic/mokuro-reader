@@ -120,6 +120,7 @@ import { unifiedCloudManager } from './unified-cloud-manager';
 function makeBlindProvider() {
   return {
     type: 'webdav' as const,
+    getStatus: () => ({}),
     blindUploadFile: vi.fn(async (path: string) => ({ fileId: `id-${path}` })),
     uploadFile: vi.fn(async (path: string) => ({ fileId: `id-${path}` }))
   };
