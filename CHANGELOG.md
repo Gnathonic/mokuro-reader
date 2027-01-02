@@ -1,5 +1,45 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed small files failing to sync on some WebDAV servers
+- Fixed misplaced volume numbers and button icons with Migaku
+- Reading speed rounds up the extra minutes needed
+- "Restart series" keeps finished volumes in your goals and stats
+- Fixed covers failing to load after editing a volume in Safari
+- Uploads that MEGA refuses now show an error
+- Fixed extra OCR layers from interrupted renames to titles like "Vol 1.5"
+- Fixed renames and deletions affecting similarly named cloud backups
+- Replacing a WebDAV backup keeps the volume's text and cover
+- Fixed finish dates after quick lookups and "Jump to the end"
+- Fixed sync undoing "Mark as unread" and re-reads
+- Fixed downloads and uploads getting stuck after app updates
+- Fixed empty volumes reappearing after deleting or renaming a series
+- You stay on your page when a deletion finishes
+
+## [1.12.4] - 2027-01-01
+
+### Changed
+
+- Deleted series go to the trash on Google Drive and MEGA
+- Checkboxes in delete dialogs start unchecked
+- Failed imports and downloads now say why
+
+### Fixed
+
+- Fixed new devices resetting your Mobile and Desktop settings
+- Fixed sync overwriting cloud data before the library loaded
+- Fixed duplicate MEGA folders and uploads landing in the Rubbish Bin
+- Fixed volumes with missing pages being imported or replacing cloud backups
+- Finished volumes stay finished across devices (#304, @kos-mos-cow-bunkle)
+- "Unread first" puts unread volumes ahead of finished ones
+- Continuous scroll marks volumes finished on the last two pages
+- Fixed character counts after changing a volume's page (#224)
+- Fixed black covers and Anki images in some Firefox-based browsers (#422, @BalderSKY)
+- Escape in the OCR editor keeps you in the reader
+
 ## [1.12.3] - 2026-12-23
 
 ### Fixed

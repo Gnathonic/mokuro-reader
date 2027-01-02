@@ -36,7 +36,9 @@ export function isUsableStamp(stamp: string | undefined, now: number): stamp is 
 
 /**
  * Every DATED completion of a volume: the current pass, plus each archived pass
- * from "restart series" that finished and kept its date.
+ * from "restart series" that kept a date. The date alone decides, as for the
+ * current pass: a volume restarted in the middle of a re-read has the date of
+ * its earlier finish on a pass that is not `completed`. An un-read clears it.
  *
  * Goal counting reads this, so a series read twice in a year counts twice —
  * once per pass, each in the period it was actually finished in. It never reads
@@ -46,7 +48,7 @@ export function completionEventsFor(volumeData: VolumeData, now: number): string
   const events: string[] = [];
 
   for (const archived of volumeData.archivedReads) {
-    if (archived.completed && isUsableStamp(archived.completedAt, now)) {
+    if (isUsableStamp(archived.completedAt, now)) {
       events.push(archived.completedAt);
     }
   }

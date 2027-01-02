@@ -444,7 +444,13 @@
   // The dialog itself lives in $lib/catalog/series-delete so the catalog's hover +
   // Delete shortcut raises exactly this one, checkboxes and all.
   function onDelete() {
-    void promptSeriesRemoval(manga, { onRemoved: () => nav.toCatalog() });
+    const askedFrom = window.location.hash;
+    void promptSeriesRemoval(manga, {
+      // Whoever has moved on while the removal ran stays where they are.
+      onRemoved: () => {
+        if (window.location.hash === askedFrom) nav.toCatalog();
+      }
+    });
   }
 
   async function onExtract() {
@@ -774,7 +780,7 @@
             </h4>
             <Button size="xs" color="red" onclick={cleanCloudDuplicates}>
               <TrashBinSolid class="me-1 h-3 w-3" />
-              Clean Duplicates
+              <span>Clean Duplicates</span>
             </Button>
           </div>
         {/if}
@@ -794,7 +800,7 @@
             {#if hasAnyProvider}
               <Button size="xs" color="blue" onclick={downloadAllPlaceholders}>
                 <DownloadSolid class="me-1 h-3 w-3" />
-                Download all
+                <span>Download all</span>
               </Button>
             {/if}
           </div>
@@ -835,7 +841,7 @@
             {#if hasAnyProvider}
               <Button size="xs" color="blue" onclick={downloadAllPlaceholders}>
                 <DownloadSolid class="me-1 h-3 w-3" />
-                Download all
+                <span>Download all</span>
               </Button>
             {/if}
           </div>

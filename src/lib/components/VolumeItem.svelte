@@ -530,6 +530,7 @@
         ? `Forget ${volName}? Its stats, progress and cover will be deleted.`
         : `Remove ${volName} from this device? Stats, progress and cover are kept.`,
       async (forget = false, deleteCloud = false) => {
+        const askedFrom = window.location.hash;
         // Delete from cloud if checkbox checked (archive + sidecars). Before the
         // local rows go: the cloud delete only takes the OCR layer files this
         // device's layer rows vouch for, and the local removal drops those rows.
@@ -566,11 +567,8 @@
           .equals(volume.series_uuid)
           .count();
 
-        if (remainingVolumes > 0 && $routeParams.manga) {
-          nav.toSeries($routeParams.manga);
-        } else {
-          nav.toCatalog();
-        }
+        // A cloud delete can take a while: whoever has moved on stays where they are.
+        if (remainingVolumes === 0 && window.location.hash === askedFrom) nav.toCatalog();
       },
       undefined,
       alreadyRemoved
@@ -835,23 +833,23 @@
               {#if browserOcrProgress}
                 <Badge color="primary" class="text-xs">
                   <Spinner size="4" class="me-1 inline h-3 w-3" />
-                  {browserOcrBadgeText}
+                  <span>{browserOcrBadgeText}</span>
                 </Badge>
               {:else if isIncompleteOcr}
                 <Badge color="yellow" class="text-xs">
                   <LanguageOutline class="me-1 inline h-3 w-3" />
-                  OCR Incomplete
+                  <span>OCR Incomplete</span>
                 </Badge>
               {:else if isImageOnly}
                 <Badge color="blue" class="text-xs">
                   <ImageOutline class="me-1 inline h-3 w-3" />
-                  Image Only
+                  <span>Image Only</span>
                 </Badge>
               {/if}
               {#if missingPages}
                 <Badge color="yellow" class="text-xs">
                   <ExclamationCircleOutline class="me-1 inline h-3 w-3" />
-                  Missing {missingPages} page{missingPages > 1 ? 's' : ''}
+                  <span>Missing {missingPages} page{missingPages > 1 ? 's' : ''}</span>
                 </Badge>
               {/if}
               {#if isNotInstalled}
@@ -898,7 +896,7 @@
               {:else if downloadFileId}
                 <Button color="blue" onclick={onDownloadClicked}>
                   <DownloadSolid class="me-2 h-4 w-4" />
-                  Download
+                  <span>Download</span>
                 </Button>
               {/if}
             {:else}
@@ -1088,13 +1086,15 @@
         </DropdownItem>
       </Dropdown>
 
+      <!-- `block`, never `flex`: Migaku takes a link with any display but block for
+           inline text, and then pours the name and the figures below into one line. -->
       <a
         href="#/reader/{$routeParams.manga}/{volume_uuid}"
         onclick={(e) => {
           e.preventDefault();
           onOpenClicked();
         }}
-        class="flex flex-col gap-2"
+        class="block space-y-2"
       >
         <div class="relative flex items-center justify-center sm:h-[350px] sm:w-[250px]">
           {#if thumbnailUrl}
@@ -1167,23 +1167,23 @@
           {#if browserOcrProgress}
             <Badge color="primary" class="w-fit text-xs">
               <Spinner size="4" class="me-1 inline h-3 w-3" />
-              {browserOcrBadgeText}
+              <span>{browserOcrBadgeText}</span>
             </Badge>
           {:else if isIncompleteOcr}
             <Badge color="yellow" class="w-fit text-xs">
               <LanguageOutline class="me-1 inline h-3 w-3" />
-              OCR Incomplete
+              <span>OCR Incomplete</span>
             </Badge>
           {:else if isImageOnly}
             <Badge color="blue" class="w-fit text-xs">
               <ImageOutline class="me-1 inline h-3 w-3" />
-              Image Only
+              <span>Image Only</span>
             </Badge>
           {/if}
           {#if missingPages}
             <Badge color="yellow" class="w-fit text-xs">
               <ExclamationCircleOutline class="me-1 inline h-3 w-3" />
-              Missing {missingPages} page{missingPages > 1 ? 's' : ''}
+              <span>Missing {missingPages} page{missingPages > 1 ? 's' : ''}</span>
             </Badge>
           {/if}
           {#if isNotInstalled}

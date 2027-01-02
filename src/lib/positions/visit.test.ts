@@ -82,6 +82,8 @@ interface ViewOptions {
   last?: number;
   /** The position the reader reports (default: the first page). */
   progress?: number;
+  /** The volume's last page. */
+  end?: number;
 }
 
 async function show(page: number, after = 0, options: ViewOptions = {}) {
@@ -89,7 +91,11 @@ async function show(page: number, after = 0, options: ViewOptions = {}) {
 }
 
 /** The turn alone: the ended view's event not landed yet. */
-async function turn(page: number, after = 0, { last = page, progress = page }: ViewOptions = {}) {
+async function turn(
+  page: number,
+  after = 0,
+  { last = page, progress = page, end = LAST_PAGE }: ViewOptions = {}
+) {
   clock += after;
   vi.setSystemTime(clock);
   const ended = open;
@@ -107,7 +113,7 @@ async function turn(page: number, after = 0, { last = page, progress = page }: V
     },
     since: clock
   });
-  updateProgress('v', progress, progress * 300, progress === LAST_PAGE);
+  updateProgress('v', progress, progress * 300, progress === end);
   await flush();
   return ended && pageEvent(ended.page, ended.since, clock - ended.since, ended.last);
 }
@@ -599,6 +605,83 @@ describe('look-up visits (live)', () => {
       await show(40, QUICK);
       mergeIn(finish);
       expect(record()).toMatchObject({ progress: 40, completed: true, completedAt: EARLIER });
+    });
+
+    it('nor does the second peek in a volume never read here', async () => {
+      const finish = elsewhere(() => updateProgress('v', LAST_PAGE, 60_000, true));
+      initializeVolume('v');
+      startVisit('v', clock);
+      await show(1);
+      await show(2, READ);
+      await show(1, QUICK);
+      expect(record().lastProgressUpdate).toBe(new Date(0).toISOString());
+      await show(2, READ);
+      noteUploaded('v', Date.parse(record().lastProgressUpdate));
+      await show(1, QUICK);
+      mergeIn(finish);
+      expect(record()).toMatchObject({ progress: 0, completed: true, completedAt: EARLIER });
+    });
+
+    it.each(['before', 'after'])(
+      'nor does a peek at the end that never went up, %s one that did',
+      async (when) => {
+        const finish = elsewhere(() => updateProgress('v', LAST_PAGE, 60_000, true));
+        setRecord(40);
+        startVisit('v', clock);
+        await show(40);
+        if (when === 'before') {
+          await show(LAST_PAGE, QUICK);
+          await show(40, QUICK);
+        }
+        await show(41, READ);
+        noteUploaded('v', Date.parse(record().lastProgressUpdate));
+        if (when === 'after') await show(LAST_PAGE, QUICK);
+        await show(40, QUICK);
+        mergeIn(finish);
+        expect(record()).toMatchObject({ progress: 40, completed: true, completedAt: EARLIER });
+      }
+    );
+
+    it('but the finish that went up goes, also where the visit made another one since', async () => {
+      const end = 8;
+      setRecord(1);
+      startVisit('v', clock);
+      await show(1, 0, { end });
+      await show(8, READ, { end });
+      const peek = new VolumeData(record());
+      noteUploaded('v', Date.parse(peek.lastProgressUpdate));
+      for (const page of [2, 3]) await show(page, QUICK, { end });
+      for (const page of [4, 5]) await show(page, READ, { end });
+      await show(6, QUICK, { end });
+      await show(8, QUICK, { end });
+      expect(record().completedAt).not.toBe(peek.completedAt);
+      await show(1, QUICK, { end });
+      mergeIn(peek);
+      expect(record()).toMatchObject({ progress: 1, completed: false });
+    });
+
+    it('and a finish known from a position alone is put back as it was', async () => {
+      setRecord(40);
+      jumpToPosition('v', LAST_PAGE, 60_000, true, Date.parse(EARLIER), LAST_PAGE);
+      const guessed = record();
+      startVisit('v', clock);
+      await show(LAST_PAGE);
+      await show(90, READ);
+      await show(LAST_PAGE, QUICK);
+      expect(record()).toEqual(guessed);
+    });
+
+    it('and an un-read that arrives stays, not the finish the visit guessed', async () => {
+      setRecord(40);
+      const unread = elsewhere(() => markVolumeAsUnread('v'));
+      startVisit('v', clock);
+      await show(40);
+      jumpToPosition('v', LAST_PAGE, 60_000, true, Date.parse(EARLIER) + 60_000, LAST_PAGE);
+      mergeIn(unread);
+      expect(record()).toMatchObject({ completed: true, finishClearedAt: EARLIER });
+      await show(LAST_PAGE, QUICK);
+      await show(40, QUICK);
+      expect(record()).toMatchObject({ progress: 40, completed: false, finishClearedAt: EARLIER });
     });
   });
 });
