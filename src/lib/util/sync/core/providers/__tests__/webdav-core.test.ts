@@ -12,7 +12,10 @@ vi.mock('#lib/util/sync/providers/webdav/webdav-upload.js', async (importOrigina
 });
 const davClient = vi.hoisted(() => ({
   exists: vi.fn(async () => false),
-  deleteFile: vi.fn(async () => {})
+  deleteFile: vi.fn(async () => {}),
+  getHeaders: () => ({ Authorization: 'Bearer old' }),
+  setHeaders: vi.fn(),
+  customRequest: vi.fn(async (..._args: unknown[]) => new Response(null, { status: 200 }))
 }));
 vi.mock('webdav', () => ({
   AuthType: { Password: 'password', None: 'none' },
@@ -103,6 +106,7 @@ describe('webdavCore.uploadFile delete-before-PUT', () => {
   beforeEach(() => {
     davClient.exists.mockReset().mockResolvedValue(true);
     davClient.deleteFile.mockReset().mockResolvedValue(undefined);
+    davClient.customRequest.mockReset().mockResolvedValue(new Response(null, { status: 200 }));
     uploadFileWithClient.mockResolvedValue({ path: '/mokuro-reader/S/V.cbz' });
   });
 
@@ -131,7 +135,71 @@ describe('webdavCore.uploadFile delete-before-PUT', () => {
     expect(deleteOrder).toBeLessThan(putOrder);
   });
 
+  const upload = (filename = 'V.cbz') =>
+    webdavCore.uploadFile({ seriesTitle: 'S', filename, blob: new Blob(['x']), credentials });
+
+  it('says so when an archive was deleted first: its sidecars may be gone with it', async () => {
+    await expect(upload()).resolves.toEqual({
+      fileId: '/mokuro-reader/S/V.cbz',
+      replacedByDelete: true
+    });
+    // Also when the DELETE's answer never came: it may have been applied.
+    davClient.deleteFile.mockRejectedValueOnce(new Error('network'));
+    await expect(upload()).resolves.toMatchObject({ replacedByDelete: true });
+  });
+
+  it('does not say so for a new archive or a sidecar', async () => {
+    davClient.exists.mockResolvedValueOnce(false);
+    expect(await upload()).not.toHaveProperty('replacedByDelete');
+    expect(await upload('V.mokuro')).not.toHaveProperty('replacedByDelete');
+    expect(davClient.deleteFile).toHaveBeenCalledTimes(1);
+    expect(davClient.customRequest).not.toHaveBeenCalled();
+  });
+
+  it('asks before deleting an archive, and leaves it when the server verifies its PUTs', async () => {
+    davClient.customRequest.mockResolvedValueOnce(
+      new Response(null, { status: 200, headers: { 'X-Mokuro-Put': 'verified' } })
+    );
+    expect(await upload()).not.toHaveProperty('replacedByDelete');
+    expect(davClient.customRequest).toHaveBeenCalledWith('/mokuro-reader/S/V.cbz', {
+      method: 'OPTIONS'
+    });
+    expect(davClient.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('deletes as before when that question fails', async () => {
+    davClient.customRequest.mockRejectedValueOnce(new Error('network'));
+    await expect(upload()).resolves.toMatchObject({ replacedByDelete: true });
+    expect(davClient.deleteFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('still says so when the token had to be replaced after the delete', async () => {
+    davClient.exists.mockResolvedValueOnce(true).mockResolvedValue(false);
+    uploadFileWithClient.mockReset();
+    uploadFileWithClient
+      .mockRejectedValueOnce(
+        new WebdavUploadError('WebDAV upload failed: 401', {
+          status: 401,
+          reason: 'unauthorized',
+          detail: '',
+          retryable: false
+        })
+      )
+      .mockResolvedValueOnce({ path: '/mokuro-reader/S/V.cbz' });
+    await expect(
+      webdavCore.uploadFile({
+        seriesTitle: 'S',
+        filename: 'V.cbz',
+        blob: new Blob(['x']),
+        credentials: { webdavUrl: 'https://bunko.example/dav', webdavToken: 'old' },
+        refreshAuth: async () => ({ webdavUrl: 'https://bunko.example/dav', webdavToken: 'new' })
+      })
+    ).resolves.toMatchObject({ replacedByDelete: true });
+    expect(davClient.deleteFile).toHaveBeenCalledTimes(1);
+  });
+
   it('reports a PUT response that says the server stages and verifies', async () => {
+    davClient.exists.mockResolvedValue(false);
     uploadFileWithClient.mockResolvedValue({ path: '/mokuro-reader/S/V.cbz', putVerified: true });
     await expect(
       webdavCore.uploadFile({
