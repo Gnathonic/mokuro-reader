@@ -413,6 +413,25 @@ isn't ready, ask the maintainer before choosing another way. A pull request to `
 else is closed automatically (`.github/workflows/pr-target-close.yml`; only Dependabot's security
 updates are exempt).
 
+### Changelog and Release Notes
+
+The release page is the version's section of `CHANGELOG.md`, and the app's update banner shows it.
+Write it like 1.8.0 to 1.10.0:
+
+- Only `### Added`, `### Changed`, `### Fixed`. No sentence on top, no advice, no closing line.
+- One short line per point, about 4 to 12 words: what was fixed, or what the app does now.
+- No explanation of causes or conditions, and no "no longer" in line after line.
+- Points that are one thing to a reader share a line. Leave out what nobody would notice.
+- Keep issue numbers and credits: `(#123, @handle)`.
+
+The first notes of 1.12.4 broke this and had to be replaced. Three of its lines:
+
+| Before                                                                                          | After                                                       |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Syncing no longer overwrites your cloud data when the cloud library hasn't loaded               | Fixed sync overwriting cloud data before the library loaded |
+| Deleted series now go to the trash of Google Drive and MEGA. They use space until you empty it. | Deleted series go to the trash on Google Drive and MEGA     |
+| Escape in the OCR editor no longer leaves the reader                                            | Escape in the OCR editor keeps you in the reader            |
+
 ## Known Issues and Considerations
 
 - Cloud provider auth tokens may expire (Google Drive ~1 hour, others vary)
