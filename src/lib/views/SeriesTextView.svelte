@@ -199,19 +199,19 @@
         <div class="mb-4 flex flex-wrap gap-2">
           <Button size="sm" color="alternative" onclick={goBackToSeries}>
             <ArrowLeftOutline class="mr-2 h-3.5 w-3.5" />
-            Back to Series
+            <span>Back to Series</span>
           </Button>
           <Button size="sm" color="alternative" onclick={goBackToCatalog}>
             <ArrowLeftOutline class="mr-2 h-3.5 w-3.5" />
-            Back to Catalog
+            <span>Back to Catalog</span>
           </Button>
           <Button size="sm" color="primary" onclick={copyText}>
             {#if copySuccess}
               <CheckOutline class="mr-2 h-3.5 w-3.5" />
-              Copied!
+              <span>Copied!</span>
             {:else}
               <ClipboardOutline class="mr-2 h-3.5 w-3.5" />
-              Copy All Text
+              <span>Copy All Text</span>
             {/if}
           </Button>
         </div>
@@ -330,7 +330,7 @@
       <p class="text-gray-600 dark:text-gray-400">No volumes available for this series.</p>
       <Button class="mt-4" color="alternative" onclick={goBackToCatalog}>
         <ArrowLeftOutline class="mr-2 h-3.5 w-3.5" />
-        Back to Catalog
+        <span>Back to Catalog</span>
       </Button>
     </div>
   </div>

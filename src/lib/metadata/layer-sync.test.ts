@@ -27,6 +27,14 @@ vi.mock('#lib/util/sync/cache-manager.js', () => ({
   }
 }));
 
+/** The cloud files the manager finds to be the volume's own. */
+const ownFiles = vi.fn();
+vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
+  unifiedCloudManager: {
+    getSweepableCloudFilesForVolume: (...args: unknown[]) => ownFiles(...args)
+  }
+}));
+
 import { db } from '#lib/catalog/db.js';
 import { forksOnEdit } from '#lib/reader/edit/layer-kind.js';
 import { layerDisplayName } from '#lib/reader/edit/ocr-label.js';
@@ -50,6 +58,7 @@ import {
   publishCuratedLayer,
   pullLayersForVolume,
   pullOwnEditLayerBeforeEdit,
+  resetRefusedLayerPushesForTest,
   unpublishCuratedLayer,
   stampLayersSynced,
   syncLayersFromListing
@@ -151,6 +160,8 @@ beforeEach(async () => {
   deleteFile.mockReset();
   cacheAdd.mockReset();
   cacheRemove.mockReset();
+  ownFiles.mockReset();
+  resetRefusedLayerPushesForTest();
   cachedFiles = [];
   readOnly = false;
   canAddFiles = undefined;
@@ -772,15 +783,66 @@ describe('syncLayersFromListing', () => {
   });
 });
 
+// `Vol 1`'s own backup is gone, and `vol 1.cbz` may be another volume's.
+describe('a newer layer whose file is listed beside an archive that only folds alike', () => {
+  const archive = cloudFile('Series/vol 1.cbz');
+  const files = (size: number) => listing(archive, cloudFile('Series/vol 1.fix.mokuro', { size }));
+
+  beforeEach(async () => {
+    await seedRow();
+    await putLayerWithPages(db, {
+      volume_uuid: 'v1',
+      layer_id: 'fix',
+      name: 'Fix',
+      kind: 'edit',
+      created_at: '2026-09-01T00:00:00.000Z',
+      updated_at: '2026-09-17T00:00:00.000Z',
+      cloud: { provider: 'webdav', size: 55, synced_at: '2026-09-01T00:00:00.000Z' },
+      pages: [pg('ここ')]
+    });
+  });
+
+  it('is not written over the one of another volume, and that is asked once', async () => {
+    ownFiles.mockResolvedValue([]);
+    await syncLayersFromListing(files(66), 'webdav');
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile).not.toHaveBeenCalled();
+    expect(ownFiles.mock.calls).toEqual([['Series', 'Vol 1', 'v1']]);
+  });
+
+  it('nor while the main that would tell cannot be read; then it is asked again', async () => {
+    ownFiles.mockRejectedValueOnce(new Error('offline')).mockResolvedValue([archive]);
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile).not.toHaveBeenCalled();
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual(['Series/vol 1.fix.mokuro']);
+  });
+
+  it('goes up when the archive is its own', async () => {
+    ownFiles.mockResolvedValue([archive]);
+    await syncLayersFromListing(files(66), 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual(['Series/vol 1.fix.mokuro']);
+  });
+
+  it('goes up unasked over the very file it was synced with', async () => {
+    await syncLayersFromListing(files(55), 'webdav');
+    expect(uploadFile.mock.calls.map(([path]) => path)).toEqual(['Series/vol 1.fix.mokuro']);
+    expect(ownFiles).not.toHaveBeenCalled();
+  });
+});
+
 describe('a pulled file must plausibly be a layer OF THAT VOLUME (page count)', () => {
-  /** Another volume's primary sidecar: its own uuid/title, and three pages. */
+  /**
+   * Another volume's primary sidecar: its own uuid/title, and three pages. The title is not
+   * the file's name, or it would be refused as a main before its pages are counted.
+   */
   function otherVolumesSidecar(): Blob {
     return new Blob([
       JSON.stringify({
         version: '0.2.1',
         title: 'Series',
         title_uuid: 's1',
-        volume: 'Vol 1.5',
+        volume: 'Volume 1.5',
         volume_uuid: 'v15',
         pages: [pg('a'), pg('b'), pg('c')],
         chars: 3
@@ -853,6 +915,68 @@ describe('a pulled file must plausibly be a layer OF THAT VOLUME (page count)', 
     expect(await db.volume_ocr_layers.count()).toBe(0);
     expect(await pullLayersForVolume('v1', 'webdav')).toBe(0);
     expect(downloadFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe.each(['5', 'tr-en'])('a main whose name reads as layer %s of Vol 1', (id) => {
+  // A rename from `Vol 1` to this name writes the new main first and moves the archive
+  // last. Cut short in between, no archive says that the file is a main.
+  const name = `Vol 1.${id}`;
+  const path = `Series/${name}.mokuro`;
+  const main = (volume: string, volume_uuid?: string) =>
+    JSON.stringify({ ...JSON.parse(mokuroJson('あい')), volume, volume_uuid });
+  const cutShort = listing(
+    cloudFile('Series/Vol 1.cbz'),
+    cloudFile('Series/Vol 1.mokuro'),
+    cloudFile(path)
+  );
+  /** The cloud holds `text` at the new name. */
+  const holds = (text: string) => downloadFile.mockImplementation(async () => new Blob([text]));
+  const sync = () => syncLayersFromListing(cutShort, 'webdav');
+  beforeEach(() => seedRow());
+
+  // `of-a-server`: another device renamed the volume, which has another uuid there, or a
+  // server gave the main its uuid, or it is the main of a volume that is not here.
+  it.each(['v1', 'of-a-server'])(
+    'is no layer with uuid %s, and is downloaded once',
+    async (uuid) => {
+      holds(main(name, uuid));
+      await sync();
+      await sync();
+      cachedFiles = [...cutShort.values()].flat();
+      expect(await pullLayersForVolume('v1', 'webdav')).toBe(0);
+      expect(await db.volume_ocr_layers.count()).toBe(0);
+      expect(downloadFile).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('is a layer without a uuid, which every main has', async () => {
+    holds(main(name));
+    await sync();
+    expect(await getLayerWithPages(db, 'v1', id)).toBeDefined();
+  });
+
+  it('does not replace the pages of a layer with that id', async () => {
+    const at = '2026-09-16T09:00:00.000Z';
+    await putLayerWithPages(db, {
+      volume_uuid: 'v1',
+      layer_id: id,
+      name: 'Mine',
+      kind: 'translation',
+      created_at: at,
+      updated_at: at,
+      cloud: { provider: 'webdav', size: 55, modified: Date.parse(at) / 1000, synced_at: at },
+      pages: [pg('the layer')]
+    });
+    holds(main(name, 'v1'));
+    await sync();
+    expect((await getLayerWithPages(db, 'v1', id))!.pages).toEqual([pg('the layer')]);
+  });
+
+  it('a layer names its volume, not its file, and is pulled', async () => {
+    holds(mokuroJson('a layer'));
+    await sync();
+    expect((await getLayerWithPages(db, 'v1', id))!.pages).toEqual([pg('a layer')]);
   });
 });
 

@@ -19,7 +19,9 @@ import { progressTrackerStore } from '#lib/util/progress-tracker.js';
 import { naturalSort } from '#lib/util/natural-sort.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { isRasterImageType, toRasterImageFile } from '#lib/util/raster-image.js';
+import { engineStoresBlobsFaithfully } from '#lib/util/blob-storage.js';
 import { MOKURO_DB_NAME, declareMokuroSchema } from './db-schema';
+import { ownedCovers } from './owned-cover';
 
 export class CatalogDexieV3 extends Dexie {
   volumes!: Table<VolumeMetadata>;
@@ -41,6 +43,8 @@ export class CatalogDexieV3 extends Dexie {
     // (the export Worker's in `compress-volume.ts`, the test fixtures). See
     // `db-schema.ts` for what a divergence costs.
     declareMokuroSchema(this);
+
+    if (!engineStoresBlobsFaithfully()) this.use(ownedCovers);
   }
 
   /** Volumes whose blank cover could not be rebuilt: not tried again until the next page load. */

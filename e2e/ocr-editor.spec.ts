@@ -349,4 +349,22 @@ test.describe('OCR editor — entry points', () => {
     await page.keyboard.press('Escape');
     await expect(page).toHaveURL(new RegExp(`#/series/${SERIES_UUID}$`));
   });
+
+  test('one Escape goes one step back, however the browser delivers it', async ({ page }) => {
+    await seedVolume(page);
+    await openReader(page);
+    // An event a script sends reaches every listener before the view can change.
+    await page.evaluate(() =>
+      document.body.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          bubbles: true,
+          cancelable: true
+        })
+      )
+    );
+    await page.waitForTimeout(300);
+    expect(new URL(page.url()).hash).toBe(`#/series/${SERIES_UUID}`);
+  });
 });

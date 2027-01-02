@@ -68,7 +68,7 @@ export class WorkerPool {
     }
   }
 
-  private addWorker() {
+  private addWorker(): Worker {
     // Create a new worker using the provided constructor
     const worker = new this.workerConstructor();
 
@@ -125,9 +125,15 @@ export class WorkerPool {
     worker.onerror = (error) => {
       console.error('Worker pool: Worker error event:', error);
 
+      // A worker that failed is never used again: one whose script did not load
+      // answers nothing, so a task given to it would wait for ever and hold up
+      // the queue. `processQueue` starts a new worker when a task needs one.
+      worker.terminate();
+      this.workers = this.workers.filter((w) => w !== worker);
+
       const taskId = this.workerTaskMap.get(worker);
       if (!taskId) {
-        console.warn('Worker pool: Error event but no taskId found');
+        this.workerTaskMap.delete(worker);
         return;
       }
 
@@ -143,10 +149,12 @@ export class WorkerPool {
       }
 
       this.completeTask(worker);
+      this.workerTaskMap.delete(worker);
     };
 
     this.workers.push(worker);
     this.workerTaskMap.set(worker, null);
+    return worker;
   }
 
   private completeTask(worker: Worker) {
@@ -186,7 +194,7 @@ export class WorkerPool {
       const availableWorker = this.workers.find(
         (worker) => this.workerTaskMap.get(worker) === null
       );
-      if (!availableWorker) {
+      if (!availableWorker && this.workers.length >= this.maxConcurrent) {
         // No available workers, can't process more tasks right now
         break;
       }
@@ -250,7 +258,7 @@ export class WorkerPool {
       }
 
       // Assign task to worker
-      this.assignTaskToWorker(availableWorker, eligibleTask);
+      this.assignTaskToWorker(availableWorker ?? this.addWorker(), eligibleTask);
     }
   }
 
