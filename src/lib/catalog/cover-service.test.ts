@@ -1,3 +1,4 @@
+import { blankCoverBytes } from '#lib/catalog/__fixtures__/blank-covers.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import { readable } from 'svelte/store';
@@ -41,18 +42,34 @@ vi.mock('#lib/catalog/cover-install.js', () => ({
   installCoversForSeries: vi.fn(async () => 0)
 }));
 
-const { getActiveProvider, resolveCloudFolderTitle, getCloudVolumesBySeries } = vi.hoisted(() => ({
-  getActiveProvider: vi.fn(),
-  resolveCloudFolderTitle: vi.fn((t: string) => t),
-  getCloudVolumesBySeries: vi.fn((_t: string) => [] as unknown[])
-}));
+const { getActiveProvider, resolveCloudFolderTitle, getCloudVolumesBySeries, goneArchives } =
+  vi.hoisted(() => ({
+    getActiveProvider: vi.fn(),
+    resolveCloudFolderTitle: vi.fn((t: string) => t),
+    getCloudVolumesBySeries: vi.fn((_t: string) => [] as unknown[]),
+    /** Archives a rename or a delete has taken: their titles. */
+    goneArchives: new Set<string>()
+  }));
+/** The listings here name the sidecars only: each stands for its volume's archive too. */
+const cloudVolumeTitlesFor = (series: string) =>
+  new Set(
+    (getCloudVolumesBySeries(series) as { path: string }[])
+      .map((f) =>
+        f.path
+          .split('/')
+          .pop()!
+          .replace(/\.(cbz|webp|mokuro(\.gz)?)$/, '')
+      )
+      .filter((title) => !goneArchives.has(title))
+  );
 vi.mock('#lib/util/sync/unified-cloud-manager.js', () => ({
   unifiedCloudManager: {
     getActiveProvider: (...a: Parameters<typeof getActiveProvider>) => getActiveProvider(...a),
     resolveCloudFolderTitle: (...a: Parameters<typeof resolveCloudFolderTitle>) =>
       resolveCloudFolderTitle(...a),
     getCloudVolumesBySeries: (...a: Parameters<typeof getCloudVolumesBySeries>) =>
-      getCloudVolumesBySeries(...a)
+      getCloudVolumesBySeries(...a),
+    cloudVolumeTitlesFor: (series: string) => cloudVolumeTitlesFor(series)
   }
 }));
 
@@ -321,6 +338,7 @@ beforeEach(() => {
   });
   resolveCloudFolderTitle.mockImplementation((t: string) => t);
   getCloudVolumesBySeries.mockReturnValue([]);
+  goneArchives.clear();
   fetchCloudThumbnailMock.mockResolvedValue(coverResult());
   pullMokuroEntryMock.mockResolvedValue(undefined);
 });
@@ -556,6 +574,32 @@ describe('decision tree case 4: a bare placeholder with no mokuro sidecar (image
       expect.objectContaining({ volume_uuid: expectedUuid, volume_title: 'Volume 02' })
     ]);
   });
+
+  // The card is drawn from the published listing, up to 300 ms behind the cache.
+  it.each(['before the lookup', 'while the lookup waits for its batch'])(
+    'makes no row for an archive renamed or deleted %s',
+    async (when) => {
+      getCloudVolumesBySeries.mockReturnValue([
+        cloudFile('One Piece/Volume 02.webp', 900),
+        cloudFile('One Piece/Volume 03.webp', 900)
+      ]);
+      const { generateDeterministicUUID } = await import('#lib/util/series-extraction.js');
+      const uuidOf = (title: string) => generateDeterministicUUID(`One Piece/${title}`);
+
+      if (when === 'before the lookup') goneArchives.add('Volume 02');
+      requestCover(barePlaceholder('gone', { volume_title: 'Volume 02' }));
+      requestCover(barePlaceholder('there', { volume_title: 'Volume 03' }));
+      goneArchives.add('Volume 02');
+
+      await waitForCachedCover(uuidOf('Volume 03'), 'One Piece/Volume 03.cbz');
+      expect(await db.volumes.get(uuidOf('Volume 02'))).toBeUndefined();
+      // Nor is it written into the cloud's list of the series.
+      const published = scheduleSeriesFileWriteMock.mock.calls.flatMap((c) =>
+        (c[1].cloudMeasuredVolumes ?? []).map((v: { volume_title: string }) => v.volume_title)
+      );
+      expect(published).toEqual(['Volume 03']);
+    }
+  );
 });
 
 describe('read-only providers: local materialization is never skipped, only the publish gate applies', () => {
@@ -1255,6 +1299,32 @@ describe('promotion: a cached cover is installed onto a row the user has read, w
     );
     expect(outcome).toBe('row');
     expect(fetchCloudThumbnailMock).not.toHaveBeenCalled();
+  });
+
+  it('a BLANK stampless cached cover is fetched fresh, never put back on the row (#422)', async () => {
+    await db.volumes.put(row('v-1'));
+    await putCloudCovers([
+      {
+        account_scope: 'mega:a@b.com',
+        path,
+        thumbnail: new File([blankCoverBytes()], 'cached.webp', { type: 'image/webp' }),
+        width: 246,
+        height: 350,
+        cached_at: Date.now()
+      }
+    ]);
+    const outcome = await requestCover(
+      row('v-1', {
+        cloudProvider: 'webdav',
+        cloudThumbnailFileId: 'c-1',
+        cloudPath: path,
+        cloudThumbnailSize: 9000,
+        cloudThumbnailModifiedTime: '2026-01-01T00:00:00.000Z'
+      })
+    );
+    expect(outcome).toBe('row');
+    expect(fetchCloudThumbnailMock).toHaveBeenCalledTimes(1);
+    await waitForCover('v-1');
   });
 
   it('settled as cache while browsed, then promoted the first time it is rendered as read', async () => {

@@ -348,6 +348,18 @@ Use Svelte's `{#key}` blocks to force DOM recreation when extensions interfere. 
 
 **Any Dynamic Text** that extensions modify and needs to stay fresh.
 
+### Markup Migaku Keeps Apart
+
+Migaku gathers text by the nearest ancestor that is not inline, and writes it back word by word.
+Keying does not help there; the markup decides (`e2e/helpers/migaku-like.ts` has the steps,
+`e2e/migaku-text.spec.ts` guards the series page):
+
+- A link around blocks (a card) is `display: block`, never `flex` or `grid`: for those two the tag
+  decides, and `<a>` counts as inline. Then the whole card is one sentence, and everything after
+  the last Japanese word of the name lands in the last line below it.
+- Text beside an icon goes in its own `<span>` inside the flex parent:
+  `<Icon /><span>Label</span>`. Bare text ends up in front of the icon.
+
 ### Where Keying Doesn't Help
 
 **Settings Panel**: Migaku modifies the controls themselves, not just their parents. Keying the parent doesn't prevent this. Known issue with no current workaround.
@@ -395,7 +407,30 @@ git worktree add ../mokuro-reader-worktrees/<branch-name> <branch-name>
 
 **Don't auto-push during active development**: If `npm run dev` or `npm run preview` is running, the user is actively iterating on changes. Only commit locally and wait for explicit instruction to push. This keeps the commit history clean and allows for squashing/amending before pushing.
 
-**Branch workflow**: Development happens on `develop`. Merge into `main` for releases.
+**Branch workflow**: Development happens on `develop`. `main` only takes releases, and they come
+from `develop`: hotfixes too, never from a branch of their own. If `develop` holds something that
+isn't ready, ask the maintainer before choosing another way. A pull request to `main` from anywhere
+else is closed automatically (`.github/workflows/pr-target-close.yml`; only Dependabot's security
+updates are exempt).
+
+### Changelog and Release Notes
+
+The release page is the version's section of `CHANGELOG.md`, and the app's update banner shows it.
+Write it like 1.8.0 to 1.10.0:
+
+- Only `### Added`, `### Changed`, `### Fixed`. No sentence on top, no advice, no closing line.
+- One short line per point, about 4 to 12 words: what was fixed, or what the app does now.
+- No explanation of causes or conditions, and no "no longer" in line after line.
+- Points that are one thing to a reader share a line. Leave out what nobody would notice.
+- Keep issue numbers and credits: `(#123, @handle)`.
+
+The first notes of 1.12.4 broke this and had to be replaced. Three of its lines:
+
+| Before                                                                                          | After                                                       |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Syncing no longer overwrites your cloud data when the cloud library hasn't loaded               | Fixed sync overwriting cloud data before the library loaded |
+| Deleted series now go to the trash of Google Drive and MEGA. They use space until you empty it. | Deleted series go to the trash on Google Drive and MEGA     |
+| Escape in the OCR editor no longer leaves the reader                                            | Escape in the OCR editor keeps you in the reader            |
 
 ## Known Issues and Considerations
 

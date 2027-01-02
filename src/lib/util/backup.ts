@@ -31,7 +31,9 @@ export async function getOrCreateFolder(
 }
 
 /**
- * Checks if a file exists in Google Drive
+ * Checks if a file exists in Google Drive, under exactly this name: the answer
+ * is written over or taken for an occupant, and nothing promises that a `name=`
+ * query tells `Vol 2.mokuro` from `vol 2.mokuro`.
  * @param fileName The name of the file
  * @param parentFolderId Optional parent folder ID
  * @returns Promise resolving to the file ID if it exists, or null
@@ -45,5 +47,5 @@ export async function findFile(fileName: string, parentFolderId?: string): Promi
 
   const files = await driveApiClient.listFiles(query, 'files(id, name)');
 
-  return files.length > 0 ? files[0].id : null;
+  return files.find((file) => file.name === fileName)?.id ?? null;
 }

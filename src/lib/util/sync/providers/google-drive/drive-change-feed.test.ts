@@ -304,6 +304,17 @@ describe('driveFilesCache change feed (#288)', () => {
     expect(paths()).toEqual(['history/dev-a/2026-10.events', 'volume-data.json']);
   });
 
+  it('a trashed series folder takes its files with it, and our own trashing echoes as unchanged', async () => {
+    const trashed = () =>
+      feed([changed({ id: 'series-a', name: 'Series A', mimeType: FOLDER, trashed: true })]);
+    trashed();
+    await expect(driveFilesCache.refreshFromChanges()).resolves.toBe('applied');
+    expect(paths()).toEqual(['history/dev-a/2026-10.events', 'volume-data.json']);
+
+    trashed();
+    await expect(driveFilesCache.refreshFromChanges()).resolves.toBe('unchanged');
+  });
+
   it('a trashed history folder takes the device folders and files under it', async () => {
     feed([changed({ id: 'hist', name: 'history', mimeType: FOLDER, trashed: true })]);
 
@@ -857,7 +868,7 @@ describe('driveFilesCache change feed (#288)', () => {
       api.listChanges.mockRejectedValueOnce(new Error('offline'));
       api.listFiles.mockRejectedValueOnce(new Error('offline'));
 
-      await expect(driveFilesCache.refreshFromChanges()).resolves.toBe('reset');
+      await expect(driveFilesCache.refreshFromChanges()).resolves.toBe('failed');
       expect(api.listFiles).toHaveBeenCalledTimes(1);
 
       later(FULL_LISTING_REUSE_MS + 1000);

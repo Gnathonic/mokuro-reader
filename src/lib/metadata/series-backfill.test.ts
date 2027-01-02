@@ -495,6 +495,17 @@ describe('gap detection', () => {
     expect(writeSeriesFile).not.toHaveBeenCalled();
   });
 
+  it('an archive in a subfolder is not a volume: it gets no entry', async () => {
+    getCloudVolumesBySeries.mockReturnValue([
+      cloudFile('One Piece/extras/Volume 09.cbz', 555),
+      cloudFile('One Piece/extras/Volume 09.mokuro', 5)
+    ]);
+    refreshSeriesIndexForSeries.mockResolvedValue(seriesFile([]));
+    await backfillSeriesEntries('One Piece');
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(writeSeriesFile).not.toHaveBeenCalled();
+  });
+
   it('builds a zero-count image-only entry when the archive has no sidecar at all', async () => {
     getCloudVolumesBySeries.mockReturnValue([cloudFile('One Piece/Volume 02.cbz', 555)]);
     refreshSeriesIndexForSeries
@@ -596,7 +607,9 @@ describe('re-entrancy', () => {
 
 describe('settleSeriesBackfills (the rig driver)', () => {
   it('waits out every pass in flight, a pass started meanwhile included', async () => {
-    getCloudVolumesBySeries.mockReturnValue([cloudFile('One Piece/Volume 01.cbz', 100)]);
+    getCloudVolumesBySeries.mockImplementation((title: string) => [
+      cloudFile(`${title}/Volume 01.cbz`, 100)
+    ]);
     // Each pass's first index read is held; a pass that publishes reads it again.
     const indexes: Array<(file: SeriesFile) => void> = [];
     const held = () => new Promise<SeriesFile>((resolve) => indexes.push(resolve));

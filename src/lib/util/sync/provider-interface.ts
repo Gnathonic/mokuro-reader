@@ -346,6 +346,12 @@ export interface UploadFileResult {
   serverOcr?: ServerOcrQueued;
   /** The response said the server stages and verifies PUTs (`X-Mokuro-Put: verified`). */
   serverPutVerified?: boolean;
+  /**
+   * An archive already there was deleted before this one was sent (a WebDAV
+   * server that does not verify PUTs). A server may delete a volume's sidecars
+   * with its archive, so the ones sent before it are sent again.
+   */
+  replacedByDelete?: boolean;
   /** The server checked the body against our `Content-Digest` (`sha-256`): verified end to end. */
   serverDigestVerified?: string;
   /** Server-reported modification time (ISO 8601), when the upload response carried one. */

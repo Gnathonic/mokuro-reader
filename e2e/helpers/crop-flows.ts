@@ -601,6 +601,21 @@ export async function coverCropGesturesFlow(page: Page, volume: SyntheticVolume)
     width: Math.floor(cropWidth),
     height: H
   });
+  // Cut across the seam: its left side is the first page, its right the second.
+  const left = Math.floor((stitchedWidth - cropWidth) / 2);
+  const right = left + stitched.width - 1 - W;
+  const pixels = [
+    [left, 0],
+    [right, 0],
+    [left, H - 1],
+    [right, H - 1]
+  ].map(([x, y]) => gradientAt(x, y, W, H, volume.colour[2]));
+  stitched.corners!.forEach((rgb, corner) =>
+    rgb.forEach((channel, c) =>
+      // The stitch is a JPEG: close, not equal.
+      expect(Math.abs(channel - pixels[corner][c]), `stitched corner ${corner}`).toBeLessThan(6)
+    )
+  );
 }
 
 /** The AnkiConnect requests a flow made, by action. */

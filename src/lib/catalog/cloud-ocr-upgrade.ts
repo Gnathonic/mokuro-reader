@@ -7,6 +7,7 @@ import {
 } from '#lib/util/sync/unified-cloud-manager.js';
 import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import type { CloudFileMetadata, ProviderType } from '#lib/util/sync/provider-interface.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import {
   deleteLayerRows,
   getLayerMeta,
@@ -81,8 +82,7 @@ export async function decodeMokuroSidecar(sidecarPath: string, blob: Blob): Prom
   }
 
   console.log('[Cloud OCR Upgrade] Decoding gz mokuro sidecar:', sidecarPath, blob.size);
-  const stream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
-  const decompressedBlob = await new Response(stream).blob();
+  const decompressedBlob = await gunzip(blob);
   const filename = (sidecarPath.split('/').pop() || sidecarPath).replace(/\.gz$/i, '');
   return new File([decompressedBlob], filename, { type: 'application/json' });
 }

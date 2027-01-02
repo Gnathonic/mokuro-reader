@@ -67,9 +67,11 @@ import {
   classifyMokuroSidecar,
   isCbzFile,
   layerOwnerArchive,
-  layerSidecarName
+  layerSidecarName,
+  namesItself,
+  nearestNameFirst
 } from '#lib/util/sync/syncable-file.js';
-import { naturalSort } from '#lib/util/natural-sort.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { isoToEpochSeconds } from './cloud-sidecar-stamps';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
 
@@ -328,8 +330,9 @@ async function dropPendingDeletesOfMissingVolumes(): Promise<void> {
 
 /**
  * A listed file that was downloaded and turned out NOT to be a layer of the
- * volume its name points at: its pages are not the volume's (`fitToVolume`). Layer files
- * are recognised by filename shape alone (`classifyMokuroSidecar`), so
+ * volume its name points at: its pages are not the volume's (`fitToVolume`), or
+ * it is a main (`isMain`). Layer files are recognised by filename shape alone
+ * (`classifyMokuroSidecar`), so
  * `Vol 1.5.mokuro` with no `Vol 1.5.cbz` beside it reads as layer "5" of
  * `Vol 1` while really being the leftover primary sidecar of a removed volume,
  * or a manual copy. Making a row of it would be worse than showing garbage:
@@ -684,29 +687,34 @@ function rowKey(volumeTitle: string): string {
 
 /**
  * The archive a local row is the volume OF, among a folder's archive stems as
- * listed: spelled exactly like the row's title, else the naturalSort-first of
- * those whose title folds alike — the pick `getManagedCloudFilesForVolume`
+ * listed: spelled exactly like the row's title, else the nearest of those whose
+ * title folds alike (`nearestNameFirst`) — the pick `getManagedCloudFilesForVolume`
  * makes. Two archives that fold alike (`Vol 1.cbz` and `vol 1.cbz`, on
  * case-sensitive storage) are two volumes that `rowsInFolder` folds onto ONE
  * row; the row owns the layers of exactly one of them.
  */
 function ownArchiveOfRow(volumeTitle: string, archiveStems: Iterable<string>): string | undefined {
   const key = rowKey(volumeTitle);
+  const nearest = nearestNameFirst(volumeTitle);
   let best: string | undefined;
   for (const stem of archiveStems) {
     if (stem === volumeTitle) return stem;
     if (rowKey(stem) !== key) continue;
-    if (best === undefined || naturalSort(stem, best) < 0) best = stem;
+    if (best === undefined || nearest(stem, best) < 0) best = stem;
   }
   return best;
 }
 
-/** A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every spelling. */
+/**
+ * A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every
+ * spelling. One level deep, as `collectLayerFiles`: an archive in a subfolder
+ * is no volume of the series.
+ */
 function archiveSpellingsOf(files: CloudFileMetadata[]): string[] {
   const out: string[] = [];
   for (const file of files) {
-    const name = basename(file.path);
-    if (isCbzFile(name)) out.push(name.slice(0, -4));
+    const parts = normalizeCloudPath(file.path).split('/');
+    if (parts.length === 2 && isCbzFile(parts[1])) out.push(parts[1].slice(0, -4));
   }
   return out;
 }
@@ -780,12 +788,6 @@ async function rowsInFolder(
   return byTitle;
 }
 
-async function gunzipBlob(blob: Blob): Promise<Blob | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
-  const stream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).blob();
-}
-
 function isPageArray(value: unknown): value is Page[] {
   return (
     Array.isArray(value) &&
@@ -806,6 +808,9 @@ interface PulledLayerFile {
   engine?: string;
   /** The file's `ocr_engine.parts` and `version` (none for an edited file): name the row (`ocr-label.ts`). */
   made?: LayerFileMaker;
+  /** The title and uuid of the volume in the file: they tell a main (`isMain`). */
+  volume?: unknown;
+  volumeUuid?: unknown;
 }
 
 /** Decode one layer file's bytes into DB-shaped pages; null when unusable (a warning only when it throws). */
@@ -816,9 +821,8 @@ async function decodeLayerBlob(
 ): Promise<PulledLayerFile | null> {
   try {
     if (gz) {
-      const plain = await gunzipBlob(blob);
-      if (!plain) return null;
-      blob = plain;
+      if (typeof DecompressionStream === 'undefined') return null;
+      blob = await gunzip(blob);
     }
     const json = JSON.parse(await blob.text()) as Record<string, unknown>;
     if (!isPageArray(json.pages)) return null;
@@ -829,7 +833,13 @@ async function decodeLayerBlob(
     });
     const engine = servedEngineOf(json);
     const made = layerFileMaker(json);
-    return { pages, ...(engine ? { engine } : {}), ...(made ? { made } : {}) };
+    return {
+      pages,
+      ...(engine ? { engine } : {}),
+      ...(made ? { made } : {}),
+      volume: json.volume,
+      volumeUuid: json.volume_uuid
+    };
   } catch (error) {
     console.warn(`[layer-sync] could not read '${label}':`, error);
     return null;
@@ -875,6 +885,16 @@ async function fitToVolume(row: VolumeMetadata, pages: Page[]): Promise<Page[] |
   return alignLayerPages(pages, primary.pages);
 }
 
+/**
+ * Is a file that reads as a layer really a main whose archive is not listed? A rename
+ * writes the new main first and moves the archive last. A main has a uuid and the title
+ * of its own file. Whose uuid it is does not matter: a server, another device or a volume
+ * that is not here can have given it.
+ */
+function isMain(path: string, { volume, volumeUuid }: PulledLayerFile): boolean {
+  return namesItself(basename(path), volume) && typeof volumeUuid === 'string';
+}
+
 async function pullOne(
   provider: SyncProvider,
   listed: ListedLayerFile,
@@ -886,6 +906,7 @@ async function pullOne(
   // must plausibly be a layer OF THIS VOLUME, i.e. have the volume's page
   // count — or fewer pages that each name one of the volume's images, see
   // `fitToVolume`. (Not its `volume_uuid` — an engine's sidecar may carry another.)
+  // And it must not be a main (`isMain`).
   // A row that does not know its page count yet (a 0/0 index entry) cannot
   // vouch for anything; its layers arrive with the volume
   // (`pullLayersForVolume` after the download), when the count is real.
@@ -899,6 +920,15 @@ async function pullOne(
   if (isKnownMismatch(rejection)) return false;
   const pulled = await readLayerFile(provider, listed, report);
   if (!pulled) return false;
+  if (isMain(listed.file.path, pulled)) {
+    // Once per file version, like the refusal in `storePulledLayer`.
+    console.warn(
+      `[layer-sync] '${listed.file.path}' is not a layer of '${row.volume_title}': ` +
+        `it has its own file name as its title, as a main has`
+    );
+    noteRejectedFile(rejection);
+    return false;
+  }
   const status = provider.getStatus();
   const stored = await storePulledLayer(row, listed.layerId, pulled, existing, {
     provider: provider.type,
@@ -1045,6 +1075,29 @@ function isPermissionRefusal(error: unknown): boolean {
 /** Tests: forget the refusals of earlier runs. */
 export function resetRefusedLayerPushesForTest(): void {
   refusedPushes.clear();
+}
+
+/**
+ * Is the archive listed as `<folderTitle>/<stem>` this volume's own? One whose name only
+ * folds like the title can be another volume's (`ownsFilesAt`, `unified-cloud-manager.ts`).
+ * Undefined when the main that would tell cannot be downloaded.
+ */
+async function isOwnArchive(
+  row: VolumeMetadata,
+  folderTitle: string,
+  stem: string
+): Promise<boolean | undefined> {
+  if (stem === row.volume_title) return true;
+  // Lazily: that module runs this one after each listing.
+  const { unifiedCloudManager } = await import('#lib/util/sync/unified-cloud-manager.js');
+  const { series_title, volume_title, volume_uuid } = row;
+  const own = await unifiedCloudManager
+    .getSweepableCloudFilesForVolume(series_title, volume_title, volume_uuid)
+    .catch(() => undefined);
+  return own?.some(
+    ({ path }) =>
+      isCbzFile(path) && normalizeCloudPath(path).slice(0, -4) === `${folderTitle}/${stem}`
+  );
 }
 
 async function pushOne(
@@ -1270,6 +1323,12 @@ async function planFolder(
         layerNeedsPush(layer, listedLayer?.file, providerType, gate.target, gate.account) &&
         !refusedPushes.has(refusedPushKey(layer))
       ) {
+        // Not the copy this row was synced with: beside a look-alike it is another volume's.
+        if (listedLayer && cloudCopyMoved(layer, listedLayer.file)) {
+          const isOwn = await isOwnArchive(row, folderTitle, archiveStem);
+          if (isOwn === false) refusedPushes.add(refusedPushKey(layer));
+          if (!isOwn) continue;
+        }
         transfers.push({ kind: 'push', folderTitle, stem: archiveStem, row, layer, gzSiblings });
       } else if (
         // The retry of a sibling delete that failed (here or on another

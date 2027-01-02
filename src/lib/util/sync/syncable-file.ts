@@ -58,6 +58,19 @@ function basenameOf(path: string): string {
   return path.split('/').filter(Boolean).pop() ?? '';
 }
 
+/**
+ * Is `path` a file DIRECTLY in `folder`? A volume's archive and sidecars sit
+ * beside each other in the series folder; anything deeper (a page image in
+ * `<Series>/<Volume>/`) is no volume's file, whatever its name. Asked against
+ * the folder rather than by counting segments: a Google Drive folder name may
+ * itself hold a `/`.
+ */
+export function isDirectlyInFolder(path: string, folder: string): boolean {
+  const trimmed = path.replace(/^\/+|\/+$/g, '');
+  const prefix = `${folder.replace(/^\/+|\/+$/g, '')}/`;
+  return trimmed.startsWith(prefix) && !trimmed.slice(prefix.length).includes('/');
+}
+
 export function isCbzFile(basename: string): boolean {
   return basename.toLowerCase().endsWith('.cbz');
 }
@@ -223,6 +236,27 @@ function stripMokuroExtension(basename: string): { base: string; gz: boolean } |
  */
 export function foldStem(stem: string): string {
   return stem.normalize('NFC').toLowerCase();
+}
+
+/**
+ * Is `volume`, the title inside a `.mokuro` file, the file's own name? A main has the
+ * title of its file. A layer has the title of its volume (`Vol 1` in `Vol 1.5.mokuro`),
+ * so this tells the two apart where no archive does.
+ */
+export function namesItself(basename: string, volume: unknown): boolean {
+  const base = stripMokuroExtension(basename)?.base;
+  return base !== undefined && typeof volume === 'string' && foldStem(volume) === foldStem(base);
+}
+
+/**
+ * Sorts names that fold alike by how near they are to `title`: the name itself,
+ * one that differs only in case or unicode form (a store may keep the old case of
+ * a volume that was renamed), one that differs in spaces too.
+ */
+export function nearestNameFirst(title: string): (a: string, b: string) => number {
+  const distance = (name: string) =>
+    name === title ? 0 : foldStem(name) === foldStem(title) ? 1 : 2;
+  return (a, b) => distance(a) - distance(b) || naturalSort(a, b);
 }
 
 /** Folded archive stems (`Vol 1.cbz` → `vol 1`) of a folder's basenames. */

@@ -144,6 +144,26 @@ describe('googleDriveCore', () => {
       expect(FakeXhr.sent).toBe(0);
     });
 
+    it('fails when the file landed in the trash: its folder was trashed meanwhile', async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(initOk());
+      FakeXhr.replies = [
+        { status: 200, response: JSON.stringify({ id: 'new-id', size: '1', trashed: true }) }
+      ];
+
+      await expect(
+        googleDriveCore.uploadFile({
+          seriesTitle: 'S',
+          filename: 'v.cbz',
+          blob: new Blob(['x']),
+          credentials
+        })
+      ).rejects.toThrow(/trash/);
+      expect(new URL(String(vi.mocked(fetch).mock.calls[0][0])).searchParams.get('fields')).toMatch(
+        /\btrashed\b/
+      );
+      expect(FakeXhr.sent).toBe(1);
+    });
+
     it('classifies a 5xx on the data PUT but never retries it: Drive may have kept the file', async () => {
       vi.mocked(fetch).mockResolvedValueOnce(initOk());
       FakeXhr.replies = [

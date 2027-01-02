@@ -59,7 +59,15 @@ const STORAGE_FULL_NAMES: Record<string, string> = {
   filesystem: 'Local Folder'
 };
 
+/** Where removed series folders keep counting against the account. */
+const TRASH_NAMES: Record<string, string> = {
+  'google-drive': 'trash',
+  mega: 'Rubbish Bin'
+};
+
 /** The providers' own `QUOTA_EXCEEDED` wording, for a failure that arrived as text. */
 export function storageFullMessage(provider: string): string {
-  return `${STORAGE_FULL_NAMES[provider] ?? 'Cloud'} storage is full — free up space or upgrade your plan`;
+  const trash = TRASH_NAMES[provider];
+  const freeUp = trash ? `free up space (empty its ${trash} too)` : 'free up space';
+  return `${STORAGE_FULL_NAMES[provider] ?? 'Cloud'} storage is full — ${freeUp} or upgrade your plan`;
 }

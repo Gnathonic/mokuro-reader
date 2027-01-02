@@ -12,7 +12,7 @@ import { materializeSeriesVolumes } from '#lib/catalog/materialize.js';
 import { isVolumeInstalled, needsDownload } from '#lib/catalog/volume-state.js';
 import type { VolumeMetadata } from '#lib/types/index.js';
 import type { CloudFileMetadata, SyncProvider } from '#lib/util/sync/provider-interface.js';
-import { isCbzFile } from '#lib/util/sync/syncable-file.js';
+import { isCbzFile, isDirectlyInFolder } from '#lib/util/sync/syncable-file.js';
 import { providerManager } from '#lib/util/sync/provider-manager.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
 import {
@@ -560,7 +560,10 @@ async function runBackfill(seriesTitle: string, requireExisting: boolean): Promi
   // ---- CHEAP phase: listing + cached index only, no `db.volumes` scan. ----
   const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(seriesTitle);
   const folderFiles = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
-  const archives = folderFiles.filter((file) => isCbzFile(basename(file.path)));
+  // One level, as the sidecar grouping below: a deeper archive is no volume.
+  const archives = folderFiles.filter(
+    (file) => isCbzFile(basename(file.path)) && isDirectlyInFolder(file.path, folderTitle)
+  );
   if (archives.length === 0) return;
 
   const existing = await unifiedCloudManager.refreshSeriesIndexForSeries(folderTitle);
@@ -571,7 +574,7 @@ async function runBackfill(seriesTitle: string, requireExisting: boolean): Promi
     existingByTitle.set(normalizeVolumeTitleKey(entry.volume_title), entry);
   }
 
-  const sidecarGroups = groupSeriesSidecarFiles(folderFiles);
+  const sidecarGroups = groupSeriesSidecarFiles(folderFiles, folderTitle);
   const candidates = planCandidateArchives(archives, existingByTitle, sidecarGroups);
   // Zero gaps and nothing stale BY THE SIDECAR RULES — which is exactly where
   // the published file can still be materially wrong: a 0/0 no-metadata entry

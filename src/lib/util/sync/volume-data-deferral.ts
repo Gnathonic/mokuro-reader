@@ -6,7 +6,8 @@
  * every progress sync during reading (at most one per 3 min, from the activity
  * tracker) re-uploaded the whole file. While the reader is open, the other
  * devices already get that position from `positions.json`, which costs one
- * small write per turn. Here the volume-data upload waits for the END of the
+ * small write per turn. (One where the volume is closed and finished gets it
+ * when the volume is opened there, or with this file.) Here the volume-data upload waits for the END of the
  * session instead. Leaving the reader or hiding the tab flushes a sync that is
  * not in a session, and that sync uploads. So does every sync outside a
  * session. The merge and the file format do not change.
@@ -14,11 +15,11 @@
  * The upload is deferred only when ALL of these hold:
  * - **position-only**: every record that differs from the cloud copy (the
  *   survivor) differs only in `progress`, `chars` or `lastProgressUpdate` —
- *   what `positions.json` carries. The record exists on both sides, both
- *   sides have `progress > 0`, and the series and tracking sections are
- *   equal. A first read (0 → n), a reset to 0, a new or removed record, a
- *   tombstone, a title or settings edit, archived reads, a `completed` flip
- *   or a completion date all upload.
+ *   what `positions.json` carries — or in `finishClearedAt`, which a turn adds.
+ *   The record exists on both sides, both sides have `progress > 0`, and the
+ *   series and tracking sections are equal. A first read (0 → n), a reset to 0,
+ *   a new or removed record, a tombstone, a title or settings edit, archived
+ *   reads, a `completed` flip or a completion date all upload.
  * - **in session**: the reader is open and the document is visible.
  * - **covered**: history syncs here (`historySyncAllowed`), the provider is
  *   not read-only, `positions.json` may be written (`positionsWriteAllowed`),
@@ -44,7 +45,14 @@ import { positionsWriteAllowed } from '#lib/positions/positions-capability.js';
  * own flag for every volume it does not have open (`applyAdoptions`), so only
  * this file carries the flip.
  */
-export const POSITION_FIELDS: readonly string[] = ['progress', 'chars', 'lastProgressUpdate'];
+export const POSITION_FIELDS: readonly string[] = [
+  'progress',
+  'chars',
+  'lastProgressUpdate',
+  // Not carried there, but a turn only adds it to a record that lacked it:
+  // whatever takes a finish back changes another field too.
+  'finishClearedAt'
+];
 
 /**
  * Deep-sorts object keys before `JSON.stringify`, so two values that differ
