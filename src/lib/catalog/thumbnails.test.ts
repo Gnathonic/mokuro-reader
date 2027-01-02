@@ -95,4 +95,70 @@ describe('thumbnail canvas context', () => {
       expect(call[1]).toEqual({ willReadFrequently: true });
     }
   });
+
+  describe('off the default path (which strategy works is module state)', () => {
+    /** The canvases asked for a context, and the options of each one's first ask. */
+    function firstContexts() {
+      const first = new Map<HTMLCanvasElement, unknown>();
+      const canvases = getContextSpy.mock.contexts as HTMLCanvasElement[];
+      for (const [i, canvas] of canvases.entries()) {
+        if (!first.has(canvas)) first.set(canvas, getContextSpy.mock.calls[i][1]);
+      }
+      return [...first].map(([{ width, height }, options]) => ({ width, height, options }));
+    }
+
+    const options = { willReadFrequently: true };
+
+    beforeEach(() => vi.resetModules());
+    afterEach(() => {
+      picaMock.resize.mockReset();
+      picaMock.resize.mockImplementation(async () => {});
+    });
+
+    it('covers the destination of the canvas-native resize', async () => {
+      picaMock.resize.mockRejectedValue(new Error('no resizer'));
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'info').mockImplementation(() => {});
+      const fresh = await import('./thumbnails');
+
+      await fresh.generateThumbnail(new File(['page-image'], '001.jpg'));
+
+      expect(firstContexts()).toEqual([
+        { width: 600, height: 800, options },
+        { width: 250, height: 333, options }
+      ]);
+    });
+
+    it('covers the prescaled copy of a large page', async () => {
+      vi.stubGlobal(
+        'Image',
+        class extends MockImage {
+          width = 3000;
+          height = 4000;
+        }
+      );
+      picaMock.resize
+        .mockRejectedValueOnce(new Error('default'))
+        .mockRejectedValueOnce(new Error('js-only'));
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'info').mockImplementation(() => {});
+      const fresh = await import('./thumbnails');
+
+      await fresh.generateThumbnail(new File(['page-image'], '001.jpg'));
+
+      expect(firstContexts()).toEqual([
+        { width: 3000, height: 4000, options },
+        { width: 1732, height: 2309, options }
+      ]);
+    });
+
+    it('covers the canvas the resizer is warmed up on', async () => {
+      const fresh = await import('./thumbnails');
+
+      fresh.warmThumbnailer();
+
+      expect(picaMock.resize).toHaveBeenCalledTimes(1);
+      expect(firstContexts()).toEqual([{ width: 64, height: 64, options }]);
+    });
+  });
 });

@@ -73,6 +73,7 @@ import { providerManager } from '../../provider-manager';
 import { isLoginCancelled, ProviderError } from '../../provider-interface';
 import { driveStorageFullError } from '../../core/providers/drive-http';
 import { setActiveProviderKey } from '../../provider-detection';
+import { getUploadWorkerCredentials } from '../../../upload-worker-credentials';
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const JSON_MIME = 'application/json';
@@ -108,7 +109,9 @@ beforeEach(() => {
 });
 
 describe('GoogleDriveProvider.removeDirectoryIfEmpty()', () => {
-  it('deletes the folder when the SERVER reports it empty', async () => {
+  it('trashes the folder when the SERVER reports it empty, never a permanent delete', async () => {
+    // Empty as the APP sees it: under `drive.file` the children query leaves out
+    // files the user put there, and files.delete would destroy them.
     mockDriveQueries({ seriesFolderExists: true, children: [] });
 
     await googleDriveProvider.removeDirectoryIfEmpty('Old Series');
@@ -118,10 +121,15 @@ describe('GoogleDriveProvider.removeDirectoryIfEmpty()', () => {
       "'series-1' in parents and trashed=false",
       'files(id)'
     );
-    expect(driveApiClient.deleteFile).toHaveBeenCalledWith('series-1');
+    expect(driveApiClient.updateFileMetadata).toHaveBeenCalledExactlyOnceWith(
+      'series-1',
+      { trashed: true },
+      { fields: 'id' }
+    );
+    expect(driveApiClient.deleteFile).not.toHaveBeenCalled();
   });
 
-  it('does NOT delete when the server still reports contents (never a blind recursive delete)', async () => {
+  it('does NOT remove it when the server still reports contents (never a blind recursive delete)', async () => {
     mockDriveQueries({
       seriesFolderExists: true,
       children: [{ id: 'file-9' }] // a straggler another device just added
@@ -129,6 +137,7 @@ describe('GoogleDriveProvider.removeDirectoryIfEmpty()', () => {
 
     await googleDriveProvider.removeDirectoryIfEmpty('Old Series');
 
+    expect(driveApiClient.updateFileMetadata).not.toHaveBeenCalled();
     expect(driveApiClient.deleteFile).not.toHaveBeenCalled();
   });
 
@@ -138,6 +147,7 @@ describe('GoogleDriveProvider.removeDirectoryIfEmpty()', () => {
     await expect(
       googleDriveProvider.removeDirectoryIfEmpty('Ghost Series')
     ).resolves.toBeUndefined();
+    expect(driveApiClient.updateFileMetadata).not.toHaveBeenCalled();
     expect(driveApiClient.deleteFile).not.toHaveBeenCalled();
   });
 
@@ -146,6 +156,57 @@ describe('GoogleDriveProvider.removeDirectoryIfEmpty()', () => {
 
     await expect(googleDriveProvider.removeDirectoryIfEmpty('Old Series')).resolves.toBeUndefined();
     expect(driveApiClient.listFiles).not.toHaveBeenCalled();
+    expect(driveApiClient.updateFileMetadata).not.toHaveBeenCalled();
+    expect(driveApiClient.deleteFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('GoogleDriveProvider.deleteSeriesFolder()', () => {
+  const cached = (parentId?: string) =>
+    vi.mocked(driveFilesCache.getDriveFilesBySeries).mockReturnValueOnce([
+      {
+        provider: 'google-drive',
+        fileId: 'v1',
+        path: 'Old Series/v1.cbz',
+        modifiedTime: '2026-01-01T00:00:00Z',
+        size: 1,
+        parentId
+      }
+    ]);
+
+  it('trashes the folder, never a permanent delete', async () => {
+    cached('series-1');
+
+    await googleDriveProvider.deleteSeriesFolder('Old Series');
+
+    expect(driveApiClient.updateFileMetadata).toHaveBeenCalledExactlyOnceWith(
+      'series-1',
+      { trashed: true },
+      { fields: 'id' }
+    );
+    expect(driveApiClient.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('a backup after the delete, in the same session, gets a live folder', async () => {
+    mockDriveQueries({ seriesFolderExists: true, children: [] });
+    const before = await getUploadWorkerCredentials(googleDriveProvider, 'Old Series');
+    expect(before.seriesFolderId).toBe('series-1');
+
+    cached('series-1');
+    await googleDriveProvider.deleteSeriesFolder('Old Series');
+    mockDriveQueries({ seriesFolderExists: false, children: [] }); // trashed=false
+
+    const after = await getUploadWorkerCredentials(googleDriveProvider, 'Old Series');
+    expect(after.seriesFolderId).toBe('created-folder');
+  });
+
+  it('a refused trash fails the delete and does not fall back to a permanent one', async () => {
+    cached('series-1');
+    vi.mocked(driveApiClient.updateFileMetadata).mockRejectedValueOnce(new Error('refused'));
+
+    await expect(googleDriveProvider.deleteSeriesFolder('Old Series')).rejects.toMatchObject({
+      code: 'DELETE_FAILED'
+    });
     expect(driveApiClient.deleteFile).not.toHaveBeenCalled();
   });
 });

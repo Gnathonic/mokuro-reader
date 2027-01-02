@@ -67,9 +67,10 @@ import {
   classifyMokuroSidecar,
   isCbzFile,
   layerOwnerArchive,
-  layerSidecarName
+  layerSidecarName,
+  nearestNameFirst
 } from '#lib/util/sync/syncable-file.js';
-import { naturalSort } from '#lib/util/natural-sort.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { isoToEpochSeconds } from './cloud-sidecar-stamps';
 import { normalizeSeriesKey, normalizeVolumeTitleKey } from './series-key';
 
@@ -684,29 +685,34 @@ function rowKey(volumeTitle: string): string {
 
 /**
  * The archive a local row is the volume OF, among a folder's archive stems as
- * listed: spelled exactly like the row's title, else the naturalSort-first of
- * those whose title folds alike — the pick `getManagedCloudFilesForVolume`
+ * listed: spelled exactly like the row's title, else the nearest of those whose
+ * title folds alike (`nearestNameFirst`) — the pick `getManagedCloudFilesForVolume`
  * makes. Two archives that fold alike (`Vol 1.cbz` and `vol 1.cbz`, on
  * case-sensitive storage) are two volumes that `rowsInFolder` folds onto ONE
  * row; the row owns the layers of exactly one of them.
  */
 function ownArchiveOfRow(volumeTitle: string, archiveStems: Iterable<string>): string | undefined {
   const key = rowKey(volumeTitle);
+  const nearest = nearestNameFirst(volumeTitle);
   let best: string | undefined;
   for (const stem of archiveStems) {
     if (stem === volumeTitle) return stem;
     if (rowKey(stem) !== key) continue;
-    if (best === undefined || naturalSort(stem, best) < 0) best = stem;
+    if (best === undefined || nearest(stem, best) < 0) best = stem;
   }
   return best;
 }
 
-/** A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every spelling. */
+/**
+ * A folder's archive stems as listed (`Vol 1` of `Series/Vol 1.cbz`), every
+ * spelling. One level deep, as `collectLayerFiles`: an archive in a subfolder
+ * is no volume of the series.
+ */
 function archiveSpellingsOf(files: CloudFileMetadata[]): string[] {
   const out: string[] = [];
   for (const file of files) {
-    const name = basename(file.path);
-    if (isCbzFile(name)) out.push(name.slice(0, -4));
+    const parts = normalizeCloudPath(file.path).split('/');
+    if (parts.length === 2 && isCbzFile(parts[1])) out.push(parts[1].slice(0, -4));
   }
   return out;
 }
@@ -780,12 +786,6 @@ async function rowsInFolder(
   return byTitle;
 }
 
-async function gunzipBlob(blob: Blob): Promise<Blob | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
-  const stream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).blob();
-}
-
 function isPageArray(value: unknown): value is Page[] {
   return (
     Array.isArray(value) &&
@@ -816,9 +816,8 @@ async function decodeLayerBlob(
 ): Promise<PulledLayerFile | null> {
   try {
     if (gz) {
-      const plain = await gunzipBlob(blob);
-      if (!plain) return null;
-      blob = plain;
+      if (typeof DecompressionStream === 'undefined') return null;
+      blob = await gunzip(blob);
     }
     const json = JSON.parse(await blob.text()) as Record<string, unknown>;
     if (!isPageArray(json.pages)) return null;

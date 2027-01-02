@@ -163,8 +163,16 @@
     const { series_title, volume_title, volume_uuid } = volume;
     promptConfirmation(`Delete ${volume_title} from ${providerName}?`, async () => {
       try {
-        await unifiedCloudManager.deleteManagedVolume(series_title, volume_title, volume_uuid);
-        showSnackbar(`Deleted from ${providerName}`);
+        const deleted = await unifiedCloudManager.deleteManagedVolume(
+          series_title,
+          volume_title,
+          volume_uuid
+        );
+        showSnackbar(
+          deleted === 0
+            ? `${volume_title} has no backup of its own on ${providerName}`
+            : `Deleted from ${providerName}`
+        );
       } catch (error) {
         console.error('Delete failed:', error);
         showSnackbar(`Delete failed: ${error instanceof Error ? error.message : 'Unknown error'}`);

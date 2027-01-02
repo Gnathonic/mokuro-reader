@@ -9,6 +9,7 @@ import {
   miscasedLayerStem,
   splitLayerSidecarName
 } from '#lib/util/sync/syncable-file.js';
+import { gunzip } from '#lib/util/bounded-inflate.js';
 import { layerKindForId, servedEngineOf } from './layers';
 import {
   layerFileMaker,
@@ -171,7 +172,7 @@ export async function readLayerFile(file: File | Blob, gz = false): Promise<Read
     let blob: Blob = file;
     if (gz) {
       if (typeof DecompressionStream === 'undefined') return null;
-      blob = await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).blob();
+      blob = await gunzip(blob);
     }
     const json = JSON.parse(await blob.text()) as Record<string, unknown>;
     if (!isPageArray(json.pages)) return null;

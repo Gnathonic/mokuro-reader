@@ -510,6 +510,9 @@
     // Check if volume is backed up to cloud
     const hasCloudBackup = hasAuthenticatedProvider && isBackedUp;
 
+    const offerCloudDelete =
+      hasCloudBackup && !isReadOnlyMode && canDeleteSeriesOnServer(volume.series_title).allowed;
+
     // Get provider display name
     const providerDisplayName =
       cloudFile?.provider === 'google-drive'
@@ -530,14 +533,18 @@
         // Delete from cloud if checkbox checked (archive + sidecars). Before the
         // local rows go: the cloud delete only takes the OCR layer files this
         // device's layer rows vouch for, and the local removal drops those rows.
-        if (deleteCloud && hasCloudBackup && cloudFile) {
+        if (deleteCloud && offerCloudDelete && cloudFile) {
           try {
-            await unifiedCloudManager.deleteManagedVolume(
+            const deleted = await unifiedCloudManager.deleteManagedVolume(
               volume.series_title,
               volume.volume_title,
               volume.volume_uuid
             );
-            showSnackbar(`Deleted from ${providerDisplayName}`);
+            showSnackbar(
+              deleted === 0
+                ? `${volName} has no backup of its own on ${providerDisplayName}`
+                : `Deleted from ${providerDisplayName}`
+            );
           } catch (error) {
             console.error('Failed to delete from cloud:', error);
             showSnackbar(`Failed to delete from ${providerDisplayName}`);
@@ -566,24 +573,18 @@
         }
       },
       undefined,
-      // A new storage key on purpose: the box used to mean "also delete the
-      // stats" on top of a full delete, and now decides whether the row, cover
-      // and history survive at all. A saved "yes" must not silently keep
-      // answering the new question.
       alreadyRemoved
         ? undefined
         : {
             label: 'Also forget stats, progress and cover?',
-            storageKey: 'forgetVolumePreference',
             defaultValue: false
           },
       // Don't show cloud delete option in read-only mode, or when the server's
       // permission rules would refuse this account (uploader on a series it
       // doesn't own — the per-file DELETEs would just 403).
-      hasCloudBackup && !isReadOnlyMode && canDeleteSeriesOnServer(volume.series_title).allowed
+      offerCloudDelete
         ? {
             label: `Also delete from ${providerDisplayName}?`,
-            storageKey: 'deleteCloudPreference',
             defaultValue: false
           }
         : undefined
@@ -667,8 +668,9 @@
       target.provider === 'google-drive' ? 'Drive' : target.provider === 'mega' ? 'MEGA' : 'cloud';
     promptConfirmation(`Delete ${volName} from ${providerName}?`, async () => {
       try {
+        let deleted = 1;
         if (managed) {
-          await unifiedCloudManager.deleteManagedVolume(
+          deleted = await unifiedCloudManager.deleteManagedVolume(
             volume.series_title,
             volume.volume_title,
             volume.volume_uuid
@@ -676,7 +678,11 @@
         } else {
           await unifiedCloudManager.deleteFile(target);
         }
-        showSnackbar(`Deleted from ${providerName}`);
+        showSnackbar(
+          deleted === 0
+            ? `${volName} has no backup of its own on ${providerName}`
+            : `Deleted from ${providerName}`
+        );
       } catch (error) {
         console.error('Failed to delete from cloud:', error);
         showSnackbar(`Failed to delete from ${providerName}`);

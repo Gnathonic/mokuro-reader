@@ -1292,6 +1292,23 @@ describe('pending layer deletes (no resurrection)', () => {
     expect(localStorage.length).toBe(0);
   });
 
+  it('an archive in a subfolder never stands in for the volume’s own', async () => {
+    // The row says `Vol 1`; the cloud spells it `vol 1` and holds a namesake deeper.
+    const own = [cloudFile('Series/vol 1.cbz'), cloudFile('Series/vol 1.fix.mokuro', { size: 55 })];
+    const nested = cloudFile('Series/Extras/Vol 1.cbz');
+    await seedSyncedLayer();
+    cachedFiles = [nested, ...own];
+    expect(await userDeletes()).toBe('gone');
+    expect(deleteFile).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ path: 'Series/vol 1.fix.mokuro' })
+    );
+
+    // Alone, it is no proof that the volume is listed.
+    await seedSyncedLayer();
+    cachedFiles = [nested];
+    expect(await userDeletes()).toBe('unconfirmed');
+  });
+
   it('synced, writable, but the cached listing cannot vouch for the file → unconfirmed until a listing says so', async () => {
     await seedSyncedLayer();
     cachedFiles = []; // cache not loaded yet: "not listed" proves nothing
@@ -1447,6 +1464,17 @@ describe('pending layer deletes (no resurrection)', () => {
       expect(downloadFile).toHaveBeenCalledTimes(1);
       expect(downloadFile).toHaveBeenCalledWith(expect.objectContaining({ path: layerPath }));
       expect((await getLayerWithPages(db, 'v1', 'fix'))?.cloud?.size).toBe(55);
+    });
+
+    it('with no archive spelled like its title, those of the one that differs only in case', async () => {
+      await seedRow();
+      downloadFile.mockResolvedValue(new Blob([mokuroJson('もど')]));
+      const spaced = ['Series/Vol  1.cbz', 'Series/Vol  1.fix.mokuro', 'Series/vol 1.cbz'];
+      await syncLayersFromListing(
+        listing(...spaced.map((path) => cloudFile(path)), cloudFile(otherPath, { size: 66 })),
+        'webdav'
+      );
+      expect(downloadFile.mock.calls.map(([file]) => file.path)).toEqual([otherPath]);
     });
 
     it('an offline delete removes only the row’s own copy, and the other spelling never comes back as the layer', async () => {

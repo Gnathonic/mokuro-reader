@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { expect, test } from './support/app';
+import { expect, test, type ImportApp } from './support/app';
 import { noiseBytes } from './support/images';
 
 /**
@@ -58,6 +58,19 @@ async function storeBlobs(blobs: Blob[]): Promise<string> {
   }
 }
 
+interface StoreInPage {
+  storeBlobs: typeof storeBlobs;
+}
+
+/**
+ * Give the page `storeBlobs`, for what is evaluated there next to call. By the
+ * test driver, which the page's policy does not bind: code in the page cannot
+ * build a function from a string (`csp-policy.js`, the script floor).
+ */
+async function installStoreBlobs(app: ImportApp): Promise<void> {
+  await app.page.evaluate(`void (window.storeBlobs = ${storeBlobs.toString()})`);
+}
+
 /** Runs in the page: hash every stored blob, in key order. */
 async function hashStoredBlobs(): Promise<string[]> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -108,20 +121,17 @@ test('a slice of a picked file can be stored in IndexedDB and outlives the file'
     document.body.append(input);
   });
   await app.setInputFile('#platform-probe-input', path);
-  const stored = await app.page.evaluate(
-    async ([ranges, storeSource]) => {
-      const file = (document.getElementById('platform-probe-input') as HTMLInputElement).files![0];
-      const store = new Function(`return (${storeSource})`)() as (blobs: Blob[]) => Promise<string>;
-      // Exactly what an import would store: a named File wrapping a range of the picked file.
-      return store(
-        (ranges as [number, number][]).map(
-          ([from, to], i) =>
-            new File([file.slice(from, to)], `page-${i}.png`, { type: 'image/png' })
-        )
-      );
-    },
-    [ranges, storeBlobs.toString()] as const
-  );
+  await installStoreBlobs(app);
+  const stored = await app.page.evaluate(async (ranges) => {
+    const file = (document.getElementById('platform-probe-input') as HTMLInputElement).files![0];
+    const store = (window as unknown as StoreInPage).storeBlobs;
+    // Exactly what an import would store: a named File wrapping a range of the picked file.
+    return store(
+      ranges.map(
+        ([from, to], i) => new File([file.slice(from, to)], `page-${i}.png`, { type: 'image/png' })
+      )
+    );
+  }, ranges);
   expect(stored, 'IndexedDB accepted slices of a file on disk').toBe('stored');
 
   await app.platform.deleteSources([path]);
@@ -136,10 +146,10 @@ test('a worker can write an origin-private scratch file whose slices can be stor
   app
 }) => {
   test.fail(app.engine === 'webkit', WEBKIT_SLICES);
-  const result = await app.page.evaluate(
-    async ([size, storeSource]) => {
-      if (!navigator.storage?.getDirectory) return { step: 'no navigator.storage.getDirectory' };
-      const workerSource = `
+  await installStoreBlobs(app);
+  const result = await app.page.evaluate(async (size) => {
+    if (!navigator.storage?.getDirectory) return { step: 'no navigator.storage.getDirectory' };
+    const workerSource = `
         self.onmessage = async (event) => {
           try {
             const root = await navigator.storage.getDirectory();
@@ -163,33 +173,31 @@ test('a worker can write an origin-private scratch file whose slices can be stor
             self.postMessage({ ok: false, error: String(error) });
           }
         };`;
-      const worker = new Worker(
-        URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }))
-      );
-      const name = 'platform-probe.scratch';
-      const wrote = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
-        worker.onmessage = (event) => resolve(event.data);
-        worker.onerror = (event) => resolve({ ok: false, error: `worker error: ${event.message}` });
-        worker.postMessage({ name, size });
-      });
-      worker.terminate();
-      if (!wrote.ok) return { step: `worker could not write the scratch file: ${wrote.error}` };
+    const worker = new Worker(
+      URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }))
+    );
+    const name = 'platform-probe.scratch';
+    const wrote = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      worker.onmessage = (event) => resolve(event.data);
+      worker.onerror = (event) => resolve({ ok: false, error: `worker error: ${event.message}` });
+      worker.postMessage({ name, size });
+    });
+    worker.terminate();
+    if (!wrote.ok) return { step: `worker could not write the scratch file: ${wrote.error}` };
 
-      const root = await navigator.storage.getDirectory();
-      const file = await (await root.getFileHandle(name)).getFile();
-      if (file.size !== size) return { step: `scratch file is ${file.size} bytes, wrote ${size}` };
-      const store = new Function(`return (${storeSource})`)() as (blobs: Blob[]) => Promise<string>;
-      const stored = await store([
-        new File([file.slice(0, 100_000)], 'a.png'),
-        new File([file.slice(100_000, size)], 'b.png')
-      ]);
-      if (stored !== 'stored')
-        return { step: `IndexedDB refused slices of the scratch file: ${stored}` };
-      await root.removeEntry(name);
-      return { step: 'ok' };
-    },
-    [SIZE, storeBlobs.toString()] as const
-  );
+    const root = await navigator.storage.getDirectory();
+    const file = await (await root.getFileHandle(name)).getFile();
+    if (file.size !== size) return { step: `scratch file is ${file.size} bytes, wrote ${size}` };
+    const store = (window as unknown as StoreInPage).storeBlobs;
+    const stored = await store([
+      new File([file.slice(0, 100_000)], 'a.png'),
+      new File([file.slice(100_000, size)], 'b.png')
+    ]);
+    if (stored !== 'stored')
+      return { step: `IndexedDB refused slices of the scratch file: ${stored}` };
+    await root.removeEntry(name);
+    return { step: 'ok' };
+  }, SIZE);
   expect(result.step).toBe('ok');
 
   await app.reload();
@@ -211,10 +219,7 @@ test('a worker can write an origin-private scratch file whose slices can be stor
  * Runs in the page: have a worker write one scratch file per size, then store
  * each WHOLE — renamed and typed, as a page is, never a range of it.
  */
-async function storeWholeScratchFiles([sizes, storeSource]: readonly [
-  number[],
-  string
-]): Promise<string> {
+async function storeWholeScratchFiles(sizes: number[]): Promise<string> {
   if (!navigator.storage?.getDirectory) return 'no navigator.storage.getDirectory';
   const workerSource = `
     self.onmessage = async (event) => {
@@ -251,7 +256,7 @@ async function storeWholeScratchFiles([sizes, storeSource]: readonly [
     const file = await (await root.getFileHandle(`platform-probe-${index}.scratch`)).getFile();
     files.push(new File([file], `page-${index}.png`, { type: 'image/png' }));
   }
-  const store = new Function(`return (${storeSource})`)() as (blobs: Blob[]) => Promise<string>;
+  const store = (window as unknown as StoreInPage).storeBlobs;
   return store(files);
 }
 
@@ -277,9 +282,8 @@ test('scratch files stored WHOLE can be removed as soon as the save completes', 
   // get scratch space at all: the import frees it the moment a volume is saved.
   test.fail(app.engine === 'webkit', WEBKIT_SOURCE_TIED);
   const expected = await scratchHashes();
-  expect(
-    await app.page.evaluate(storeWholeScratchFiles, [SCRATCH_SIZES, storeBlobs.toString()] as const)
-  ).toBe('stored');
+  await installStoreBlobs(app);
+  expect(await app.page.evaluate(storeWholeScratchFiles, SCRATCH_SIZES)).toBe('stored');
   await app.page.evaluate(removeScratchFiles, SCRATCH_SIZES.length);
   expect(await app.page.evaluate(hashStoredBlobs), 'readable in the same session').toEqual(
     expected

@@ -42,6 +42,8 @@ Located in `src/lib/util/sync/`, the app supports multiple cloud storage provide
   never does. A device sign-out that cannot neutralise copies (unbound session, `GDRIVE_POP=off`)
   answers `invalidated: false`, and the cloud page's snackbar says a copy could still work.
 - `escapeNameForDriveQuery()` must be used for file/folder names in API queries
+- `findFile` (`util/backup.ts`) takes only the file spelled exactly as asked: an upload
+  writes over what it returns, and a `name=` query may match another case
 - Broad queries + client-side filtering is the correct pattern (Google scopes by app permissions)
 - Every Drive HTTP failure is classified by `core/providers/drive-http.ts` from the body's
   `error.errors[0].reason` — by NAME, never by domain (`sharingRateLimitExceeded` and the
@@ -121,6 +123,12 @@ something calls `providerManager.updateStatus()`. A provider that changes its ow
 interop rig's `providerStatus()` reads the store as published, so a flag kept to itself
 fails the rig as the user would miss it.
 
+**A sync that could not list the library says so on the cloud screen**
+(`notListed`, `util/sync/not-listed.ts`): it wrote nothing, and a background
+sync has no other way to tell. The sync sets it, the next one that lists clears
+it, and so do a connect and a sign-out (`cacheManager`). The line keeps its
+height while empty, so nothing below it moves.
+
 **mokuro-bunko specifics** (the WebDAV provider against a bunko server):
 
 - **Write access.** `/login/api/me` decides who may write; any answer from it
@@ -170,6 +178,39 @@ fails the rig as the user would miss it.
   every add/remove/install) and holding the archive records themselves, so a
   per-volume caller — hit or miss — costs O(1), not a pass over the listing.
 
+**A volume's files sit directly in its series folder** (every provider).
+`getCloudVolumesBySeries` returns everything BELOW the folder, subfolders
+included; whatever pairs files with a volume by name takes only the direct ones
+(`isDirectlyInFolder`, `syncable-file.ts`): the sidecar grouping
+(`groupSeriesSidecarFiles`), a delete or rename
+(`getManagedCloudFilesForVolume`, layer files too), `getCloudFile`, the archive
+titles `series.json` is pruned to (`cloudVolumeTitles`), layer sync's own-archive
+pick (`archiveSpellingsOf`), the sidecars a download takes (`findSidecarFiles`),
+and the archives both backfills work from. A page image
+`<Series>/<Volume>/001.jpg` is no cover, and an archive in a subfolder is no
+backup. Ask against the folder, not by
+counting segments: a Drive folder name may hold a `/`. The one exact match that
+reaches deeper is the full path of a legacy title that itself holds a `/`.
+**Google Drive caveat:** its cache builds a path from the IMMEDIATE parent only
+(`placeFile`), so a subfolder's files are listed as a series named after the
+subfolder, `<Volume>/001.jpg`. They stay out of their own series, but every folder
+of one name is ONE series by path, wherever it sits: a subfolder named like a
+series pairs with that series' volumes, and same-named subfolders of two series
+(`A/Volume 01/`, `B/Volume 01/`) pair with each other, so one delete or rename
+takes the files of both. Only a path built from the folder ancestry would tell
+them apart.
+
+**A rename to another spelling of one name** (`Vol 1.cbz` to `vol 1.cbz`) must never
+copy and then delete: on a case-insensitive store both are one file. The Local Folder
+provider asks the folder's own listing (`isListedExactly`), since a lookup by name
+answers for any spelling there, and keeps the file and its spelling. What the volume
+rename does with it: `ocr-layers.md`.
+
+**MEGA takes a name the folder already has**, so the provider refuses it itself
+(`renameFile`, `renameFolder`: `TARGET_EXISTS`). Nodes are compared by `nodeId`
+(`sameNode`); a megajs node has no `id`. `deleteFile` unlinks the node at once, not when
+the `sc` packet arrives, so a rename may take a name just deleted.
+
 **Duplicate folders** (`folder-deduplicator.ts`, Drive and MEGA):
 
 - **Write root.** Of several `mokuro-reader` folders, one directly in My Drive /
@@ -205,6 +246,51 @@ fails the rig as the user would miss it.
   folder, where Drive keeps them for 30 days. Recoverable from the trash, but
   not a "never deletes files" promise. Bunko's merge (below) has the same
   blind spot and does the same; both sides document it (owner decision, 0.8).
+  The same holds for every other folder removal (`removeDirectoryIfEmpty` after
+  a rename or move, `deleteSeriesFolder`): Drive's trash, MEGA's Rubbish Bin
+  (`moveToRubbishBin`), and OneDrive's recycle bin, where a Graph DELETE puts
+  it. Never `files.delete` or `node.delete(true)` on a folder. WebDAV and a
+  local folder give the app no trash to use: deleting a series there is
+  permanent unless the server keeps its own, unlisted files included.
+- **A trashed folder still takes uploads**, by its id and without an error
+  (MEGA; assumed of Drive), so no folder id outlives the upload it was
+  resolved for: `prepareSeriesUploadTarget` shares only a preparation that is
+  still running. A folder trashed while an upload is on its way fails that
+  upload (Drive: `trashed` in the receipt; MEGA: `serverHasBinned`), never
+  "backed up". **MEGA takes an upload or a new folder
+  for a folder that is GONE too**, and puts it in the bin: only the new node's
+  parent says so, so check that parent (`isBinned`, `LANDED_IN_BIN`), never just
+  for an error. **A browser's full MEGA listing (`f` without `n`) is a SAVED
+  COPY** (measured 2026-12-26: over 40 minutes old, triggered by the browser's
+  User-Agent, so a Node script gets a current one and shows nothing wrong). Never
+  read it alone: `loadTree` swaps in copy AND events since its `sn` in one step
+  (`eventsSince`), else the library looks absent, a second one is made, and the
+  merge bins folders that uploads are on their way to. When the events cannot be had (feed blocked, or "too many", -6, which the
+  same copy gets every time) `driveNow` asks for the whole drive by its id with
+  `r: 1, part: 1`: current, with keys. Without `part` that is the saved copy
+  again, without `r` ONE LEVEL (the folder and what is directly in it) and no
+  keys, so no names: refused as a tree. When that fails too the load fails and
+  the old tree stays. One level is enough for "is it empty" and for walking up the
+  parents, which is what `serverHasBinned` does, up to the drive: after the
+  worker's upload and after the page's own, before the old copies go. The
+  worker's tree IS the old copy: it uploads into the id it was given even when
+  its tree lacks it, or shows it in the bin and `serverHasBinned` does not, never
+  into a folder of that name; one the server has in the bin fails the upload, and
+  the retry gets a folder from the page, whose tree is current. `series.json` never
+  makes a folder: a retry would bring back, empty, a series another device just
+  deleted. A merge or prune bins a folder only when a listing
+  of that folder names it and nothing in it, and puts it back when an upload
+  landed in between (`binEmptyFolder`). A page that slept misses a folder deleted
+  meanwhile in MEGA's own app: `prepareUploadTarget` loads the tree again when the
+  server last confirmed it over 5 s ago (60 s while no server-change poll runs),
+  and refuses the backup when that load fails. Not covered: a folder binned AFTER
+  an upload was checked (it went with its folder, as the person asked), and a
+  check MEGA did not answer (`undefined`: the upload counts, but the old copies
+  stay). Both trees link nodes listed before their parent
+  (`linkLateNodes`), else a binned folder looks live. Trashed files still count against the
+  account, and the storage-full wording says so.
+- **Restored from Drive's trash:** when the change feed reports only the
+  folder, its files stay missing until the next full listing.
 - **Bunko merges, the reader steps aside.** Before each pass
   (`runDeduplication`, `mega-cache.ts` / `drive-files-cache.ts`) the cache
   re-reads the marker (`refreshCloudBunkoMarker`) and skips the pass while

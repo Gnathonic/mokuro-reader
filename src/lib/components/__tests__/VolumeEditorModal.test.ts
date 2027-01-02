@@ -34,7 +34,8 @@ vi.mock('#lib/reading-history/stats-store.js', async () => {
 
 const editor = vi.hoisted(() => ({
   updateVolumeStats: vi.fn(),
-  getVolumeData: vi.fn()
+  getVolumeData: vi.fn(),
+  renameVolumeInCloud: vi.fn(async (..._args: unknown[]) => {})
 }));
 vi.mock('#lib/util/volume-editor.js', async (importOriginal) => ({
   completionDateInputValue: (await importOriginal<typeof import('#lib/util/volume-editor.js')>())
@@ -44,7 +45,7 @@ vi.mock('#lib/util/volume-editor.js', async (importOriginal) => ({
   getAllSeriesOptions: vi.fn(async () => [{ uuid: 's1', title: 'Series' }]),
   generateNewSeriesUuid: vi.fn(() => 'new'),
   updateVolumeInDb: vi.fn(async () => {}),
-  renameVolumeInCloud: vi.fn(async () => {}),
+  renameVolumeInCloud: editor.renameVolumeInCloud,
   updateVolumeStats: editor.updateVolumeStats,
   updateVolumeCover: vi.fn(async () => {}),
   resetVolumeCover: vi.fn(async () => {}),
@@ -99,6 +100,127 @@ describe('VolumeEditorModal time read', () => {
     expect(editor.updateVolumeStats.mock.calls[0][1].timeRead).toEqual({ from: 60, to: 60 });
     expect(shownHours).toBe('1');
     expect(stats.readingStatsReady).toHaveBeenCalled();
+  });
+});
+
+describe('VolumeEditorModal rename on to a backup', () => {
+  afterEach(() => {
+    closeVolumeEditor();
+    cleanup();
+    vi.unstubAllGlobals();
+    editor.renameVolumeInCloud.mockReset();
+  });
+
+  it('asks about the backup by the name the cloud has, not the one typed', async () => {
+    editor.getVolumeData.mockResolvedValue({
+      metadata: {
+        volume_uuid: 'vol-1',
+        series_uuid: 's1',
+        series_title: 'series',
+        volume_title: 'Vol 1',
+        page_count: 100
+      },
+      stats: new VolumeData({ progress: 10, chars: 500 })
+    });
+    readingStats.store.set({ ready: true });
+    stats.release();
+    const { ProviderError } = await import('#lib/util/sync/provider-interface.js');
+    editor.renameVolumeInCloud.mockRejectedValue(
+      Object.assign(
+        new ProviderError("A backup already exists at 'Series/Vol 2' in the cloud", 'webdav'),
+        {
+          code: 'TARGET_EXISTS'
+        }
+      )
+    );
+    const confirm = vi.fn((_question: string) => false);
+    vi.stubGlobal('confirm', confirm);
+
+    const { getByText } = render(VolumeEditorModal);
+    promptVolumeEditor('vol-1');
+    await waitFor(() => expect(document.querySelector('#volume-title')).not.toBeNull());
+    await fireEvent.input(document.querySelector('#volume-title')!, { target: { value: 'Vol 2' } });
+    await fireEvent.click(getByText('Save'));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
+    expect(confirm.mock.calls[0][0]).toContain("'Series/Vol 2'");
+    expect(editor.renameVolumeInCloud).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('VolumeEditorModal characters read (#224)', () => {
+  const field = () => document.querySelector('#progress') as HTMLInputElement;
+
+  async function open(page_char_counts?: number[], progress = 2) {
+    editor.updateVolumeStats.mockClear();
+    stats.release();
+    stats.figuresFor.mockReturnValueOnce({
+      minutes: 0,
+      timeMs: 0,
+      chars: 900,
+      skippedChars: 0,
+      lastReadAt: null
+    });
+    editor.getVolumeData.mockResolvedValue({
+      metadata: {
+        volume_uuid: 'vol-1',
+        series_uuid: 's1',
+        series_title: 'Series',
+        volume_title: 'Vol 1',
+        page_count: 4,
+        page_char_counts
+      },
+      stats: new VolumeData({ progress })
+    });
+    const view = render(VolumeEditorModal);
+    promptVolumeEditor('vol-1');
+    await waitFor(() => expect(field()).not.toBeNull());
+    return view;
+  }
+  async function saved(view: Awaited<ReturnType<typeof open>>) {
+    await fireEvent.click(view.getByText('Save'));
+    await waitFor(() => expect(editor.updateVolumeStats).toHaveBeenCalled());
+    return editor.updateVolumeStats.mock.calls[0][1];
+  }
+  afterEach(() => {
+    closeVolumeEditor();
+    cleanup();
+  });
+
+  it.each([
+    ['1', '3,000 / 4,800', 3000],
+    ['4', '4,800 / 4,800', 4800],
+    ['9', '4,800 / 4,800', 4800],
+    ['0', '0 / 4,800', 0]
+  ])('counts page %s from the pages, the total too', async (page, shown, chars) => {
+    const view = await open([3000, 4000, 4500, 4800]);
+    await fireEvent.input(field(), { target: { value: page } });
+    expect(view.getByText(shown)).toBeTruthy();
+    expect(await saved(view)).toMatchObject({
+      progress: Number(page),
+      loadedProgress: 2,
+      chars,
+      charsRead: 900
+    });
+  });
+
+  it.each([undefined, []])('estimates them for a volume without counts (%s)', async (counts) => {
+    const view = await open(counts);
+    expect(view.getByText('2,500 / 5,000')).toBeTruthy();
+    expect(await saved(view)).toMatchObject({ progress: 2, loadedProgress: 2, chars: 2500 });
+  });
+
+  it('an emptied field is page 0', async () => {
+    const view = await open([3000, 4000, 4500, 4800], 0);
+    await fireEvent.input(field(), { target: { value: '' } });
+    expect(await saved(view)).toMatchObject({ progress: 0, loadedProgress: 0, chars: 0 });
+  });
+
+  it('Reset All is an edit even on page 0', async () => {
+    const view = await open([3000, 4000, 4500, 4800], 0);
+    await fireEvent.click(view.getByText('Reset All'));
+    const sent = await saved(view);
+    expect(sent).toMatchObject({ progress: 0, chars: 0 });
+    expect(sent.loadedProgress).toBeUndefined();
   });
 });
 

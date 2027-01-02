@@ -108,6 +108,7 @@
   import VerticalScrollReader from './VerticalScrollReader.svelte';
   import HorizontalScrollReader from './HorizontalScrollReader.svelte';
   import { nav, navigateBack } from '#lib/util/hash-router.js';
+  import { claimEscape } from '#lib/util/escape-claim.js';
   import { onMount, onDestroy } from 'svelte';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import { shouldShowSinglePage } from '#lib/reader/page-mode-detection.js';
@@ -1128,6 +1129,12 @@
   // the reader; it reaches the session through this registration.
   onMount(() => registerBeforeLayerMutation(settleEditsBeforeLayerMutation));
 
+  // The OCR editor and the layer UI answer Escape themselves (`handleShortcuts`,
+  // the line editor, the name prompt's dialog); it must not leave the reader too.
+  onMount(() =>
+    claimEscape(() => editSession !== null || layerPickerOpen || $layerNamePrompt !== null)
+  );
+
   function runLayerActionFromReader(action: LayerAction, layerId: string | null) {
     if (!volume) return;
     const target = layerId ?? activeLayerId;
@@ -1312,6 +1319,9 @@
     const currentIndex = index;
     const files = volumeData?.files;
     const pgs = pages;
+    // Off once this run is superseded (page turn, other volume, unmount): an
+    // image that finishes loading later belongs to a page no longer shown.
+    let live = true;
 
     if (files && pgs.length > 0 && currentIndex >= 0) {
       // Update cache first (non-blocking - preloads in background)
@@ -1325,7 +1335,7 @@
         // Not ready yet, get it async and update when ready
         cachedImageUrl1 = null;
         imageCache.getImage(currentIndex).then((url) => {
-          cachedImageUrl1 = url;
+          if (live) cachedImageUrl1 = url;
         });
       }
 
@@ -1337,7 +1347,7 @@
         } else {
           cachedImageUrl2 = null;
           imageCache.getImage(currentIndex + 1).then((url) => {
-            cachedImageUrl2 = url;
+            if (live) cachedImageUrl2 = url;
           });
         }
       } else {
@@ -1347,6 +1357,10 @@
       cachedImageUrl1 = null;
       cachedImageUrl2 = null;
     }
+
+    return () => {
+      live = false;
+    };
   });
 
   onDestroy(() => {

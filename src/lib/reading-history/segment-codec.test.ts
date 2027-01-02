@@ -96,6 +96,22 @@ describe('segment codec', () => {
     await expect(decodeSegment(bytes)).rejects.toThrow(SegmentFormatError);
   });
 
+  it('gives up on a file that unpacks to far more than a month of reading', async () => {
+    const zeros = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start: () => {},
+      pull(controller) {
+        if (this.left-- > 0) controller.enqueue(new Uint8Array(1024 * 1024));
+        else controller.close();
+      },
+      left: 80
+    } as UnderlyingDefaultSource<Uint8Array<ArrayBuffer>> & { left: number });
+    const packed = await new Response(
+      zeros.pipeThrough(new CompressionStream('deflate-raw'))
+    ).arrayBuffer();
+    expect(packed.byteLength).toBeLessThan(1024 * 1024);
+    await expect(decodeSegment(new Uint8Array(packed))).rejects.toThrow(/unpacks to more than/);
+  }, 30_000);
+
   it('rejects a truncated file', async () => {
     const bytes = await encodeSegment(DEV, '2026-10', events);
     await expect(decodeSegment(bytes.slice(0, Math.floor(bytes.length / 2)))).rejects.toThrow(

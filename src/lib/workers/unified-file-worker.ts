@@ -2,20 +2,28 @@
 // Combines functionality from universal-download-worker and upload-worker
 // Handles all cloud providers: Google Drive, WebDAV, MEGA
 
-import {
-  Uint8ArrayReader,
-  Uint8ArrayWriter,
-  ZipReader,
-  getMimeType,
-  BlobReader
-} from '@zip.js/zip.js';
+import { ZipReader, type FileEntry } from '@zip.js/zip.js';
 import {
   compressVolume,
   compressVolumeFromDb,
   generateVolumeSidecarsFromDb,
   type MokuroMetadata
 } from '#lib/util/compress-volume.js';
-import { InflateGate, inflateEntries, type InflateRequest } from '#lib/import/archive-inflate.js';
+import {
+  InflateGate,
+  inflateEntries,
+  inflateToBuffer,
+  type InflateRequest
+} from '#lib/import/archive-inflate.js';
+import {
+  ArchiveBlobReader,
+  ArchiveUnreadableError,
+  ArchiveBudget,
+  ArchiveRefusedError,
+  entryByteLimit,
+  inMemoryLimit,
+  listWithinLimits
+} from '#lib/import/archive-limits.js';
 import {
   createScratchWriter,
   type ScratchFileWriter,
@@ -321,6 +329,8 @@ interface ErrorMessage {
    * failure the user has to act on (`storage-full.ts`).
    */
   kind?: WorkerFailureKind;
+  /** The archive file itself could not be read (`ArchiveUnreadableError`). */
+  unreadable?: true;
 }
 
 interface DecompressedEntry {
@@ -419,24 +429,41 @@ function matchesFilter(filename: string, filter?: ExtractFilter): boolean {
   return true;
 }
 
-// Concurrency limit for parallel extraction - higher = faster but more memory
-const EXTRACT_CONCURRENCY = 16;
+/**
+ * Entries unpacked at once. Each may hold what its inflater made of one piece of
+ * input before it is looked at (`bounded-inflate.ts`): 64 MiB of a lying entry.
+ */
+const EXTRACT_CONCURRENCY = 4;
 
+const isArchivePath = (path: string) => /\.(zip|cbz|cbr|rar|7z)$/i.test(path);
+
+/**
+ * A download unpacked in memory, under the limits every import has
+ * (`import/archive-limits.ts`) and the tighter one of `inMemoryLimit`: one that
+ * grows too much is refused, by `name`, before any of it is unpacked; a damaged
+ * or lying entry is left out. An archive that cannot be read to its end (a
+ * Local Folder file that changed meanwhile) fails as a whole.
+ */
 async function decompressCbz(
+  name: string,
   data: Blob | ArrayBuffer,
   filter?: ExtractFilter,
   listOnly?: boolean,
   listAllExtractFiltered?: boolean
 ): Promise<DecompressedEntry[]> {
   const blob = data instanceof Blob ? data : new Blob([data]);
-  const zipReader = new ZipReader(new BlobReader(blob));
-  const entries = await zipReader.getEntries();
+  const zipReader = new ZipReader(new ArchiveBlobReader(blob));
+  const entries = await listWithinLimits(
+    zipReader,
+    { name, size: blob.size },
+    { budget: new ArchiveBudget(blob.size), depth: 0, key: '' },
+    isArchivePath
+  );
 
-  const toExtract: { entry: (typeof entries)[0]; filename: string }[] = [];
+  const toExtract: { entry: FileEntry; filename: string }[] = [];
   const toList: string[] = [];
 
-  for (const entry of entries) {
-    if (entry.directory) continue;
+  for (const entry of entries.values()) {
     if (isSystemFile(entry.filename)) continue;
 
     const matchesFilterCriteria = matchesFilter(entry.filename, filter);
@@ -457,6 +484,13 @@ async function decompressCbz(
     }
   }
 
+  const total = toExtract.reduce((sum, { entry }) => sum + entryByteLimit(entry, blob.size), 0);
+  if (total > inMemoryLimit(blob.size)) {
+    throw new ArchiveRefusedError(
+      `Unpacks to far too much: "${name}" would not fit in this browser's memory.`
+    );
+  }
+
   const decompressedEntries: DecompressedEntry[] = [];
 
   for (const filename of toList) {
@@ -470,10 +504,9 @@ async function decompressCbz(
       const results = await Promise.all(
         batch.map(async ({ entry, filename }) => {
           try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const uint8Array = await (entry as any).getData(new Uint8ArrayWriter());
-            return { filename, data: uint8Array.buffer as ArrayBuffer };
+            return { filename, data: await inflateToBuffer(blob, entry) };
           } catch (err) {
+            if (err instanceof ArchiveUnreadableError) throw err;
             console.error(`Worker: Error extracting ${filename}:`, err);
             return null;
           }
@@ -734,7 +767,7 @@ ctx.addEventListener('message', async (event) => {
       const archiveSize = arrayBuffer.byteLength;
 
       // Decompress the ArrayBuffer
-      const entries = await decompressCbz(arrayBuffer);
+      const entries = await decompressCbz(fileName, arrayBuffer);
 
       // Send completion message
       const completeMessage: DownloadCompleteMessage = {
@@ -760,7 +793,7 @@ ctx.addEventListener('message', async (event) => {
       // Decompress with optional filter (for selective extraction)
       // If listOnly, returns file list without extracting content
       // If listAllExtractFiltered, lists all files but only extracts content for filtered ones
-      const entries = await decompressCbz(blob, filter, listOnly, listAllExtractFiltered);
+      const entries = await decompressCbz(fileName, blob, filter, listOnly, listAllExtractFiltered);
 
       // Send completion message
       const completeMessage: DownloadCompleteMessage = {
@@ -1250,6 +1283,7 @@ ctx.addEventListener('message', async (event) => {
     };
     const kind = workerFailureKind(error);
     if (kind) errorMessage.kind = kind;
+    if (error instanceof ArchiveUnreadableError) errorMessage.unreadable = true;
     ctx.postMessage(errorMessage);
   }
 });

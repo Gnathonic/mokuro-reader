@@ -27,7 +27,7 @@ describe('canvasDataUrlNow', () => {
 
   it('copies an OffscreenCanvas onto a document canvas of its size first', () => {
     const drawImage = vi.fn();
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
       drawImage
     } as unknown as CanvasRenderingContext2D);
     let encoded: { width: number; height: number } | null = null;
@@ -42,6 +42,8 @@ describe('canvasDataUrlNow', () => {
     expect(canvasDataUrlNow(offscreen, 'image/jpeg', 0.8)).toBe(JPEG_URL);
     expect(drawImage).toHaveBeenCalledWith(offscreen, 0, 0);
     expect(encoded).toEqual({ width: 120, height: 80 });
+    // Some browsers read an accelerated canvas back as zeros (#422).
+    expect(getContext.mock.calls[0]).toEqual(['2d', { willReadFrequently: true }]);
   });
 
   it('refuses an empty canvas instead of returning an empty image', () => {

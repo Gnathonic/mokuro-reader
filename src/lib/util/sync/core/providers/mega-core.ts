@@ -1,7 +1,8 @@
-import { File as MegaFile, Storage } from 'megajs';
+import { File as MegaFile, MutableFile, Storage } from 'megajs';
 import type { UploadFileResult } from '#lib/util/sync/provider-interface.js';
 import type { CloudProviderCore } from '../cloud-provider-core-types';
 import { requireCredentialString } from '../cloud-provider-core-types';
+import { linkLateNodes, serverHasBinned } from './mega-tree';
 
 /**
  * The server timestamp of a completed-upload node, as an ISO string — the
@@ -62,7 +63,7 @@ async function getUploadStorage(session: string, gateway?: string): Promise<Stor
       }
     }) as any;
     // fromJSON loads no tree; reload populates storage.root for folder navigation/upload.
-    await storage.reload(true);
+    await loadUploadTree(storage);
     return storage as Storage;
   })();
   uploadStoragePromise = pendingSession;
@@ -100,14 +101,54 @@ function getDownloadApi(sid: string, gateway?: string): any {
   return api;
 }
 
+/** In the Rubbish Bin, by this storage's own tree. A binned node still resolves by id. */
+function isBinned(storage: any, node: any): boolean {
+  for (let current = node; current; current = current.parent) {
+    if (current === storage.trash) return true;
+  }
+  return false;
+}
+
+/**
+ * Load the worker's tree. megajs's reload() skips every node it already knows,
+ * so a folder moved to the bin since would keep its old place: the snapshot
+ * goes into a fresh map. Without one (a failed load) the old tree stays.
+ */
+async function loadUploadTree(storage: any): Promise<void> {
+  const api = storage.api;
+  const request = api.request;
+  api.request = (json: any, done: (error: unknown, response?: any) => void, retry?: number) => {
+    api.request = request;
+    return request.call(
+      api,
+      json,
+      (error: unknown, response?: any) => {
+        const snapshot = !error && Array.isArray(response?.f);
+        if (snapshot) storage.files = {};
+        done(error, response);
+        if (snapshot) linkLateNodes(storage.files, response.f);
+      },
+      retry
+    );
+  };
+  try {
+    await storage.reload(true);
+  } finally {
+    api.request = request;
+  }
+}
+
 /**
  * Resolve the series folder to upload into.
  *
  * The main thread's prepareUploadTarget() creates the folder once (coalesced by a mutex)
  * and passes its node id here. Parallel upload workers must NEVER mkdir the series folder:
  * each worker has its own Storage tree, so concurrent mkdir creates duplicate series
- * folders. We resolve the folder by id, reloading once if our cached tree predates its
- * creation, and only fall back to name-based creation when no id was supplied.
+ * folders. We use the id also when our tree lacks it, or shows it in the bin and the server
+ * does not: MEGA gives browsers a saved copy of the full listing, so loading it again would
+ * not help, and a search by name in it finds the binned folder this one replaced, or makes
+ * another. When the server has it in the Rubbish Bin the upload fails, and the retry gets a
+ * folder from the page, whose tree is current. By name only when no id was supplied.
  */
 export async function resolveSeriesUploadFolder(
   storage: any,
@@ -116,16 +157,20 @@ export async function resolveSeriesUploadFolder(
 ): Promise<any> {
   if (seriesFolderNodeId) {
     let folder = storage.files?.[seriesFolderNodeId];
-    if (!folder) {
-      await storage.reload(true);
-      folder = storage.files?.[seriesFolderNodeId];
+    const binned = !!folder && isBinned(storage, folder);
+    if (folder && !binned) return folder;
+    if (folder && (await serverHasBinned(storage, folder))) {
+      throw new Error(`the folder '${seriesTitle}' is in the Rubbish Bin`);
     }
-    if (folder) return folder;
-    // Id was provided but didn't resolve even after a reload — fall through rather than
-    // failing the upload outright.
+    folder = new (MutableFile as any)({ h: seriesFolderNodeId, t: 1 }, storage);
+    // megajs reads the keys of a shared library up the parents.
+    folder.parent = storage.root?.children?.find(
+      (child: any) => child.name === 'mokuro-reader' && child.directory
+    );
+    return folder;
   }
 
-  // Legacy fallback (only when no id was provided): find by name, create if missing.
+  // No id: find by name, create if missing.
   let mokuroFolder = storage.root?.children?.find(
     (child: any) => child.name === 'mokuro-reader' && child.directory
   );
@@ -365,6 +410,18 @@ export const megaCore: CloudProviderCore = {
 
       if (!uploadedFileId) {
         throw new Error('MEGA upload succeeded but did not return file ID');
+      }
+
+      // The series was deleted or renamed meanwhile: MEGA still took the file, into the bin
+      // (with the folder, or on its own when the folder is gone: its parent says so).
+      // Never report that as a backup; a retry asks for the folder again.
+      // Only its own parent counts here: further up, this tree is the saved copy.
+      const trash = storage.trash;
+      if (
+        (trash && uploadedFile.parent === trash) ||
+        (await serverHasBinned(storage, seriesFolder))
+      ) {
+        throw new Error(`the folder '${seriesTitle}' was moved to the Rubbish Bin meanwhile`);
       }
 
       // Give image files a thumbnail so MEGA's file browser previews them without opening.

@@ -6,7 +6,13 @@ vi.mock('#lib/catalog/db.js', () => ({
 }));
 
 import { VolumeData } from '#lib/settings/volume-data.js';
-import { isCompletedInPeriod, partialProgressInPeriod } from '../goal-counting';
+import {
+  completionOf,
+  completionsByVolume,
+  isCompletedInPeriod,
+  partialProgressInPeriod
+} from '../goal-counting';
+import { hasFreshPassSince } from '#lib/util/volume-helpers.js';
 import { mergeSnapshotEntries, type GoalSnapshotEntry } from '../goals-file';
 
 const START = new Date(2026, 0, 1);
@@ -236,5 +242,88 @@ describe('partialProgressInPeriod judges completion AS OF the period end', () =>
   it('falls back to stored progress when no turn precedes the instant', () => {
     const noTurns = new VolumeData({ progress: 200, completed: true });
     expect(partialProgressInPeriod(noTurns, 200, START, END)).toBe(0);
+  });
+});
+
+describe('completionOf', () => {
+  const PAGES = 180;
+  const march = '2026-03-01T00:00:00.000Z';
+  const may = '2026-05-01T00:00:00.000Z';
+  const of = (data: Partial<VolumeData>, pageCount = PAGES) =>
+    completionOf('v', new VolumeData(data), pageCount, NOW);
+  const archived = (completed: boolean, completedAt?: string) => ({
+    at: Date.parse(may),
+    pages: PAGES,
+    chars: 0,
+    completed,
+    ...(completedAt ? { completedAt } : {})
+  });
+
+  it('is null for a volume never finished', () => {
+    expect(of({})).toBeNull();
+    expect(of({ progress: 178, lastProgressUpdate: march })).toBeNull();
+    expect(of({ progress: 44, archivedReads: [archived(false, march)] })).toBeNull();
+  });
+
+  it('dates a finish by completedAt, else by the last write, else not at all', () => {
+    const flagged = { progress: PAGES, completed: true };
+    expect(of({ ...flagged, completedAt: march, lastProgressUpdate: may })).toEqual({
+      at: Date.parse(march)
+    });
+    expect(of({ ...flagged, lastProgressUpdate: may })).toEqual({ at: Date.parse(may) });
+    expect(of(flagged)).toEqual({ at: null });
+  });
+
+  it('keeps a finish whose flag was dropped by paging back', () => {
+    expect(of({ progress: 44, completedAt: march, lastProgressUpdate: may })).toEqual({
+      at: Date.parse(march)
+    });
+  });
+
+  it('keeps the earlier finish once a genuine fresh pass has begun', () => {
+    const recentPageTurns = Array.from({ length: 60 }, (_, i) => [
+      Date.parse(may) + i * 20_000,
+      i + 1,
+      0
+    ]) as [number, number, number][];
+    expect(hasFreshPassSince(recentPageTurns, Date.parse(march), PAGES)).toBe(true);
+    expect(of({ progress: 60, completedAt: march, recentPageTurns })).toEqual({
+      at: Date.parse(march)
+    });
+  });
+
+  it('finishes on either of the last two pages, only when the length is known', () => {
+    for (const progress of [PAGES, PAGES - 1]) {
+      expect(of({ progress, lastProgressUpdate: may })).toEqual({ at: Date.parse(may) });
+      expect(of({ progress, lastProgressUpdate: may }, 0)).toBeNull();
+    }
+  });
+
+  it('keeps a finished pass that was restarted, dated or not', () => {
+    expect(of({ archivedReads: [archived(true, march)] })).toEqual({ at: Date.parse(march) });
+    expect(of({ archivedReads: [archived(true)], lastProgressUpdate: may })).toEqual({ at: null });
+  });
+
+  it('reads a stamp from a broken clock as absent, like the tracker', () => {
+    const completedAt = '2030-01-01T00:00:00.000Z';
+    expect(of({ progress: 44, completedAt })).toBeNull();
+    expect(of({ progress: PAGES, completed: true, completedAt, lastProgressUpdate: may })).toEqual({
+      at: Date.parse(may)
+    });
+  });
+
+  it('holds for everything the tracker counts in a period', () => {
+    const records = {
+      dropped: new VolumeData({ progress: 44, completedAt: march }),
+      restarted: new VolumeData({ archivedReads: [archived(true, march)] }),
+      unknownLength: new VolumeData({ completed: true, completedAt: march }),
+      reading: new VolumeData({ progress: 44 }),
+      '': new VolumeData({ completed: true, completedAt: march })
+    };
+    const completions = completionsByVolume(records, undefined, NOW);
+    expect([...completions.keys()]).toEqual(['dropped', 'restarted', 'unknownLength']);
+    for (const id of completions.keys()) {
+      expect(isCompletedInPeriod(records[id as keyof typeof records], START, END, NOW)).toBe(true);
+    }
   });
 });

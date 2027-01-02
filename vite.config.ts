@@ -6,11 +6,12 @@ import type { Plugin } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { kitCsp, parseCspMode } from './src/lib/security/csp-policy.js';
 import { e2eKitOutDir } from './src/lib/build/e2e-kit-out-dir.ts';
+import { isViteDevServer } from './src/lib/build/vite-dev-server.ts';
 
 // Node loads this file, but the TypeScript program it shares with the app has
 // no Node types (a browser app: `@types/node` would retype `setTimeout` and the
 // other browser globals everywhere). The one Node global read here, typed here.
-declare const process: { env: Record<string, string | undefined> };
+declare const process: { env: Record<string, string | undefined>; argv: string[] };
 
 /**
  * The test-hook switches, as boolean literals: `__MOKURO_TEST_HOOKS__` (the
@@ -51,9 +52,13 @@ export default defineConfig({
       // machine's Node and throws on any major Vercel does not run (CI, a dev box).
       adapter: adapter({ runtime: 'nodejs24.x' }),
 
-      // The shell's Content-Security-Policy, phased by CSP_MODE at build time
-      // (off | report-only | enforce; unset = off). See src/lib/security/csp-policy.js.
-      csp: kitCsp(parseCspMode(process.env.CSP_MODE)),
+      // The shell's Content-Security-Policy. What may run as code is enforced in
+      // every build; CSP_MODE (build time: off | report-only | enforce; unset = off)
+      // phases the rest. See src/lib/security/csp-policy.js.
+      // Only the dev server allows Vercel Analytics' debug script.
+      csp: kitCsp(parseCspMode(process.env.CSP_MODE), {
+        devServer: isViteDevServer(process.argv)
+      }),
 
       // Only e2e specs that build or serve a SECOND app beside the suite's running
       // dev server set this (e2e/csp.spec.ts: one build per CSP_MODE;

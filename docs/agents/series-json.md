@@ -104,7 +104,8 @@ Rules:
   `registerFactsChangeListener` and `registerIndexChangeListener` from
   `store.ts`, funnelling into the same per-series debounce so one patch
   touching both costs one write), after a series' backup uploads finish, on
-  series rename (written at the new title, old deleted) and removed with the
+  series rename (written at the new title, old deleted unless the new title
+  names the same cloud folder) and removed with the
   series folder — on a `serverCompilesMetadata` provider the client never
   DELETEs a `series.json` (the server refuses it and retires orphans itself);
   it only drops the cached index. Gated on a writable connected provider and ≥1 backed-up

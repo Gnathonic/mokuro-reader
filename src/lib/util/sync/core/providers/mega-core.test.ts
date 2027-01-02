@@ -51,7 +51,16 @@ vi.mock('megajs', () => {
     }
   }
 
-  return { Storage: MockStorage, File: MockFile };
+  class MockMutableFile {
+    nodeId: string;
+    directory: boolean;
+    constructor(opt: { h: string; t: number }) {
+      this.nodeId = opt.h;
+      this.directory = !!opt.t;
+    }
+  }
+
+  return { Storage: MockStorage, File: MockFile, MutableFile: MockMutableFile };
 });
 
 import { megaCore, isImageUpload, resolveSeriesUploadFolder } from './mega-core';
@@ -60,6 +69,7 @@ describe('resolveSeriesUploadFolder (no duplicate series folders)', () => {
   function makeStorage(opts: { files?: any; rootChildren?: any[]; reloadAdds?: any } = {}) {
     const storage: any = {
       files: { ...(opts.files ?? {}) },
+      api: { request: vi.fn() },
       root: {
         children: opts.rootChildren ?? [],
         mkdir: vi.fn(async (name: string) => ({
@@ -85,12 +95,13 @@ describe('resolveSeriesUploadFolder (no duplicate series folders)', () => {
     expect(storage.root.mkdir).not.toHaveBeenCalled();
   });
 
-  it('reloads once to find a folder created after the cached tree, never mkdir', async () => {
-    const folder = { nodeId: 'F1', name: 'S', directory: true };
-    const storage = makeStorage({ files: {}, reloadAdds: { F1: folder } });
+  it('uses the id even when the listing does not show it yet, never another folder of that name', async () => {
+    const old = { nodeId: 'OLD', name: 'S', directory: true };
+    const mokuro = { name: 'mokuro-reader', directory: true, children: [old] };
+    const storage = makeStorage({ files: { OLD: old }, rootChildren: [mokuro] });
     const result = await resolveSeriesUploadFolder(storage, 'F1', 'S');
-    expect(storage.reload).toHaveBeenCalledWith(true);
-    expect(result).toBe(folder);
+    expect(result).toMatchObject({ nodeId: 'F1', directory: true });
+    expect(storage.reload).not.toHaveBeenCalled();
     expect(storage.root.mkdir).not.toHaveBeenCalled();
   });
 
