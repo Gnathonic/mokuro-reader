@@ -171,6 +171,14 @@ async function openTimerSettings(page: Page) {
   await expect(drawer).toBeVisible();
   await drawer.getByRole('button', { name: 'Reader', exact: true }).click();
   await expect(drawer.getByRole('heading', { name: 'Reading timer', exact: true })).toBeVisible();
+  // While the section slides open, a press on one control can end on the one above it.
+  await expect
+    .poll(() =>
+      drawer.evaluate(
+        (el) => el.getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length
+      )
+    )
+    .toBe(0);
   return drawer;
 }
 
