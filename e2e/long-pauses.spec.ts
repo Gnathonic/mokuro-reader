@@ -356,13 +356,14 @@ test('"Still reading" widens the automatic cutoff; unanswered, a pause counts up
   // (200 s), not the 40 s a page like this typically takes.
   await page.evaluate(() => (window.location.hash = '#/catalog'));
   await expect(prompt).toBeHidden();
+  // ~121 s in full + the 200 s cap. The first part is saved since "Still reading",
+  // so some time being there doesn't mean that the last part is.
   await expect
     .poll(async () => (await figures(page)).timeMs, { timeout: 15000 })
-    .toBeGreaterThan(0);
+    .toBeGreaterThanOrEqual(321_000);
   const volume = await figures(page);
-  // Page 1 credited once though the view was split; ~121 s in full + the 200 s cap.
+  // Page 1 credited once though the view was split.
   expect(volume.chars).toBe(200);
-  expect(volume.timeMs).toBeGreaterThanOrEqual(321_000);
   expect(volume.timeMs).toBeLessThan(330_000);
 
   // The settings say how far the answers stretched the automatic cutoff; Reset undoes it.
