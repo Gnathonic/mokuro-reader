@@ -1107,7 +1107,7 @@
     </Card>
   {:else if hasReadingData && $personalizedReadingSpeed.confidence === 'none' && $volumeSpeedData.length === 0}
     <!-- Collecting Data Message - Has page turns but not enough time yet -->
-    {@const minutesNeeded = 30 - $stats.totalTimeMinutes}
+    {@const minutesNeeded = Math.ceil(30 - $stats.totalTimeMinutes)}
     <Card class="mb-6 py-8 text-center">
       <ClockSolid size="lg" class="mx-auto mb-3 text-gray-500" />
       <h2 class="mb-2 text-lg font-semibold text-gray-300">Collecting Reading Data...</h2>
