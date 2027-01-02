@@ -306,10 +306,8 @@ class GoogleDriveProvider implements SyncProvider {
       // account is handed straight to the next ensureReaderFolder() caller
       // via the mutex check below (a resolution issued right after login()
       // routinely races this).
-      this.setReaderFolderId(null);
+      this.forgetAccount();
       driveFilesCache.clear();
-      this.readerFolderPromise = null;
-      this.resetControlFileState();
 
       // Initialize Drive API if needed (this also initializes the token client)
       await driveApiClient.initialize();
@@ -371,15 +369,25 @@ class GoogleDriveProvider implements SyncProvider {
    * that other devices and a mokuro-bunko server may share.
    */
   async logout(options?: LogoutOptions): Promise<LogoutResult> {
+    // First, as the page may be closed while the sign-out is still on its way.
+    await driveFilesCache.forgetSaved();
     // Use full logout (clears token + auth history) not just clearToken
     const result = await tokenManager.logout(options);
-    this.setReaderFolderId(null);
-    this.resetControlFileState();
+    this.forgetAccount();
     this.initializePromise = null; // Reset initialization state
     // Clear the active provider key
     clearActiveProviderKey();
+    // And once the sign-in is gone: another tab may have saved meanwhile.
+    await driveFilesCache.forgetSaved();
     console.log('Google Drive logged out');
     return result;
+  }
+
+  /** What was learnt about the signed-in account's Drive (sign-out, another account). */
+  forgetAccount(): void {
+    this.setReaderFolderId(null);
+    this.readerFolderPromise = null;
+    this.resetControlFileState();
   }
 
   /** The user asked to reconnect (a cloud-page button). */

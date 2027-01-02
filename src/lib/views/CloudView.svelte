@@ -274,9 +274,17 @@
       }
 
       // Look up files in cache - it has proper paths with parent folders
-      const cloudFiles = pickedFiles
-        .map((picked) => unifiedCloudManager.getCloudVolume(picked.id))
-        .filter((f): f is NonNullable<typeof f> => f != null);
+      const listed = () =>
+        pickedFiles
+          .map((picked) => unifiedCloudManager.getCloudVolume(picked.id))
+          .filter((f): f is NonNullable<typeof f> => f != null);
+      let cloudFiles = listed();
+      if (cloudFiles.length < pickedFiles.length) {
+        // Picking a file lets the app see it for the first time, and the change
+        // feed need not say so: only a full listing is sure to have it.
+        await unifiedCloudManager.fetchAllCloudVolumes();
+        cloudFiles = listed();
+      }
 
       if (cloudFiles.length === 0) {
         showSnackbar('Selected files not found in cloud cache. Try refreshing.');
@@ -403,7 +411,7 @@
 
       // Populate unified cache for rest of app to use
       showSnackbar('Connected to Google Drive - loading cloud data...');
-      await unifiedCloudManager.fetchAllCloudVolumes();
+      await unifiedCloudManager.fetchAllCloudVolumes({ remembered: true });
 
       // Update status after cache loads to ensure UI shows "Connected"
       providerManager.updateStatus();

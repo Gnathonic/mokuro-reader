@@ -1034,7 +1034,7 @@ class TokenManager {
   private async runPostReauthSync(accessToken: string): Promise<void> {
     try {
       const { unifiedCloudManager } = await import('../../unified-cloud-manager');
-      await unifiedCloudManager.fetchAllCloudVolumes();
+      await unifiedCloudManager.fetchAllCloudVolumes({ remembered: true });
       const result = await unifiedCloudManager.syncProgress({ silent: true });
       if (result.succeeded > 0) this.injectedClient?.worked(accessToken);
       console.log('✅ Post-reauth sync completed');

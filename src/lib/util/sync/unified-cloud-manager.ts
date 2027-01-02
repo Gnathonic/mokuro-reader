@@ -475,14 +475,18 @@ class UnifiedCloudManager {
    * race the rename and re-create the series' `series_metadata` row under the
    * old title (via `upsertFromSeriesFile`) after `moveSeriesMetadataKey` already
    * moved it, leaving a ghost series in the catalog that no cleanup owns.
+   *
+   * `remembered`: the first listing of a visit may start from the one this
+   * device saved (`CloudCache.fetchRemembered`).
    */
   async fetchAllCloudVolumes(options?: {
     refreshIndexes?: boolean;
     fromChangeFeed?: boolean;
+    remembered?: boolean;
   }): Promise<void> {
     if (!(options?.fromChangeFeed && (await this.refreshFromChangeFeed()))) {
       this.startQuickSync();
-      await cacheManager.fetchAll();
+      await cacheManager.fetchAll(options?.remembered ? { remembered: true } : undefined);
     }
     if (options?.refreshIndexes === false) return;
     this.refreshSeriesIndexesInBackground();
