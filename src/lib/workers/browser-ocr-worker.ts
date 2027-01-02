@@ -1,9 +1,10 @@
 /**
  * The in-browser OCR engine (#153): bunko's own PP-OCR page reader and line
- * layout, compiled to WebAssembly (`browser-ocr/bunko-web`, prebuilt in
- * mokuro-bunko), with the two models run by onnxruntime-web. Everything
- * between the models is bunko's code, so a page reads as bunko's server
- * reads it (byte-identical page JSON in Chrome).
+ * layout, compiled to WebAssembly (`browser-ocr/bunko-web`, published by
+ * mokuro-bunko, vendored by scripts/vendor-bunko-web.mjs), with the two
+ * models run by onnxruntime-web. Everything between the models is bunko's
+ * code, so a page reads as bunko's server reads it (byte-identical page JSON
+ * in Chrome).
  *
  * Messages: `init` → `ready` (or `error`), then `page` → `page` (or `error`),
  * with `download` progress while the models load. One page at a time per worker.

@@ -46,8 +46,8 @@ export interface InitOutput {
     readonly pagereader_classes: (a: number) => number;
     readonly pagereader_new: (a: number, b: number, c: number, d: number) => number;
     readonly pagereader_read_page: (a: number, b: number, c: number, d: number, e: number) => number;
-    readonly wasm_bindgen_b635dc304c141a82___convert__closures_____invoke___js_sys_e63404c4c428fe4a___Function_fn_wasm_bindgen_b635dc304c141a82___JsValue_____wasm_bindgen_b635dc304c141a82___sys__Undefined___js_sys_e63404c4c428fe4a___Function_fn_wasm_bindgen_b635dc304c141a82___JsValue_____wasm_bindgen_b635dc304c141a82___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
-    readonly wasm_bindgen_b635dc304c141a82___convert__closures_____invoke___wasm_bindgen_b635dc304c141a82___JsValue__core_80c4290da11d4a54___result__Result_____wasm_bindgen_b635dc304c141a82___JsError___true_: (a: number, b: number, c: number, d: number) => void;
+    readonly wasm_bindgen_5a3c37667944c36___convert__closures_____invoke___js_sys_8b1aebfef5601d0___Function_fn_wasm_bindgen_5a3c37667944c36___JsValue_____wasm_bindgen_5a3c37667944c36___sys__Undefined___js_sys_8b1aebfef5601d0___Function_fn_wasm_bindgen_5a3c37667944c36___JsValue_____wasm_bindgen_5a3c37667944c36___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
+    readonly wasm_bindgen_5a3c37667944c36___convert__closures_____invoke___wasm_bindgen_5a3c37667944c36___JsValue__core_80c4290da11d4a54___result__Result_____wasm_bindgen_5a3c37667944c36___JsError___true_: (a: number, b: number, c: number, d: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

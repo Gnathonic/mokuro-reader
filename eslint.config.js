@@ -93,7 +93,7 @@ export default [
       'node_modules/',
       '**/*.cjs',
       '.eslintrc.cjs',
-      // Prebuilt by mokuro-bunko, checked by hash (browser-ocr/bunko-web/SOURCE.json).
+      // Published by mokuro-bunko, vendored and checked by scripts/vendor-bunko-web.mjs.
       'src/lib/browser-ocr/bunko-web/'
     ]
   }

@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
 import {
   PPOCR_FILES,
   PPOCR_MIRROR_BASE,
@@ -15,6 +13,9 @@ import {
   type ModelFile,
   type ModelStore
 } from './models';
+
+// The one Node global read here (the project carries no `@types/node` globals).
+declare const process: { execPath: string };
 
 const bytes = new TextEncoder().encode('model bytes');
 const sha = createHash('sha256').update(bytes).digest('hex');
@@ -150,18 +151,17 @@ describe('model sources', () => {
   });
 });
 
-describe('the prebuilt bunko-web package', () => {
-  // Never edited here: rebuilt in mokuro-bunko and copied whole (SOURCE.json).
-  it('is byte-for-byte what SOURCE.json records', () => {
-    const dir = join(dirname(fileURLToPath(import.meta.url)), 'bunko-web');
-    const source = JSON.parse(readFileSync(join(dir, 'SOURCE.json'), 'utf8')) as {
-      sha256: Record<string, string>;
-    };
-    for (const [name, want] of Object.entries(source.sha256)) {
-      const got = createHash('sha256')
-        .update(readFileSync(join(dir, name)))
-        .digest('hex');
-      expect(got, name).toBe(want);
-    }
+describe('the vendored bunko-web package', () => {
+  // Never edited here: bunko publishes it with its releases and
+  // scripts/vendor-bunko-web.mjs replaces the directory whole. Its offline
+  // --check: exactly the six files, SOURCE.json the one the provenance record
+  // pins, every file the digest SOURCE.json records (the failure cases are in
+  // src/vendor-bunko-web.test.ts).
+  it('is byte-for-byte what was vendored', () => {
+    const run = spawnSync(process.execPath, ['scripts/vendor-bunko-web.mjs', '--check'], {
+      encoding: 'utf8'
+    });
+    expect(run.stdout + run.stderr).toContain('6 files match their records');
+    expect(run.status).toBe(0);
   });
 });

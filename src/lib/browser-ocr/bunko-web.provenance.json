@@ -1,0 +1,11 @@
+{
+  "about": "Where src/lib/browser-ocr/bunko-web/ came from. Written by scripts/vendor-bunko-web.mjs, never by hand; the package itself is byte-for-byte as published (docs/agents/ocr-layers.md).",
+  "origin": "release",
+  "repository": "Gnathonic/mokuro-bunko",
+  "release": "v0.8.0-beta.5",
+  "asset": "bunko-web-0.8.0-beta.5.tar.gz",
+  "tarball_sha256": "3dec1380449fa13177b43c942e6a0b7ebbb825d97a049e5cddeef92e3c5cd25a",
+  "bunko_version": "0.8.0-beta.5",
+  "bunko_commit": "09ef4d26e519e12ebc71eff314ae5bf2e2e343a9",
+  "source_json_sha256": "39f6cdf01affc433ac1034a1a73906777474455b838b5309c16a39b41588e64c"
+}
