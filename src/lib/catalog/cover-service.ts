@@ -558,8 +558,26 @@ export async function flushPendingMaterializations(): Promise<void> {
 /** One series' batch: materialize it, settle its waiters, publish its entries. */
 async function materializeBatch(
   seriesTitle: string,
-  queued: QueuedMaterialization[]
+  requested: QueuedMaterialization[]
 ): Promise<void> {
+  // Against the cache as it is NOW: the card was drawn from the published
+  // listing, which lags it (`CoalescedCacheStore`). An archive a rename moved or
+  // a delete took meanwhile is no volume, and a row made for it would stay.
+  const listed = new Map<string, Set<string>>();
+  const queued = requested.filter((q) => {
+    let titles = listed.get(q.folderTitle);
+    if (!titles) {
+      titles = new Set(
+        [...unifiedCloudManager.cloudVolumeTitlesFor(q.folderTitle)].map(normalizeVolumeTitleKey)
+      );
+      listed.set(q.folderTitle, titles);
+    }
+    if (titles.has(normalizeVolumeTitleKey(q.volumeTitle))) return true;
+    q.resolve('blocked');
+    return false;
+  });
+  if (queued.length === 0) return;
+
   const entries = queued.map((q) => q.entry);
   try {
     await materializeSeriesVolumes({

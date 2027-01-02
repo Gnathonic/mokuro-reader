@@ -23,6 +23,9 @@
 - Replacing a WebDAV backup keeps the volume's text and cover
 - Fixed finish dates after quick lookups and "Jump to the end"
 - Fixed sync undoing "Mark as unread" and re-reads
+- Fixed downloads and uploads getting stuck after app updates
+- Fixed empty volumes reappearing after deleting or renaming a series
+- You stay on your page when a deletion finishes
 
 ## [1.12.4] - 2027-01-01
 
