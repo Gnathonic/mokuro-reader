@@ -452,7 +452,7 @@
             {#if hasAuthenticatedProvider && downloadableVolumes.length > 0}
               <Button size="sm" color="blue" onclick={downloadAllPlaceholders}>
                 <DownloadSolid class="me-1 h-3 w-3" />
-                Download all
+                <span>Download all</span>
               </Button>
             {/if}
           </div>
