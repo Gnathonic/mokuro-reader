@@ -56,6 +56,11 @@ async function pointer(
   await tick();
 }
 
+// jsdom 31.3 has pointer capture, and refuses a pointer that is not really
+// pressed, as a browser does. The pointers here are made up.
+Element.prototype.setPointerCapture = () => {};
+Element.prototype.releasePointerCapture = () => {};
+
 function mount() {
   const p = page();
   const session = new EditSession({
