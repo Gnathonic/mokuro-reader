@@ -305,4 +305,66 @@ test.describe('OCR editor — entry points', () => {
     const saved = await readOcr(page);
     expect(saved.block!.lines).toEqual(['さしす']);
   });
+
+  test('Escape steps out of the editor one level at a time and never out of the reader with it', async ({
+    page
+  }) => {
+    await seedVolume(page);
+    await openReader(page);
+    const toolbar = page.locator('[data-edit-toolbar]');
+    const block = page.locator('.editBlock').first();
+    const draw = page.getByLabel('Draw new box');
+    const escape = async () => {
+      await page.keyboard.press('Escape');
+      // A navigation is a hash change: give it time to happen.
+      await page.waitForTimeout(300);
+      expect(new URL(page.url()).hash).toBe(`#/reader/${SERIES_UUID}/${VOLUME_UUID}`);
+    };
+
+    // Straight after opening: only the editor closes.
+    await enterEditMode(page);
+    await escape();
+    await expect(toolbar).toHaveCount(0);
+
+    await enterEditMode(page);
+    // The line editor.
+    await block.dblclick();
+    await expect(block.locator('[contenteditable]').first()).toBeVisible();
+    await escape();
+    await expect(block.locator('[contenteditable]')).toHaveCount(0);
+    // The selected box.
+    await expect(block).toHaveClass(/selected/);
+    await escape();
+    await expect(block).not.toHaveClass(/selected/);
+    // The drawing tool, with the focus still on its button.
+    await draw.click();
+    await expect(draw).toHaveAttribute('aria-pressed', 'true');
+    await escape();
+    await expect(draw).toHaveAttribute('aria-pressed', 'false');
+    // The editor.
+    await escape();
+    await expect(toolbar).toHaveCount(0);
+
+    // Outside the editor Escape still leaves the reader.
+    await page.keyboard.press('Escape');
+    await expect(page).toHaveURL(new RegExp(`#/series/${SERIES_UUID}$`));
+  });
+
+  test('one Escape goes one step back, however the browser delivers it', async ({ page }) => {
+    await seedVolume(page);
+    await openReader(page);
+    // An event a script sends reaches every listener before the view can change.
+    await page.evaluate(() =>
+      document.body.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          bubbles: true,
+          cancelable: true
+        })
+      )
+    );
+    await page.waitForTimeout(300);
+    expect(new URL(page.url()).hash).toBe(`#/series/${SERIES_UUID}`);
+  });
 });

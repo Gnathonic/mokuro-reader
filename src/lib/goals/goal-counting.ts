@@ -9,9 +9,9 @@
  * snapshot.
  */
 
-import { hasFreshPassSince, isVolumeFinished } from '#lib/util/volume-helpers.js';
+import { hasFreshPassSince, isVolumeFinished, stampMs } from '#lib/util/volume-helpers.js';
 import type { VolumeData } from '#lib/settings/volume-data.js';
-import { completionEventsFor } from './completed-at';
+import { completionEventsFor, isUsableStamp } from './completed-at';
 import { calculatePartialVolumeProgressInPeriod } from './goal-math';
 import { isDateWithinRange } from './periods';
 
@@ -50,6 +50,56 @@ export function isCompletedInPeriod(
   now = Date.now()
 ): boolean {
   return completionEventsFor(volumeData, now).some((stamp) => isDateWithinRange(stamp, start, end));
+}
+
+/**
+ * Has this volume EVER been completed, and when? For the lifetime stats, which
+ * have no period: finished as it stands (`isFinished`), or any finish the
+ * record still holds — a dated one the reader has since paged back in or begun
+ * a fresh pass after, or an archived pass. So whatever `isCompletedInPeriod`
+ * counts in some period counts here.
+ *
+ * `null` = never. `at` is epoch ms, or `null` when nothing dates the finish.
+ */
+export function completionOf(
+  volumeId: string,
+  volumeData: VolumeData,
+  pageCount: number,
+  now = Date.now()
+): { at: number | null } | null {
+  const finished = isFinished(volumeId, volumeData, pageCount);
+  if (finished && !isUsableStamp(volumeData.completedAt, now)) {
+    // Undated: the last write is the best evidence, as in the backfill.
+    return { at: stampMs(volumeData.lastProgressUpdate) || null };
+  }
+  // The current pass's date comes last, after the archived ones.
+  const latest = completionEventsFor(volumeData, now).at(-1);
+  if (latest) return { at: Date.parse(latest) };
+  return volumeData.archivedReads.some((read) => read.completed) ? { at: null } : null;
+}
+
+/**
+ * Every volume ever completed → when (`completionOf`). THE set the stats count
+ * and list. Page counts come from the catalog, placeholders included, like the
+ * tracker's; an unknown one is 0.
+ */
+export function completionsByVolume(
+  records: Record<string, VolumeData>,
+  catalog: Record<string, { page_count?: number }> | undefined,
+  now = Date.now()
+): Map<string, number | null> {
+  const completions = new Map<string, number | null>();
+  for (const [volumeId, volumeData] of Object.entries(records)) {
+    if (!volumeId) continue; // an entry with no volume (an old timer bug)
+    const completion = completionOf(
+      volumeId,
+      volumeData,
+      catalog?.[volumeId]?.page_count ?? 0,
+      now
+    );
+    if (completion) completions.set(volumeId, completion.at);
+  }
+  return completions;
 }
 
 /**

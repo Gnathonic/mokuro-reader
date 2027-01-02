@@ -8,6 +8,22 @@ vi.mock('#lib/catalog/db.js', () => ({
     volume_ocr: { get: vi.fn(async () => undefined) }
   }
 }));
+const { catalogVolumes } = vi.hoisted(() => {
+  let current: Record<string, { page_count: number }> | undefined;
+  return {
+    catalogVolumes: {
+      subscribe(fn: (v: typeof current) => void) {
+        fn(current);
+        return () => {};
+      },
+      set: (v: typeof current) => (current = v)
+    }
+  };
+});
+vi.mock('#lib/catalog/index.js', () => ({
+  volumes: catalogVolumes,
+  volumesWithPlaceholders: catalogVolumes
+}));
 
 import { get } from 'svelte/store';
 import { VolumeData, clearVolumes, volumesWithTrash } from '#lib/settings/volume-data.js';
@@ -39,6 +55,7 @@ const view = (volume: string, page: number, chars: number, dwell: number): Readi
 
 beforeEach(async () => {
   clearVolumes();
+  catalogVolumes.set(undefined);
   window.localStorage.clear();
   _resetHistoryTurns();
   _resetReadingStatsForTests();
@@ -55,7 +72,7 @@ describe('totalStats', () => {
       b: new VolumeData({
         progress: 10,
         chars: 5000,
-        archivedReads: [{ at: 1, pages: 30, chars: 9000, completed: true }],
+        archivedReads: [{ at: 1, pages: 30, chars: 9000, completed: false }],
         legacyStats: { time_ms: 60 * MIN, chars: 14_000, before: 1 }
       })
     });
@@ -72,5 +89,25 @@ describe('totalStats', () => {
       charsSkipped: 1000,
       minutesRead: Math.floor((2 * MIN + 5_000) / MIN) + 60
     });
+  });
+
+  it('counts every volume ever completed, flag or not, once each', () => {
+    const completedAt = '2026-03-01T00:00:00.000Z';
+    catalogVolumes.set({ 'last-page': { page_count: 180 }, reading: { page_count: 180 } });
+    volumesWithTrash.set({
+      flagged: new VolumeData({ progress: 180, completed: true, completedAt }),
+      'paged-back': new VolumeData({ progress: 44, completedAt }),
+      'last-page': new VolumeData({ progress: 179 }),
+      restarted: new VolumeData({
+        archivedReads: [
+          { at: 1, pages: 180, chars: 0, completed: true, completedAt },
+          { at: 2, pages: 180, chars: 0, completed: true, completedAt }
+        ]
+      }),
+      reading: new VolumeData({ progress: 44 }),
+      'length-unknown': new VolumeData({ progress: 180 })
+    });
+
+    expect(get(totalStats).completed).toBe(4);
   });
 });

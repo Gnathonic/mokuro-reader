@@ -41,22 +41,19 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_pagereader_free: (a: number, b: number) => void;
-    readonly layout_page_json: (a: number, b: number, c: number) => [number, number];
-    readonly mokuro_format_version: () => [number, number];
+    readonly layout_page_json: (a: number, b: number, c: number, d: number) => void;
+    readonly mokuro_format_version: (a: number) => void;
     readonly pagereader_classes: (a: number) => number;
-    readonly pagereader_new: (a: any, b: any, c: number, d: number) => number;
-    readonly pagereader_read_page: (a: number, b: number, c: number, d: number, e: number) => any;
-    readonly wasm_bindgen_bc1d4209e7f99a0a___convert__closures_____invoke___js_sys_a708670ddc42ec75___Function_fn_wasm_bindgen_bc1d4209e7f99a0a___JsValue_____wasm_bindgen_bc1d4209e7f99a0a___sys__Undefined___js_sys_a708670ddc42ec75___Function_fn_wasm_bindgen_bc1d4209e7f99a0a___JsValue_____wasm_bindgen_bc1d4209e7f99a0a___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_bc1d4209e7f99a0a___convert__closures_____invoke___wasm_bindgen_bc1d4209e7f99a0a___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_bc1d4209e7f99a0a___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly pagereader_new: (a: number, b: number, c: number, d: number) => number;
+    readonly pagereader_read_page: (a: number, b: number, c: number, d: number, e: number) => number;
+    readonly wasm_bindgen_b635dc304c141a82___convert__closures_____invoke___js_sys_e63404c4c428fe4a___Function_fn_wasm_bindgen_b635dc304c141a82___JsValue_____wasm_bindgen_b635dc304c141a82___sys__Undefined___js_sys_e63404c4c428fe4a___Function_fn_wasm_bindgen_b635dc304c141a82___JsValue_____wasm_bindgen_b635dc304c141a82___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
+    readonly wasm_bindgen_b635dc304c141a82___convert__closures_____invoke___wasm_bindgen_b635dc304c141a82___JsValue__core_80c4290da11d4a54___result__Result_____wasm_bindgen_b635dc304c141a82___JsError___true_: (a: number, b: number, c: number, d: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
-    readonly __externref_table_alloc: () => number;
-    readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
-    readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_start: () => void;
+    readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

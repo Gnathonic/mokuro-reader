@@ -28,6 +28,7 @@ import { ProviderError } from './provider-interface';
 import { refreshGates } from './identity-gates';
 import type { SyncProvider, ProviderType, CloudFileMetadata } from './provider-interface';
 import { cacheManager } from './cache-manager';
+import { notListed } from './not-listed';
 import { uploadCacheEntry } from './cloud-cache-interface';
 import { noteRootFileUpload, readRootFile } from './root-file-memo';
 import { isHistoryFilePath } from '#lib/reading-history/paths.js';
@@ -35,7 +36,12 @@ import { noteUploaded, watchedEscapes } from '#lib/positions/escapes.js';
 import { historySyncAllowed } from '#lib/reading-history/history-capability.js';
 import { noteMergedRemoteReads } from '#lib/reading-history/remote-reads.js';
 import { FUTURE_TOLERANCE_MS, normalizeUpdatedAt } from '#lib/metadata/sanitize.js';
-import { applyForgetHorizon, mergeLiveVolumeRecords } from './volume-record-merge';
+import {
+  applyForgetHorizon,
+  mergeFinish,
+  mergeLiveVolumeRecords,
+  ownsFinish
+} from './volume-record-merge';
 import { planVolumeDataUpload, stableStringify } from './volume-data-deferral';
 import { backendAuthEnabled } from './providers/google-drive/auth-backend';
 import {
@@ -321,14 +327,33 @@ class UnifiedSyncService {
         }
       }
 
+      const cache = cacheManager.getCache(provider.type);
+      const began = Date.now();
       // Google Drive's listing moves only when this device lists or writes, and
       // every step below reads it: other devices' root files, their copies,
       // their history. Its change feed brings it current first — one small
       // request when nothing changed (a full listing when the feed cannot
       // answer). The other providers have no feed (MEGA's tree is live).
+      let refreshed = true;
       if (provider.type === 'google-drive') {
-        await cacheManager.getCache(provider.type)?.refreshFromChanges?.();
+        refreshed = (await cache?.refreshFromChanges?.()) !== 'failed';
+      } else if (cache?.isLoaded?.() === false) {
+        await cache.fetch();
       }
+      // A volume can be read before the library is listed. Until it is, a file that another
+      // device wrote looks like none, and this device's copy would go over it.
+      // The same goes for a file the last listing lacks, when this refresh failed.
+      const unseen =
+        !refreshed &&
+        ['volume-data.json', 'profiles.json', GOALS_FILE_NAME].some(
+          (name) => !cache?.getAll(name)?.length
+        );
+      const unlisted = cache?.isLoaded?.() === false || unseen;
+      // Given up on meanwhile (`withDeadline`): another sync may be running by now.
+      const tooLate = Date.now() - began >= SYNC_FLIGHT_DEADLINE_MS;
+      if (!tooLate) notListed.set(unlisted ? provider.type : null);
+      if (unlisted) throw new Error(`${provider.name} could not be listed`);
+      if (tooLate) throw new Error('Listed too late');
       // What the server keeps per user can change under an open tab (a bunko
       // upgrade or rollback); the per-user files below follow it. Fails quietly.
       await refreshGates(provider);
@@ -1270,8 +1295,12 @@ class UnifiedSyncService {
    */
   private mergeVolumePair(volumeId: string, a: any, b: any): any {
     const parse = (vol: any) => parseVolumesFromJson(JSON.stringify({ [volumeId]: vol }))[volumeId];
-    // The synced shape of a record (a VolumeData instance's `toJSON`).
-    const plain = (vol: any) => JSON.parse(JSON.stringify(vol));
+    // The synced shape of a record (a VolumeData instance's `toJSON`), without what
+    // stands beside a guessed finish: an older client does not see it in a tie.
+    const plain = (vol: any) => ({
+      ...JSON.parse(JSON.stringify(vol)),
+      besideGuess: undefined
+    });
     const bothLive = !a.deletedOn && !b.deletedOn;
 
     // Treat undefined timestamps as epoch (0) for legacy volumes. Between two
@@ -1308,11 +1337,39 @@ class UnifiedSyncService {
       // A tie between live records must not depend on which side is local, or
       // two devices each keep their own copy and re-upload it on every sync.
       // The earlier-added record wins (a legacy one without `addedOn` first),
-      // then the content decides.
+      // then the content decides. `finishClearedAt` is left out: an older client
+      // does not see it, and must pick the same record. Where both have it the
+      // finish has an order of its own (`mergeFinish`) and does not count here;
+      // where one has it, a finish of the other's own goes first, at the point
+      // where `completed` decides for an older client: after what sorts before it.
+      // `beforeMark` is such a field too: it decides only between copies that are
+      // the same without it, and the one that has it wins.
       const addedA = new Date(a.addedOn || 0).getTime();
       const addedB = new Date(b.addedOn || 0).getTime();
+      const both = a.finishClearedAt && b.finishClearedAt;
+      const contentOf = (vol: any) =>
+        stableStringify({
+          ...plain(vol),
+          finishClearedAt: undefined,
+          beforeMark: undefined,
+          ...(both && { completed: undefined, completedAt: undefined })
+        });
+      const [contentA, contentB] = [contentOf(a), contentOf(b)];
+      // '~' sorts after every '{': no mark comes last.
+      const markOf = ({ beforeMark }: any) => (beforeMark ? stableStringify(beforeMark) : '~');
+      const headOf = ({ archivedReads, chars }: any) => stableStringify([archivedReads, chars]);
+      const ownA = ownsFinish(a);
+      const ownB = ownsFinish(b);
       const bFirst =
-        addedA !== addedB ? addedB < addedA : stableStringify(plain(b)) < stableStringify(plain(a));
+        addedA !== addedB
+          ? addedB < addedA
+          : ownA !== ownB &&
+              (a.finishClearedAt || b.finishClearedAt) &&
+              headOf(plain(a)) === headOf(plain(b))
+            ? ownB
+            : contentA !== contentB
+              ? contentB < contentA
+              : markOf(b) < markOf(a);
       [winner, loser] = bFirst ? [b, a] : [a, b];
     } else {
       // Both deleted - arbitrary choice: a
@@ -1332,13 +1389,7 @@ class UnifiedSyncService {
       series_uuid: winner.series_uuid || a.series_uuid || b.series_uuid,
       series_title: winner.series_title || a.series_title || b.series_title,
       volume_title: winner.volume_title || a.volume_title || b.volume_title,
-      // A completed winner without a stamp (written by a client that
-      // predates `completedAt`, or one that has not backfilled yet)
-      // inherits the other side's: dropping it would re-date the
-      // completion on every device. A winner that is not completed
-      // was un-read, so there is nothing to carry.
-      completedAt:
-        winner.completedAt ?? (winner.completed ? (a.completedAt ?? b.completedAt) : undefined)
+      ...mergeFinish(winner, loser, live.forgotAt, aMostRecent === bMostRecent)
     });
   }
 
@@ -1474,7 +1525,11 @@ class UnifiedSyncService {
       } else if (!cloudProfile) {
         // Only in local - use local version (already migrated)
         merged[profileName] = localProfile;
-      } else if (this.isBogusCloudProfile(rawCloudProfile, now)) {
+      } else if (
+        this.isBogusCloudProfile(rawCloudProfile, now) &&
+        // A built-in profile nobody touched here is no local content to protect.
+        new Date(localProfile.lastUpdated || 0).getTime() > 0
+      ) {
         // FORFEIT-ON-BOGUS: the cloud entry's raw stamp needed clamping, and
         // local content exists — local wins outright regardless of stamps.
         // The upload below then carries the honest local content and its
@@ -1524,6 +1579,12 @@ class UnifiedSyncService {
           } else if (localProfile.deletedOn && !cloudProfile.deletedOn) {
             console.log(`  ☁️ Cloud wins (active vs deleted)`);
             winner = cloudProfile; // Cloud is active, keep it
+          } else if (cloudMostRecent === 0) {
+            // Neither side was ever touched: two builds' defaults. The copy in
+            // the cloud stands, or devices on different builds would each
+            // write their own over it on every sync.
+            console.log(`  ☁️ Cloud wins (both untouched)`);
+            winner = cloudProfile;
           } else {
             // Both same state (both active or both deleted) - prefer local
             console.log(`  💻 Local wins (tie, prefer local)`);

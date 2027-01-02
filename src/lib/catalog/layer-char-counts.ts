@@ -13,30 +13,13 @@
  */
 import { db } from '#lib/catalog/db.js';
 import { getLayerPages, listLayerMetas } from '#lib/catalog/layer-store.js';
-import { isVolumeInstalled } from '#lib/catalog/volume-state.js';
+import { hasPrimaryOcrMetadata, isVolumeInstalled } from '#lib/catalog/volume-state.js';
 import { isTranslationLayer } from '#lib/reader/edit/layer-kind.js';
 import { BROWSER_OCR_LAYER_ID } from '#lib/reader/edit/layer-names.js';
 import type { Page, VolumeMetadata, VolumeOcrLayer } from '#lib/types/index.js';
 import { buildPageCharCounts } from '#lib/catalog/cloud-ocr-upgrade.js';
 
-/**
- * True when a volume row carries legacy primary OCR (as opposed to being an
- * image-only volume whose text lives only in `volume_ocr_layers`).
- *
- * Deliberately does NOT inspect `character_count`: layer-only volumes populate
- * `character_count` / `page_char_counts` from their active OCR layer for
- * catalog/series stats while keeping `mokuro_version === ''`.
- */
-export function hasPrimaryOcrMetadata(
-  volume: Pick<VolumeMetadata, 'mokuro_version' | 'ocr_edited_at' | 'ocr_maker'> | null | undefined
-): boolean {
-  if (!volume) return false;
-  return (
-    (volume.mokuro_version ?? '').trim() !== '' ||
-    !!volume.ocr_edited_at ||
-    !!volume.ocr_maker?.engine
-  );
-}
+export { hasPrimaryOcrMetadata } from '#lib/catalog/volume-state.js';
 
 /**
  * Pick the best non-translation layer to represent an image-only volume's

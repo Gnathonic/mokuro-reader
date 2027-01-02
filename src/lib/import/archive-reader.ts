@@ -33,27 +33,38 @@
  * The central directory is read once per archive however many passes an import
  * makes over it (`readArchive` caches per Blob).
  */
-import {
-  BlobReader,
-  Uint8ArrayWriter,
-  ZipReader,
-  type Entry,
-  type FileEntry
-} from '@zip.js/zip.js';
+import { ZipReader, type Entry, type FileEntry } from '@zip.js/zip.js';
+import { engineStoresBlobsFaithfully } from '#lib/util/blob-storage.js';
+import { OCR_FILE_BYTES } from '#lib/util/bounded-inflate.js';
 import { generateUUID } from '#lib/util/uuid.js';
 import {
   SCRATCH_FILE,
   entryDataOffset,
+  inflateToBuffer,
   releaseBuffer,
   type InflateMessage,
   type InflateRequest
 } from './archive-inflate';
+import {
+  ArchiveBlobReader,
+  ArchiveBudget,
+  ArchiveRefusedError,
+  ArchiveUnreadableError,
+  entryByteLimit,
+  isSizePossible,
+  listWithinLimits,
+  nestedKey,
+  readSource,
+  smallFilesLimit,
+  type ArchiveOrigin
+} from './archive-limits';
 import {
   leaseScratchDirectory,
   scratchFilesSupported,
   storedBlobsOutliveSources,
   type ScratchLease
 } from './archive-scratch';
+import { isArchiveExtension } from './types';
 
 export interface ArchiveEntry {
   /** The entry's path inside the archive, forward slashes. */
@@ -63,7 +74,7 @@ export interface ArchiveEntry {
 }
 
 export interface ArchiveFiles {
-  /** Entry path → a File of its bytes. An entry that could not be read is absent. */
+  /** Entry path → a File of its bytes. A damaged entry is absent. */
   files: Map<string, File>;
   /**
    * True when the Files lean on something the browser could let down — a
@@ -96,7 +107,12 @@ export interface ArchiveFilesOptions {
 export interface ArchiveReader {
   /** Every file entry (no directories), in archive order. */
   readonly entries: readonly ArchiveEntry[];
-  /** The bytes of SMALL entries (OCR files, `series.json`, a cover), in memory. */
+  /**
+   * The bytes of SMALL entries (OCR files, `series.json`, a cover), in memory.
+   * One larger than any of those (`OCR_FILE_BYTES`) is left out like a damaged
+   * one; when together they are too much (`smallFilesLimit`) the archive is
+   * refused (`ArchiveRefusedError`) before any is unpacked.
+   */
   read(filenames: Iterable<string>): Promise<Map<string, ArrayBuffer>>;
   /** Files for entries of any size, without their bytes passing through memory. */
   files(filenames: Iterable<string>, options?: ArchiveFilesOptions): Promise<ArchiveFiles>;
@@ -125,16 +141,6 @@ export async function storesBlobsFaithfully(): Promise<boolean> {
   return engineStoresBlobsFaithfully() && (await storedBlobsOutliveSources());
 }
 
-function engineStoresBlobsFaithfully(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent ?? '';
-  // Every browser on iOS is WebKit, whatever it calls itself — but none of them
-  // say "Chrome/" or "Firefox/" (they are CriOS, FxiOS, EdgiOS).
-  if (/\b(iPhone|iPad|iPod)\b/.test(ua)) return false;
-  // "Chrome/", "HeadlessChrome/", "Chromium/": no word boundary before it.
-  return /Chrom(e|ium)\/\d/.test(ua) || /\bFirefox\/\d/.test(ua);
-}
-
 /** Picked files read at once when they must be copied: each is whole in memory while it is. */
 const OWN_CONCURRENCY = 4;
 
@@ -155,7 +161,7 @@ export async function storableFiles(files: Map<string, File>): Promise<Map<strin
   const lane = async () => {
     while (next < entries.length) {
       const [path, file] = entries[next++];
-      const bytes = await file.arrayBuffer();
+      const bytes = await readSource(file, 0, file.size);
       owned.set(
         path,
         new File([bytes], file.name, { type: file.type, lastModified: file.lastModified })
@@ -167,6 +173,11 @@ export async function storableFiles(files: Map<string, File>): Promise<Map<strin
   await Promise.all(Array.from({ length: Math.min(OWN_CONCURRENCY, entries.length) }, lane));
   // In the order they were given: a Map's order is the pages' order in places.
   return new Map(entries.map(([path]) => [path, owned.get(path)!]));
+}
+
+/** Throws `ArchiveUnreadableError` when one of `files` can no longer be read to its end. */
+export async function assertReadable(files: Iterable<File>): Promise<void> {
+  for (const file of files) await readSource(file, Math.max(0, file.size - 1), file.size);
 }
 
 /**
@@ -214,15 +225,17 @@ async function mapLimit<T>(
 
 /** No worker (tests, very old browsers): inflate on this thread, a few at a time. */
 async function inflateInline(
+  archive: Blob,
   entries: FileEntry[],
   files: Map<string, File>,
   entryDone: () => void
 ): Promise<void> {
   await mapLimit(entries, INLINE_INFLATE_CONCURRENCY, async (entry) => {
     try {
-      const bytes = await entry.getData(new Uint8ArrayWriter(), { useWebWorkers: false });
+      const bytes = await inflateToBuffer(archive, entry);
       files.set(entry.filename, pageFile([bytes], entry.filename));
     } catch (error) {
+      if (error instanceof ArchiveUnreadableError) throw error;
       console.error(`Error extracting ${entry.filename}:`, error);
     }
     entryDone();
@@ -250,7 +263,9 @@ async function inflateBatchInWorker(
   });
   try {
     const usedScratch = await new Promise<boolean>((resolve, reject) => {
-      worker.onerror = (event) => reject(new Error(`Worker error: ${event.message}`));
+      // No message: the worker's script did not load, as in a page still open from before an update.
+      worker.onerror = ({ message }) =>
+        reject(new Error(message ? `Worker error: ${message}` : 'Reload the page and try again.'));
       worker.onmessage = (event: MessageEvent<InflateMessage>) => {
         const message = event.data;
         if (message.type === 'inflate-progress') {
@@ -274,7 +289,11 @@ async function inflateBatchInWorker(
             resolve(true);
           }, reject);
         } else if (message.type === 'error') {
-          reject(new Error(message.error || 'Archive extraction failed'));
+          reject(
+            message.unreadable
+              ? new ArchiveUnreadableError(message.error)
+              : new Error(message.error || 'Archive extraction failed')
+          );
         }
       };
       const request: InflateRequest & { mode: 'inflate-entries' } = {
@@ -367,12 +386,55 @@ async function inflateInWorker(
   }
 }
 
-async function openArchive(archive: Blob): Promise<ArchiveReader> {
-  const zip = new ZipReader(new BlobReader(archive));
-  const byName = new Map<string, FileEntry>();
-  for (const entry of await zip.getEntries()) {
-    if (!entry.directory) byName.set(entry.filename, entry as FileEntry);
+const isArchivePath = (path: string) => isArchiveExtension(path.split('.').pop() || '');
+
+/** Why not one of `entries` of archive `name` can be read, when their headers already say so. */
+function whyUnreadable(name: string, entries: FileEntry[]): string | null {
+  // Archivers leave empty files alone: they say nothing about the others.
+  const filled = entries.filter((entry) => entry.uncompressedSize > 0);
+  if (filled.length === 0) return null;
+  if (filled.every((entry) => entry.encrypted)) {
+    return `Protected with a password: "${name}" has to be unlocked before it can be imported`;
   }
+  // Stored, deflate, deflate64: what zip.js reads.
+  if (filled.every((entry) => ![0, 8, 9].includes(entry.compressionMethod))) {
+    return `Unsupported compression: "${name}" has to be packed again as an ordinary ZIP`;
+  }
+  return null;
+}
+
+/**
+ * Archives found inside archives (`ArchiveFilesOptions.readOnly`): they share
+ * the budget of the one that was picked, so a bomb gains nothing by nesting.
+ */
+const origins = new WeakMap<Blob, ArchiveOrigin>();
+
+async function openArchive(archive: Blob): Promise<ArchiveReader> {
+  const name = archive instanceof File && archive.name ? archive.name : 'The archive';
+  const origin = origins.get(archive) ?? {
+    budget: new ArchiveBudget(archive.size),
+    depth: 0,
+    key: ''
+  };
+  let byName: Map<string, FileEntry>;
+  try {
+    byName = await listWithinLimits(
+      new ZipReader(new ArchiveBlobReader(archive)),
+      { name, size: archive.size },
+      origin,
+      isArchivePath
+    );
+  } catch (error) {
+    if (error instanceof ArchiveRefusedError || error instanceof ArchiveUnreadableError) {
+      throw error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Damaged or not a ZIP archive: "${name}" could not be opened (${reason})`, {
+      cause: error
+    });
+  }
+  const unreadable = whyUnreadable(name, [...byName.values()]);
+  if (unreadable) throw new Error(unreadable);
   const entries: ArchiveEntry[] = Array.from(byName.values(), (entry) => ({
     filename: entry.filename,
     size: entry.uncompressedSize
@@ -382,28 +444,48 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
     entries,
 
     async read(filenames) {
-      const out = new Map<string, ArrayBuffer>();
+      const wanted: FileEntry[] = [];
+      let total = 0;
       for (const filename of new Set(filenames)) {
         const entry = byName.get(filename);
         if (!entry) continue;
+        const bytes = entryByteLimit(entry, archive.size);
+        if (bytes > OCR_FILE_BYTES) {
+          console.error(`Error reading ${filename}: far larger than an OCR file or a cover`);
+          continue;
+        }
+        wanted.push(entry);
+        total += bytes;
+      }
+      if (total > smallFilesLimit(archive.size)) {
+        throw new ArchiveRefusedError(
+          `Too much text: "${name}" holds more OCR than an import can keep in memory. ` +
+            `Split it into smaller archives.`
+        );
+      }
+      const out = new Map<string, ArrayBuffer>();
+      for (const entry of wanted) {
         try {
-          // On this thread: a codec worker costs more to start than a small entry to inflate.
-          const bytes = await entry.getData(new Uint8ArrayWriter(), { useWebWorkers: false });
-          out.set(
-            filename,
-            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-          );
+          out.set(entry.filename, await inflateToBuffer(archive, entry));
         } catch (error) {
-          console.error(`Error reading ${filename}:`, error);
+          if (error instanceof ArchiveUnreadableError) throw error;
+          console.error(`Error reading ${entry.filename}:`, error);
         }
       }
       return out;
     },
 
     async files(filenames, options = {}) {
-      const wanted = [...new Set(filenames)]
+      const asked = [...new Set(filenames)]
         .map((filename) => byName.get(filename))
         .filter((entry): entry is FileEntry => entry !== undefined);
+      // One that cannot be the size it claims must not count towards the space
+      // the others need.
+      const wanted = asked.filter((entry) => {
+        if (isSizePossible(entry)) return true;
+        console.error(`Error extracting ${entry.filename}: its header declares an impossible size`);
+        return false;
+      });
       const files = new Map<string, File>();
       const reference =
         !options.careful && (options.readOnly === true || (await storesBlobsFaithfully()));
@@ -440,7 +522,7 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
       if (produce.length > 0) {
         const before = done;
         if (typeof Worker === 'undefined') {
-          await inflateInline(produce, files, () => {
+          await inflateInline(archive, produce, files, () => {
             done++;
             report();
           });
@@ -459,6 +541,23 @@ async function openArchive(archive: Blob): Promise<ArchiveReader> {
           done = before + produce.length;
           report();
         }
+      }
+
+      if (options.readOnly) {
+        for (const [filename, file] of files) {
+          origins.set(file, {
+            budget: origin.budget,
+            depth: origin.depth + 1,
+            key: nestedKey(origin.key, filename)
+          });
+        }
+      } else if (files.size === 0 && asked.length > 0) {
+        // Not one page: say why, rather than import a volume of nothing.
+        await releaseScratch?.();
+        throw new Error(
+          whyUnreadable(name, asked) ??
+            `No readable pages: every page of "${name}" is damaged, or the file is gone`
+        );
       }
 
       return {
@@ -486,7 +585,10 @@ export function readArchive(archive: Blob): Promise<ArchiveReader> {
     reader = openArchive(archive);
     readers.set(archive, reader);
     // A failed open is not remembered: the next import of this file tries again.
-    reader.catch(() => readers.delete(archive));
+    // A refusal is: it follows from the bytes, and listing them again is slow.
+    reader.catch((error) => {
+      if (!(error instanceof ArchiveRefusedError)) readers.delete(archive);
+    });
   }
   return reader;
 }

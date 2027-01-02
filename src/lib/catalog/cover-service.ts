@@ -29,6 +29,7 @@ import {
 import { scheduleSeriesFileWrite } from '#lib/metadata/series-file-sync.js';
 import type { CloudFileMetadata } from '#lib/util/sync/provider-interface.js';
 import { unifiedCloudManager } from '#lib/util/sync/unified-cloud-manager.js';
+import { isBlankCover } from './blank-cover';
 import { fetchCloudThumbnail, type CloudThumbnailResult } from './cloud-thumbnails';
 import { coverBelongsOnRow, installCover } from './cover-persist';
 
@@ -384,7 +385,7 @@ async function resolveBarePlaceholder(vol: VolumeMetadata): Promise<
 
   const folderTitle = unifiedCloudManager.resolveCloudFolderTitle(vol.series_title);
   const folderFiles = unifiedCloudManager.getCloudVolumesBySeries(folderTitle);
-  const sidecars = groupSeriesSidecarFiles(folderFiles).get(
+  const sidecars = groupSeriesSidecarFiles(folderFiles, folderTitle).get(
     normalizeVolumeTitleKey(vol.volume_title)
   );
 
@@ -539,8 +540,26 @@ export async function flushPendingMaterializations(): Promise<void> {
 /** One series' batch: materialize it, settle its waiters, publish its entries. */
 async function materializeBatch(
   seriesTitle: string,
-  queued: QueuedMaterialization[]
+  requested: QueuedMaterialization[]
 ): Promise<void> {
+  // Against the cache as it is NOW: the card was drawn from the published
+  // listing, which lags it (`CoalescedCacheStore`). An archive a rename moved or
+  // a delete took meanwhile is no volume, and a row made for it would stay.
+  const listed = new Map<string, Set<string>>();
+  const queued = requested.filter((q) => {
+    let titles = listed.get(q.folderTitle);
+    if (!titles) {
+      titles = new Set(
+        [...unifiedCloudManager.cloudVolumeTitlesFor(q.folderTitle)].map(normalizeVolumeTitleKey)
+      );
+      listed.set(q.folderTitle, titles);
+    }
+    if (titles.has(normalizeVolumeTitleKey(q.volumeTitle))) return true;
+    q.resolve('blocked');
+    return false;
+  });
+  if (queued.length === 0) return;
+
   const entries = queued.map((q) => q.entry);
   try {
     await materializeSeriesVolumes({
@@ -728,7 +747,13 @@ async function resolveAndDeliver(
         size: vol.cloudThumbnailSize,
         modified: isoToEpochSeconds(vol.cloudThumbnailModifiedTime)
       };
-      const stale = isSidecarStale(cachedStamp, currentStamp);
+      // A blank cover (`blank-cover.ts`) without a stamp would never be stale, and
+      // would go back onto the row it was just cleared from. With one, what the
+      // cloud lists is the same file.
+      const stampless = cached.cover_size === undefined && cached.cover_modified === undefined;
+      const stale =
+        isSidecarStale(cachedStamp, currentStamp) ||
+        (stampless && (await isBlankCover(cached.thumbnail)));
       if (!wantsRow(vol)) {
         // No relationship: the surface drawing this volume resolves the cache
         // by path (`cover-resolver.ts`). Fresh (or stampless — the same

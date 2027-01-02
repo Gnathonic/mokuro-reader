@@ -4,6 +4,7 @@
   import { settings, imageFilter, updateSetting } from '#lib/settings/index.js';
   import { matchFilesToPages } from '#lib/reader/image-cache.js';
   import { getCharCount } from '#lib/util/count-chars.js';
+  import { isVolumeComplete } from '#lib/util/volume-helpers.js';
   import { activityTracker } from '#lib/util/activity-tracker.js';
   import MangaPage from './MangaPage.svelte';
   import { ScrollAnimator, type ScrollOptions } from '#lib/reader/scroll-animator.js';
@@ -42,6 +43,7 @@
 
   interface Props {
     pages: Page[];
+    pageAt?: (index: number) => Page;
     files: Record<string, File>;
     volume: VolumeMetadata;
     volumeSettings: VolumeSettings;
@@ -59,6 +61,7 @@
 
   let {
     pages,
+    pageAt,
     files,
     volume,
     volumeSettings,
@@ -270,7 +273,8 @@
     if (pageNum !== lastReportedPage) {
       lastReportedPage = pageNum;
       const { charCount } = getCharCount(pages, pageNum);
-      onPageChange(pageNum, charCount, pageNum >= pages.length);
+      // The last two pages, as a paged page turn counts it (`recordPagedPageView`).
+      onPageChange(pageNum, charCount, isVolumeComplete(pageNum, pages.length));
     }
 
     // Report how many pages are visible for the page counter display
@@ -767,7 +771,7 @@
             >
               {#if nearPages.has(i)}
                 <MangaPage
-                  {page}
+                  page={pageAt?.(i) ?? page}
                   src={indexedFiles[i]}
                   volumeUuid={volume.volume_uuid}
                   pageIndex={i}

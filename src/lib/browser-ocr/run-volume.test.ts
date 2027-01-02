@@ -113,7 +113,11 @@ describe('runBrowserOcr', () => {
       liveEvents.push({ layerId: ev.layerId, pageIndex: ev.pageIndex })
     );
 
+    const update = vi.spyOn(db.volumes, 'update');
     const result = await runBrowserOcr('v1', { engine, locks: freeLock, onPage });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('v1', { character_count: 3, page_char_counts: [1, 2, 3] });
+    update.mockRestore();
     unsub();
 
     expect(result).toEqual({
@@ -265,7 +269,7 @@ describe('runBrowserOcr', () => {
 
   it('stops when asked, keeping what it read flagged incomplete and local-only', async () => {
     const abort = new AbortController();
-    const engine = fakeEngine(() => 'x');
+    const engine = fakeEngine(() => '猫');
     const result = await runBrowserOcr('v1', {
       engine,
       locks: freeLock,
@@ -273,6 +277,7 @@ describe('runBrowserOcr', () => {
       onPage: (n) => n === 1 && abort.abort()
     });
     expect(result).toEqual({ status: 'stopped', pages: 1 });
+    expect((await db.volumes.get('v1'))?.character_count).toBe(1);
     const layer = (await getLayerWithPages(db, 'v1', 'ppocr-manga'))!;
     expect(layer.incomplete).toBe(true);
     expect(layer.pages[0].blocks).toHaveLength(1);

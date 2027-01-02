@@ -116,7 +116,8 @@ export async function answerPosition(
       offer.page,
       offer.chars,
       isVolumeComplete(offer.page, pageCount),
-      offer.at
+      offer.at,
+      pageCount
     );
   }
   await recordEvent(

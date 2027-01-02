@@ -18,7 +18,8 @@ import {
   foldStem,
   isReservedLayerSidecarPath,
   layerOwnerArchive,
-  miscasedLayerStem
+  miscasedLayerStem,
+  namesItself
 } from './syncable-file';
 
 describe('syncable-file', () => {
@@ -469,6 +470,21 @@ describe('history files', () => {
   it('treats history writes as best-effort', () => {
     expect(isBestEffortMetadataPath(`history/${DEV}/2026-10.events`)).toBe(true);
     expect(isBestEffortMetadataPath('volume-data.json')).toBe(false);
+  });
+});
+
+describe('namesItself', () => {
+  it('is true for a main, in any case and unicode form', () => {
+    expect(namesItself('Vol 1.5.mokuro', 'Vol 1.5')).toBe(true);
+    expect(namesItself('Vol 1.tr-en.mokuro.gz', 'Vol 1.tr-en')).toBe(true);
+    expect(namesItself('が 1.5.mokuro'.normalize('NFD'), 'が 1.5')).toBe(true);
+    expect(namesItself('VOL 1.5.mokuro', 'Vol 1.5')).toBe(true);
+  });
+
+  it('is false for a layer, which has the title of its volume, and for a file with no title', () => {
+    expect(namesItself('Vol 1.5.mokuro', 'Vol 1')).toBe(false);
+    expect(namesItself('Vol 1.5.mokuro', undefined)).toBe(false);
+    expect(namesItself('Vol 1.5.cbz', 'Vol 1.5')).toBe(false);
   });
 });
 

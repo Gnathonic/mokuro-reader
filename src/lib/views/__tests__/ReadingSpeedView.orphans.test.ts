@@ -47,7 +47,10 @@ const { catalogVolumes } = vi.hoisted(() => {
   }
   return { catalogVolumes: createStore<Record<string, unknown>>({}) };
 });
-vi.mock('#lib/catalog/index.js', () => ({ volumes: catalogVolumes }));
+vi.mock('#lib/catalog/index.js', () => ({
+  volumes: catalogVolumes,
+  volumesWithPlaceholders: catalogVolumes
+}));
 
 /** The `volumes` table the sweep writes into and the enrichment reads back. */
 let rows = new Map<string, Record<string, unknown>>();

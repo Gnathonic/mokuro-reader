@@ -7,6 +7,8 @@ import {
   formatRelativeDate,
   type VolumeSpeedData
 } from './reading-speed-history';
+import { completionsByVolume } from '#lib/goals/goal-counting.js';
+import { updateVolumeMetadata } from '#lib/settings/volume-data.js';
 
 // These fixtures describe each volume's figures in its record's own fields;
 // the app passes the event-based figures (`figuresFor`) instead.
@@ -15,18 +17,24 @@ const recordFigures = (_id: string, d: Record<string, any>) => ({
   chars: d.chars ?? 0,
   skippedChars: d.skippedChars ?? 0
 });
+const completionsOf = (data: Record<string, any>, catalog: any[] = []) =>
+  completionsByVolume(
+    Object.fromEntries(Object.entries(data).map(([id, d]) => [id, { archivedReads: [], ...d }])),
+    Object.fromEntries(catalog.map((vol) => [vol.volume_uuid, vol]))
+  );
 const processVolumeSpeedData = (data: Record<string, any>, catalog: any[]) =>
-  processRows(data, catalog, recordFigures);
+  processRows(data, catalog, recordFigures, completionsOf(data, catalog));
 const calculateReadingSpeedStats = (
   rows: VolumeSpeedData[],
   speed: number,
   all: Record<string, any>,
   personalized = true
-) => calculateStats(rows, speed, all, recordFigures, personalized);
+) => calculateStats(rows, speed, all, recordFigures, completionsOf(all).size, personalized);
 
 // Mock the updateVolumeMetadata function to avoid side effects
-vi.mock('#lib/settings/volume-data.js', () => ({
-  updateVolumeMetadata: vi.fn()
+vi.mock('#lib/settings/volume-data.js', async () => ({
+  updateVolumeMetadata: vi.fn(),
+  volumes: (await import('svelte/store')).readable({})
 }));
 
 describe('formatDuration', () => {
@@ -924,16 +932,58 @@ describe('figures come from the accessor, not the record', () => {
   const fromEvents = () => ({ timeMs: 30 * 60_000, chars: 6000, skippedChars: 400 });
 
   it('rows use the event time and characters', () => {
-    const [row] = processRows({ v: record }, [], fromEvents);
+    const [row] = processRows({ v: record }, [], fromEvents, completionsOf({ v: record }));
     expect(row.durationMinutes).toBe(30);
     expect(row.charsRead).toBe(6000);
     expect(row.charsPerMinute).toBe(200);
   });
 
   it('totals use them too, and count skipped characters apart', () => {
-    const stats = calculateStats([], 100, { v: record }, fromEvents);
+    const stats = calculateStats([], 100, { v: record }, fromEvents, 1);
     expect(stats.totalTimeMinutes).toBe(30);
     expect(stats.totalCharsRead).toBe(6000);
     expect(stats.totalSkippedChars).toBe(400);
+  });
+});
+
+describe('which rows have a speed', () => {
+  const completedAt = '2026-03-01T00:00:00.000Z';
+  const titled = { volume_title: 'V', series_title: 'S', series_uuid: 's' };
+  const row = {
+    volume_uuid: 'v',
+    page_count: 180,
+    volume_title: 'V',
+    series_title: 'S',
+    series_uuid: 's'
+  };
+
+  it('a finish whose flag was dropped keeps its speed row, on its own date', () => {
+    const data = { v: { ...titled, completed: false, progress: 44, completedAt } };
+    const figures = () => ({ timeMs: 60 * 60_000, chars: 6000, skippedChars: 0 });
+    const [speedRow] = processRows(data, [], figures, completionsOf(data));
+    expect(speedRow.charsPerMinute).toBe(100);
+    expect(speedRow.completionDate.toISOString()).toBe(completedAt);
+  });
+
+  it('writes a missing title back only for a record it always did', () => {
+    vi.mocked(updateVolumeMetadata).mockClear();
+    const speed = { timeReadInMinutes: 60, chars: 6000 };
+    const [untitled] = processVolumeSpeedData({ v: { ...speed, progress: 44, completedAt } }, [
+      row
+    ]);
+    expect(untitled.volumeTitle).toBe('V');
+    expect(updateVolumeMetadata).not.toHaveBeenCalled();
+    processVolumeSpeedData({ v: { ...speed, completed: true, completedAt } }, [row]);
+    expect(updateVolumeMetadata).toHaveBeenCalledTimes(1);
+  });
+
+  it('volume-count achievements take every completed volume', () => {
+    const none = () => ({ timeMs: 0, chars: 0, skippedChars: 0 });
+    const data = { v: { ...titled, completed: true } };
+    expect(calculateStats([], 0, data, none, 5).badges).toEqual([
+      'First Volume',
+      'First Steps',
+      'Getting Started'
+    ]);
   });
 });

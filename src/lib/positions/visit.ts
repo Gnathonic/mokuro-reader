@@ -12,7 +12,8 @@
  *   cloud. That beats only this device's own visit.
  * - Restore only while every stamp the record took during the visit was one
  *   this visit set. Another device's position landing mid-visit (a
- *   volume-data merge) spoils the visit: there is nothing to undo.
+ *   volume-data merge) spoils the visit: there is nothing to undo. A finish or
+ *   an un-read that a merge brought in under this visit's page stays.
  * - A view that just ended is judged only once its event has landed: the turn
  *   home moves the record at once, the history write follows (`pending`).
  *
@@ -37,8 +38,10 @@ import {
   registerPositionListener,
   releaseHeldCompletion,
   restoreVolumePosition,
-  volumesWithTrash
+  volumesWithTrash,
+  type BeforeMark
 } from '#lib/settings/volume-data.js';
+import { clearedAtOf, withoutGuess } from '#lib/util/sync/volume-record-merge.js';
 import { stampMs } from '#lib/util/volume-helpers.js';
 import { newestUploaded, unwatchEscapes, watchEscapes } from './escapes';
 import { noteReaderTurned } from './reader-open';
@@ -50,6 +53,9 @@ interface Snapshot {
   chars: number;
   completed: boolean;
   completedAt?: string;
+  finishClearedAt?: string;
+  finishGuessedAt?: string;
+  beforeMark?: BeforeMark;
   stamp: number;
 }
 
@@ -61,6 +67,10 @@ interface Visit {
   snapshot: Snapshot | null;
   /** Stamps this visit set (its turns, its restores). */
   own: Set<number>;
+  /** The finish dates its actions wrote. "Jump" brings another device's time along. */
+  ownDates: Set<number>;
+  /** The record's finish dates now, and before its last change. */
+  dates: [now: number[], before: number[]];
   /** Every stamp the record carried during the visit, open or closed. */
   seen: Set<number>;
   /** Views that ended here and whose events have not landed, by start time. */
@@ -82,9 +92,17 @@ function snapshotOf(volume: string): Snapshot | null {
     chars: record.chars,
     completed: record.completed,
     completedAt: record.completedAt,
+    finishClearedAt: clearedAtOf(record),
+    finishGuessedAt: record.finishGuessedAt,
+    beforeMark: record.beforeMark,
     stamp: stampMs(record.lastProgressUpdate)
   };
 }
+
+const datesOf = (record: Pick<Snapshot, 'completedAt' | 'finishClearedAt'>): number[] => [
+  stampMs(record.completedAt),
+  stampMs(record.finishClearedAt)
+];
 
 function ownViews(volume: string, since: number): PageEvent[] {
   if (!device) return [];
@@ -163,6 +181,27 @@ function check(volume: string): void {
   const uploaded = newestUploaded(volume);
   const escaped = uploaded > v.snapshot.stamp;
   const at = escaped ? uploaded + 1 : v.snapshot.stamp;
+  // A missing date is nobody's: it reads as 0, the stamp of a volume never read.
+  const own = (iso: string | undefined) =>
+    !!iso && (v.own.has(stampMs(iso)) || v.ownDates.has(stampMs(iso)));
+  const merged = (['completedAt', 'finishClearedAt'] as const).some(
+    (field) => record[field] && record[field] !== snapshot[field] && !own(record[field])
+  );
+  if (merged) {
+    const theirs = own(record.finishGuessedAt) ? withoutGuess(record) : record;
+    snapshot.completed = !!theirs.completed;
+    snapshot.completedAt = theirs.completedAt;
+    snapshot.finishClearedAt = theirs.finishClearedAt ?? snapshot.finishClearedAt;
+    snapshot.finishGuessedAt = theirs.finishGuessedAt;
+  } else if (escaped && !snapshot.completed) {
+    // A finish of the visit's own may have gone up. The newest that did is taken back.
+    const newest = Math.max(0, ...[...v.ownDates].filter((date) => date <= uploaded));
+    if (newest > stampMs(snapshot.finishClearedAt)) {
+      snapshot.finishClearedAt = new Date(newest).toISOString();
+    }
+  }
+  // What did not go up is undone here for good.
+  for (const date of v.ownDates) if (date > uploaded) v.ownDates.delete(date);
   v.own.add(at);
   restoring = true;
   try {
@@ -182,6 +221,8 @@ export function initVisitTracking(ownDevice: string): () => void {
     const v = visit;
     if (restoring || !v?.open || v.volume !== volume) return;
     v.own.add(stampMs(get(volumesWithTrash)[volume]?.lastProgressUpdate));
+    const [now, before] = v.dates;
+    for (const date of now) if (!before.includes(date)) v.ownDates.add(date);
     // After the other listeners: the push marks the turn's stamp, and the
     // restore then leaves that mark stale instead of marking the old stamp.
     queueMicrotask(() => check(volume));
@@ -191,7 +232,9 @@ export function initVisitTracking(ownDevice: string): () => void {
     const v = visit;
     if (!v) return;
     const record = records[v.volume];
-    if (record) v.seen.add(stampMs(record.lastProgressUpdate));
+    if (!record) return;
+    v.seen.add(stampMs(record.lastProgressUpdate));
+    v.dates = [datesOf(record), v.dates[0]];
   });
   // A view of the visit that ends (the next view opened, or none) is owed an event.
   let shown = get(liveView);
@@ -264,6 +307,8 @@ export function startVisit(volume: string, now: number = Date.now()): void {
     since: now,
     snapshot,
     own: new Set(),
+    ownDates: new Set(),
+    dates: [snapshot ? datesOf(snapshot) : [], []],
     seen: new Set(snapshot ? [snapshot.stamp] : []),
     pending: new Map(),
     restoredAt: null,
