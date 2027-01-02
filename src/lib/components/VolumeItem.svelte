@@ -530,6 +530,7 @@
         ? `Forget ${volName}? Its stats, progress and cover will be deleted.`
         : `Remove ${volName} from this device? Stats, progress and cover are kept.`,
       async (forget = false, deleteCloud = false) => {
+        const askedFrom = window.location.hash;
         // Delete from cloud if checkbox checked (archive + sidecars). Before the
         // local rows go: the cloud delete only takes the OCR layer files this
         // device's layer rows vouch for, and the local removal drops those rows.
@@ -566,11 +567,8 @@
           .equals(volume.series_uuid)
           .count();
 
-        if (remainingVolumes > 0 && $routeParams.manga) {
-          nav.toSeries($routeParams.manga);
-        } else {
-          nav.toCatalog();
-        }
+        // A cloud delete can take a while: whoever has moved on stays where they are.
+        if (remainingVolumes === 0 && window.location.hash === askedFrom) nav.toCatalog();
       },
       undefined,
       alreadyRemoved

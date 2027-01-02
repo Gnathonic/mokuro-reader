@@ -444,7 +444,13 @@
   // The dialog itself lives in $lib/catalog/series-delete so the catalog's hover +
   // Delete shortcut raises exactly this one, checkboxes and all.
   function onDelete() {
-    void promptSeriesRemoval(manga, { onRemoved: () => nav.toCatalog() });
+    const askedFrom = window.location.hash;
+    void promptSeriesRemoval(manga, {
+      // Whoever has moved on while the removal ran stays where they are.
+      onRemoved: () => {
+        if (window.location.hash === askedFrom) nav.toCatalog();
+      }
+    });
   }
 
   async function onExtract() {
